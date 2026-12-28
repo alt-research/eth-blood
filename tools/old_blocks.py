@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Lets ethblood fetch the blocks from before its first state, while new ones come, and compares all of them with Geth's.
+
+    tools/old_blocks.py FOLDER ETHBLOOD FROM KILLS PACE [CLIENT] [LIAR]     FROM is geth, other, both or liars, and CLIENT is eth-rattle's
+
+`tools/snap_sync.sh FOLDER old ..` starts Geth and this in containers without a network, with the chain of `tools/snap_sync.py`. Once the
+state is here, the client is killed KILLS times at random moments. Meanwhile there is a new block each PACE seconds, and how long the client
+takes for each is measured, both while old blocks come and afterwards.
+
+In the end each block from the first one on has to be the same as Geth's: its payload body by number and by hash, and for some also the
+receipts and the whole block. `earliest` may never name a block that isn't here. Then a second client fetches everything from the first.
+
+LIAR is an ethblood that changes a byte in each second answer with bodies or receipts (`tools/liar.patch`). With `liars` it has the blocks
+from an earlier run (in FOLDER/liar), and Geth is there too.
+"""
+import json
+import os
+import random
+import shutil
+import statistics
+import sys
+import time
+
+import drive
+import net_sync
+import snap_sync
+from drive import check
+from net_sync import Node, Other, tail, wait
+
+
+def hashes(geth, numbers):
+    return [geth.public("eth_getBlockByNumber", hex(n), False)["hash"] for n in numbers]
+
+
+class Digger:
+    """A client that begins with a state from others, and then fetches what was before"""
+
+    def __init__(self, program, folder, kills, names, *options):
+        os.mkdir(folder)
+        self.node = Node(program, folder, "--peers", ",".join(names), "--sync", "snap", *options)
+        self.kills, self.killed, self.dice = kills, 0, random.Random(folder)
+        self.seen, self.statuses, self.waits, self.next_kill, self.whole = [], [], {True: [], False: []}, None, None
+
+    def earliest(self):
+        """The oldest block that the client says it has. That has to be true right then."""
+        block = self.node.public("eth_getBlockByNumber", "earliest", True)
+        number = int(block["number"], 16)
+        if number > 0 and (not self.seen or self.seen[-1] != number):
+            body = self.node.engine("engine_getPayloadBodiesByRangeV1", hex(number), "0x1")
+            receipts = self.node.public("eth_getBlockReceipts", hex(number))
+            check("block %d is the oldest one, and all of it is here" % number, body[0] is not None and receipts is not None, (body, receipts))
+        if not self.seen or self.seen[-1] != number:
+            self.seen.append(number)
+        return number
+
+    def hear(self, built, finalized):
+        begun = time.time()
+        payload = self.node.give(built)
+        took = time.time() - begun
+        self.statuses.append((payload, self.node.point(built["executionPayload"]["blockHash"], finalized, finalized)))
+        if self.statuses[-1] != ("VALID", "VALID"):
+            return
+        self.whole = self.whole or time.time()
+        is_done = self.earliest() == 0
+        self.waits[is_done].append(took)
+        if self.next_kill is None:
+            self.next_kill = self.later()
+        if not is_done and self.killed < self.kills and time.time() > self.next_kill:
+            self.node.kill()
+            self.killed += 1
+            self.node.start()
+            self.next_kill = self.later()
+
+    def later(self):
+        return time.time() + self.dice.choice([0.1, 1, 3]) * self.dice.uniform(0.3, 1.5)
+
+    def is_done(self):
+        return bool(self.seen) and self.seen[-1] == 0
+
+
+def show(times):
+    if not times:
+        return "none"
+    times = sorted(it * 1000 for it in times)
+    return "%d payloads, median %.1f ms, 95%% %.1f ms, longest %.1f ms" % (len(times), statistics.median(times), times[len(times) * 95 // 100], times[-1])
+
+
+def compare(node, geth, what):
+    head, same, dice = node.number(), 0, random.Random(5)
+    for first in range(1, head + 1, 256):
+        count = min(256, head + 1 - first)
+        ours = node.engine("engine_getPayloadBodiesByRangeV1", hex(first), hex(count))
+        same += sum(a == b and a is not None for a, b in zip(ours, geth.engine("engine_getPayloadBodiesByRangeV1", hex(first), hex(count))))
+    check("%s: the bodies of blocks 1 to %d are Geth's" % (what, head), same == head, (same, head))
+    some = sorted(dice.sample(range(1, head + 1), 400))
+    names = hashes(geth, some)
+    ours = [it for i in range(0, 400, 100) for it in node.engine("engine_getPayloadBodiesByHashV1", names[i : i + 100])]
+    theirs = [it for i in range(0, 400, 100) for it in geth.engine("engine_getPayloadBodiesByHashV1", names[i : i + 100])]
+    check("%s: 400 of them by their hashes, too" % what, ours == theirs and None not in ours)
+    same = sum(node.public("eth_getBlockReceipts", hex(n)) == geth.public("eth_getBlockReceipts", hex(n)) for n in some)
+    check("%s: the receipts of 400 blocks are Geth's" % what, same == 400, same)
+    same = 0
+    for n in some:
+        a, b = node.public("eth_getBlockByNumber", hex(n), True), geth.public("eth_getBlockByNumber", hex(n), True)
+        same += all(b[k] == v for k, v in a.items() if k in b)
+    check("%s: 400 whole blocks are Geth's" % what, same == 400, same)
+
+
+def run(folder, program, source, kills, pace, client=None, liar=None):
+    geth = snap_sync.Geth(folder)
+    chain = snap_sync.Chain(geth, folder)
+    net_sync.GENESIS = drive.GENESIS = folder + "/genesis.json"
+    names, others, is_over = [], [], False
+    if source in ("geth", "both", "liars"):
+        names.append(geth.name())
+    if source in ("other", "both"):
+        os.makedirs(folder + "/other", exist_ok=True)
+        others.append(Other(client, folder + "/other", "--peers", geth.name()))
+        snap_sync.bring_up(others[0], folder)
+        others[0].point(chain.parent)
+        assert wait(lambda: others[0].number() == chain.number, 300) is not None, ("eth-rattle doesn't follow", tail(others[0]))
+        names.append(others[0].name())
+    if source == "liars":
+        shutil.rmtree(folder + "/liar-now", ignore_errors=True)
+        shutil.copytree(folder + "/liar", folder + "/liar-now")
+        others.append(Node(liar, folder + "/liar-now", "--peers", geth.name(), "--sync", "snap"))
+        names.append(others[0].name())
+    new = "%s/old-%s-%d" % (folder, source, time.time())
+    one, second = Digger(program, new, kills, names), None
+    begun = time.time()
+    try:
+        extra = 0
+        while time.time() - begun < 1500 and extra < 60:
+            loop = time.time()
+            built, _ = chain.traffic()
+            for it in others:
+                it.give(built)
+                it.point(built["executionPayload"]["blockHash"])
+            finalized = geth.public("eth_getBlockByNumber", hex(chain.number - 70), False)["hash"]
+            one.hear(built, finalized)
+            # Some more blocks afterwards, to compare the waits
+            extra += one.is_done()
+            time.sleep(max(0.0, pace - (time.time() - loop)))
+        what = "%s, %d kills" % (source, one.killed)
+        took = "state after %.1f s, old blocks after %.1f s" % ((one.whole or 0) - begun, time.time() - begun)
+        check("%s: all old blocks are here (%s)" % (what, took), one.is_done(), (one.seen, tail(one.node)))
+        check("%s: earliest only went down: %s" % (what, one.seen), one.seen == sorted(one.seen, reverse=True) and len(one.seen) > 1, one.seen)
+        check("%s: never said that a block is invalid" % what, snap_sync.all_are(one.statuses, ("SYNCING", "ACCEPTED", "VALID")), one.statuses)
+        print("        newPayload while old blocks came: %s" % show(one.waits[False]))
+        print("        newPayload afterwards:            %s" % show(one.waits[True]))
+        compare(one.node, geth, what)
+        if source == "liars":
+            log = open(new + "/log.txt").read()
+            check("the liar had to go", "a node had to go" in log, log[-2000:])
+        else:
+            os.makedirs(new + "/second")
+            second = Digger(program, new + "/second/one", 0, [one.node.name()])
+            for _ in range(600):
+                built, _ = chain.traffic()
+                for it in (one.node,):
+                    it.give(built)
+                    it.point(built["executionPayload"]["blockHash"])
+                finalized = geth.public("eth_getBlockByNumber", hex(chain.number - 70), False)["hash"]
+                second.hear(built, finalized)
+                if second.is_done():
+                    break
+                time.sleep(pace)
+            check("a second client has all of it from the first", second.is_done(), (second.seen, tail(second.node)))
+            compare(second.node, geth, "the second client")
+        is_over = not drive.failed
+    finally:
+        for it in others + [one.node] + ([second.node] if second else []):
+            if it.process.poll() is None:
+                it.process.terminate()
+                it.process.wait()
+        for it in [one] + ([second] if second else []):
+            text = open(it.node.folder + "/log.txt").read().split("\n")
+            print("---\n" + "\n".join(line for line in text if "enode" not in line and "engine on" not in line)[-5000:])
+        if is_over:
+            if not os.path.exists(folder + "/liar"):
+                shutil.copytree(new, folder + "/liar", ignore=lambda *_: ["second"])
+            shutil.rmtree(new)
+
+
+if __name__ == "__main__":
+    folder = os.path.abspath(sys.argv[1])
+    run(folder, sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5]), *sys.argv[6:8])
+    print(json.dumps({"failed": drive.failed}))
+    sys.exit(1 if drive.failed else 0)
