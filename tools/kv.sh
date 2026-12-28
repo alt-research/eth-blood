@@ -6,7 +6,7 @@
 #   tools/kv.sh update CLONE [COMMIT]  makes vendor/kv anew, at another commit if one is given
 #   tools/kv.sh patch CLONE NAME       writes the last patch, vendor/NAME.patch, anew: what vendor/kv has besides all before it
 set -eu
-parts="kv kv-reads kv-merge kv-sync"
+parts="kv kv-reads kv-merge kv-sync kv-many"
 [ $# -ge 2 ] || { sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2; }
 clone=$(cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
