@@ -1,0 +1,455 @@
+/// The package against the plainest way to do the same, and signatures made to be difficult
+namespace p256
+
+/// The rest modulo m, which has to be above 2²⁵⁵
+priv fn rest(a: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (d, is_less) = difference(a, m, false)
+    if is_less { a } else { d }
+}
+
+/// a + b modulo m, for a and b below m
+priv fn plain_plus(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (s, is_above) = sum(a, b)
+    if is_above { difference(s, m, false).0 } else { rest(s, m) }
+}
+
+priv fn plain_minus(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (other, _) = difference(m, b, false)
+    plain_plus(a, rest(other, m), m)
+}
+
+/// a·b modulo m, with nothing but sums
+priv fn plain_times(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..256 {
+        out = plain_plus(out, out, m)
+        if b[3 - i / 64] >> (63 - i % 64) & 1 == 1 { out = plain_plus(out, a, m) }
+    }
+    out
+}
+
+/// By Fermat's little theorem
+priv fn plain_inverse(a: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (power, _) = difference(m, [2, 0, 0, 0], false)
+    let out: [u64; 4] = [1, 0, 0, 0]
+    for i in 0..256 {
+        out = plain_times(out, out, m)
+        if power[3 - i / 64] >> (63 - i % 64) & 1 == 1 { out = plain_times(out, a, m) }
+    }
+    out
+}
+
+/// 2²⁵⁶ modulo p, and one half of it
+priv fn power_256() -> [u64; 4] { difference([0; 4], P, false).0 }
+
+/// What the limbs stand for
+priv fn value(a: Fp) -> [u64; 4] { rest(a.l, P) }
+
+/// A number with limbs that look random, the same for the same `i`
+priv fn limbs(i: u64) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    let x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(0x1234_5678_9abc_def1)
+    for j in 0..4 {
+        for _ in 0..3 { x = (x ^ x >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ x >> 13 }
+        out[j] = x
+    }
+    out
+}
+
+/// Numbers below 2²⁵⁶ around everything where something could go wrong
+priv fn edges() -> Vec<Fp> {
+    let out: Vec<Fp> = []
+    let max = std.u64.MAX
+    for base in [
+        [0u64; 4], P, N, power_256(), [0, 0, 0, 1 << 63], [max, max, max, max], [max, 0, 0, 0], [0, max, 0, 0], [0, 0, max, 0],
+        [0, 0, 0, max], [0, max, max, max], [max, max, max, 0], [0, 0, 0, TOP], [1 << 32, 1 << 32, 1 << 32, 1 << 32],
+    ] {
+        for step in [0u64, 1, 2, 3] {
+            out.push(Fp { l: sum(base, [step, 0, 0, 0]).0 })
+            out.push(Fp { l: difference(base, [step, 0, 0, 0], false).0 })
+        }
+    }
+    for i in 0..20 { out.push(Fp { l: limbs(i) }) }
+    out
+}
+
+test "numbers modulo p" {
+    let one = power_256()
+    let part = plain_inverse(one, P)
+    assert plain_times(one, part, P) == [1u64, 0, 0, 0]
+    assert ONE.l == one && SQUARE.l == plain_times(one, one, P)
+    let half = plain_inverse([2, 0, 0, 0], P)
+    let all = edges()
+    for a in all {
+        let x = value(a)
+        assert exact(a.l) == x && a.is_nothing() == (x == ZERO.l)
+        assert value(a.square()) == plain_times(plain_times(x, x, P), part, P)
+        assert value(a.half_more()) == plain_plus(x, plain_times(x, half, P), P)
+        assert value(from_number(a.l)) == plain_times(x, one, P)
+        for b in all {
+            let y = value(b)
+            assert value(a.times(b)) == plain_times(plain_times(x, y, P), part, P)
+            assert value(a.plus(b)) == plain_plus(x, y, P) && value(a.minus(b)) == plain_minus(x, y, P)
+            assert a.is(b) == (x == y)
+        }
+    }
+    for i in 0..all.len() {
+        let a = all[i]
+        let x = value(a)
+        if x != ZERO.l { assert value(a.times(a.inverse())) == one } else { assert a.inverse().is_nothing() }
+        for j in 0..12 {
+            let b = all[(i + 7 * j) % all.len()]
+            let c = all[(i * 5 + j) % all.len()]
+            let d = all[(i * 11 + 3 * j) % all.len()]
+            let wanted = plain_minus(plain_times(x, value(b), P), plain_times(value(c), value(d), P), P)
+            assert value(a.wide(b).minus(c.wide(d)).narrow()) == plain_times(wanted, part, P)
+        }
+    }
+}
+
+test "numbers modulo the order" {
+    let one = difference([0; 4], N, false).0
+    assert N_ONE == one && N[0].wrapping_mul(N_FACTOR) == std.u64.MAX
+    let part = plain_inverse(one, N)
+    for a in edges() {
+        for b in edges() {
+            if !is_below(b.l, N) { continue }
+            let wanted = plain_times(plain_times(rest(a.l, N), b.l, N), part, N)
+            assert product(a.l, b.l) == wanted && product(b.l, a.l) == wanted
+        }
+    }
+}
+
+/// Points with exact coordinates, one slope and one inversion for each sum
+priv struct Plain { at: Option<(Fp, Fp)> }
+
+priv fn plain_inverse_fp(a: Fp) -> Fp {
+    // p - 2
+    let out = ONE
+    for i in 0..256 {
+        out = out.square()
+        let limb = if i >= 192 { P[0] - 2 } else { P[3 - i / 64] }
+        if limb >> (63 - i % 64) & 1 == 1 { out = out.times(a) }
+    }
+    out
+}
+
+priv fn plain_sum(q: Plain, r: Plain) -> Plain {
+    let .Some((x, y)) = q.at else { return Plain { at: r.at } }
+    let .Some((x2, y2)) = r.at else { return Plain { at: q.at } }
+    let (rise, run) = if !x.is(x2) { (y2.minus(y), x2.minus(x)) } else {
+        if !y.is(y2) { return Plain { at: .None } }
+        let xx = x.square()
+        (xx.plus(xx).plus(xx).minus(ONE).minus(ONE).minus(ONE), y.plus(y))
+    }
+    let slope = rise.times(plain_inverse_fp(run))
+    let x3 = slope.square().minus(x).minus(x2)
+    Plain { at: .Some((x3, slope.times(x.minus(x3)).minus(y))) }
+}
+
+priv fn plain_multiple(q: Plain, k: [u64; 4]) -> Plain {
+    let out = Plain { at: .None }
+    for i in 0..256 {
+        out = plain_sum(out, out)
+        if k[3 - i / 64] >> (63 - i % 64) & 1 == 1 { out = plain_sum(out, q) }
+    }
+    out
+}
+
+/// G as SEC 2 gives it
+priv fn base() -> Plain {
+    let x = from_number([0xf4a1_3945_d898_c296, 0x7703_7d81_2deb_33a0, 0xf8bc_e6e5_63a4_40f2, 0x6b17_d1f2_e12c_4247])
+    let y = from_number([0xcbb6_4068_37bf_51f5, 0x2bce_3357_6b31_5ece, 0x8ee7_eb4a_7c0f_9e16, 0x4fe3_42e2_fe1a_7f9b])
+    Plain { at: .Some((x, y)) }
+}
+
+priv fn exact_point(q: Point) -> Plain {
+    if q.z.is_nothing() { return Plain { at: .None } }
+    let w = plain_inverse_fp(q.z)
+    let ww = w.square()
+    Plain { at: .Some((q.x.times(ww), q.y.times(ww.times(w)))) }
+}
+
+priv fn exact_flat(q: Flat) -> Plain { Plain { at: .Some((q.x, q.y)) } }
+
+priv fn flat(q: Plain) -> Flat {
+    let (x, y) = q.at ?? (ONE, ONE)
+    Flat { x, y }
+}
+
+priv fn are_same(q: Plain, r: Plain) -> bool {
+    let .Some((x, y)) = q.at else { return r.at is .None }
+    let .Some((x2, y2)) = r.at else { return false }
+    x.is(x2) && y.is(y2)
+}
+
+test "the base point and its table" {
+    let g = base()
+    let .Some((x, y)) = g.at else { assert false; return }
+    assert y.square().is(x.square().minus(ONE).minus(ONE).minus(ONE).times(x).plus(B))
+    assert plain_multiple(g, N).at is .None
+    let q = g
+    let two = plain_sum(g, g)
+    for i in 0..64 {
+        assert are_same(exact_flat(BASE[i]), q)
+        q = plain_sum(q, two)
+    }
+}
+
+test "a number in odd digits" {
+    let max = std.u64.MAX
+    let all: Vec<[u64; 4]> = [
+        [0; 4], [1, 0, 0, 0], [max, max, max, max], [0, 0, 0, 1 << 63], [0, 0, 0, max], [max, 0, 0, 0], [0, max, max, max], [0, 1, 0, 1],
+        [0, 0, 0, 31 << 59], [0, 0, 0, 255 << 56], [0, 0, 0, 17 << 59], [0, 0, 0, 129 << 56], [0, 0, 0, 15 << 60], [1 << 63, 1, 1 << 63, 1],
+        [15 << 60, 15 << 60, 15 << 60, 15 << 60], [0x1111_1111_1111_1111; 4], [0x8080_8080_8080_8080; 4], [0xffff_ffff_0000_0000; 4],
+    ]
+    for i in 0..1000 {
+        let k = limbs(i)
+        k[3] = k[3] >> (i % 64)
+        all.push(k)
+        all.push([k[0] & k[1] & k[2], k[1] | k[2] | k[3], k[2], k[3] | max << (i % 64)])
+    }
+    for k in all {
+        for width in [5u64, 8] {
+            let d = digits(k, width)
+            let up: [u64; 4] = [0; 4]
+            let down: [u64; 4] = [0; 4]
+            let last: u64 = 300
+            let most = (1u64 << (width - 1)).to_i64()
+            for j in 0..257 {
+                let i = 256 - j
+                up = sum(up, up).0
+                down = sum(down, down).0
+                let digit = d.at[i].to_i64()
+                if digit == 0 { continue }
+                assert i < d.count && last - i >= width && digit < most && digit > -most && digit % 2 != 0
+                last = i
+                if digit > 0 { up = sum(up, [digit.to_u64(), 0, 0, 0]).0 } else { down = sum(down, [(-digit).to_u64(), 0, 0, 0]).0 }
+            }
+            // All modulo 2²⁵⁶
+            assert difference(up, down, false).0 == k
+        }
+    }
+}
+
+test "sums of points" {
+    let g = base()
+    let q = plain_multiple(g, limbs(5))
+    let table = odd_multiples(flat(q))
+    for i in 0..8 { assert are_same(exact_flat(table[i]), plain_multiple(q, [2 * i + 1, 0, 0, 0])) }
+    // The same point with another z
+    let z = Fp { l: limbs(77) }
+    let own = Point { x: flat(q).x.times(z.square()), y: flat(q).y.times(z.square().times(z)), z }
+    assert are_same(exact_point(own), q)
+    assert are_same(exact_point(own.double()), plain_sum(q, q)) && are_same(exact_point(own.double_apart()), plain_sum(q, q))
+    for k in [[1u64, 0, 0, 0], [2, 0, 0, 0], limbs(5), limbs(6)] {
+        let r = plain_multiple(g, k)
+        assert are_same(exact_point(own.and(flat(r))), plain_sum(q, r))
+    }
+    let opposite = Flat { x: flat(q).x, y: ZERO.minus(flat(q).y) }
+    let none = own.and(opposite)
+    assert none.z.is_nothing() && none.double().z.is_nothing() && are_same(exact_point(none.and(flat(g))), g)
+}
+
+test "both multiples" {
+    let g = base()
+    let (last, _) = difference(N, [1, 0, 0, 0], false)
+    let few: Vec<[u64; 4]> = [[0; 4], [1, 0, 0, 0], [2, 0, 0, 0], [16, 0, 0, 0], [255, 0, 0, 0], last, rest(limbs(1), N), [0, 0, 0, 255 << 56]]
+    // Among them those whose multiples meet those of G on the way
+    for k in [[1u64, 0, 0, 0], [2, 0, 0, 0], last, limbs(8)] {
+        let q = plain_multiple(g, k)
+        for u in few {
+            for v in few {
+                let wanted = plain_sum(plain_multiple(g, u), plain_multiple(q, v))
+                assert are_same(exact_point(both_multiples(u, v, flat(q))), wanted)
+            }
+        }
+    }
+}
+
+priv fn put(mut out: Vec<u8>, at: u64, k: [u64; 4]) {
+    for i in 0..4 { std.bytes.store_u64_be_slice(mut out, at + 24 - 8 * i, k[i]) }
+}
+
+priv fn input(parts: [[u64; 4]; 5]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(160)
+    for i in 0..5 { put(mut out, 32 * i, parts[i]) }
+    out
+}
+
+/// The numbers that the coordinates stand for
+priv fn coordinates(q: Plain) -> ([u64; 4], [u64; 4]) {
+    let (x, y) = q.at ?? (ZERO, ZERO)
+    (value(x.times(Fp { l: [1, 0, 0, 0] })), value(y.times(Fp { l: [1, 0, 0, 0] })))
+}
+
+/// Hash, r, s and key of a signature for which u·G + v·q is the wanted sum, whatever r is
+priv fn made(u: [u64; 4], v: [u64; 4], r: [u64; 4], q: Plain) -> [[u64; 4]; 5] {
+    let s = plain_times(r, plain_inverse(v, N), N)
+    let (x, y) = coordinates(q)
+    [plain_times(u, s, N), r, s, x, y]
+}
+
+/// The signature of RFC 6979, A.2.5, for the text "sample" with SHA-256
+priv fn sample() -> [[u64; 4]; 5] {
+    [
+        [0x6211_3d8a_62ad_d1bf, 0x1a83_1d02_68e9_8915, 0xe2ad_e1d6_94f4_1fc7, 0xaf2b_dbe1_aa9b_6ec1],
+        [0xc34d_0ea8_4eaf_3716, 0x9d2c_877b_56aa_f991, 0x1140_dd9c_d45e_81d6, 0xefd4_8b2a_acb6_a8fd],
+        [0x4dc4_ab2f_843a_cda8, 0xf3e9_00db_b9af_f406, 0xd436_c7a1_b6e2_9f65, 0xf7cb_1c94_2d65_7c41],
+        [0xe669_622e_60f2_9fb6, 0xc049_b892_3b61_fa6c, 0xc961_eb74_c635_6d68, 0x60fe_d4ba_255a_9d31],
+        [0x77a3_c294_d446_2299, 0xf2f1_b20c_2d7e_9f51, 0xa41a_e9e9_5628_bc64, 0x7903_fe10_08b8_bc99],
+    ]
+}
+
+test "a signature from a standard, and what is none" {
+    let good = sample()
+    assert is_signed(input(good))
+    let (last, _) = difference(N, [1, 0, 0, 0], false)
+    // -s is as good as s, and the hash counts modulo N.
+    let other = good
+    other[2] = plain_minus([0; 4], good[2], N)
+    assert is_signed(input(other))
+    // Each byte counts.
+    for i in 0..160 {
+        let bytes = input(good)
+        bytes[i] ^= (1u64 << (i % 8)).to_u8()
+        assert !is_signed(bytes)
+    }
+    // The length has to be right.
+    let long = input(good)
+    long.push(0)
+    assert !is_signed(long) && !is_signed([]) && !is_signed(input(good)[0..159])
+    // Numbers out of range, some of which would stand for good ones
+    for i in 1..5 {
+        let m = if i < 3 { N } else { P }
+        for bad in [[0u64; 4], m, sum(m, [1, 0, 0, 0]).0, [std.u64.MAX; 4]] {
+            let parts = good
+            parts[i] = bad
+            assert !is_signed(input(parts))
+        }
+    }
+    let nowhere = good
+    nowhere[3] = [0; 4]
+    nowhere[4] = [0; 4]
+    assert !is_signed(input(nowhere))
+    let negative = good
+    negative[4] = plain_minus([0; 4], good[4], P)
+    assert !is_signed(input(negative))
+    let last_s = good
+    last_s[2] = last
+    assert !is_signed(input(last_s))
+}
+
+test "signatures made to be difficult" {
+    let g = base()
+    let q = plain_multiple(g, limbs(3))
+    let (last, _) = difference(N, [1, 0, 0, 0], false)
+    // A key times one factor and the base point times the other
+    for u in [[0u64; 4], [1, 0, 0, 0], last, rest(limbs(4), N)] {
+        for v in [[1u64, 0, 0, 0], [2, 0, 0, 0], last, rest(limbs(5), N)] {
+            let (x, _) = coordinates(plain_sum(plain_multiple(g, u), plain_multiple(q, v)))
+            let parts = made(u, v, rest(x, N), q)
+            assert is_signed(input(parts))
+            // A hash of N or more means the same as N less.
+            let (more, is_above) = sum(parts[0], N)
+            if !is_above {
+                let same = parts
+                same[0] = more
+                assert is_signed(input(same))
+            }
+            parts[1] = plain_plus(parts[1], [1, 0, 0, 0], N)
+            assert !is_signed(input(parts))
+        }
+    }
+    // u·G and v·q cancel each other out. The sum has no x, so no r is right, whatever a library takes for the x.
+    for d in [[1u64, 0, 0, 0], limbs(3)] {
+        let v = rest(limbs(6), N)
+        let u = plain_minus([0; 4], plain_times(rest(d, N), v, N), N)
+        for r in [[1u64, 0, 0, 0], [2, 0, 0, 0], last, rest(limbs(7), N), rest(power_256(), N)] {
+            assert !is_signed(input(made(u, v, r, plain_multiple(g, d))))
+        }
+    }
+    // The key is G or its opposite, so that sums on the way meet the same point or the opposite one.
+    for d in [[1u64, 0, 0, 0], last, [2, 0, 0, 0], [127, 0, 0, 0]] {
+        let key = plain_multiple(g, d)
+        for v in [[1u64, 0, 0, 0], [3, 0, 0, 0], rest(limbs(9), N)] {
+            for u in [v, plain_times(v, d, N), [1, 0, 0, 0]] {
+                let total = plain_sum(plain_multiple(g, u), plain_multiple(key, v))
+                if total.at is .None { continue }
+                let (x, _) = coordinates(total)
+                assert is_signed(input(made(u, v, rest(x, N), key)))
+            }
+        }
+    }
+}
+
+/// A square root, if there is one: a^((p + 1) / 4), as p is 3 modulo 4
+priv fn root(a: Fp) -> Option<Fp> {
+    // (p + 1) / 4 = 2²⁵⁴ - 2²²² + 2¹⁹⁰ + 2⁹⁴
+    let power: [u64; 4] = [0, 1 << 30, 1 << 62, 0x3fff_ffff_c000_0000]
+    let out = ONE
+    for i in 0..256 {
+        out = out.square()
+        if power[3 - i / 64] >> (63 - i % 64) & 1 == 1 { out = out.times(a) }
+    }
+    if out.square().is(a) { .Some(out) } else { .None }
+}
+
+test "an x of N or more" {
+    let g = base()
+    let found: u64 = 0
+    for i in 0..60 {
+        // The smallest x from N on, and the largest below p
+        let x = if i < 30 { sum(N, [i, 0, 0, 0]).0 } else { difference(P, [i - 29, 0, 0, 0], false).0 }
+        let n = from_number(x)
+        let .Some(y) = root(n.square().minus(ONE).minus(ONE).minus(ONE).times(n).plus(B)) else { continue }
+        let r = difference(x, N, false).0
+        if r == [0u64; 4] { continue }
+        found += 1
+        let u = rest(limbs(20 + i), N)
+        let v = rest(limbs(200 + i), N)
+        let point = Plain { at: .Some((n, y)) }
+        let minus_u = plain_minus([0; 4], u, N)
+        // The key for which u·G + v·key is that point
+        let key = plain_multiple(plain_sum(point, plain_multiple(g, minus_u)), plain_inverse(v, N))
+        let parts = made(u, v, r, key)
+        assert is_signed(input(parts))
+        // x itself is no r, as it isn't below N.
+        parts[1] = x
+        assert !is_signed(input(parts))
+    }
+    assert found > 20
+    // An r whose sum with N is p or more, or beyond 2²⁵⁶, has only one x.
+    for r in [difference(P, N, false).0, sum(difference(P, N, false).0, [1, 0, 0, 0]).0, [0, 0, 1, 0], rest(limbs(40), N)] {
+        let q = plain_multiple(g, limbs(41))
+        assert !is_signed(input(made(rest(limbs(42), N), rest(limbs(43), N), r, q)))
+    }
+}
+
+pub fn bench_is_signed(mut b: std.perf.Bencher) -> u64 {
+    let bytes = input(sample())
+    let count: u64 = 0
+    while b.step() {
+        if is_signed(bytes) { count += 1 }
+        bytes[(count % 32)] ^= 1
+    }
+    count
+}
+
+pub fn bench_double(mut b: std.perf.Bencher) -> u64 {
+    let q = Point { x: BASE[3].x, y: BASE[3].y, z: ONE }
+    while b.step() { for _ in 0..100 { q = q.double() } }
+    q.x.l[0]
+}
+
+pub fn bench_and(mut b: std.perf.Bencher) -> u64 {
+    let q = Point { x: BASE[3].x, y: BASE[3].y, z: ONE }
+    while b.step() { for _ in 0..100 { q = q.and(BASE[9]) } }
+    q.x.l[0]
+}
+
+pub fn bench_odd(mut b: std.perf.Bencher) -> u64 {
+    let q = BASE[3]
+    while b.step() { q = odd_multiples(q)[5] }
+    q.x.l[0]
+}

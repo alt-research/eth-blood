@@ -1,0 +1,217 @@
+/// The points of y² = x³ - 3·x + B, of which there are N with the one at infinity, and signatures on them. N is a prime, so no
+/// point but the last has y = 0 or is its own negative.
+namespace p256
+
+/// The point (x, y), which isn't the one at infinity
+@derive(Copy)
+pub struct Flat { priv x: Fp, priv y: Fp }
+
+/// The point (x / z², y / z³), or the one at infinity if z is 0
+@derive(Copy)
+pub struct Point { priv x: Fp, priv y: Fp, priv z: Fp }
+
+priv const NOWHERE: Point = Point { x: ONE, y: ONE, z: ZERO }
+
+priv const B: Fp = Fp { l: [0xd89c_df62_29c4_bddf, 0xacf0_05cd_7884_3090, 0xe5a2_20ab_f721_2ed6, 0xdc30_061d_0487_4834] }
+
+/// The number of points
+priv const N: [u64; 4] = [0xf3b9_cac2_fc63_2551, 0xbce6_faad_a717_9e84, 0xffff_ffff_ffff_ffff, 0xffff_ffff_0000_0000]
+
+/// -1 / N modulo 2⁶⁴
+priv const N_FACTOR: u64 = 0xccd1_c8aa_ee00_bc4f
+
+/// 2²⁵⁶ modulo N
+priv const N_ONE: [u64; 4] = [0x0c46_353d_039c_daaf, 0x4319_0552_58e8_617b, 0, 0x0000_0000_ffff_ffff]
+
+/// Right for the point at infinity, too. The slope and z are half of what they are usually, which takes fewer sums.
+@inline(always)
+pub fn Point.double(q: Point) -> Point {
+    let zz = q.z.square()
+    let yy = q.y.square()
+    let s = q.x.times(yy)
+    // As the curve has -3·x, the slope 3·x² - 3·z⁴ is a product.
+    let m = q.x.minus(zz).times(q.x.plus(zz)).half_more()
+    let x = m.square().minus(s).minus(s)
+    Point { x, y: m.wide(s.minus(x)).minus(yy.wide_square()).narrow(), z: q.y.times(q.z) }
+}
+
+@inline(never)
+pub fn Point.double_apart(q: Point) -> Point { q.double() }
+
+/// The sum with a point, right in all cases
+@inline(never)
+pub fn Point.and(q: Point, r: Flat) -> Point {
+    if q.z.is_nothing() { return Point { x: r.x, y: r.y, z: ONE } }
+    let zz = q.z.square()
+    let h = r.x.times(zz).minus(q.x)
+    let d = r.y.times(q.z.times(zz)).minus(q.y)
+    if h.is_nothing() { return if d.is_nothing() { q.double_apart() } else { NOWHERE } }
+    let hh = h.square()
+    let hhh = h.times(hh)
+    let v = q.x.times(hh)
+    let x = d.square().minus(hhh).minus(v).minus(v)
+    Point { x, y: d.wide(v.minus(x)).minus(q.y.wide(hhh)).narrow(), z: q.z.times(h) }
+}
+
+/// The first eight odd multiples of a point.
+///
+/// Two points with the same z take fewer products to add, and that gives the first one with the z of the sum on the way
+/// (Meloni, "New point addition formulae for ECC applications"). So the double goes along from sum to sum, and one inversion
+/// at the end is enough for all. No sum here meets a double, as the order of the points is a large prime.
+priv fn odd_multiples(q: Flat) -> [Flat; 8] {
+    // The double, whose z is y. With that z, q itself is at (x·y², y·y³).
+    let yy = q.y.square()
+    let s = q.x.times(yy)
+    let t = yy.square()
+    let m = q.x.minus(ONE).times(q.x.plus(ONE)).half_more()
+    let x = m.square().minus(s).minus(s)
+    let two = Flat { x, y: m.times(s.minus(x)).minus(t) }
+    let out: [Flat; 8] = [Flat { x: s, y: t }; 8]
+    // The z of each one is that of the one before times this.
+    let steps: [Fp; 8] = [q.y; 8]
+    let z = q.y
+    for i in 1..8 {
+        let last = out[i - 1]
+        let h = last.x.minus(two.x)
+        let d = last.y.minus(two.y)
+        let hh = h.square()
+        let a = two.x.times(hh)
+        let b = last.x.times(hh)
+        let e = two.y.times(b.minus(a))
+        let x = d.square().minus(a).minus(b)
+        out[i] = Flat { x, y: d.times(a.minus(x)).minus(e) }
+        two = Flat { x: a, y: e }
+        steps[i] = h
+        z = z.times(h)
+    }
+    let w = z.inverse()
+    for j in 0..7 {
+        let i = 7 - j
+        let ww = w.square()
+        out[i] = Flat { x: out[i].x.times(ww), y: out[i].y.times(w.times(ww)) }
+        w = w.times(steps[i])
+    }
+    out[0] = q
+    out
+}
+
+/// A number as a sum of powers of 2 times odd numbers below 2^(width - 1) or above minus that, with `width` - 1 zeros or more
+/// after each: the one at i stands for itself times 2ⁱ.
+priv struct Digits { at: [i8; 257], count: u64 }
+
+priv fn digits(k: [u64; 4], width: u64) -> Digits {
+    let out = Digits { at: [0; 257], count: 0 }
+    // After a digit below 0, the rest of the number is one more.
+    let more: u64 = 0
+    let i: u64 = 0
+    while i < 256 {
+        let limb = k[i / 64] >> (i % 64)
+        if limb & 1 == more {
+            // Zeros, or ones that all become zeros with the one more
+            let same = (if more == 1 { ~limb } else { limb }).trailing_zeros()
+            i += std.num.min(same, 64 - i % 64)
+            continue
+        }
+        if i % 64 + width > 64 && i < 192 { limb = limb | k[i / 64 + 1] << (64 - i % 64) }
+        let digit = (limb & (1 << width) - 1) + more
+        more = digit >> (width - 1)
+        out.at[i] = if more == 1 { -((1 << width) - digit).to_i8() } else { digit.to_i8() }
+        out.count = i + 1
+        i += width
+    }
+    // Only a digit that ends at the top, or ones up to there, can leave one more, and then i is 256.
+    if more == 1 {
+        out.at[i] = 1
+        out.count = i + 1
+    }
+    out
+}
+
+@inline(always)
+priv fn pick(table: [Flat], digit: i8) -> Flat {
+    if digit > 0 { return table[(digit / 2).to_u64()] }
+    let q = table[(-digit / 2).to_u64()]
+    Flat { x: q.x, y: ZERO.minus(q.y) }
+}
+
+/// u·G + v·q, in one pass: both share the doublings
+priv fn both_multiples(u: [u64; 4], v: [u64; 4], q: Flat) -> Point {
+    let own = odd_multiples(q)
+    let a = digits(u, 8)
+    let b = digits(v, 5)
+    let i = std.num.max(a.count, b.count)
+    let total = NOWHERE
+    while i > 0 {
+        i -= 1
+        total = total.double()
+        if b.at[i] != 0 { total = total.and(pick(own, b.at[i])) }
+        if a.at[i] != 0 { total = total.and(pick(BASE, a.at[i])) }
+    }
+    total
+}
+
+/// a·b / 2²⁵⁶ modulo N, where only one of the two has to be below N
+priv fn product(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    // Below 2²⁵⁷ after each round
+    let s: [u64; 5] = [0; 5]
+    for i in 0..4 {
+        let r = row(a, b[i])
+        let (s0, c) = s[0].carrying_add(r[0], false)
+        let (s1, c) = s[1].carrying_add(r[1], c)
+        let (s2, c) = s[2].carrying_add(r[2], c)
+        let (s3, c) = s[3].carrying_add(r[3], c)
+        let (s4, above) = s[4].carrying_add(r[4], c)
+        let r = row(N, s0.wrapping_mul(N_FACTOR))
+        let (_, c) = s0.carrying_add(r[0], false)
+        let (s1, c) = s1.carrying_add(r[1], c)
+        let (s2, c) = s2.carrying_add(r[2], c)
+        let (s3, c) = s3.carrying_add(r[3], c)
+        let (s4, more) = s4.carrying_add(r[4], c)
+        s = [s1, s2, s3, s4, if above { 1 } else { 0 } + if more { 1 } else { 0 }]
+    }
+    let low = [s[0], s[1], s[2], s[3]]
+    let (less, is_below) = difference(low, N, false)
+    if s[4] == 0 && is_below { low } else { less }
+}
+
+/// 32 bytes, the highest first
+@inline(always)
+priv fn number(input: [u8], at: u64) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4 { out[i] = std.bytes.load_u64_be(input, at + 24 - 8 * i) }
+    out
+}
+
+/// A number below 2²⁵⁶ as it is
+priv fn from_number(a: [u64; 4]) -> Fp { Fp { l: a }.times(SQUARE) }
+
+@inline(always)
+priv fn is_below(a: [u64; 4], b: [u64; 4]) -> bool { difference(a, b, false).1 }
+
+@inline(always)
+priv fn is_zero(a: [u64; 4]) -> bool { a[0] | a[1] | a[2] | a[3] == 0 }
+
+/// Whether the 160 bytes are a hash, the numbers r and s of a signature and the coordinates of the key that signed the hash
+pub fn is_signed(input: [u8]) -> bool {
+    if input.len() != 160 { return false }
+    let hash = number(input, 0)
+    let r = number(input, 32)
+    let s = number(input, 64)
+    let x = number(input, 96)
+    let y = number(input, 128)
+    if is_zero(r) || is_zero(s) || !is_below(r, N) || !is_below(s, N) || !is_below(x, P) || !is_below(y, P) { return false }
+    let q = Flat { x: from_number(x), y: from_number(y) }
+    // (x² - 3)·x + B, which is B for x = 0. So (0, 0) isn't on the curve.
+    let three = ONE.plus(ONE).plus(ONE)
+    if !q.y.square().is(q.x.square().minus(three).times(q.x).plus(B)) { return false }
+
+    // 2²⁵⁶ / s, with which `product` gives quotients
+    let w = inverse.modulo(s, N, N_FACTOR, N_ONE)
+    let total = both_multiples(product(hash, w), product(r, w), q)
+    if total.z.is_nothing() { return false }
+    // The point's x has to be r modulo N. So it is r or, as p is less than 2·N, r + N. This compares without a division by z².
+    let zz = total.z.square()
+    if from_number(r).times(zz).is(total.x) { return true }
+    let (more, is_above) = sum(r, N)
+    !is_above && is_below(more, P) && from_number(more).times(zz).is(total.x)
+}
