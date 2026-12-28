@@ -1,0 +1,98 @@
+/// The mail between the two tasks, and what a client finds out before it asks for a state
+namespace peers
+
+test "each question gets one answer" {
+    let m = Mail.new()
+    m.is_on = true
+    m.under_way = [(1, 10, 100), (1, 11, 101), (2, 10, 102)]
+    m.took(1, 10, .Some(.Headers([])))
+    // The same again, and one that nobody asked for
+    m.took(1, 10, .Some(.Headers([])))
+    m.took(3, 10, .None)
+    assert m.letters.len() == 1 && m.under_way.len() == 2
+    assert m.letters[0] is .Reply { id: 100, reply: .Some(_) }
+    // Whoever goes answers nothing any more.
+    m.left(1)
+    assert m.letters.len() == 3 && m.letters[1] is .Left(1) && m.letters[2] is .Reply { id: 101, reply: .None }
+    assert m.under_way == [(2, 10, 102)]
+}
+
+priv struct TooLate { }
+
+/// Answers the office's questions for headers out of these blocks, as the task with the sockets would do. Each second question isn't
+/// answered at all.
+/// Gives up after a second.
+priv fn answer_headers(o: Office, blocks: Vec<Told>, is_over: std.sync.Shared<std.sync.Semaphore>) needs { std.sys.Clock } fails { TooLate } {
+    let count: u64 = 0
+    let end = now_ms() + 1000
+    while !(is_over.with { s => s.try_acquire_one() }) {
+        if now_ms() > end { fail TooLate { } }
+        let out: Vec<snap.Order> = o.at_desk { d => std.mem.take(mut d.mail.out) }
+        for order in move out {
+            let .Headers(q) = order.question else { continue }
+            let .Hash(from) = q.start else { continue }
+            count += 1
+            let headers: Vec<Vec<u8>> = []
+            let at = word_of(from)
+            while count % 2 == 0 && headers.len() < q.limit {
+                let i = blocks.find_index { it => it.hash == at } ?? break
+                headers.push(std.slice.to_vec(rpc.header_bytes(blocks[i].block) ?? []))
+                at = blocks[i].parent
+            }
+            let reply: Option<net.Reply> = if headers.is_empty() { .None } else { .Some(.Headers(move headers)) }
+            let id = order.id
+            o.desk.with_mutex { d => d.mail.letters.push(.Reply { id, reply: move reply }) }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// What a client finds out whose consensus client names the last of `length` blocks, when Osaka began at the time `osaka`. The block with
+/// number n has the time 1000 + n. Nothing if it is still waiting after a second.
+priv fn scouts(length: u64, osaka: u64) -> Option<bool> needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoStart, rpc.Unavailable } {
+    let out: Option<bool> = .None
+    with_tale { office, tale, first =>
+        tale.with_mutex { m => m.osaka = osaka }
+        let is_over = std.sync.Shared.new(std.sync.Semaphore.new(0))
+        defer std.sync.Shared.release(move is_over)
+        let blocks = tale_blocks(first, 1, length, 1)
+        let goal = blocks[length - 1].hash
+        // Others have the first block too.
+        blocks.append_move(tale_blocks(uint.U256.ZERO, 0, 1, 0))
+        let answer = std.sync.Shared.new_mutex<Option<bool>>(.None)
+        defer std.sync.Shared.release_mutex(move answer)
+        office.at_desk { d =>
+            d.mail.is_on = true
+            d.connections = [(1, true), (2, false)]
+        }
+        provide { Telling(tale) } {
+            assert choose(office, goal)? == "syncing"
+            try {
+                let _ = all {
+                    {
+                        let found = office.scout()
+                        answer.with_mutex { m => m = .Some(found) }
+                        is_over.with { s => s.release(1) }
+                    }
+                    answer_headers(office, blocks, is_over)?
+                }
+            } catch { TooLate { } => { answer.with_mutex { m => m = .None } } }
+            // If no state is needed, blocks are fetched from here on.
+            let has_want = office.at_desk { d => !d.mail.is_on && d.is_new_want }
+            out = answer.with_mutex { m => m }
+            assert out != .Some(false) || has_want
+        }
+    }?
+    out
+}
+
+test "a client asks for a state if the chain is long, or if it can't run the first blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert scouts(20, 0)? == .Some(false) && scouts(128, 0)? == .Some(false)
+        assert scouts(129, 0)? == .Some(true) && scouts(400, 0)? == .Some(true)
+        // Osaka began with block 100. The state after block 99 is the first one that is of any use, and that has to be 64 blocks ago.
+        assert scouts(163, 1100)? == .Some(true)
+        assert scouts(162, 1100)? is .None
+        assert scouts(30, 1100)? is .None
+    }
+}

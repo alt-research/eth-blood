@@ -1,0 +1,347 @@
+/// Gets the state from other nodes instead of running all blocks up to it, so that a client can start in the middle of a chain.
+///
+/// All of it follows from the head that the consensus client names. The headers from there down are linked by their hashes, one of
+/// them has the root of the wanted state, and every part of that state is proved by this root. When all of it is here and has been
+/// read once more, that block becomes the head, and the blocks after it are fetched and run as always.
+namespace peers
+
+/// What the client's own chain does for that
+pub shareable service Ground {
+    /// The state after this block is here, all of it. `headers` are those of the block and the ones before it, the oldest first, and
+    /// `block` is all of the block.
+    fn finish(head: rpc.Place, root: uint.U256, headers: Vec<Vec<u8>>, block: Vec<u8>) fails { rpc.Unavailable }
+}
+
+/// How long the task works before it looks at its mail, and how long it waits for mail if there is nothing to do. In milliseconds
+priv const WORK_TIME: u64 = 50
+priv const WAIT_TIME: i64 = 20
+/// After this time without any progress it says so.
+priv const STILL_TIME: u64 = 60_000
+/// If nobody has a header or a block, it is asked for again after this time.
+priv const ASK_AGAIN: u64 = 1000
+/// The numbers of the questions that aren't about the state. Those of the others are small.
+priv const HEADERS_ID: u64 = std.u64.MAX
+priv const BODY_ID: u64 = std.u64.MAX - 1
+priv const OLDER_ID: u64 = std.u64.MAX - 2
+/// The finalized block has to be known, or else no choice of the consensus client can be weighed. If blocks haven't been finalized for a
+/// long time, it is far back. So many headers more are fetched for it at most, so many at once, and so often it is tried in vain.
+priv const MOST_OLDER: u64 = 50_000
+priv const OLDER_AT_ONCE: u64 = 512
+priv const MOST_MISSES: u64 = 10
+
+/// The way down from the head that the consensus client named, and whoever can be asked for it
+priv struct Road {
+    trail: snap.Trail
+    others: Vec<u64>
+    turn: u64
+    /// When the next question for headers may go out, or nothing while one is under way
+    next: Option<u64>
+    /// What the consensus client called finalized last, or zeros
+    finalized: [u8; 32]
+}
+
+priv struct Gather {
+    s: snap.Sync
+    road: Road
+    next_body: Option<u64>
+    /// The headers down from the block whose state is wanted, and the block itself
+    ancestors: Vec<Vec<u8>>
+    block: Option<Vec<u8>>
+    /// Headers before those of `ancestors` down to the finalized block, the last one first
+    older: Vec<Vec<u8>>
+    older_hashes: std.Map<uint.U256, u64>
+    next_older: Option<u64>
+    misses: u64
+    said: u64
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn secret_bytes() -> [u8; 48] needs { std.sys.Random } fails { NoStart } {
+    let random = std.sys.Random.bytes(48) ?? fail NoStart { why: "no random numbers" }
+    let out: [u8; 48] = [0; 48]
+    for i in 0..48 { out[i] = random[i] }
+    out
+}
+
+/// From now on nobody fetches blocks, and the mail has all connections.
+priv fn Office.begin_mail(o: Office) {
+    o.at_desk { d =>
+        d.mail = Mail.new()
+        d.mail.is_on = true
+        for it in d.connections { d.mail.letters.push(.Came { conn: it.0, has_states: it.1 }) }
+    }
+}
+
+priv fn Office.read_mail(o: Office, mut r: Road) -> Vec<Letter> {
+    let (goal, letters): (Option<rpc.Named>, Vec<Letter>) = o.at_desk { d => (d.goal, std.mem.take(mut d.mail.letters)) }
+    if goal is .Some(it) {
+        r.trail.aim(bytes_of(it.head))
+        r.finalized = bytes_of(it.finalized)
+    }
+    letters
+}
+
+/// Hands questions to the task with the sockets.
+priv fn Office.send_mail(o: Office, move orders: Vec<snap.Order>, r: Road) {
+    let number = r.trail.number() ?? 0
+    o.desk.with_mutex { d =>
+        d.mail.out.append_move(move orders)
+        d.goal_number = std.num.max(d.goal_number, number)
+    }
+}
+
+/// Whatever comes meanwhile rings.
+priv fn Office.wait_for_mail(o: Office) { let _ = o.mail_bell.with { s => s.acquire_timeout(1, std.time.millis(WAIT_TIME)) } }
+
+/// Finds out whether this client needs a state from others, for a chain that has only its first block. It does if that chain is long,
+/// and also if it begins with rules that this client doesn't know. Until this returns, no blocks are fetched. `Plan.is_bare` has to
+/// say that this will be called.
+pub fn Office.scout(o: Office) -> bool needs { rpc.Chain, std.sys.Clock, std.sys.Stdio } {
+    let osaka = rpc.Chain.network().osaka
+    let begins_early = o.at_desk { d => d.tip.time } < osaka
+    let r = Road { trail: snap.Trail.new(), others: [], turn: 0, next: .Some(0), finalized: [0; 32] }
+    let has_said = false
+    o.begin_mail()
+    while !std.tasks.scope_cancelled() {
+        // The consensus client may give all blocks from the first one on.
+        if rpc.Chain.heads().head.number > 0 { break }
+        let now = now_ms()
+        let letters = o.read_mail(mut r)
+        let is_idle = letters.is_empty()
+        for it in move letters {
+            match move it {
+                .Reply { id: _, reply } => r.read(move reply, now)
+                .Came { conn, .. } => r.others.push(conn)
+                .Left(conn) => r.others.retain { it => it != conn }
+            }
+        }
+        if r.trail.is_whole() && r.trail.number() is .Some(number) {
+            if !begins_early && number <= 2 * snap.BEHIND { break }
+            if r.trail.pivot() is .Some(it) && (r.trail.time_after(it) ?? 0) >= osaka { return true }
+            if !has_said {
+                std.sys.Stdio.eprintln("this client knows no fork before Osaka, so it has to wait until that was ${snap.BEHIND} blocks ago")
+                has_said = true
+            }
+        }
+        let orders: Vec<snap.Order> = []
+        r.ask(mut orders, now)
+        if !orders.is_empty() { o.send_mail(move orders, r) }
+        if is_idle { o.wait_for_mail() }
+    }
+    o.at_desk { d =>
+        d.mail = Mail.new()
+        d.is_new_want = d.want is .Some(_)
+    }
+    o.ring()
+    false
+}
+
+/// Fetches the state, and returns when it is here. The tasks around it may be cancelled before. This has to see the chain itself, not
+/// the one of `Among`.
+pub fn Office.gather(o: Office)
+    needs { rpc.Chain, snap.Stock, Ground, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { NoStart }
+{
+    try {
+        let osaka = rpc.Chain.network().osaka
+        // A state that turns out wrong at the end is a fault of this client or of its disk. It gets one more chance.
+        for _ in 0..2 {
+            let g = Gather {
+                s: snap.Sync.open(secret_bytes()?)?, road: Road { trail: snap.Trail.new(), others: [], turn: 0, next: .Some(0), finalized: [0; 32] },
+                next_body: .Some(0), ancestors: [], block: .None, older: [], older_hashes: std.Map.new(),
+                next_older: .Some(0), misses: 0, said: now_ms(),
+            }
+            std.sys.Stdio.eprintln("fetching the state from other nodes: ${says(g.s.numbers())}")
+            o.begin_mail()
+            try {
+                o.gather_with(mut g, osaka)?
+                return
+            } catch {
+                snap.Wrong { why } => {
+                    std.sys.Stdio.eprintln("the fetched state is wrong, so all of it goes: $why")
+                    snap.start_over()?
+                }
+                it => fail it
+            }
+        }
+        fail NoStart { why: "the state from other nodes was wrong twice" }
+    } catch {
+        rpc.Unavailable { why } => fail NoStart { why }
+        snap.Trouble { why } => fail NoStart { why }
+        it => fail it
+    }
+}
+
+priv fn Office.gather_with(o: Office, mut g: Gather, osaka: u64)
+    needs { snap.Stock, Ground, std.sys.Clock, std.sys.Stdio } fails { rpc.Unavailable, snap.Trouble, snap.Wrong }
+{
+    while !std.tasks.scope_cancelled() {
+        let now = now_ms()
+        let letters = o.read_mail(mut g.road)
+        let is_idle = letters.is_empty()
+        for it in move letters { g.read(move it, now)? }
+        g.choose_target(osaka)
+        let orders = g.s.ask(now)
+        g.road.ask(mut orders, now)
+        g.ask_for_block(mut orders, now)
+        g.ask_for_older(mut orders, now)
+        if !orders.is_empty() { o.send_mail(move orders, g.road) }
+        let has_more = g.s.work(now)?
+        while has_more && now_ms() < now + WORK_TIME { has_more = g.s.work(now_ms())? }
+        g.say(now)
+        if g.s.phase() == .Over && g.block is .Some(block) && g.s.target() is .Some(target) && g.older_parent() is .None {
+            let headers = std.mem.take(mut g.older)
+            headers.reverse()
+            for it in g.ancestors { headers.push(it.clone()) }
+            Ground.finish(rpc.Place { hash: target.hash, number: target.number }, target.root, headers, block)?
+            o.settle_down(block)
+            std.sys.Stdio.eprintln("the state after block ${target.number} is whole: ${says(g.s.numbers())}")
+            return
+        }
+        if is_idle && !has_more { o.wait_for_mail() }
+    }
+}
+
+/// The state is here. From now on blocks come as always.
+priv fn Office.settle_down(o: Office, block: [u8]) {
+    let (facts, header, body) = split(block) ?? return
+    o.at_desk { d =>
+        d.mail = Mail.new()
+        d.oldest = facts.number + 1
+        d.keep(facts, header, body)
+        d.moved(Tip { hash: facts.hash, number: facts.number, time: facts.time })
+        d.from = facts.number
+        d.is_new_want = d.want is .Some(_)
+    }
+    o.ring()
+}
+
+priv fn Road.read(mut r: Road, move reply: Option<net.Reply>, now: u64) {
+    let is_useful = if move reply is .Some(.Headers(headers)) { r.trail.take(headers) } else { false }
+    r.next = .Some(if is_useful { now } else { now + ASK_AGAIN / (r.others.len() + 1) })
+    if !is_useful { r.trail.miss() }
+}
+
+/// One of those that can be asked, each in its turn
+priv fn Road.next_other(mut r: Road) -> Option<u64> {
+    if r.others.is_empty() { return .None }
+    r.turn += 1
+    .Some(r.others[r.turn % r.others.len()])
+}
+
+/// Adds the question for headers, if some are missing.
+priv fn Road.ask(mut r: Road, mut orders: Vec<snap.Order>, now: u64) {
+    if r.next is .Some(time) && time <= now && r.trail.next() is .Some(question) && r.next_other() is .Some(conn) {
+        r.next = .None
+        orders.push(snap.Order { conn, id: HEADERS_ID, question: move question })
+    }
+}
+
+priv fn Gather.read(mut g: Gather, move it: Letter, now: u64) needs { snap.Stock } fails { snap.Trouble } {
+    match move it {
+        .Came { conn, has_states } => {
+            g.road.others.push(conn)
+            if has_states { g.s.join(conn) }
+        }
+        .Left(conn) => {
+            g.road.others.retain { it => it != conn }
+            g.s.leave(conn)
+        }
+        .Reply { id, reply } => {
+            if id == HEADERS_ID { return g.road.read(move reply, now) }
+            if id == BODY_ID { return g.read_body(move reply, now) }
+            if id == OLDER_ID { return g.read_older(move reply, now) }
+            if move reply is .Some(it) { g.s.take(id, move it, now)? } else { g.s.fail_question(id) }
+        }
+    }
+}
+
+priv fn Gather.read_body(mut g: Gather, move reply: Option<net.Reply>, now: u64) {
+    g.next_body = .Some(now + ASK_AGAIN / (g.road.others.len() + 1))
+    let .Some(.Bodies { bodies, roots }) = move reply else { return }
+    if bodies.len() != 1 || g.ancestors.is_empty() { return }
+    let header: [u8] = g.ancestors[g.ancestors.len() - 1]
+    let facts = net.read_facts(header) ?? return
+    if facts.has_body(roots[0]) { g.block = .Some(net.join_block(header, bodies[0]) ?? return) }
+}
+
+/// Wants the state after another block, if there is none yet or if others won't have it for much longer.
+priv fn Gather.choose_target(mut g: Gather, osaka: u64) {
+    if !g.road.trail.is_whole() || !g.s.can_move() { return }
+    if g.s.target() is .Some(old) && g.road.trail.is_good(old) { return }
+    let .Some(new) = g.road.trail.pivot() else { return }
+    // This client can't run the blocks of older forks, not even the first one after the state.
+    if (g.road.trail.time_after(new) ?? 0) < osaka { return }
+    let .Some(headers) = g.road.trail.ancestors(new) else { return }
+    g.road.trail.forget(new.number)
+    g.ancestors = move headers
+    g.block = .None
+    g.older = []
+    g.older_hashes = std.Map.new()
+    g.s.aim(new)
+}
+
+/// Adds the question for the block whose state is wanted.
+priv fn Gather.ask_for_block(mut g: Gather, mut orders: Vec<snap.Order>, now: u64) {
+    let .Some(target) = g.s.target() else { return }
+    if g.block is .None && g.next_body is .Some(time) && time <= now && g.road.next_other() is .Some(conn) {
+        g.next_body = .None
+        orders.push(snap.Order { conn, id: BODY_ID, question: .Bodies([target.hash.to_be_bytes()]) })
+    }
+}
+
+/// The hash of the next older header, as long as the finalized block isn't among those here
+priv fn Gather.older_parent(g: Gather) -> Option<[u8; 32]> {
+    let wanted = g.road.finalized
+    if wanted == [0; 32] || g.ancestors.is_empty() { return .None }
+    // It moves on now and then, so it can be any of them.
+    if g.older_hashes.lookup(word_of(wanted)) is .Some(_) || g.road.trail.has(wanted) { return .None }
+    if g.older.len() >= MOST_OLDER || g.misses >= MOST_MISSES { return .None }
+    let last: [u8] = if g.older.is_empty() { g.ancestors[0] } else { g.older[g.older.len() - 1] }
+    let facts = net.read_facts(last) ?? return .None
+    if facts.number == 0 || facts.parent == [0; 32] { return .None }
+    .Some(facts.parent)
+}
+
+/// Adds the question for older headers, when everything else is here.
+priv fn Gather.ask_for_older(mut g: Gather, mut orders: Vec<snap.Order>, now: u64) {
+    if g.s.phase() != .Over || g.block is .None { return }
+    if g.next_older is .Some(time) && time <= now && g.older_parent() is .Some(parent) && g.road.next_other() is .Some(conn) {
+        g.next_older = .None
+        let question = wire.GetHeaders { id: 0, start: .Hash(parent), limit: OLDER_AT_ONCE, skip: 0, is_reverse: true }
+        orders.push(snap.Order { conn, id: OLDER_ID, question: .Headers(question) })
+    }
+}
+
+priv fn Gather.read_older(mut g: Gather, move reply: Option<net.Reply>, now: u64) {
+    let count = g.older.len()
+    if move reply is .Some(.Headers(headers)) {
+        for it in headers {
+            let parent = g.older_parent() ?? break
+            if std.crypto.keccak256(it) != parent { break }
+            let _ = g.older_hashes.put(word_of(parent), g.older.len())
+            g.older.push(it.clone())
+        }
+    }
+    let is_useful = g.older.len() > count
+    if !is_useful { g.misses += 1 }
+    g.next_older = .Some(if is_useful { now } else { now + ASK_AGAIN })
+}
+
+priv fn says(n: snap.Numbers) -> str {
+    match n.phase {
+        .Clear => "clearing the old one", .Build => "making the tries", .Heal => "${n.healed} nodes put right",
+        .Look => "reading all of it once more", .Over => "${n.healed} nodes put right",
+        .Fill => "${n.share / 10}.${n.share % 10}% of the accounts, ${n.accounts} accounts, ${n.slots} slots and ${n.codes} codes this time",
+    }
+}
+
+priv fn Gather.say(mut g: Gather, now: u64) needs { std.sys.Stdio } {
+    if now < g.said + SAY_TIME { return }
+    g.said = now
+    if g.s.moved() + STILL_TIME < now {
+        std.sys.Stdio.eprintln("nobody has given a part of the state for a while, ${g.road.others.len()} connected")
+        return
+    }
+    if g.s.target() is .Some(it) { std.sys.Stdio.eprintln("fetching the state after block ${it.number}: ${says(g.s.numbers())}") }
+}
