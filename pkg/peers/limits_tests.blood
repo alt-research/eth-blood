@@ -1,0 +1,91 @@
+/// What is kept for other nodes, and what others can put into memory here. The tests have plain numbers, not the names of the limits, so
+/// whoever changes one has to change its test too.
+namespace peers
+
+/// What a header says, under a hash of its own for each number
+priv fn facts_with(number: u64, one: net.Facts) -> net.Facts {
+    let it = one
+    std.bytes.store_u64_be_slice(mut it.hash, 0, number)
+    it
+}
+
+test "of the last blocks, 128 and 64 MiB are kept, and of those that wait 64 MiB" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            let blocks = tale_blocks(first, 1, 130, 1)
+            for it in blocks { assert office.take_given(it.block)? is .Valid }
+            office.at_desk { d =>
+                assert d.recent.len() == 128
+                assert d.find(bytes_of(blocks[1].hash)) is .None && d.find(bytes_of(blocks[2].hash)) is .Some(_) && d.find(bytes_of(blocks[129].hash)) is .Some(_)
+            }
+            let (one, _, _) = split(blocks[0].block)?
+            let long: Vec<u8> = Vec.zeroed_u8(1_048_576)
+            office.at_desk { d =>
+                for i in 0..70u64 {
+                    d.keep(facts_with(i, one), [], long)
+                    d.hold(facts_with(i, one), long)
+                }
+                assert d.recent.len() == 64 && d.held.len() == 64
+                assert d.recent[63].facts.hash == facts_with(69, one).hash && d.held[63].hash == facts_with(69, one).hash
+                // One more byte, and one more has to go. A block that is longer than all of it is kept alone.
+                d.keep(facts_with(70, one), [1], [])
+                d.hold(facts_with(70, one), [1])
+                assert d.recent.len() == 64 && d.held.len() == 64
+                let huge: Vec<u8> = Vec.zeroed_u8(67_108_865)
+                d.keep(facts_with(71, one), [], huge)
+                d.hold(facts_with(71, one), huge)
+                assert d.recent.len() == 1 && d.held.len() == 1
+            }
+        }
+    }? }
+}
+
+test "256 invalid blocks and 32,768 transactions to do without are remembered" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        let (one, _, _) = split(tale_blocks(first, 1, 1, 1)[0].block)?
+        office.at_desk { d =>
+            for i in 0..300u64 { d.condemn(facts_with(i, one).hash, .None) }
+            assert d.bad.len() == 256
+            assert d.bad_of(facts_with(43, one).hash) is .None && d.bad_of(facts_with(44, one).hash) is .Some(_) && d.bad_of(facts_with(299, one).hash) is .Some(_)
+            for i in 0..32_768u64 { d.forgo(facts_with(i, one).hash) }
+            assert d.seen.len() == 32_768
+            // They are all from the same moment, so there is no telling which of them count more.
+            d.forgo(facts_with(40_000, one).hash)
+            assert d.seen.len() == 1 && !d.lacks(facts_with(40_000, one).hash)
+            // The older ones go first if there are any.
+            for i in 0..32_767u64 { d.forgo(facts_with(i, one).hash) }
+            d.now += 60_001
+            d.forgo(facts_with(50_000, one).hash)
+            assert d.seen.len() == 1 && d.lacks(facts_with(40_000, one).hash)
+        }
+        // The same for those that users send, until the network takes them.
+        provide { Telling(tale) } { provide { Among(office) } {
+            let names: Vec<wire.Announced> = Vec.filled(32_767, wire.Announced { kind: 2, size: 5, hash: [0; 32] })
+            office.at_desk { d => d.fresh = names.clone() }
+            for i in 1..4u8 { let _ = rpc.Chain.send([2, 0xc3, 1, 2, i]) ?? uint.U256.ZERO }
+            office.at_desk { d => assert d.fresh.len() == 32_768 && d.pool.len() == 3 }
+        } }
+    }? }
+}
+
+test "1024 hashes of the chain are at hand" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            tale.with_mutex { m =>
+                m.bad_from = 5000
+                m.unchecked_from = 5000
+            }
+            let blocks = tale_blocks(first, 1, 1100, 1)
+            for i in 0..1050 { assert office.take_given(blocks[i].block)? is .Valid }
+            for count in [1050u64, 1100] {
+                for i in 1050..count { assert office.take_given(blocks[i].block)? is .Valid }
+                assert choose(office, blocks[count - 1].hash)? == "valid"
+                office.refresh()?
+                office.at_desk { d =>
+                    assert d.line.len() == 1024
+                    assert d.hash_at(count) == .Some(bytes_of(blocks[count - 1].hash)) && d.hash_at(count - 1023) is .Some(_) && d.hash_at(count - 1024) is .None
+                }
+            }
+        }
+    }? }
+}
