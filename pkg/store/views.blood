@@ -141,6 +141,52 @@ pub fn node_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, owner
     read_in(states, v.id, node_key(owner, place))? ?? fail Broken { what: .Node }
 }
 
+/// The nodes in which the tries of an older state differ from those of the later one that is here: the trie of accounts, and the one of one
+/// account's slots. They are made in memory, by taking back what the blocks in between have changed, so nobody waits for that.
+pub struct Made { priv nodes: std.Map<Vec<u8>, Vec<u8>> }
+
+/// Makes those nodes. There are none for a state that has its own.
+pub fn make_nodes(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256) -> Made needs { std.sys.Fs } fails { Broken, NoState } {
+    let out = Made { nodes: std.Map.new() }
+    let .Some(older) = v.older else { return out }
+    let own = state.account_key(address)
+    let back = state.Changes { accounts: [], codes: [] }
+    for key in older.accounts.keys() {
+        let after = older.accounts.get_cloned(key) ?? .None
+        let slots: Vec<state.SlotChange> = []
+        // An old record has the root of its slots, so only this account's slots themselves have to go back.
+        let before: Option<state.Record> = .None
+        if key == own && after is .Some(_) {
+            if read_in(states, v.id, account_key(key))? is .Some(bytes) { before = .Some(state.read_record(bytes) ?? fail Broken { what: .Account }) }
+            if older.slots.get_view(key) is .Some(all) {
+                for slot in all.keys() { slots.push(state.SlotChange { key: slot, before: uint.U256.ZERO, after: all.get_cloned(slot) ?? uint.U256.ZERO }) }
+            }
+        }
+        back.accounts.push(state.AccountChange { key, before, after, slots: move slots })
+    }
+    let top = head_of(states, v.id) ?? fail NoState { }
+    let accounts = mpt.Trie.new(top.root)
+    let nodes: Vec<state.NodeChanges> = []
+    let root = try {
+        back.apply(mut accounts, mut nodes) { owner, missing => read_in(states, v.id, node_key(owner, missing.place))? ?? fail Broken { what: .Node } }?
+    } catch {
+        mpt.BadNode { } => fail Broken { what: .Node }
+        state.Unfit { } => fail Broken { what: .Changes }
+        it => fail it
+    }
+    if root != v.block.root { fail Broken { what: .Changes } }
+    for some in nodes { for node in some.nodes { let _ = out.nodes.put(node_key(some.owner, node.place), node.bytes.clone()) } }
+    out
+}
+
+/// A node of a state for which these were made
+pub fn node_among(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, made: Made, owner: Option<uint.U256>, place: mpt.Place) -> Vec<u8>
+    needs { std.sys.Fs } fails { Broken } {
+    let key = node_key(owner, place)
+    if made.nodes.get_cloned(key) is .Some(bytes) { return bytes }
+    read_in(states, v.id, key)? ?? fail Broken { what: .Node }
+}
+
 /// Whether this state has its own snapshot, and so its nodes
 pub fn View.has_nodes(v: View) -> bool { v.older is .None }
 

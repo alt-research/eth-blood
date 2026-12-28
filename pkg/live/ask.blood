@@ -33,6 +33,40 @@ fn code_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U25
         store.Broken { what } => fail faulty(what)
     }
 }
+fn header_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    store.header_of(states, hash) ?? fail cannot("the database has a fault: no header of block ${rpc.word(hash)}")
+}
+
+/// A block's bytes. The store keeps no bytes of the first one, but its header says all.
+fn block_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let found = store.block_of(states, hash) ?? fail cannot("the database has a fault: no block ${rpc.word(hash)}")
+    let .Some(bytes) = move found else { return .None }
+    if !bytes.is_empty() { return .Some(move bytes) }
+    let .Some(own) = header_at(states, hash)? else { return .None }
+    let is_later = (rpc.read_header(own) ?? fail cannot("the database has a fault: no header of block ${rpc.word(hash)}")).withdrawals_root is .Some(_)
+    let none: Vec<Vec<u8>> = []
+    .Some(rpc.as_block(own, [], if is_later { .Some(move none) } else { .None }))
+}
+
+fn receipts_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, hash: uint.U256) -> Option<Vec<Vec<u8>>> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let found = store.receipts_of(states, hash) ?? fail cannot("the database has a fault: no receipts of block ${rpc.word(hash)}")
+    let .Some(list) = move found else { return .None }
+    let all: Vec<Vec<u8>> = []
+    try {
+        // Those with a type are strings in the list.
+        for it in evm.read_list(list)? { all.push(std.slice.to_vec(list[if it.is_list { it.start } else { it.from }..it.to])) }
+    } catch { evm.NotRlp { } => fail cannot("the database has a fault: the receipts of block ${rpc.word(hash)} can't be read") }
+    .Some(move all)
+}
+
+/// The hash of the block with this number, if it leads to this one, whose state is kept as long as it is the head
+fn number_before(states: std.sync.Shared<std.sync.Mutex<store.Database>>, head: uint.U256, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    try { store.state_at(states, head) { v => store.hash_in(states, v, number)? }? } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+    }
+}
+
 /// The nodes on the way to a key: just those that the trie asks for, since it asks for each node that has a hash.
 priv fn way_to(root: uint.U256, key: uint.U256, read: |mpt.Place| -> Vec<u8> fails E) -> Vec<Vec<u8>> fails { E, mpt.BadNode } {
     let nodes: Vec<Vec<u8>> = []
@@ -67,15 +101,15 @@ fn prove_with(
     rpc.Proof { account, nodes: way_to(root, owner) { place => read(.None, place)? }?, slots: move slots }
 }
 
-/// The same for a kept state. Nothing if only the values of the state are here and not its nodes.
-fn prove_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U256, address: uint.U256, keys: Vec<uint.U256>) -> Option<rpc.Proof>
+/// The same for the state after a block
+fn prove_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U256, address: uint.U256, keys: Vec<uint.U256>) -> rpc.Proof
     needs { std.sys.Fs } fails { rpc.Unavailable } {
     try {
         store.state_at(states, at) { v =>
-            if !v.has_nodes() { return Option<rpc.Proof>.None }
             let record = store.account_in(states, v, address)?
-            .Some(prove_with(v.block.root, address, record, keys, { key => store.slot_in(states, v, address, key)? }, { owner, place => store.node_in(states, v, owner, place)? }) ??
-                fail cannot("the database has a fault: a node of a trie, for the state after ${rpc.word(at)}"))
+            let made = store.make_nodes(states, v, address)?
+            prove_with(v.block.root, address, record, keys, { key => store.slot_in(states, v, address, key)? }, { owner, place => store.node_among(states, v, made, owner, place)? }) ??
+                fail cannot("the database has a fault: a node of a trie, for the state after ${rpc.word(at)}")
         }?
     } catch {
         store.NoState { } => fail no_state()

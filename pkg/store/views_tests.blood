@@ -32,6 +32,37 @@ priv fn root_by_nodes(r: std.sync.Shared<std.sync.Mutex<Database>>, v: View, add
     }
 }
 
+/// The value of a key in a trie of the view, by nodes that were made for it if it has none of its own
+priv fn value_by_nodes(
+    r: std.sync.Shared<std.sync.Mutex<Database>>, v: View, made: Made, root: uint.U256, owner: Option<uint.U256>, key: uint.U256,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken, mpt.BadNode } {
+    let trie = mpt.Trie.new(root)
+    loop {
+        let missing = try {
+            return if trie.get(key)? is .Some(it) { .Some(std.slice.to_vec(it)) } else { .None }
+        } catch { it => it }
+        // This compares each node with its hash.
+        trie.reveal(missing, node_among(r, v, made, owner, missing.place)?)?
+    }
+}
+
+/// The tries of the view have what the world has, down to each slot.
+priv fn check_nodes(r: std.sync.Shared<std.sync.Mutex<Database>>, v: View, mut w: evm.World) needs { std.sys.Fs } fails { Broken, NoState, mpt.BadNode } {
+    for at in 0..w.accounts.len() {
+        let address = w.accounts[at].address
+        let own = state.account_key(address)
+        let made = make_nodes(r, v, address)?
+        assert made.nodes.is_empty() == v.has_nodes()
+        let has = account_in(r, v, address)?
+        assert value_by_nodes(r, v, made, v.block.root, .None, own)? == if has is .Some(it) { .Some(it.encode()) } else { .None }
+        let .Some(record) = has else { continue }
+        for key in 0..20 {
+            let slot = w.slots[w.find_slot(at, small(key))].value
+            assert value_by_nodes(r, v, made, record.root, .Some(own), state.slot_key(small(key)))? == if slot.is_zero() { .None } else { .Some(state.encode_value(slot)) }
+        }
+    }
+}
+
 test "views stay as they are while blocks come and go" (seed: u64) {
     provide { std.sys.MemFs } {
         let s = Store.open("/db", TIGHT)?
@@ -59,6 +90,7 @@ test "views stay as they are while blocks come and go" (seed: u64) {
                 let flat: Option<Vec<u8>> = if account_in(r, v, address)? is .Some(it) { .Some(it.encode()) } else { .None }
                 assert by_nodes == flat
             }
+            check_nodes(r, v, mut then)?
             assert hashes_before(r, v, 256)?.len() == 19 && hashes_before(r, v, 2)? == [hash_of(18), hash_of(17)]
         }?
         s.remember(3)
@@ -66,6 +98,7 @@ test "views stay as they are while blocks come and go" (seed: u64) {
         // Now it has no snapshot, but later ones have.
         state_at(r, hash_of(19)) { v =>
             check_view(r, v, mut then, model.codes)?
+            check_nodes(r, v, mut then)?
             assert !v.has_nodes() && hashes_before(r, v, 1)? == [hash_of(18)]
             assert try { let _ = node_in(r, v, .None, mpt.Place.new(uint.U256.ZERO, 0))?; false } catch { NoState { } => true, it => fail it }
         }?
