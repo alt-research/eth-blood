@@ -12,6 +12,7 @@
 #   - a part of them with these files on the disk,
 #   - those of Osaka with choices of the head and with payloads through the Engine API, and the change to Amsterdam,
 #   - those of Amsterdam in parts, without running any transaction,
+#   - how much one value takes from the disk, on a state of a million slots that isn't in memory,
 #   - chains with branches, given to the program in a random order, with kills and changed files on the way,
 #
 # and a part of the mainnet blocks. Which part it is depends on the commit, so that over time all have their turn, and so
@@ -52,7 +53,7 @@ step() { run "$@" || failed="$failed $1"; }
 # This looks at the tests in the packages too, and goes on beside the rest.
 run check blood check &
 checking=$!
-for app in ethtest enginetest ethblood; do step "build-$app" blood build "apps/$app" -o "$out/$app"; done
+for app in ethtest enginetest ethblood bigstate; do step "build-$app" blood build "apps/$app" -o "$out/$app"; done
 [ -z "$failed" ] || { wait $checking || true; exit 1; }
 
 folders=
@@ -74,6 +75,7 @@ step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for
 step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka"
 step engine-amsterdam "$out/enginetest" "$fixtures/blockchain_tests_engine/for_bpo2toamsterdamattime15k"
 step amsterdam "$out/ethtest" --through parts --threads "$threads" "$fixtures/blockchain_tests_engine/for_amsterdam"
+step disk-reads python3 -I tools/disk-reads.py "$out/bigstate" --folder "$out"
 chains() { python3 -I tools/random-chains.py "$@" --kills 4 --damage 5 --at-once "$(((threads + 1) / 2))" --folder "$out/chains"; }
 rm -rf "$out/chains"
 step chains chains play "$out/ethblood" "$SEED" tools/chains/*.json.xz

@@ -154,11 +154,13 @@ A block is one batch: accounts, slots, codes, nodes, the block, what it changed,
 
 `store.settings()` are the settings for a client: a large table in memory, and a sync that keeps the order of the writes but doesn't wait for the disk's own cache. So a power cut may cost the last blocks, which the consensus client then sends again, but never leaves a state between two blocks. `Store.rest` writes the table in memory out when it is a quarter full. A client calls it between blocks; without it a block has to wait for that now and then.
 
-All files of the database are mapped into memory: the old ones when it opens, and new ones right after they were written (`Database.join` in `pkg/store/disk.blood`). Without that, `kv` searches the index of a file with a system call for each step, which took three times as long for a slot, and keeps each file open: a state of 14 GB has 968 of them, and most systems allow 1,024. It costs three things.
+All files of the database are mapped into memory: the old ones when it opens, and new ones right after they were written (`Database.join` in `pkg/store/disk.blood`). A lookup takes the filter and the index from there, which says in which block of the file the value must be, and reads that block with one system call (`vendor/kv-reads.patch`). `kv` itself has two ways: without a map it searches the index with a system call for each step, which took three times as long for a slot, and with one it reads the blocks through the map too. Then the system reads what is around a missing page as well, up to 128 kB, and the disk gave 9 times as much as with single reads as soon as the state was larger than the memory. `tools/disk-reads.py` counts these bytes, and fails if a value takes more than 16 kB. This way costs three things.
 
-- If the disk can't read a page of a mapped file, the system ends the client (SIGBUS) instead of giving it an error to report. No wrong answer comes of it. A file that is shorter than it should be is found when the store opens, which a test shows, and a file never changes afterwards.
-- A read copies what it wants while it holds the database's lock, and only who holds the lock removes files. So nobody can read in a file that is gone, also not for an old state.
-- The index of all files is in memory, 16 bytes for each block of a table. After each step `kv` makes it anew for all files. The last two grow with the state.
+- If the disk can't read a page of the index, the system ends the client (SIGBUS) instead of giving it an error to report. No wrong answer comes of it. A file that is shorter than it should be is found when the store opens, which a test shows, and a file never changes afterwards.
+- Each file stays open. A state of 14 GB has 968 of them, and most systems allow a program 1,024 unless it asks for more.
+- The index of all files is in memory, 16 bytes for each block of a table. After each step `kv` makes it anew for all files. Both grow with the state.
+
+A read holds the database's lock, and only who holds the lock removes files. So nobody can read in a file that is gone, also not for an old state.
 
 A node from the database isn't compared with its hash when a block is written, since a wrong one leads to a wrong root anyway. Only if the root is wrong, everything is done once more with all nodes compared. If the database is at fault, the error is `Broken` and not an invalid block. For a block that is being built nobody knows the right root, so there the nodes are always compared.
 

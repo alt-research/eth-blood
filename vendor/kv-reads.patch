@@ -1,0 +1,115 @@
+--- a/backing.blood
++++ b/backing.blood
+@@ -77,16 +77,21 @@
+     let mapped: std.Result<TableBacking, Error> = try {
+         std.Result.Ok { value: backing_map_same_fd(b)? }
+     } catch { e => std.Result.Err { error: e } }
+-    let closed = try backing_close(move b)
+-    match mapped {
+-        .Err(error) => fail error
+-        .Ok(value) => {
+-            if closed.is_err() { let _ = (try backing_close(move value)).ok(); fail Error.Io }
+-            value
+-        }
++    match move mapped {
++        .Err(error) => { let _ = (try backing_close(move b)).ok(); fail error }
++        .Ok(value) => backing_with_fd(move value, move b)
+     }
+ }
+ 
++/// The map of `made` with the open file of `from`: the index and the filter come from the map, and blocks from the file.
++priv fn backing_with_fd(move made: TableBacking, move from: TableBacking) -> TableBacking needs { std.sys.Fs } {
++    let TableBacking { kind, map, fd: none, len, bytes } = move made
++    let TableBacking { map: empty, fd, .. } = move from
++    let _ = (try empty.close()).ok()
++    kv_fd_close_quiet(move none)
++    TableBacking { kind, map, fd: move fd, len, bytes }
++}
++
+ /// Maps the file `b`'s descriptor already names, read-only, leaving `b` open: the map covers the
+ /// very file that was validated, never whatever a path names now.
+ priv fn backing_map_same_fd(b: TableBacking) -> TableBacking needs { std.sys.Fs } fails { Error } {
+@@ -160,6 +165,11 @@
+         backing_read_exact_slice(b, off, len, mut dst)?
+         return
+     }
++    backing_pread(b, off, len, mut dst)?
++}
++
++/// The same, but always with the open file
++priv fn backing_pread(b: TableBacking, off: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+     errdefer dst.clear()
+     let total: u64 = backing_len(b)
+     if !fits_to(total, off, len) { fail Error.Corrupt }
+--- a/db/open.blood
++++ b/db/open.blood
+@@ -245,6 +245,10 @@
+     mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+ ) -> LookupHit needs { std.sys.Fs } fails { Error } {
++    if table_reads_blocks(t) {
++        let packed = table_get_packed(t, key, key_hash, snap_seq, mut scratch, mut out, mut cache.decode_scratch, mut cache.decode_out)?
++        return unpack_lookup_hit(packed, out.view_of())?
++    }
+     if use_cache && ((t.meta.compression is CompressionKind.Zstd) || backing_is_pread(t.backing)) {
+         return sst_get_cached_into_hashed(t.backing, t.meta, mut cache, t.id.to_u64(), key, key_hash, key_be, snap_seq, mut scratch, mut out)?
+     }
+@@ -293,6 +297,9 @@
+     mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+ ) -> u64 needs { std.sys.Fs } fails { Error } {
++    if table_reads_blocks(t) {
++        return table_get_packed(t, key, key_hash, snap_seq, mut scratch, mut out, mut cache.decode_scratch, mut cache.decode_out)?
++    }
+     if (t.backing.kind is TableBackingKind.Mapped) && (t.meta.compression is CompressionKind.None) && !t.meta.has_split_key {
+         return sst_get_mapped_packed(t, mut bits, key, key_hash, snap_seq, mut out)?
+     }
+--- a/db.blood
++++ b/db.blood
+@@ -514,8 +514,7 @@
+         match move mapped {
+             .Ok((nb, new_meta)) => {
+                 let OpenTable { backing, shape, bit_off: bits_at, idx_prefixes: _p, idx_pfx: _x, .. } = move t
+-                let _ = (try backing_close(move backing)).ok()
+-                db.tables.push_linear(OpenTable { id: tid, backing: move nb, meta: new_meta, shape, bit_off: bits_at })
++                db.tables.push_linear(OpenTable { id: tid, backing: backing_with_fd(move nb, move backing), meta: new_meta, shape, bit_off: bits_at })
+             }
+             .Err(err) => {
+                 fault = .Some(err)
+--- a/sst.blood
++++ b/sst.blood
+@@ -429,6 +429,34 @@
+     block_get_packed_into(s[off..off + payload_len], key, snap_seq, mut out)?
+ }
+ 
++/// Whether the index and the filter of a table are mapped, and its blocks come from the open file.
++@inline(always)
++priv fn table_reads_blocks(t: OpenTable) -> bool {
++    (t.backing.kind is TableBackingKind.Mapped) && !t.meta.has_split_key && (t.backing.fd is .Some(_))
++}
++
++/// A lookup with one read from the file, whose place the index in memory gives.
++@overflow(wrap)
++priv fn table_get_packed(
++    t: OpenTable, key: [u8], key_hash: u64, snap_seq: u64, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
++    mut dscratch: std.compress.zstd.DecompressScratch, mut decoded: Vec<u8>,
++) -> u64 needs { std.sys.Fs } fails { Error } {
++    let bc: u64 = t.meta.block_count.to_u64()
++    if bc == 0u64 { return HIT_MISSING }
++    let s: [u8] = t.backing.map.view_of()
++    if s.len != t.meta.file_len { fail Error.Corrupt }
++    if !bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, key_hash)? { return HIT_MISSING }
++    let idx: [u64] = t.idx_prefixes.view_of()
++    let (p, p_eq) = find_lower_table_slice(s, t.meta, t.idx_pfx.view_of(), idx, bc, key, key_prefix_be(key))?
++    if p == 0u32 && !p_eq { return HIT_MISSING }
++    let bi: u64 = if p_eq { p.to_u64() } else { (p - 1u32).to_u64() }
++    let (off, flen) = idx_block_span(s, t.meta, idx, bc, bi)?
++    backing_pread(t.backing, off, flen, mut scratch)?
++    let (plen, tag) = block_check_frame(scratch.view_range(0u64, flen), t.meta.checksum)?
++    let n: u64 = block_decode_tag_bufs(mut scratch, plen, tag, mut dscratch, mut decoded)?
++    block_get_packed_into(scratch.view_range(0u64, n), key, snap_seq, mut out)?
++}
++
+ @overflow(wrap)
+ priv fn sst_get_into_table(
+     t: OpenTable, mut bits: Vec<u64>, key: [u8], key_hash: u64, target_be: u64, snap_seq: u64,
