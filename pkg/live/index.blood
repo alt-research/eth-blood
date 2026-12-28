@@ -9,10 +9,13 @@ namespace live
 pub struct Index {
     priv tip: Option<uint.U256>
     priv heads: Option<rpc.Heads>
+    /// The hashes of the transactions of the last blocks that came here. The front wants them right after.
+    priv named: Vec<(uint.U256, Vec<uint.U256>)>
 }
 
 /// How many blocks go into the index at once
 const BLOCKS_AT_ONCE: u64 = 256
+const MOST_NAMED: u64 = 4
 
 priv fn key_of(hash: uint.U256) -> Vec<u8> {
     let key: Vec<u8> = [0x74]
@@ -44,7 +47,7 @@ priv fn read_heads(bytes: [u8]) -> Option<rpc.Heads> {
 
 priv fn open_index(mut s: store.Store) -> Index needs { std.sys.Fs } fails { kv.Error } {
     let bytes = s.note([0x6d])? ?? []
-    Index { tip: if bytes.len() == 32 { .Some(evm.load_word(bytes, 0)) } else { .None }, heads: read_heads(s.note([0x68])? ?? []) }
+    Index { tip: if bytes.len() == 32 { .Some(evm.load_word(bytes, 0)) } else { .None }, heads: read_heads(s.note([0x68])? ?? []), named: [] }
 }
 
 priv fn find_transaction(mut s: store.Store, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { kv.Error } {
@@ -60,20 +63,33 @@ fn any_header(mut s: store.Store, hash: uint.U256) -> rpc.Header needs { std.sys
 }
 
 /// The transactions of a block, as its trie has them
-priv fn transactions_of(mut s: store.Store, hash: uint.U256) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { kv.Error, store.Broken } {
-    let block = s.block(hash)? ?? fail store.Broken { what: .Block }
+priv fn transactions_of(block: [u8]) -> Vec<Vec<u8>> fails { evm.NotRlp } {
     let all: Vec<Vec<u8>> = []
-    // The first block has no bytes, and no transactions either.
-    if block.is_empty() { return all }
-    try {
-        for it in rpc.read_parts(block)?.transactions { all.push(std.slice.to_vec(rpc.transaction_bytes(block, it))) }
-    } catch { evm.NotRlp { } => fail store.Broken { what: .Block } }
+    for it in rpc.read_parts(block)?.transactions { all.push(std.slice.to_vec(rpc.transaction_bytes(block, it))) }
     all
+}
+
+/// The hashes of a block's transactions
+fn Index.names_of(mut x: Index, hash: uint.U256, block: [u8]) -> Vec<uint.U256> needs { std.tasks.Tasks } fails { evm.NotRlp } {
+    for it in x.named { if it.0 == hash { return it.1.clone() } }
+    let names = names_in(block)?
+    if x.named.len() >= MOST_NAMED { x.named = [] }
+    x.named.push((hash, names.clone()))
+    names
+}
+
+/// A block of the store with the hashes of its transactions. The first block has no bytes, and no transactions either.
+priv fn Index.read(mut x: Index, mut s: store.Store, hash: uint.U256) -> (Vec<u8>, Vec<uint.U256>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, store.Broken } {
+    let block = s.block(hash)? ?? fail store.Broken { what: .Block }
+    if block.is_empty() { return (block, []) }
+    let names = x.names_of(hash, block) ?? fail store.Broken { what: .Block }
+    (block, names)
 }
 
 /// Moves the index to another head, and keeps what was chosen. Gives the transactions of the blocks that don't lead to it anymore.
 fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8>>
-    needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, store.Broken } {
     let lost: Vec<Vec<u8>> = []
     let left: Vec<uint.U256> = []
     let joined: Vec<uint.U256> = []
@@ -106,10 +122,9 @@ fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8
     if !left.is_empty() {
         let notes = store.Notes.new()
         for hash in left {
-            for raw in transactions_of(mut s, hash)? {
-                notes.delete(key_of(evm.keccak(raw)))
-                lost.push(raw.clone())
-            }
+            let (block, names) = x.read(mut s, hash)?
+            for name in names { notes.delete(key_of(name)) }
+            if !names.is_empty() { lost.append_move(transactions_of(block) ?? fail store.Broken { what: .Block }) }
             notes.put([0x6d], any_header(mut s, hash)?.parent_hash.to_be_bytes())
         }
         s.write_notes(move notes)?
@@ -119,16 +134,16 @@ fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8
         let notes = store.Notes.new()
         for _ in 0..BLOCKS_AT_ONCE {
             let .Some(hash) = joined.try_pop() else { break }
-            let sent = transactions_of(mut s, hash)?
-            for i in 0..sent.len() {
+            let (_, names) = x.read(mut s, hash)?
+            for i in 0..names.len() {
                 let value: Vec<u8> = []
                 value.push_bytes(hash.to_be_bytes())
                 value.push_bytes(uint.U256.from_u64(i).to_be_bytes()[24..])
-                notes.put(key_of(evm.keccak(sent[i])), value)
+                notes.put(key_of(names[i]), value)
             }
             notes.put([0x6d], hash.to_be_bytes())
         }
-        // The last of these noteses has the choice with it.
+        // The last of these batches has the choice with it.
         if joined.is_empty() {
             notes.put([0x68], write_heads(heads))
             x.heads = .Some(heads)
