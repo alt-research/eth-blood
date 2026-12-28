@@ -113,27 +113,34 @@ Others do it in different ways. In Geth a transaction remembers its sender, but 
 
 ### Where the time of a block goes
 
-A block of 2,857 transfers (60 million gas), sent in batches of 100, made with `engine_getPayloadV5`, checked with `engine_newPayloadV4` and chosen with `engine_forkchoiceUpdatedV3`. In milliseconds, the middle of 15 rounds in which the programs took turns, on a Xeon at 2.2 GHz with 32 threads. "Roots" has the table as well. There, the roots of transactions and receipts and the hashes of the transactions are made on all cores (`pkg/roots`).
+A block of 2,857 transfers (60 million gas), sent in batches of 100, made with `engine_getPayloadV5`, checked with `engine_newPayloadV4` and chosen with `engine_forkchoiceUpdatedV3`. In milliseconds, the middle of 15 rounds, on a Xeon at 2.2 GHz with 32 threads that others used as well.
 
-| One sender | Before | Table | Roots | eth-rattle |
-|---|---|---|---|---|
-| Send | 358 | 346 | 359 | 240 |
-| Make | 217 | 30.7 | 22.6 | 26.1 |
-| Check | 55.2 | 42.4 | 31.9 | 21.8 |
-| Choose | 13.1 | 11.2 | 11.5 | 3.0 |
-| Check, by a client that has none of them in its pool | 62.5 | 59.2 | 47.2 | 25.1 |
-| Choose, by that client | 12.3 | 11.2 | 10.5 | 0.5 |
+There were two measurements, an hour apart, and in each the programs took turns. The first one had "Before", without the table of signers. The second one had the last three:
 
-| 2,857 senders | Before | Table | Roots | eth-rattle |
-|---|---|---|---|---|
-| Send | 268 | 258 | 266 | 221 |
-| Make | 274 | 93.0 | 82.8 | 89.0 |
-| Check | 120 | 109 | 98.1 | 34.3 |
-| Choose | 19.5 | 17.7 | 17.0 | 14.3 |
-| Check, by a client that has none of them in its pool | 119 | 127 | 114 | 37.9 |
-| Choose, by that client | 13.0 | 12.2 | 10.9 | 0.6 |
+- **Shared**: the table, and the roots of transactions and receipts and the hashes of the transactions on all cores (`pkg/roots`).
+- **Now**: also a quicker `pkg/signer`, a pool that looks only at what comes after a new transaction, and a list of transactions that takes the hashes which are there. A block has its answer before it is synced, and its transactions run ahead on other cores.
 
-Most of what is left is in the check of a block with many senders. It has 637 million instructions: 59 % for the state's tries, on one core, 33 % to run the transactions, also on one core, and 6 % for the roots of the lists.
+| One sender | Before | Shared | Now | eth-rattle |
+|---|---:|---:|---:|---:|
+| Send | 358 | 381 | 247 | 271 |
+| Make | 217 | 29.1 | 25.7 | 26.0 |
+| Check | 55.2 | 32.5 | 55.8 | 21.3 |
+| Choose | 13.1 | 11.6 | 7.2 | 3.3 |
+| Check, by a client that has none of them in its pool | 62.5 | 55.5 | 72.0 | 26.9 |
+| Choose, by that client | 12.3 | 11.1 | 5.3 | 0.5 |
+
+| 2,857 senders | Before | Shared | Now | eth-rattle |
+|---|---:|---:|---:|---:|
+| Send | 268 | 271 | 230 | 221 |
+| Make | 274 | 83.2 | 82.4 | 86.6 |
+| Check | 120 | 100 | 108 | 35.4 |
+| Choose | 19.5 | 16.8 | 13.6 | 13.8 |
+| Check, by a client that has none of them in its pool | 119 | 113 | 123 | 37.2 |
+| Choose, by that client | 13.0 | 12.0 | 5.7 | 0.5 |
+
+**The check is the step that is left.** Before transactions ran ahead, it had 637 million instructions for many senders: 59 % for the state's tries, 33 % to run the transactions, and 6 % for the roots of the lists. Transfers from one sender became slower with the change that runs transactions ahead and makes the tries on several cores: 51 to 60 ms instead of 27 to 29 (three times five rounds of each program, in turns). A transfer runs in a few microseconds, so there is little to win for another core. Blocks with contracts aren't in this table.
+
+In what is left of a choice, a third is the store that takes the rows of the list of transactions, and a quarter is the pool, which forgets what the block has.
 
 ## Speed
 
