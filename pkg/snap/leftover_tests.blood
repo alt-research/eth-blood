@@ -4,9 +4,9 @@ namespace snap
 
 /// What the second state lacks, or has in another way
 @derive(Copy, Eq, Show)
-priv enum Loss { FirstSlot, FirstHalf, MiddleSlot, LastSlot, AllSlots, Accounts, OtherValue, NewSlots }
+priv enum Loss { Nothing, FirstSlot, FirstHalf, MiddleSlot, LastSlot, AllSlots, Accounts, OtherValue, NewSlots }
 
-priv const LOSSES: [Loss; 8] = [.FirstSlot, .FirstHalf, .MiddleSlot, .LastSlot, .AllSlots, .Accounts, .OtherValue, .NewSlots]
+priv const LOSSES: [Loss; 9] = [.Nothing, .FirstSlot, .FirstHalf, .MiddleSlot, .LastSlot, .AllSlots, .Accounts, .OtherValue, .NewSlots]
 
 /// The first and the last account that there can be, and two between them
 priv fn owners() -> Vec<uint.U256> {
@@ -16,19 +16,19 @@ priv fn owners() -> Vec<uint.U256> {
 priv fn slot_number(i: u64) -> uint.U256 { uint.U256.from_u64(i).shl(248).bit_or(uint.U256.from_u64(i * i)) }
 
 /// Each of the four has slots over the whole width, also the first and the last one that there can be. For two of them they don't fit
-/// one answer. Each has a code, and so has an account beside it.
+/// one answer, and these have codes. Of the accounts beside the four, two have codes too, so others can pass before a code is here.
 priv fn small_world() -> World {
     let w = World { people: std.BTreeMap.new(), codes: [[0x5b, 1], [0x5b, 2], [0x5b, 3], [0x5b, 4]], seed: 1 }
     let count: u64 = 0
     for owner in owners() {
         let slots: std.BTreeMap<uint.U256, Vec<u8>> = std.BTreeMap.new()
-        let step: u64 = if count % 2 == 0 { 64 } else { 9 }
+        let step: u64 = if count % 2 == 0 { 9 } else { 64 }
         for i in 0..256 / step + 1 { slots.insert(slot_number(i * step % 256), state.encode_value(uint.U256.from_u64(9))) }
         slots.insert(uint.U256.ZERO, [7])
         slots.insert(uint.U256.MAX, [7])
-        w.people.insert(owner, Citizen { nonce: 1, code: .Some(3 - count), slots: move slots })
+        w.people.insert(owner, Citizen { nonce: 1, code: if count % 2 == 0 { .Some(count) } else { .None }, slots: move slots })
         let beside = if owner == uint.U256.MAX { owner.wrapping_sub(uint.U256.ONE) } else { owner.wrapping_add(uint.U256.ONE) }
-        w.people.insert(beside, Citizen { nonce: 1, code: .Some(count), slots: std.BTreeMap.new() })
+        w.people.insert(beside, Citizen { nonce: 1, code: if count % 2 == 1 { .Some(count) } else { .None }, slots: std.BTreeMap.new() })
         count += 1
     }
     w
@@ -38,6 +38,8 @@ priv fn World.lose(mut w: World, what: Loss) {
     for owner in owners() {
         let .Some(it) = w.people.remove(owner) else { continue }
         match what {
+            // A code can still be missing.
+            .Nothing => {}
             .FirstSlot => { let _ = it.slots.remove(uint.U256.ZERO) }
             // What is left makes the right root by itself, whatever is before it.
             .FirstHalf => for (key, _) in it.slots.entries_cloned() { if key.bit_len() < 256 { let _ = it.slots.remove(key) } }
@@ -121,7 +123,10 @@ priv fn Sync.go_on(mut s: Sync, to: Side, most: u64, is_end: bool, mut now: u64)
             let answer = provide { net.Chain.Memory(nodes.share()) } { net.answer_from_memory(it.question)? }
             s.take(it.id, net.read_from_memory(it.question, answer.body)?, now)?
         }
-        if left == 0 { return 0 }
+        if left == 0 {
+            for it in late { s.fail_question(it.id) }
+            return 0
+        }
         assert has_more || now < 10_000
     }
     left
@@ -250,4 +255,32 @@ test "the last key of a range is there, and so nothing is missing in it" {
     l.pieces.push(Piece { next: uint.U256.ZERO, end: uint.U256.from_u64(9), leaves: [], is_done: false, is_asked: true })
     let _ = l.take(uint.U256.ZERO, [wire.Leaf { key: uint.U256.from_u64(9).to_be_bytes(), value: [1] }], true)
     assert l.pieces[0].is_done
+}
+
+test "what is left of an account that is gone counts for nobody else" {
+    let (first, second) = (uint.U256.ONE, uint.U256.from_u64(2))
+    let slots: Vec<wire.Leaf> = [wire.Leaf { key: [7; 32], value: [1] }, wire.Leaf { key: [9; 32], value: [2] }]
+    let b = mpt.Builder.new()
+    for it in slots { b.add(uint.U256.from_be_bytes(it.key), it.value, false) }
+    let root = b.finish()
+    let w = Build.new(START)
+    w.add_slots(first, slots)
+    w.pause_slots(first, uint.U256.MAX)
+    w.drop_slots(first)
+    w.add_slots(second, slots)
+    w.add_account(second, [1; 80], root)
+    w.finish()
+    // The account's node is written only if its slots have the right root.
+    let run: view Run = w.ready[0]
+    assert w.ready.len() == 1 && run.nodes.at.len() == 1 && run.slots.at.len() == 2 && run.gone == [first]
+
+    // If the state changes again before that account has gone, no later state goes on in the middle of its slots.
+    let mark = Mark { account: first, slot: uint.U256.from_u64(5) }
+    let f = Fill.new(mark)
+    let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    let r = state.Record { nonce: 1, balance: uint.U256.ONE, root: mpt.EMPTY_ROOT, code: state.NO_CODE }
+    provide { Stock.Shelf(shelf.share()) } { f.take_accounts(1, first, [wire.Leaf { key: second.to_be_bytes(), value: r.encode() }], true)? }
+    f.change_state(mark)
+    assert f.gone == .Some(first) && f.resume is .None
 }

@@ -112,7 +112,9 @@ What it costs, with blocks that each change 500 of 1,200 accounts and 8 slots in
 
 Beside six nodes that ask for all blocks, receipts and a whole state, a small block with its choice as head took 7 to 8 ms in the median, as without them.
 
-Snapshots don't outlive the program. After a restart there is only the state after the head, and the others come back with new blocks.
+Snapshots don't outlive the program. After a restart, and after a sync, there is only the state after the head, and the others come back with new blocks. Others mostly want the state 64 blocks behind the head, so for about 13 minutes on mainnet this client has nothing for them. It says so, and they ask somebody else. That does no harm in a network with other clients. If all nodes start at the same moment, nobody can sync by snapshots for that time.
+
+The changes of each block are on the disk, so the client could go back 127 blocks at the start and forward again, and take a snapshot after each. By the times above that is one to two minutes in which it doesn't follow the chain. go-ethereum writes its last 128 states to a file when it ends, and loses them in a crash. Neither is done here.
 
 ### A state from others
 
@@ -123,14 +125,15 @@ Snapshots don't outlive the program. After a restart there is only the state aft
 **What it does**, one phase after the other:
 
 1. *Clear.* What an earlier attempt or the first block left behind goes away.
-2. *Fill.* The accounts come in 16 shares, from several nodes at once, and with them their slots and codes. Large accounts come in up to 16 pieces of their own. Leaves only: what comes with proofs at the edges isn't kept.
-3. *Build.* The tries are made from the leaves on the disk, in the order of their keys. Nothing is asked for anymore, except for codes that are missing.
-4. *Heal.* While the client was filling, the chain went on, and the parts come from different states. So it walks down from the root of the newest one, asks for each node that is another than its own, and puts that and what belongs to it right.
-5. *Look.* It reads all of the state once more, makes all tries anew from the leaves, and compares every node, every root and every code. The state counts only after that, and one batch makes the pivot the head.
+2. *Fill.* The accounts come in many ranges side by side, and with them their slots and codes. An account whose slots don't fit one answer gets ranges of its own. What has come waits until everything before it is here, at most 128 MiB in 512 ranges. Then it passes in one strict order: all slots of an account, the account, the slots of the next one. On the way the nodes of all tries are made from the leaves. When a table has 64 MiB, the run is full, and another task writes it to the disk as whole files, sorted, up to one for each of the four tables. The database only has to take them in: no log, no merging.
+3. *Heal.* While the client was filling, the chain went on, and the parts come from different states. So it walks down from the root of the newest one, asks for each node that is another than its own, and puts that and what belongs to it right.
+4. *Look.* It reads all of the state once more, makes all tries anew from the leaves, and compares every node, every root and every code. The state counts only after that, and one batch makes the pivot the head. The keys are cut into 256 parts by their first byte, and all but one of the machine's threads read one part each.
 
-**The rule at all times**: if a node of a trie is in the database, all below its place is there and fits it. A node goes away before anything below it changes, and comes only when all below it is right. So healing can stop at every node that it has, and a kill between any two batches does no harm. How far it has come is written in the same batches, and a new start goes on from there.
+**The rule at all times**: if a node of a trie is in the database, all below its place is there and fits it. A node goes away before anything below it changes, and comes only when all below it is right. So healing can stop at every node that it has, and a kill between any two batches does no harm. One mark, an account and a slot, says how far the fill has come. It is written after the files of a run, and a new start clears everything behind the mark and goes on from there. So a kill costs at most what waited in memory and two runs.
 
-**When the head moves on**, others forget old states after 128 blocks. When the pivot is 112 blocks behind the head, or isn't in the chain anymore, a newer one takes its place. Answers for the old one don't count from then on.
+Where a run begins, some nodes have leaves in the run before. They go into the batch with the mark and not into the files, since their keys lie among those of the older files. A node above the mark at a new start isn't written at all, as nobody knows the hashes of what came before. Healing fetches these few.
+
+**When the head moves on**, others forget old states after 128 blocks. When the pivot is 112 blocks behind the head, or isn't in the chain anymore, a newer one takes its place. Answers for the old one don't count from then on, but ranges that are whole already stay.
 
 **Whom it asks.** The node that will probably be done first, by how fast it was so far, with at most 4 questions for each and 32 in all. Who answers fast gets asked for more at once, up to 512 KiB, and who gives only crumbs counts as slow. One that has nothing for this state rests for 5 seconds, or until the pivot moves. One that lies has to go at once: a wrong proof, a gap, a value too many, or a range that ends too early. So does one that leaves three questions in a row without an answer, each for 15 seconds.
 
@@ -142,7 +145,8 @@ Snapshots don't outlive the program. After a restart there is only the state aft
 
 What it doesn't do yet:
 
-- Everything is written and hashed by one task. A state of mainnet's size was never tried, and by the speed below it would take many hours.
+- A state of mainnet's size was never tried. The largest one so far is in [How fast a large state comes](#how-fast-a-large-state-comes).
+- The database keeps each of its files open, 16 MB each. So with the usual limit of 1,024 open files, a state above about 15 GB ends with an error. Until that is different, start the client with a higher one (`ulimit -n`).
 - It doesn't fetch old blocks and receipts.
 - If the whole network has fewer than 65 blocks since Osaka, it waits.
 
@@ -213,7 +217,7 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 
 ## What the client still needs
 
-1. **Speed for large states**: more tasks for the sync by snapshots, and old blocks and receipts for those who want them.
+1. **Old blocks and receipts** for those who want them.
 2. **Access lists** for `eth/71`, once Amsterdam is there, and `eth/72`, in which blobs go around in cells.
 
 ## Tests
