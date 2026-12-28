@@ -14,6 +14,7 @@
 
 ```
 let s = store.Store.open(folder, kv.Config { })?      // linear: ends with s.close()? or s.close_quiet()
+s.put_aside                                           // not 0 if a power cut left a batch in pieces: say so in the log
 s.is_new()  s.head()                                  // no state yet; {hash, number, root} of the block whose state is here
 chain.begin(mut s, state.first_changes(world, codes)?, header)?       // the first state of a network, once
 
@@ -58,5 +59,7 @@ A leaf has its whole key and an extension a key that leads through it, not only 
 `kv` of Blood's own packages, an LSM tree. The tables are at the top of `pkg/store/keys.blood`. The accounts and slots are there twice: flat, so that reading one takes one lookup, and as nodes of the tries, by their places, so that a changed node takes the old one's room.
 
 A block is one batch: accounts, slots, codes, nodes, the block, what it changed, and which block the state now belongs to. `kv` writes a batch with a checksum and syncs it, so either all of it is there afterwards or nothing. The root is compared before anything is written.
+
+`kv` refuses to open if a sector of its log is missing and a later one is there, since it takes that for damage. A power cut can do this to the batch that was being written. `pkg/store/repair.blood` then keeps all whole batches and puts the rest into a file `lost-N`. If a whole batch comes after the bad place, it is real damage, and the store doesn't open.
 
 To go back, the changes of a block are turned around and go through the same code as a new block's. The root has to come out as that of the parent, so a fault in the record of a block's changes can't go unseen.

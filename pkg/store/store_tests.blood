@@ -203,7 +203,8 @@ priv fn fail_at(how: Failure, at: u64, seed: u64, blocks: u64, mut is_through: b
             .None
         } catch {
             Broken { what } => .Some("broken: $what")
-            _ => .Some("can't open")
+            OtherRoot { .. } => .Some("another root")
+            it => .Some("the database says $it")
         }
     }
 }
@@ -228,4 +229,32 @@ priv fn fail_everywhere(first: u64, step: u64, seed: u64, blocks: u64) -> (u64, 
 test "the disk fails at any write" {
     let (many, bad) = fail_everywhere(1, 1, 5, 5)?
     assert bad == "" && many > 60
+}
+
+test "damage in the middle of the log isn't taken for a power cut" {
+    provide { std.sys.MemFs } {
+        let model = new_model()
+        {
+            let s = Store.open("/db", kv.Config { })?
+            defer s.close_quiet()
+            for i in 0..6 { step(mut s, mut model, i, 31 + i)? }
+        }
+        let path = "/db/wal-00000002.log"
+        let log = std.sys.Fs.read(path)?
+        let spoiled = log.clone()
+        spoiled[log.len() / 2] ^= 4
+        std.sys.Fs.write(path, spoiled)?
+        assert try { let s = Store.open("/db", kv.Config { })?; s.close_quiet(); false } catch { kv.Error.Corrupt => true, it => fail it }
+        assert std.sys.Fs.read(path)? == spoiled
+        // Without its last bytes, or with a hole in the last block, it opens with the block before.
+        for hole in [false, true] {
+            let cut = log.clone()
+            if hole { for i in 0..600 { cut[log.len() - 1200 + i] = 0 } } else { cut.truncate(log.len() - 100) }
+            std.sys.Fs.write(path, cut)?
+            let s = Store.open("/db", kv.Config { })?
+            defer s.close_quiet()
+            assert s.head().number == 4 && s.head().root == model.roots[4] && (s.examine()? ?? "") == ""
+            assert (s.put_aside > 0) == hole
+        }
+    }
 }
