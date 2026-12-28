@@ -1,0 +1,289 @@
+/// Many readers beside everything that changes the database: batches, tables on their way to files, merges, added files, cleared ranges.
+/// Every answer is checked. A file that is closed too early, or a buffer that two readers have, would show here.
+///
+/// Each row has one writer, and a version that only grows. The writer notes a version before it writes it, and once more afterwards. So
+/// what a reader finds must not be older than what was noted as written before it began, and not newer than what was begun when it ended.
+namespace store
+
+/// How many batches there are, and how many readers. For a long run, change these in a copy.
+priv const MANY_BATCHES: u64 = 1000
+priv const MANY_READERS: u64 = 6
+/// So many bytes a table in memory may have
+priv const MANY_ROOM: u64 = 0x4_0000
+/// Rows that batches write, and rows that come in files, for each of the tasks that make files
+priv const OLD_ROWS: u64 = 6000
+priv const NEW_ROWS: u64 = 3000
+priv const MAKERS: u64 = 3
+
+priv struct Board {
+    begun: Vec<std.sync.Atomic<u64>>
+    done: Vec<std.sync.Atomic<u64>>
+    /// What the kept states have, with the number of each: one version for each of the first rows
+    states: std.sync.Mutex<Vec<(u64, Vec<u64>)>>
+    is_over: std.sync.Atomic<bool>
+    /// The first thing that was wrong
+    wrong: std.sync.Mutex<str>
+    /// Lookups, ranges, lookups in kept states, added files, cleared ranges
+    counts: Vec<std.sync.Atomic<u64>>
+}
+
+priv fn Board.new() -> Board {
+    let b = Board {
+        begun: [], done: [], states: std.sync.Mutex.new([]), is_over: std.sync.Atomic.new(false), wrong: std.sync.Mutex.new(""), counts: [],
+    }
+    for _ in 0..OLD_ROWS + MAKERS * NEW_ROWS { b.begun.push(std.sync.Atomic.new(0)); b.done.push(std.sync.Atomic.new(0)) }
+    for _ in 0..5 { b.counts.push(std.sync.Atomic.new(0)) }
+    b
+}
+
+/// What was wrong, and how often everything happened
+priv fn Board.close(move b: Board) -> (str, Vec<u64>) {
+    let Board { states, wrong, counts, .. } = move b
+    let _ = std.sync.Mutex.into_inner(move states)
+    let all: Vec<u64> = []
+    for i in 0..counts.len() { all.push(counts[i].load(.Relaxed)) }
+    (std.sync.Mutex.into_inner(move wrong), all)
+}
+
+priv fn Board.count(b: Board, what: u64, n: u64) { let _ = b.counts[what].fetch_add(n, .Relaxed) }
+
+priv fn Board.is_wrong(b: Board, what: str) { std.sync.Mutex.with(b.wrong) { mut it => if it == "" { it = what.clone() } } }
+
+/// Looks at one answer. `how` says where it is from.
+priv fn Board.look_at(b: Board, how: str, row: u64, value: [u8], low: u64, high: u64) {
+    if !is_right(row, value, low, high) {
+        b.is_wrong("$how, row $row: ${value.len} bytes of version ${version_in(value)}, but it is between $low and $high")
+    }
+}
+
+/// Rows of batches are in the table of slots, and those of files in that of accounts.
+priv fn row_key(row: u64) -> Vec<u8> { word_key(if row < OLD_ROWS { 0x73 } else { 0x61 }, small(row)) }
+
+/// In every fifth version the row isn't there, and in the first one neither.
+priv fn is_gone(version: u64) -> bool { version % 5 == 0 }
+
+/// The version comes first, and all of the rest follows from the row and the version. Some go to the files for long values.
+priv fn row_value(row: u64, version: u64) -> Vec<u8> {
+    let seed = row * 1_000_003 + version
+    let kind = next(mut seed)
+    // Only batches may write long ones.
+    let len = if row < OLD_ROWS && kind % 40 == 0 { 1100 + kind / 40 % 900 } else { 16 + kind / 40 % 120 }
+    let out: Vec<u8> = []
+    for i in 0..8 { out.push((version >> (8 * i) & 255).to_u8()) }
+    while out.len() < len { let x = next(mut seed); for i in 0..8 { out.push((x >> (8 * i) & 255).to_u8()) } }
+    out
+}
+
+priv fn version_in(value: [u8]) -> u64 {
+    if value.len < 8 { return 0 }
+    let out: u64 = 0
+    for i in 0..8 { out |= value[i].to_u64() << (8 * i) }
+    out
+}
+
+/// Nothing for a row that isn't there, and something wrong for one that is there without any bytes
+priv fn bytes_of(move got: Option<Vec<u8>>) -> Vec<u8> {
+    match move got { .Some(it) => if it.is_empty() { [0] } else { it }, .None => [] }
+}
+
+/// Whether this can be the answer for a row whose version was between these two. No bytes at all say that there is no row, since none is empty.
+priv fn is_right(row: u64, value: [u8], low: u64, high: u64) -> bool {
+    if value.is_empty() { return high / 5 * 5 >= low }
+    let version = version_in(value)
+    version >= low && version <= high && !is_gone(version) && std.slice.eq(value, row_value(row, version))
+}
+
+priv fn Board.begin(b: Board, row: u64, version: u64) { b.begun[row].store(version, .SeqCst) }
+
+priv fn Board.end(b: Board, row: u64) { b.done[row].store(b.begun[row].load(.SeqCst), .SeqCst) }
+
+/// Batches over rows that stay in one place, and a kept state now and then. As if blocks came in.
+priv fn many_batches(d: Disk, b: Board, first_seed: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let seed = first_seed
+    let at: Vec<u64> = Vec.filled(OLD_ROWS, 0)
+    for n in 0..MANY_BATCHES {
+        let batch = kv.WriteBatch.new()
+        let rows: Vec<u64> = []
+        for _ in 0..1 + next(mut seed) % 60 {
+            let row = next(mut seed) % OLD_ROWS
+            if rows.contains(row) { continue }
+            rows.push(row)
+            at[row] += 1
+            b.begin(row, at[row])
+            if is_gone(at[row]) { batch.delete(row_key(row)) } else { batch.put(row_key(row), row_value(row, at[row])) }
+        }
+        d.write_batch(batch)?
+        for row in rows { b.end(row) }
+        if n % 10 == 9 {
+            d.remember(Head { hash: small(n), number: n, root: small(n) }, 6)
+            let id = d.with_root(small(n)) ?? fail kv.Error.Usage
+            std.sync.Mutex.with(b.states) { mut all =>
+                all.push((id, at.clone()))
+                if all.len() > 6 { all = std.slice.to_vec(all[1..]) }
+            }
+        }
+    }
+}
+
+/// Files with all rows of a part, then batches over them, then they get cleared, and so on.
+priv fn many_files(d: Disk, b: Board, maker: u64, first_seed: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let seed = first_seed
+    let first = OLD_ROWS + maker * NEW_ROWS
+    // All rows have the same version, except for those that a batch has changed.
+    let round: u64 = 0
+    while !b.is_over.load(.Acquire) {
+        // One version for the files, and up to three for the batches. The next multiple of five says that they are gone.
+        let row = first
+        while row < first + NEW_ROWS {
+            let files: Vec<kv.NewFile> = Vec.new_linear<kv.NewFile>()
+            let begin = row
+            let made = try {
+                for _ in 0..1 + next(mut seed) % 3 {
+                    let f = d.new_file()?
+                    let added = try {
+                        for _ in 0..100 + next(mut seed) % 900 {
+                            if row == first + NEW_ROWS { break }
+                            b.begin(row, 5 * round + 1)
+                            f.add(row_key(row), row_value(row, 5 * round + 1))?
+                            row += 1
+                        }
+                    }
+                    if added is .Err(e) { f.leave(); fail e }
+                    if move f.finish()? is .Some(it) { files.push_linear(move it) }
+                }
+            }
+            if made is .Err(e) { for f in move files { f.leave() }; fail e }
+            b.count(3, files.len_linear())
+            if !d.add_files(move files)? { b.is_wrong("files were refused"); return }
+            for it in begin..row { b.end(it) }
+        }
+        let changed: Vec<u64> = Vec.filled(NEW_ROWS, 0)
+        for _ in 0..next(mut seed) % 40 {
+            let batch = kv.WriteBatch.new()
+            let rows: Vec<u64> = []
+            for _ in 0..1 + next(mut seed) % 30 {
+                let it = next(mut seed) % NEW_ROWS
+                if rows.contains(it) || changed[it] == 3 { continue }
+                changed[it] += 1
+                rows.push(it)
+                b.begin(first + it, 5 * round + 1 + changed[it])
+                batch.put(row_key(first + it), row_value(first + it, 5 * round + 1 + changed[it]))
+            }
+            if rows.is_empty() { continue }
+            d.write_batch(batch)?
+            for it in rows { b.end(first + it) }
+        }
+        round += 1
+        for it in first..first + NEW_ROWS { b.begin(it, 5 * round) }
+        d.clear_ranges([kv.KeyRange { first: row_key(first), last: row_key(first + NEW_ROWS - 1) }])?
+        for it in first..first + NEW_ROWS { b.end(it) }
+        b.count(4, 1)
+    }
+}
+
+/// Lookups, ranges and kept states, whatever comes
+priv fn many_reads(d: Disk, b: Board, first_seed: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let seed = first_seed
+    let all = OLD_ROWS + MAKERS * NEW_ROWS
+    while !b.is_over.load(.Acquire) {
+        for _ in 0..50 {
+            let row = next(mut seed) % all
+            let low = b.done[row].load(.SeqCst)
+            let got = bytes_of(d.get(row_key(row))?)
+            b.look_at("a lookup", row, got, low, b.begun[row].load(.SeqCst))
+        }
+        b.count(0, 50)
+
+        let first = next(mut seed) % all
+        let end = std.num.min(first + 1 + next(mut seed) % 400, if first < OLD_ROWS { OLD_ROWS } else { all })
+        let low: Vec<u64> = []
+        for row in first..end { low.push(b.done[row].load(.SeqCst)) }
+        let found: Vec<(Vec<u8>, Vec<u8>)> = []
+        let from = row_key(first)
+        // Right after the last one. The next row may be in the other table.
+        let to = row_key(end - 1)
+        to.push(0)
+        while d.rows(from, to, { key, value => found.push((std.slice.to_vec(key), std.slice.to_vec(value))); found.len() % 150 != 0 })? is .Some(it) { from = it }
+        let at: u64 = 0
+        for row in first..end {
+            let high = b.begun[row].load(.SeqCst)
+            let is_here = at < found.len() && std.slice.eq(found[at].0, row_key(row))
+            if is_here { b.look_at("a range from $first to $end", row, found[at].1, low[row - first], high) } else { b.look_at("a range from $first to $end", row, [], low[row - first], high) }
+            if is_here { at += 1 }
+        }
+        // Whatever is left has no row, or came twice, or out of order.
+        if at != found.len() { b.is_wrong("a range from $first to $end has a row twice, or in the wrong place") }
+        b.count(1, 1)
+
+        // Forty rows in order, and some others
+        let (rows, begin): (Vec<u64>, u64) = ([], next(mut seed) % (OLD_ROWS - 40))
+        for row in begin..begin + 40 { rows.push(row) }
+        for _ in 0..20 { rows.push(next(mut seed) % OLD_ROWS) }
+        let which = next(mut seed)
+        let state = std.sync.Mutex.with(b.states) { mut kept =>
+            if kept.is_empty() { return Option<(u64, Vec<u64>)>.None }
+            let it = which % kept.len()
+            let versions: Vec<u64> = []
+            for row in rows { versions.push(kept[it].1[row]) }
+            .Some((kept[it].0, versions))
+        }
+        let .Some((id, versions)) = state else { continue }
+        if !pin_id(d.inside, id) { continue }
+        for i in 0..rows.len() {
+            let got = try d.get_in(id, row_key(rows[i]))
+            if got is .Err(e) { unpin(d.inside, id); fail e }
+            let value = bytes_of(move got.ok() ?? .None)
+            b.look_at("a kept state", rows[i], value, versions[i], versions[i])
+        }
+        let (n, start, end) = (0u64, row_key(begin), row_key(begin + 40))
+        loop {
+            let after = try rows_in(d.inside, id, start, end) { key, value =>
+                while n < 40 && !std.slice.eq(key, row_key(begin + n)) { b.look_at("a range of a kept state", begin + n, [], versions[n], versions[n]); n += 1 }
+                if n == 40 { b.is_wrong("a range of a kept state has a row that isn't in it"); return false }
+                b.look_at("a range of a kept state", begin + n, value, versions[n], versions[n])
+                n += 1
+                n % 15 != 0
+            }
+            if after is .Err(e) { unpin(d.inside, id); fail e }
+            let .Some(it) = after.ok() ?? .None else { break }
+            start = it
+        }
+        for i in n..40 { b.look_at("a range of a kept state", begin + i, [], versions[i], versions[i]) }
+        unpin(d.inside, id)
+        b.count(2, rows.len())
+    }
+}
+
+/// Everything at the same time, until all batches are written
+priv fn many(d: Disk, b: Board, seed: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    set_keeper(d.inside, true)
+    scope {
+        let tables = fork { while !b.is_over.load(.Acquire) { if (try rest_tables(d.inside, true)) is .Err(_) { b.is_wrong("a failure") } } }
+        let merges = fork { while !b.is_over.load(.Acquire) { if (try rest_merges(d.inside)) is .Err(_) { b.is_wrong("a failure") } } }
+        let files = fork {
+            std.tasks.par_for(Vec.from_fn(MAKERS, { i: u64 => i })) { i => if (try many_files(d, b, i, seed + 100 + i)) is .Err(_) { b.is_wrong("a failure") } }
+        }
+        let reads = fork {
+            std.tasks.par_for(Vec.from_fn(MANY_READERS, { i: u64 => i })) { i => if (try many_reads(d, b, seed + 200 + i)) is .Err(_) { b.is_wrong("a failure") } }
+        }
+        if (try many_batches(d, b, seed)) is .Err(_) { b.is_wrong("a failure") }
+        b.is_over.store(true, .Release)
+        std.tasks.Task.join_ok(move reads)
+        std.tasks.Task.join_ok(move files)
+        std.tasks.Task.join_ok(move merges)
+        std.tasks.Task.join_ok(move tables)
+    }
+    set_keeper(d.inside, false)
+}
+
+test "readers beside batches, flushes, merges, added files and cleared ranges find what they should" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let d = open_by_hand("/db", MANY_ROOM)?
+        defer d.close_quiet()
+        let b = Board.new()
+        many(d, b, seed)
+        let (wrong, counts) = b.close()
+        assert wrong == ""
+        for n in counts { assert n > 0 }
+    }
+}

@@ -43,6 +43,8 @@ struct Files {
 
 /// How many places there are for buffers that nobody uses now
 priv const SPARE_PLACES: u64 = 32u64
+/// How many of them a reader looks at first
+priv const FIRST_PLACES: u64 = 2u64
 /// How many rows in memory a range takes with it at most
 priv const MOST_ROWS_COPIED: u64 = 4096u64
 
@@ -167,7 +169,11 @@ fn Files.next(before: Option<std.sync.Shared<Files>>, st: ManifestState, move ta
         blobs: Vec.new_linear<std.sync.Shared<LookBlob>>(), blob_slots: std.Map.new<u32, u64>(),
         spare: Vec.new_linear<std.sync.Mutex<Option<LookBuffers>>>(),
     }
-    for _i: u64 in 0u64..SPARE_PLACES { out.spare.push_linear(std.sync.Mutex.new(Option<LookBuffers>.None)) }
+    // The first places have some from the start. If one is empty, somebody is using them.
+    for i: u64 in 0u64..SPARE_PLACES {
+        let b: Option<LookBuffers> = if i < FIRST_PLACES { Option.Some { value: LookBuffers.new() } } else { .None }
+        out.spare.push_linear(std.sync.Mutex.new(b))
+    }
     for t in move tables {
         out.table_slots.insert(t.id, out.tables.len_linear())
         out.tables.push_linear(std.sync.Shared.new(move t))
@@ -293,24 +299,28 @@ fn Files.get(f: Files, key: [u8], seq: u64, mut b: LookBuffers, mut out: std.byt
     false
 }
 
-/// Buffers that somebody used before, or new ones
-fn Files.take_buffers(f: Files, turn: u64) -> LookBuffers {
-    let old: Option<Option<LookBuffers>> = std.sync.Mutex.try_with(f.spare[turn % SPARE_PLACES]) { mut place =>
-        std.mem.replace(mut place, Option<LookBuffers>.None)
+/// Buffers that somebody used before, or new ones, and the place where they belong. The first places come first, so that a reader that is
+/// alone always has the same ones, which are still in the processor's cache. The many others spread out by their turn.
+fn Files.take_buffers(f: Files, turn: u64) -> (LookBuffers, u64) {
+    for i: u64 in 0u64..FIRST_PLACES + 1u64 {
+        let at: u64 = if i < FIRST_PLACES { i } else { turn % SPARE_PLACES }
+        let old: Option<Option<LookBuffers>> = std.sync.Mutex.try_with(f.spare[at]) { mut place =>
+            std.mem.replace(mut place, Option<LookBuffers>.None)
+        }
+        if old is .Some(it) && it is .Some(b) { return (b, at) }
     }
-    if old is .Some(it) && it is .Some(b) { return b }
-    LookBuffers.new()
+    (LookBuffers.new(), turn % SPARE_PLACES)
 }
 
-fn Files.give_buffers(f: Files, turn: u64, move b: LookBuffers) {
-    let _ = std.sync.Mutex.try_with(f.spare[turn % SPARE_PLACES]) { mut place => place = Option.Some { value: b } }
+fn Files.give_buffers(f: Files, at: u64, move b: LookBuffers) {
+    let _ = std.sync.Mutex.try_with(f.spare[at]) { mut place => place = Option.Some { value: b } }
 }
 
 /// [[Files.get]] with buffers of the set
 fn Files.get_once(f: Files, key: [u8], seq: u64, turn: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
-    let b: LookBuffers = f.take_buffers(turn)
+    let (b, at) = f.take_buffers(turn)
     let found: std.Result<bool, Error> = try f.get(key, seq, mut b, mut out)
-    f.give_buffers(turn, move b)
+    f.give_buffers(at, move b)
     match found {
         .Ok(value) => value
         .Err(error) => { out.clear(); fail error }
@@ -487,9 +497,9 @@ priv fn is_before(a: [u8], a_seq: u64, b: [u8], b_seq: u64) -> bool {
 pub fn Rows.each(move r: Rows, each: |[u8], [u8]| -> bool) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     let Rows { files, mem, seq, turn, from, to, is_cut } = move r
     let over: std.Result<Option<Vec<u8>>, Error> = std.sync.Shared.with(files) { f =>
-        let b: LookBuffers = f.take_buffers(turn)
+        let (b, at) = f.take_buffers(turn)
         let over: std.Result<Option<Vec<u8>>, Error> = try f.scan(mem, from.view_of(), to.view_of(), seq, mut b, each)
-        f.give_buffers(turn, move b)
+        f.give_buffers(at, move b)
         over
     }
     close_files(move files)
