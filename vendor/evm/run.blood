@@ -221,6 +221,7 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
             0x31 => {
                 if sp < 1 { break }
                 let at = w.find(to_address(s.w[(sp - 1) & TOP]))
+                if at == NOT_HERE { break }
                 if !pay(mut gas, if w.warm_up(at) { COLD_ACCOUNT } else { WARM }) { break }
                 s.w[(sp - 1) & TOP] = w.accounts[at].balance
                 pc += 1
@@ -252,6 +253,7 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
             0x3b | 0x3f => {
                 if sp < 1 { break }
                 let at = w.find(to_address(s.w[(sp - 1) & TOP]))
+                if at == NOT_HERE || op == 0x3b && w.lacks_code(codes, at) { break }
                 if !pay(mut gas, if w.warm_up(at) { COLD_ACCOUNT } else { WARM }) { break }
                 let other = w.accounts[at].code
                 s.w[(sp - 1) & TOP] = if op == 0x3b {
@@ -267,6 +269,7 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
                 if sp < 4 { break }
                 sp -= 4
                 let at = w.find(to_address(s.w[(sp + 3) & TOP]))
+                if at == NOT_HERE || w.lacks_code(codes, at) { break }
                 let to = s.w[(sp + 2) & TOP].to_u64_saturating()
                 let from = s.w[(sp + 1) & TOP].to_u64_saturating()
                 let many = s.w[sp & TOP].to_u64_saturating()
@@ -336,6 +339,7 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
             0x54 => {
                 if sp < 1 { break }
                 let at = w.find_slot(f.me, s.w[(sp - 1) & TOP])
+                if at == NOT_HERE { break }
                 if !pay(mut gas, if w.warm_slot(at) { COLD_SLOT } else { WARM }) { break }
                 s.w[(sp - 1) & TOP] = w.slots[at].value
                 pc += 1
@@ -485,6 +489,7 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
             0xff => {
                 if sp < 1 || f.is_static { break }
                 let heir = w.find(to_address(s.w[(sp - 1) & TOP]))
+                if heir == NOT_HERE { break }
                 let is_new = w.is_empty(heir) && !w.accounts[f.me].balance.is_zero()
                 let cost = 5000 + (if w.warm_up(heir) { COLD_ACCOUNT } else { 0 }) + if is_new { NEW_ACCOUNT } else { 0 }
                 if !pay(mut gas, cost) { break }
@@ -494,6 +499,14 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
             }
             _ => { break }
         }
+    }
+    if exit == .Failed && w.is_waiting() {
+        // The same opcode runs again when the state is here, so what it took off the stack goes back.
+        f.pc = pc
+        f.sp = sp + if code[pc] == 0x3c { 4 } else if code[pc] == 0x55 { 2 } else { 0 }
+        // A call has paid for its memory by now, and has written down itself what is left.
+        if code[pc] < 0xf0 || code[pc] == 0xff { f.gas = gas }
+        return .Lacks
     }
     f.pc = pc
     f.sp = sp
@@ -541,6 +554,7 @@ priv fn read_env(op: u8, env: Env, f: Frame, size: u64) -> uint.U256 {
 priv fn store(mut w: World, me: u64, key: uint.U256, new: uint.U256, mut gas: u64) -> bool {
     if gas <= STIPEND { return false }
     let at = w.find_slot(me, key)
+    if at == NOT_HERE { return false }
     let cold = if w.warm_slot(at) { COLD_SLOT } else { 0 }
     let old = w.slots[at].value
     let original = w.slots[at].original
@@ -617,6 +631,11 @@ priv fn ask_call(
     let sends = !value.is_zero()
     if op == 0xf1 && f.is_static && sends { return false }
     let at = w.find(to)
+    // Nothing but the memory is paid for yet, and nothing is marked. So if something has to be read, it can start again.
+    if !w.is_callable(codes, to, at, gas, sends) {
+        f.gas = gas
+        return false
+    }
     if !pay(mut gas, (if w.warm_up(at) { COLD_ACCOUNT } else { WARM }) + if sends { SENDING } else { 0 }) { return false }
     let code = w.accounts[at].code
     let builtin: u64 = if is_builtin(to) { to.limbs[0] } else { 0 }

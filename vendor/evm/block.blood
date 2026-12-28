@@ -103,13 +103,14 @@ pub fn requests_hash(requests: Vec<Vec<u8>>) -> uint.U256 {
 /// The protocol's own call of a contract. It costs nobody anything.
 priv fn Machine.call_system(
     mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, to: uint.U256, move input: Vec<u8>,
-) -> Ending needs { Curves } {
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Ending needs { Curves } fails { E, NotGiven } {
     env.origin = SYSTEM
     env.gas_price = env.base_fee
     env.blobs = []
     let ending = m.execute(mut codes, env, mut w, Message {
         caller: SYSTEM, to: .Some(to), value: ZERO, input: move input, gas: SYSTEM_GAS,
-    })
+    }, read)?
     w.settle()
     ending
 }
@@ -117,10 +118,11 @@ priv fn Machine.call_system(
 /// What a contract asks of the beacon chain. The block isn't valid if the contract isn't there or fails.
 priv fn Machine.ask_queue(
     mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, queue: uint.U256,
-) -> Vec<u8> needs { Curves } fails { BadBlock } {
-    let at = w.find(queue)
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Vec<u8> needs { Curves } fails { E, NotGiven, BadBlock } {
+    let at = w.get(mut codes, queue, read)?
     if w.accounts[at].code == 0 { fail BadBlock.SystemCall }
-    let ending = m.call_system(mut codes, mut env, mut w, queue, [])
+    let ending = m.call_system(mut codes, mut env, mut w, queue, [], read)?
     if !ending.is_ok { fail BadBlock.SystemCall }
     w.next_transaction()
     std.mem.take(mut ending.output)
@@ -193,9 +195,14 @@ pub struct Chain {
 
 /// Applies a block to the world that `parent` has left, and compares what comes of it with the block's header. If the
 /// block isn't valid, the world is of no use afterwards.
+///
+/// What isn't in the world yet comes from `read`. If that fails, nothing is known about the block. Says whether the root
+/// of the state was compared too. Only a whole world has one: with any other, the caller has to make the root out of
+/// `World.changed` and compare it, or the block isn't checked.
 pub fn Machine.apply_block(
     mut m: Machine, mut codes: Vec<Code>, mut w: World, chain: Chain, parent: Header, block: Block,
-) needs { Curves } fails { BadBlock } {
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> bool needs { Curves } fails { E, NotGiven, BadBlock } {
     let header: view Header = block.header
     if header_problem(chain.schedule, parent, header) is .Some(problem) { fail problem }
     let .Some(price) = blob_price(chain.schedule, header.excess_blob_gas) else { fail BadBlock.ExcessBlobGas }
@@ -206,9 +213,9 @@ pub fn Machine.apply_block(
     }
 
     // Two contracts learn of the blocks before (EIP-4788, EIP-2935).
-    m.call_system(mut codes, mut env, mut w, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()))
+    let _ = m.call_system(mut codes, mut env, mut w, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()), read)?
     w.next_transaction()
-    m.call_system(mut codes, mut env, mut w, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()))
+    let _ = m.call_system(mut codes, mut env, mut w, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()), read)?
     w.next_transaction()
 
     let used = Used { }
@@ -216,8 +223,9 @@ pub fn Machine.apply_block(
     let logs: Vec<Log> = []
     for i in 0..block.transactions.len() {
         let tx: view Transaction = block.transactions[i]
-        let receipt = try { m.transact(mut codes, mut env, used, mut w, tx)? } catch {
-            why => fail BadBlock.Transaction { why }
+        let receipt = match m.try_transact(mut codes, mut env, used, mut w, tx, read)? {
+            .Ok(receipt) => receipt
+            .Err(why) => fail BadBlock.Transaction { why }
         }
         used.gas += receipt.gas_used
         used.blob_gas += blob_gas(tx)
@@ -228,13 +236,13 @@ pub fn Machine.apply_block(
         w.next_transaction()
     }
     for it in block.withdrawals {
-        let at = w.find(it.address)
+        let at = w.get(mut codes, it.address, read)?
         w.add_balance(at, uint.U256.from_u64(it.amount).wrapping_mul(uint.U256.from_u64(1_000_000_000)))
     }
     w.settle()
     let requests: Vec<Vec<u8>> = [deposits_in(logs)?]
-    requests.push(m.ask_queue(mut codes, mut env, mut w, WITHDRAWAL_QUEUE)?)
-    requests.push(m.ask_queue(mut codes, mut env, mut w, CONSOLIDATION_QUEUE)?)
+    requests.push(m.ask_queue(mut codes, mut env, mut w, WITHDRAWAL_QUEUE, read)?)
+    requests.push(m.ask_queue(mut codes, mut env, mut w, CONSOLIDATION_QUEUE, read)?)
 
     if header.gas_used != used.gas { fail BadBlock.GasUsed }
     if header.blob_gas_used != used.blob_gas { fail BadBlock.BlobGasUsed }
@@ -243,5 +251,6 @@ pub fn Machine.apply_block(
     if !std.slice.eq(header.bloom, bloom_of(logs)) { fail BadBlock.Bloom }
     if header.withdrawals_root != ordered_root(block.returned) { fail BadBlock.WithdrawalsRoot }
     if header.requests_hash != requests_hash(requests) { fail BadBlock.Requests }
-    if header.state_root != state_root(codes, w) { fail BadBlock.StateRoot }
+    if w.is_whole && header.state_root != state_root(codes, w) { fail BadBlock.StateRoot }
+    w.is_whole
 }

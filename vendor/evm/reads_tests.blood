@@ -1,0 +1,491 @@
+/// Tests of state that is read while the EVM runs: nothing may come out differently than with everything there from the
+/// start, whatever the gas is
+namespace evm
+
+/// An account of the state that the tests use
+priv struct Held { address: uint.U256, nonce: u64, balance: uint.U256, code: Vec<u8>, slots: Vec<(uint.U256, uint.U256)> }
+
+/// How a world gets the state
+@derive(Copy, Eq, Show)
+priv enum Way {
+    /// It has all of it, and takes the rest for empty.
+    Whole
+    /// It is given all of it before it starts, and asks for the rest.
+    Given
+    /// It asks for one thing after the other.
+    Asked
+}
+
+const HOME: uint.U256 = uint.U256.from_limbs([0xc0de, 0, 0, 0])
+const PLAIN: uint.U256 = uint.U256.from_limbs([0xaa01, 0, 0, 0])
+const CONTRACT: uint.U256 = uint.U256.from_limbs([0xaa02, 0, 0, 0])
+const TO_CONTRACT: uint.U256 = uint.U256.from_limbs([0xaa03, 0, 0, 0])
+const TO_ITSELF: uint.U256 = uint.U256.from_limbs([0xaa04, 0, 0, 0])
+const TO_BUILTIN: uint.U256 = uint.U256.from_limbs([0xaa05, 0, 0, 0])
+const TO_NOBODY: uint.U256 = uint.U256.from_limbs([0xaa06, 0, 0, 0])
+const TO_DELEGATE: uint.U256 = uint.U256.from_limbs([0xaa07, 0, 0, 0])
+const NOT_THERE: uint.U256 = uint.U256.from_limbs([0xaa08, 0, 0, 0])
+const BUILTIN: uint.U256 = uint.U256.from_limbs([4, 0, 0, 0])
+const PERSON: uint.U256 = uint.U256.from_limbs([0xbb01, 0, 0, 0])
+
+/// SLOAD of 1, SSTORE of that plus 1, a log, and the balance of its caller as the answer
+const CONTRACT_CODE: str = "6001546001016001555f5fa033315f5260205ff3"
+
+priv fn record_held(it: Held) -> Record {
+    Record {
+        nonce: it.nonce, balance: it.balance, root: if it.slots.is_empty() { NO_SLOTS } else { small(0x700d) },
+        code: if it.code.is_empty() { NO_CODE } else { keccak(it.code) },
+    }
+}
+
+priv fn held(home: str, home_balance: u64) -> Vec<Held> {
+    [
+        Held { address: HOME, nonce: 1, balance: small(home_balance), code: unhex(home), slots: [(small(1), small(7)), (small(2), small(8))] },
+        Held { address: PLAIN, nonce: 0, balance: small(5), code: [], slots: [] },
+        Held { address: CONTRACT, nonce: 1, balance: small(6), code: unhex(CONTRACT_CODE), slots: [(small(1), small(40))] },
+        Held { address: TO_CONTRACT, nonce: 3, balance: small(6), code: designation(CONTRACT), slots: [(small(1), small(50))] },
+        Held { address: TO_ITSELF, nonce: 3, balance: small(6), code: designation(TO_ITSELF), slots: [] },
+        Held { address: TO_BUILTIN, nonce: 3, balance: small(6), code: designation(BUILTIN), slots: [] },
+        Held { address: TO_NOBODY, nonce: 3, balance: small(6), code: designation(NOT_THERE), slots: [] },
+        Held { address: TO_DELEGATE, nonce: 3, balance: small(6), code: designation(TO_CONTRACT), slots: [] },
+        Held { address: PERSON, nonce: 9, balance: small(1000), code: [], slots: [] },
+    ]
+}
+
+priv fn give(mut w: World, mut codes: Vec<Code>, all: Vec<Held>, want: Want) {
+    match want {
+        .Account { address } => {
+            for it in all { if it.address == address { return w.give_account(mut codes, address, .Some(record_held(it))) } }
+            w.give_account(mut codes, address, .None)
+        }
+        .Slot { address, key } => {
+            let value: uint.U256 = ZERO
+            for it in all {
+                if it.address != address { continue }
+                for (k, v) in it.slots { if k == key { value = v } }
+            }
+            let at = w.find(address)
+            w.give_slot(at, key, value)
+        }
+        .Code { address, .. } => {
+            for it in all { if it.address == address { w.give_code(mut codes, address, Code.new(it.code.clone())) } }
+        }
+    }
+}
+
+priv fn hexed(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes {
+        out.push(digits[(byte >> 4).to_u64()..(byte >> 4).to_u64() + 1])
+        out.push(digits[(byte & 15).to_u64()..(byte & 15).to_u64() + 1])
+    }
+    out
+}
+
+priv fn number(x: uint.U256) -> str { "$x" }
+
+/// Everything that somebody could see of a run: what it gave, what it changed, its logs, and what counts as used
+priv fn all_seen(ending: Ending, w: World, codes: Vec<Code>) -> str {
+    let lines: Vec<str> = []
+    for it in w.changed_by_transaction(codes) {
+        let slots: Vec<str> = []
+        for slot in it.slots { slots.push("${number(slot.key)}: ${number(slot.before)} to ${number(slot.after)}") }
+        slots.sort()
+        lines.push("${number(it.address)} from ${it.before} to ${it.after}, slots $slots")
+    }
+    for at in 0..w.accounts.len() { if w.is_warm(at) { lines.push("warm ${number(w.accounts[at].address)}") } }
+    for at in 0..w.slots.len() {
+        if w.is_warm_slot(at) { lines.push("warm slot ${number(w.slots[at].key)} of ${number(w.accounts[w.slots[at].account].address)}") }
+    }
+    lines.sort()
+    for log in w.logs { lines.push("log of ${number(log.address)}, ${log.topics.len()} topics, ${log.data.len()} bytes") }
+    "ok ${ending.is_ok}, gas ${ending.gas}, refund ${w.refund}, created ${number(ending.created)}, output ${hexed(ending.output)} $lines"
+}
+
+/// Runs the code of HOME in one of the ways. The opcodes that had to wait are counted in `waits`.
+priv fn see(way: Way, all: Vec<Held>, to: Option<uint.U256>, value: u64, input: Vec<u8>, gas: u64, mut waits: [u64; 256]) -> str {
+    let codes: Vec<Code> = [Code.empty()]
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    let w = if way == .Whole { World.whole(key) } else { World.new(key) }
+    if way != .Asked {
+        for it in all {
+            give(mut w, mut codes, all, .Account { address: it.address })
+            if !it.code.is_empty() { give(mut w, mut codes, all, .Code { address: it.address, hash: ZERO }) }
+            for (k, _) in it.slots { give(mut w, mut codes, all, .Slot { address: it.address, key: k }) }
+        }
+    }
+    let m = Machine.new()
+    // Nothing may be asked for twice.
+    let asked: Vec<Want> = []
+    let is_double = false
+    let said = provide { NoCurves } {
+        try {
+            if to is .None {
+                let from = w.get(mut codes, PERSON, { v, c, want => give(mut v, mut c, all, want) })?
+                let nonce = w.accounts[from].nonce
+                w.set_nonce(from, nonce + 1)
+            }
+            let ending = m.execute(mut codes, bench_env(), mut w, Message {
+                caller: PERSON, to, value: small(value), input: input.clone(), gas,
+            }) { v, c, want =>
+                for it in asked { if it == want { is_double = true } }
+                asked.push(want)
+                give(mut v, mut c, all, want)
+            }?
+            let early = all_seen(ending, w, codes)
+            w.settle()
+            let late = all_seen(ending, w, codes)
+            // Once it is undone, nothing has changed, and all of it can be asked for again without a reader.
+            w.undo_transaction()
+            let left = w.changed(codes).len()
+            "$early\n-- settled\n$late\n-- $left left"
+        } catch { NotGiven { want } => "not given: $want" }
+    }
+    for i in 0..256 { waits[i] += m.waits[i] }
+    if is_double { "asked twice" } else { said }
+}
+
+/// Whether this amount is one to try, if not all are: some all over the way, and all of those near a payment
+priv fn is_one_to_try(gas: u64, needs: u64, near: Vec<u64>) -> bool {
+    if near.is_empty() || gas % 61 == 0 || gas + 3 > needs { return true }
+    for at in near { if gas + 4 > at && gas < at + 4 { return true } }
+    false
+}
+
+/// Runs a code with each amount of gas up to one more than it needs, in all ways. Says where they differ, and counts the
+/// runs and what had to wait. If something is in `near`, only some amounts are tried, and those around it.
+priv fn differs(home: str, home_balance: u64, mut runs: u64, mut waits: [u64; 256]) -> Option<str> {
+    differs_from(held(home, home_balance), .Some(HOME), 0, [], [], mut runs, mut waits)
+}
+
+priv fn differs_from(
+    all: Vec<Held>, to: Option<uint.U256>, value: u64, input: Vec<u8>, near: Vec<u64>, mut runs: u64,
+    mut waits: [u64; 256],
+) -> Option<str> {
+    let none: [u64; 256] = [0; 256]
+    let most: u64 = 200_000
+    let full = see(.Whole, all, to, value, input, most, mut none)
+    if !full.starts_with("ok true") { return .Some("it fails with any gas: $full") }
+    let left = full[(full.find("gas ") ?? 0) + 4..full.find(", refund") ?? 0].parse_u64() ?? 0
+    let needs = most - left
+    let gas: u64 = 0
+    while gas <= needs + 1 {
+        if !is_one_to_try(gas, needs, near) {
+            gas += 1
+            continue
+        }
+        let whole = see(.Whole, all, to, value, input, gas, mut none)
+        let given = see(.Given, all, to, value, input, gas, mut none)
+        let asked = see(.Asked, all, to, value, input, gas, mut waits)
+        runs += 3
+        // All ways could be wrong together.
+        if !whole.ends_with("-- 0 left") { return .Some("gas $gas of $needs isn't undone\n$whole") }
+        if whole != given { return .Some("gas $gas of $needs, given\n$whole\n---- and not\n$given") }
+        if whole != asked { return .Some("gas $gas of $needs, asked\n$whole\n---- and not\n$asked") }
+        gas += 1
+    }
+    .None
+}
+
+priv fn push_address(a: uint.U256) -> str { "73${hexed(address_bytes(a))}" }
+
+test "reading an account while the EVM runs costs what it costs" {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    for to in [PLAIN, CONTRACT, TO_CONTRACT, NOT_THERE, HOME, BUILTIN] {
+        let who = push_address(to)
+        // Once, and twice in a row. The answer goes into the output.
+        for op in ["31", "3b", "3f"] {
+            assert differs("$who${op}5f5260205ff3", 9, mut runs, mut waits) == .None
+            assert differs("${who}31$who${op}015f5260205ff3", 9, mut runs, mut waits) == .None
+        }
+        // EXTCODECOPY to a place that makes the memory grow
+        assert differs("60206002610400${who}3c60406104005ff3", 9, mut runs, mut waits) == .None
+    }
+    assert waits[0x31] > 0 && waits[0x3b] > 0 && waits[0x3c] > 0 && waits[0x3f] > 0
+}
+
+test "looking into a world leaves nothing behind that stops a run" {
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let all = held("60015f5260205ff3", 0)
+    for want in [Want.Account { address: HOME }, Want.Code { address: HOME, hash: ZERO }] { give(mut w, mut codes, all, want) }
+    assert w.find(NOT_THERE) == NOT_HERE && w.is_waiting()
+    let m = Machine.new()
+    let ending = provide { NoCurves } {
+        m.execute(mut codes, bench_env(), mut w, Message { caller: PERSON, to: .Some(HOME), value: ZERO, input: [], gas: 1000 }, nobody)?
+    }
+    // Five opcodes and one word of memory
+    assert ending.is_ok && ending.gas == 1000 - 3 - 2 - 3 - 3 - 3 - 2
+}
+
+test "reading a slot while the EVM runs costs what it costs" {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    // A slot with something in it, and one without: read once, and twice
+    for key in ["01", "09"] {
+        assert differs("60${key}545f5260205ff3", 9, mut runs, mut waits) == .None
+        assert differs("60${key}5460${key}54015f5260205ff3", 9, mut runs, mut waits) == .None
+        // Written with 0, with what is there, and with something else, and then written back
+        for value in ["00", "07", "33"] {
+            let write = "60${value}60${key}55"
+            for more in ["", "600760${key}55", "5f60${key}55"] {
+                for first in ["", "60${key}5450"] {
+                    let code = "$first$write$more"
+                    assert differs_from(held(code, 9), .Some(HOME), 0, [], [2300, 2306, 5006, 22106], mut runs, mut waits) == .None
+                }
+            }
+        }
+    }
+    assert waits[0x54] > 0 && waits[0x55] > 0
+}
+
+/// A call with 4 bytes of input, whose output makes the memory grow. It costs 222 before the call pays for an account:
+/// 19 for the stack and 203 for 65 words of memory.
+priv fn call_code(op: str, to: uint.U256, value: str, before: str) -> str {
+    let sends = if op == "f1" || op == "f2" { "60$value" } else { "" }
+    "${before}602061080060045f$sends${push_address(to)}5a${op}5f525f516108206000f3"
+}
+
+priv fn call_each(op: str, value: str, balance: u64, mut runs: u64, mut waits: [u64; 256]) -> Option<str> {
+    for to in [PLAIN, CONTRACT, TO_CONTRACT, TO_ITSELF, TO_BUILTIN, TO_NOBODY, TO_DELEGATE, NOT_THERE, HOME, BUILTIN] {
+        // Calling itself would never end.
+        if to == HOME { continue }
+        // With both accounts not used yet, the first one used, only the other one used, and both
+        for warm in ["", "${push_address(to)}3150", "${push_address(CONTRACT)}3150", "${push_address(to)}3150${push_address(CONTRACT)}3150"] {
+            let near: Vec<u64> = []
+            // Every sum of what a call can have paid when it comes to something else
+            for first in [100u64, 2600] {
+                for sends in [0u64, 9000] {
+                    if value == "00" && sends != 0 { continue }
+                    for second in [0u64, 100, 2600] {
+                        for new in [0u64, 25000] {
+                            if sends == 0 && new != 0 { continue }
+                            for used in 0u64..3 { near.push(222 + 2605 * used + first + sends + second + new) }
+                        }
+                    }
+                }
+            }
+            let code = call_code(op, to, value, warm)
+            if differs_from(held(code, balance), .Some(HOME), 0, [], near, mut runs, mut waits) is .Some(what) {
+                return .Some("$op of ${number(to)} after '$warm': $what")
+            }
+        }
+    }
+    .None
+}
+
+priv fn call_without_ether(op: str, number: u64) -> Option<str> {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    if call_each(op, "00", 9, mut runs, mut waits) is .Some(what) { return .Some(move what) }
+    if waits[number] == 0 { .Some("it never had to wait") } else { .None }
+}
+
+test "CALL without ether" { assert call_without_ether("f1", 0xf1) == .None }
+
+test "CALLCODE without ether" { assert call_without_ether("f2", 0xf2) == .None }
+
+test "DELEGATECALL" { assert call_without_ether("f4", 0xf4) == .None }
+
+test "STATICCALL" { assert call_without_ether("fa", 0xfa) == .None }
+
+test "a call with ether" {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    assert call_each("f1", "05", 9, mut runs, mut waits) == .None
+    assert call_each("f2", "05", 9, mut runs, mut waits) == .None
+    assert waits[0xf1] > 0 && waits[0xf2] > 0
+}
+
+test "a call with more ether than there is" {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    assert call_each("f1", "0a", 9, mut runs, mut waits) == .None
+    assert waits[0xf1] > 0
+}
+
+/// What may be where a contract is to be created
+priv fn in_the_way(address: uint.U256) -> Vec<Option<Held>> {
+    [
+        .None,
+        .Some(Held { address, nonce: 0, balance: small(77), code: [], slots: [] }),
+        .Some(Held { address, nonce: 1, balance: ZERO, code: [], slots: [] }),
+        .Some(Held { address, nonce: 0, balance: ZERO, code: [0], slots: [] }),
+        .Some(Held { address, nonce: 0, balance: small(1), code: [], slots: [(small(5), small(6))] }),
+    ]
+}
+
+/// Sets slot 0, and gives a byte as the new contract's code
+const FIRST_CODE: str = "60015f5560015ff3"
+
+test "creating a contract where something may be in the way" {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    let codes_ok: u64 = 0
+    for op in ["f0", "f5"] {
+        let address = if op == "f0" { created_address(HOME, 1) } else { salted_address(HOME, ZERO, unhex(FIRST_CODE)) }
+        for other in in_the_way(address) {
+            let salt = if op == "f5" { "5f" } else { "" }
+            for value in ["00", "03", "0a"] {
+                let code = "67${FIRST_CODE}5f52${salt}6008601860${value}${op}805f523b60205260405ff3"
+                let all = held(code, 9)
+                if other is .Some(it) { all.push(it.clone()) }
+                let what = differs_from(all, .Some(HOME), 0, [], [32018, 32030], mut runs, mut waits)
+                assert what == .None
+                // Only without an account there, or with one that has nothing but ether, the contract is there afterwards.
+                let none: [u64; 256] = [0; 256]
+                let said = see(.Asked, all, .Some(HOME), 0, [], 200_000, mut none)
+                let is_free = if other is .Some(it) { it.nonce == 0 && it.code.is_empty() && it.slots.is_empty() } else { true }
+                let is_there = said.contains("output ${number_word(address)}${number_word(ONE)}")
+                assert is_there == (is_free && value != "0a")
+                if is_there { codes_ok += 1 }
+            }
+        }
+    }
+    assert codes_ok == 8
+}
+
+priv fn number_word(x: uint.U256) -> str { hexed(x.to_be_bytes()) }
+
+test "a transaction that creates a contract where something may be in the way" {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    let address = created_address(PERSON, 9)
+    for other in in_the_way(address) {
+        let is_free = if other is .Some(it) { it.nonce == 0 && it.code.is_empty() && it.slots.is_empty() } else { true }
+        let all = held("00", 9)
+        if other is .Some(it) { all.push(it.clone()) }
+        for gas in [0u64, 100, 2306, 22105, 22106, 22312, 22313, 22314, 100_000] {
+            let none: [u64; 256] = [0; 256]
+            let whole = see(.Whole, all, .None, 3, unhex(FIRST_CODE), gas, mut none)
+            assert see(.Given, all, .None, 3, unhex(FIRST_CODE), gas, mut none) == whole
+            assert see(.Asked, all, .None, 3, unhex(FIRST_CODE), gas, mut waits) == whole
+            assert whole.starts_with("ok true") == (is_free && gas >= 22313)
+            runs += 3
+        }
+    }
+}
+
+test "destroying a contract" {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    for heir in [PLAIN, CONTRACT, TO_CONTRACT, NOT_THERE, HOME, BUILTIN] {
+        for balance in [0u64, 9] {
+            for warm in ["", "${push_address(heir)}3150"] {
+                let code = "$warm${push_address(heir)}ff"
+                let what = differs_from(held(code, balance), .Some(HOME), 0, [], [5003, 5103, 7603, 32603], mut runs, mut waits)
+                assert what == .None
+            }
+        }
+    }
+    assert waits[0xff] > 0
+}
+
+test "what a frame has read stays when the frame is undone" {
+    let runs: u64 = 0
+    let waits: [u64; 256] = [0; 256]
+    // It reads a slot, a balance, a code and an account that isn't there, writes, sends ether, and takes it all back.
+    let inner = "600154600255${push_address(PLAIN)}31${push_address(CONTRACT)}3b0160035560005f5f5f6002${push_address(NOT_THERE)}5af15f5ffd"
+    let outer = "5f5f5f5f5f${push_address(TO_NOBODY)}5af15f525f5f5f5f5f${push_address(TO_NOBODY)}5af1602052${push_address(PLAIN)}31${push_address(CONTRACT)}3b01${push_address(NOT_THERE)}310160405260605ff3"
+    let all = held(outer, 9)
+    for i in 0..all.len() {
+        if all[i].address != TO_NOBODY { continue }
+        all[i] = Held { address: TO_NOBODY, nonce: 1, balance: small(60), code: unhex(inner), slots: [(small(1), small(2))] }
+    }
+    let what = differs_from(all, .Some(HOME), 0, [], [2600, 5200, 9000, 11600], mut runs, mut waits)
+    assert what == .None && waits[0x54] > 0 && waits[0x31] > 0
+}
+
+test "a reader that gives nothing, something else, or an error" {
+    let codes: Vec<Code> = [Code.empty()]
+    let all = held("60015400", 0)
+    let m = Machine.new()
+    for case in 0u64..5 {
+        let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
+        let what = provide { NoCurves } {
+            try {
+                let _ = m.execute(mut codes, bench_env(), mut w, Message { caller: PERSON, to: .Some(HOME), value: ZERO, input: [], gas: 9000 }) { v, c, want =>
+                    let is_last = match want { .Account { .. } => case == 0, .Code { .. } => case == 1 || case == 2, .Slot { .. } => case == 3 }
+                    if !is_last {
+                        give(mut v, mut c, all, want)
+                    } else if case == 2 {
+                        // The code of somebody else
+                        v.give_code(mut c, HOME, Code.new([0]))
+                    } else if case == 3 {
+                        let at = v.find(HOME)
+                        v.give_slot(at, small(2), ONE)
+                    }
+                }?
+                "ran"
+            } catch { NotGiven { want } => match want { .Account { .. } => "account", .Code { .. } => "code", .Slot { .. } => "slot" } }
+        }
+        assert what == ["account", "code", "code", "slot", "ran"][case]
+        // Whatever it was, nothing is left of it, and the next message runs.
+        w.undo_transaction()
+        assert w.changed(codes).is_empty()
+        let ending = provide { NoCurves } {
+            m.execute(mut codes, bench_env(), mut w, Message { caller: PERSON, to: .Some(HOME), value: ZERO, input: [], gas: 9000 }) { v, c, want => give(mut v, mut c, all, want) }?
+        }
+        assert ending.is_ok && ending.gas == 9000 - 3 - 2100
+    }
+}
+
+/// What a run asks for with this much gas
+priv fn asked_with(all: Vec<Held>, gas: u64) -> Vec<Want> {
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let m = Machine.new()
+    let asked: Vec<Want> = []
+    provide { NoCurves } {
+        let _ = m.execute(mut codes, bench_env(), mut w, Message { caller: PERSON, to: .Some(HOME), value: ZERO, input: [], gas }) { v, c, want =>
+            asked.push(want)
+            give(mut v, mut c, all, want)
+        } ?? failed()
+    }
+    asked
+}
+
+test "nothing is asked for that the gas isn't enough to read" {
+    // After HOME and its code: what comes next, and the gas that this needs
+    let account = Want.Account { address: TO_CONTRACT }
+    let code = Want.Code { address: TO_CONTRACT, hash: keccak(designation(CONTRACT)) }
+    let other = Want.Account { address: CONTRACT }
+    let other_code = Want.Code { address: CONTRACT, hash: keccak(unhex(CONTRACT_CODE)) }
+    for (op, value, before) in [("f1", "00", 222u64), ("f1", "05", 222), ("f2", "05", 222), ("f4", "00", 219), ("fa", "00", 219)] {
+        let all = held(call_code(op, TO_CONTRACT, value, ""), 9)
+        let sends: u64 = if value == "05" { 9000 } else { 0 }
+        let first = before + 2600 + sends
+        assert asked_with(all, first - 1).len() == 2
+        let next = asked_with(all, first)
+        assert next.len() == 4 && next[2] == account && next[3] == code
+        assert asked_with(all, first + 2599).len() == 4
+        let last = asked_with(all, first + 2600)
+        assert last.len() >= 6 && last[4] == other && last[5] == other_code
+    }
+    for (op, needs) in [("31", 2603u64), ("3b", 2603), ("3f", 2603)] {
+        let all = held("${push_address(CONTRACT)}$op", 9)
+        assert asked_with(all, needs - 1).len() == 2
+        assert asked_with(all, needs).len() == if op == "3b" { 4 } else { 3 }
+    }
+    let all = held("600154", 9)
+    assert asked_with(all, 2102).len() == 2 && asked_with(all, 2103).len() == 3
+}
+
+test "slots cost what the rules say" {
+    // The keys are 1, which holds 7, and 9, which holds nothing. EIP-2929 and EIP-2200 give the numbers.
+    for (code, needs, refund) in [
+        ("600154", 2103u64, "0"), ("60015460015460095450", 2100 + 100 + 2100 + 9 + 2, "0"),
+        ("6033600155", 6 + 2100 + 2900, "0"), ("6007600155", 6 + 2100 + 100, "0"), ("6000600155", 6 + 2100 + 2900, "4800"),
+        ("6033600955", 6 + 2100 + 20000, "0"), ("60336001556007600155", 12 + 2100 + 2900 + 100, "2800"),
+        ("60336009556000600955", 12 + 2100 + 20000 + 100, "19900"), ("60006001556033600155", 12 + 2100 + 2900 + 100, "0"),
+    ] {
+        for way in [Way.Whole, Way.Given, Way.Asked] {
+            let none: [u64; 256] = [0; 256]
+            let said = see(way, held(code, 9), .Some(HOME), 0, [], 100_000, mut none)
+            let start = "ok true, gas ${100_000 - needs}, refund $refund,"
+            assert said[0..start.len()] == start
+        }
+    }
+}

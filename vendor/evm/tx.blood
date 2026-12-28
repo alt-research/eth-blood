@@ -88,7 +88,10 @@ priv fn times_plus(a: uint.U256, b: uint.U256, c: uint.U256) -> Option<uint.U256
 priv fn blob_gas(tx: Transaction) -> u64 { if tx.blobs is .Some(blobs) { BLOB_GAS * blobs.hashes.len() } else { 0 } }
 
 /// Whether a transaction may be in the block, as far as the sender's signature doesn't matter
-pub fn refusal(codes: Vec<Code>, env: Env, used: Used, mut w: World, tx: Transaction) -> Option<Refusal> {
+pub fn refusal(
+    mut codes: Vec<Code>, env: Env, used: Used, mut w: World, tx: Transaction,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Option<Refusal> fails { E, NotGiven } {
     let (base, floor) = base_costs(tx)
     if tx.gas > GAS_LIMIT { return .Some(.GasLimitTooHigh) }
     if tx.gas < base { return .Some(.TooLittleGas) }
@@ -116,10 +119,11 @@ pub fn refusal(codes: Vec<Code>, env: Env, used: Used, mut w: World, tx: Transac
     }
     if used.gas + tx.gas > env.gas_limit { return .Some(.BlockFull) }
 
-    let sender = w.find(tx.sender)
+    let sender = w.get(mut codes, tx.sender, read)?
     let nonce = w.accounts[sender].nonce
     if tx.nonce < nonce { return .Some(.NonceTooLow) }
     if tx.nonce > nonce { return .Some(.NonceTooHigh) }
+    if w.lacks_code(codes, sender) { w.fetch(mut codes, read)? }
     let code = w.accounts[sender].code
     if code != 0 && codes[code].delegate() is .None { return .Some(.SenderHasCode) }
     let let_blobs = times_plus(most_blobs, uint.U256.from_u64(blob_gas(tx)), tx.value)
@@ -130,12 +134,15 @@ pub fn refusal(codes: Vec<Code>, env: Env, used: Used, mut w: World, tx: Transac
 }
 
 /// Lets each signer's account run the code of the account that it names.
-priv fn delegate_each(mut codes: Vec<Code>, env: Env, mut w: World, list: Vec<Authorization>) {
+priv fn delegate_each(
+    mut codes: Vec<Code>, env: Env, mut w: World, list: Vec<Authorization>,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) fails { E, NotGiven } {
     for it in list {
         if !it.chain_id.is_zero() && !is_same(it.chain_id, uint.U256.from_u64(env.chain_id)) { continue }
         if it.nonce == std.u64.MAX { continue }
         let .Some(signer) = it.signer else { continue }
-        let at = w.find(signer)
+        let at = w.get_with_code(mut codes, signer, read)?
         w.warm_up(at)
         let code = w.accounts[at].code
         if code != 0 && codes[code].delegate() is .None { continue }
@@ -151,11 +158,21 @@ priv fn delegate_each(mut codes: Vec<Code>, env: Env, mut w: World, list: Vec<Au
     }
 }
 
-/// Runs a transaction. Its logs stay in `w.logs` until `w.next_transaction()`.
+/// Runs a transaction. Its logs stay in `w.logs` until `w.next_transaction()`. What isn't in the world yet comes from
+/// `read`. If that fails, nobody knows what the transaction does, and `w.undo_transaction()` undoes what it has done.
 pub fn Machine.transact(
     mut m: Machine, mut codes: Vec<Code>, mut env: Env, used: Used, mut w: World, tx: Transaction,
-) -> Receipt needs { Curves } fails { Refusal } {
-    if refusal(codes, env, used, mut w, tx) is .Some(why) { fail why }
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Receipt needs { Curves } fails { E, NotGiven, Refusal } {
+    match m.try_transact(mut codes, mut env, used, mut w, tx, read)? { .Ok(receipt) => receipt, .Err(why) => fail why }
+}
+
+/// The same with a refusal as a result, beside the errors that say nothing about the transaction
+pub fn Machine.try_transact(
+    mut m: Machine, mut codes: Vec<Code>, mut env: Env, used: Used, mut w: World, tx: Transaction,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Result<Receipt, Refusal> needs { Curves } fails { E, NotGiven } {
+    if refusal(mut codes, env, used, mut w, tx, read)? is .Some(why) { return .Err(why) }
     let (base, floor) = base_costs(tx)
     let room = tx.max_fee.wrapping_sub(env.base_fee)
     let tip = if is_below(tx.max_tip, room) { tx.max_tip } else { room }
@@ -165,8 +182,9 @@ pub fn Machine.transact(
     env.blobs = if tx.blobs is .Some(blobs) { blobs.hashes.clone() } else { [] }
 
     let gas = uint.U256.from_u64(tx.gas)
-    let sender = w.find(tx.sender)
-    let coinbase = w.find(env.coinbase)
+    let sender = w.get(mut codes, tx.sender, read)?
+    // The accounts and slots that count as used from the start aren't read for that.
+    let coinbase = w.place(env.coinbase)
     let blob_cost = env.blob_base_fee.wrapping_mul(uint.U256.from_u64(blob_gas(tx)))
     let paid = price.wrapping_mul(gas).wrapping_add(blob_cost)
     w.set_balance(sender, w.accounts[sender].balance.wrapping_sub(paid))
@@ -175,31 +193,34 @@ pub fn Machine.transact(
     w.warm_up(sender)
     w.warm_up(coinbase)
     for number in 1..18 {
-        let at = w.find(uint.U256.from_u64(number))
+        let at = w.place(uint.U256.from_u64(number))
         w.warm_up(at)
     }
-    let last = w.find(uint.U256.from_u64(0x100))
+    let last = w.place(uint.U256.from_u64(0x100))
     w.warm_up(last)
     for access in tx.access_list {
-        let at = w.find(access.address)
+        let at = w.place(access.address)
         w.warm_up(at)
         for key in access.keys {
-            let slot = w.find_slot(at, key)
+            let slot = w.place_slot(at, key)
             w.warm_slot(slot)
         }
     }
-    if tx.authorizations is .Some(list) { delegate_each(mut codes, env, mut w, list) }
+    if tx.authorizations is .Some(list) { delegate_each(mut codes, env, mut w, list, read)? }
 
     let ending = m.execute(mut codes, env, mut w, Message {
         caller: tx.sender, to: tx.to, value: tx.value, input: tx.input.clone(), gas: tx.gas - base,
-    })
+    }, read)?
 
     let before = tx.gas - ending.gas
     let refund = w.refund.to_u64()
     let back = if refund < before / 5 { refund } else { before / 5 }
     let gas_used = if before - back < floor { floor } else { before - back }
     w.add_balance(sender, price.wrapping_mul(uint.U256.from_u64(tx.gas - gas_used)))
-    w.add_balance(coinbase, tip.wrapping_mul(uint.U256.from_u64(gas_used)))
+    if !tip.is_zero() {
+        let _ = w.get(mut codes, env.coinbase, read)?
+        w.add_balance(coinbase, tip.wrapping_mul(uint.U256.from_u64(gas_used)))
+    }
     w.settle()
-    Receipt { is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output) }
+    .Ok(Receipt { is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output) })
 }
