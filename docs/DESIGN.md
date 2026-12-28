@@ -5,7 +5,7 @@
 | Package | What it does | Access to the host |
 |---|---|---|
 | `vendor/evm` | The EVM of evm-blood, with RLP, transactions, headers, signatures and the rules of blocks | none |
-| `pkg/signer` | Who has signed a transaction: secp256k1, about six times as fast as the EVM's plain way | none |
+| `pkg/signer` | Who has signed a transaction: secp256k1, about eight times as fast as the EVM's plain way | none |
 | `pkg/senders` | A table of signers that were found out, so that nobody does it twice ([CRYPTO.md](CRYPTO.md#who-has-signed-what)) | none |
 | `pkg/roots` | Roots of lists, on all cores | none |
 | `pkg/bn254`, `pkg/p256`, `pkg/inverse` | Precompiled contracts on curves, faster than the EVM's plain way ([CRYPTO.md](CRYPTO.md)) | none |
