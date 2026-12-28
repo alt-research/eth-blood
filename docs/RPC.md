@@ -220,6 +220,18 @@ What callers can ask for at once has a limit in bytes too, since a few logs can 
 - **Proofs of older states** come two at a time. Their nodes are made in memory, which can take 250 MB for one.
 - **Freed memory goes back** (`pkg/heap`). Blood tells glibc to keep all buffers up to 32 MiB in its heaps, and glibc has one for each thread. With 150 threads that had each written a long answer now and then, 5 GB stayed. Now there are 4 heaps, and buffers from 1 MiB on come straight from the system.
 
+What one call takes at its peak beside what the client has anyway, on a server (`tools/crowd.py` has the figures for many callers):
+
+| Call | Answer | Before | Now |
+|---|---:|---:|---:|
+| Two blocks of logs of 100 KB each (LOG0) | 24 MB | 76 to 189 MB | 41 to 44 MB |
+| All logs, refused at 32 MiB | - | 71 to 98 MB | 63 to 68 MB |
+| A full block with 2,857 transfers | 2 MB | 8 to 17 MB | 1 to 3 MB |
+| Its receipts | 2.8 MB | 11 to 18 MB | 4 to 6 MB |
+| A proof 120 blocks back | 0.01 MB | 119 to 251 MB | 120 to 153 MB |
+
+"Before" grew with each of three calls, since the memory stayed. With four callers who ask for the two blocks of logs again and again, the whole client had 377 MB at most, and 398 MB with four who search all logs.
+
 ## Known gaps
 
 - A call that fails without a revert says why only if that happens within its first 50,000 opcodes. To find out, its beginning runs a second time, watched, which takes 10 ms at most on a server, also for all calls of an `eth_simulateV1` together. After that the error is "execution failed: it broke a rule or ran out of gas". So a loop that uses up its gas has other words than in Geth, and `eth_estimateGas` for it too. The EVM is to name the reason itself later, without a second run.
