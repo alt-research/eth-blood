@@ -74,11 +74,12 @@ The pairing then moved 287 state tests and 290 tests of blocks from skipped to p
 
 `tools/can-fail.py ETHTEST FIXTURES` copies tests, changes one thing in each, such as a root, the gas or the name of an exception, and looks whether the runner says what is wrong. Options after these go to `ethtest`. All 36 changes are noticed, with `evm` and with `client`.
 
-The other way round, the client was broken in one place at a time. These are the state tests and tests of blocks that failed then:
+The other way round, the client was broken in one place at a time. These are the state tests and tests of blocks that failed then with `client`, out of 32,151 with 2,964 skipped:
 
 | What was broken | Failed |
 |---|---:|
-| Invalid blocks are taken | 1,224 |
+| The header isn't compared with its parent's | 217 |
+| The hash of the requests isn't compared | 43 |
 | The state root isn't compared | 14,704 |
 | A slot that has become empty stays in the flat table | 21,948 |
 | Nodes that are gone stay | 25,756 |
@@ -90,6 +91,6 @@ The other way round, the client was broken in one place at a time. These are the
 | Contracts that are missing aren't noticed | 659 |
 | Going back leaves the slots as they are | 23,196 |
 
-Two of these show how thin the official tests are there: only 4 tests ask for the hash of an older block in a way that matters, and in only 1 does an invalid block come after a valid one that could be undone.
+Two of these show how thin the official tests are there: in only 4 does the hash of an older block matter, and in only 1 does an invalid block that runs come after a valid one that could be undone.
 
 A client that dies on some blocks, and one that never ends on them, each gave 7 failures for the 7 tests with such blocks, and the other 591 in the same files passed.

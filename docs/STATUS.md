@@ -43,12 +43,12 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 | What | State |
 |---|---|
 | State tests, tests of blocks, tests with payloads of the Engine API | Works, on the EVM alone and through the import and the database. Osaka, BPO1 and BPO2 of tests@v21.0.3: 46,018 passed, 0 failed, 4,458 skipped, since they call contracts that the EVM lacks |
-| Whether it can fail | 36 changed tests and 11 broken clients: all noticed |
+| Whether it can fail | 36 changed tests and 12 broken clients: all noticed |
 
 ### Next
 
-1. Mainnet blocks with witnesses
-2. The official tests with choices of the head (`reorg`), 83 for Osaka
+1. Mainnet blocks with witnesses as a mode of this runner, on `Chain.check_alone`
+2. The tests with payloads, and those with choices of the head (`reorg`, 83 for Osaka), through the Engine API itself
 
 ### Not tested
 
