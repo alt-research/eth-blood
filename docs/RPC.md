@@ -103,7 +103,7 @@ anymore, also no block that was valid before. The client doesn't end by itself, 
 once more that no sync has covered, and says from which block it goes on ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)).
 
 If the folder was damaged or has lost something, the client says so on stderr when it starts, with one line for each: a gap in the log (what is behind it goes
-into a file), a batch that is cut off at its end, and a head, safe or finalized block that isn't there anymore. The index of transactions and the last choice are in the same
+into a file), a batch that is cut off at its end, a log that is missing or ends too early, with the blocks that are lost, and a head, safe or finalized block that isn't there anymore. The index of transactions and the last choice are in the same
 database as the blocks. A damaged one isn't repaired: the client doesn't start, or it answers with errors. `tools/random-chains.py play ... --damage 40` changes the files 40 times for each chain and looks at that.
 
 After a sync that began with a state ([NET.md](NET.md)), the client has no bodies and receipts of the blocks before. Whoever asks for one gets the error 4444 "pruned history unavailable", as EIP-4444 and execution-apis want it, and never `null`, which would say that there is no such block. A search for logs that begins before is refused too, since a list with a gap would look whole. `eth_feeHistory` begins with the first block that has its receipts. If the consensus client names a safe or finalized block that isn't here at all, it is taken and not noted, as long as the head is known. In a chain that is whole, that is an error (-38002).
@@ -224,7 +224,17 @@ What callers can ask for at once has a limit in bytes too, since a few logs can 
 - **All long answers together** have 512 MiB (`rpc.MOST_HELD`). An answer is counted while it grows, and until it has been sent or its caller has gone. If there is no room, the request gets -32005 "too many long answers are on their way, try again later". Answers up to 64 KiB always find room.
 - **An answer is there once.** It is written straight into the bytes that go out. Blood's HTTP server copies a usual answer twice, and forgets it as soon as it has copied it. So an answer of more than 1 MiB of the public port stays here, and the connection fetches 64 KiB whenever it has room. HTTP then sends it in chunks and closes the connection after it.
 - **Proofs of older states** come two at a time. Their nodes are made in memory, which can take 250 MB for one.
-- **Freed memory goes back** (`pkg/heap`). Blood tells glibc to keep all buffers up to 32 MiB in its heaps, and glibc has one for each thread. With 150 threads that had each written a long answer now and then, 5 GB stayed. Now there are 4 heaps, and buffers from 1 MiB on come straight from the system.
+- **Freed memory goes back** (`pkg/heap`). Blood tells glibc to keep all buffers up to 32 MiB in its heaps, and glibc has one for each thread. With 150 threads that had each written a long answer now and then, 5 GB stayed. Now there are 4 heaps, and each gives back what is free at its end above 256 MiB. The client sets this itself, but only glibc has such settings (measured with glibc 2.39 on Linux). With another C library nothing is set, and nobody has measured the memory there.
+
+  | 24 callers of all kinds beside blocks (`tools/crowd.py`), on a server | `newPayload`, half under | Beside the callers | Memory at most |
+  |---|---:|---:|---:|
+  | 4 heaps, up to 256 MiB kept in each (this is set) | 86 to 100 ms, mostly 88 | 85 to 100 ms, mostly 86 | 0.85 to 0.98 GB |
+  | 4 heaps, buffers from 1 MiB on from the system | 92 to 109 ms, mostly 95 | 94 to 108 ms, mostly 95 | 0.55 to 0.66 GB |
+  | 8 heaps | 84 to 94 ms | 82 to 91 ms | 0.99 to 1.27 GB |
+  | 16 heaps | 81 to 89 ms | 84 to 94 ms | 1.33 to 1.50 GB |
+  | As glibc does it | 84 to 88 ms | 80 to 83 ms | 5.7 to 5.8 GB |
+
+  28 December 2026, 2 to 8 runs of 50 blocks for each, by turns. A buffer that comes from the system has to be cleared page by page each time, which is what the second row pays for.
 
 What one call takes at its peak beside what the client has anyway, on a server (`tools/crowd.py` has the figures for many callers):
 
