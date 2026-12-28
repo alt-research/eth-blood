@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [blobs] [abuse] [fuzz] [busy] [steady] [restart]
+    tools/drive.py ./ethblood [blocks] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [restart] [codes]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1.
@@ -129,9 +129,14 @@ ME = hexed(keccak(b"".join(x.to_bytes(32, "big") for x in G))[12:])
 TO = "0x" + "11" * 20
 
 
-def transaction(nonce, to=b"\x11" * 20, value=0, data=b"", gas=100_000):
+def transaction(nonce, to=b"\x11" * 20, value=0, data=b"", gas=100_000, key=1):
     body = [CHAIN, nonce, 10**9, 10**11, gas, to, value, data, []]
-    return hexed(b"\x02" + rlp(body + sign(1, keccak(b"\x02" + rlp(body)))))
+    return hexed(b"\x02" + rlp(body + sign(key, keccak(b"\x02" + rlp(body)))))
+
+
+def delegating(nonce, authorizations, key=1):
+    body = [CHAIN, nonce, 10**9, 10**11, 1_000_000, b"\x11" * 20, 0, b"", [], authorizations]
+    return hexed(b"\x04" + rlp(body + sign(key, keccak(b"\x04" + rlp(body)))))
 
 
 # The blob of zeros. Its commitment and all its proofs are the point at infinity.
@@ -139,9 +144,9 @@ INFINITY = b"\xc0" + b"\0" * 47
 BLOB_HASH = b"\x01" + hashlib.sha256(INFINITY).digest()[1:]
 
 
-def with_blobs(nonce, count, proof=INFINITY, hash=BLOB_HASH, version=1):
+def with_blobs(nonce, count, proof=INFINITY, hash=BLOB_HASH, version=1, key=1):
     body = [CHAIN, nonce, 10**9, 10**11, 30_000, b"\x11" * 20, 0, b"", [], 100, [hash] * count]
-    body += sign(1, keccak(b"\x03" + rlp(body)))
+    body += sign(key, keccak(b"\x03" + rlp(body)))
     proofs = [INFINITY] * (128 * count - 1) + [proof]
     return hexed(b"\x03" + rlp([body, version, [b"\0" * 131072] * count, [INFINITY] * count, proofs]))
 
@@ -189,14 +194,14 @@ def free_port():
 
 
 class Client:
-    def __init__(self, program, folder):
-        self.program, self.folder = program, folder
+    def __init__(self, program, folder, genesis=GENESIS):
+        self.program, self.folder, self.genesis = program, folder, genesis
         self.start()
 
     def start(self):
         engine, public, secret = free_port(), free_port(), self.folder + "/jwt.hex"
         self.process = subprocess.Popen(
-            [self.program, "--genesis", GENESIS, "--folder", self.folder + "/data", "--jwt-secret", secret]
+            [self.program, "--genesis", self.genesis, "--folder", self.folder + "/data", "--jwt-secret", secret]
             + ["--engine-port", str(engine), "--port", str(public)],
             stderr=subprocess.PIPE,
             text=True,
@@ -327,6 +332,40 @@ def blobs(client):
     again = client.make(one["executionPayload"]["blockHash"], at + 36)
     same = [x["executionPayload"]["transactions"] for x in (two, again)]
     check("blobs of a block that was left go into the next one", same[0] == same[1] and len(same[0]) == 1 and len(again["blobsBundle"]["blobs"]) == 1)
+
+
+def crowd(client):
+    ask = client.public
+    first, at = client.first()
+
+    def why(transaction):
+        return ask.full("eth_sendRawTransaction", transaction).get("error", {}).get("message", "")
+
+    # What takes long to check is checked only for somebody who could pay for it: neither the proof nor the signature here can be right.
+    generator = bytes.fromhex("97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb")
+    seen = why(with_blobs(0, 1, proof=generator, key=9))
+    check("nobody checks blobs for an account without money", "insufficient funds" in seen, seen)
+    broken = [[CHAIN, b"\x22" * 20, 0, 256, 1, 1]]
+    seen = why(delegating(0, broken, key=9))
+    check("nobody checks authorizations for an account without money", "insufficient funds" in seen, seen)
+    seen = why(delegating(0, broken))
+    check("but for others", "rlp" in seen, seen)
+    # Who asks for much gas and uses little doesn't keep the others out of a block.
+    greedy = 12
+    for i in range(greedy):
+        ask("eth_sendRawTransaction", transaction(i, gas=2**24))
+    one = client.make(first, at + 12)["executionPayload"]
+    check("a block of transactions that need far less gas than they ask for", len(one["transactions"]) == greedy, len(one["transactions"]))
+    # An account that has given its account code may have one transaction here.
+    body = b"\x05" + rlp([CHAIN, b"\x22" * 20, greedy + 1])
+    ask("eth_sendRawTransaction", delegating(greedy, [[CHAIN, b"\x22" * 20, greedy + 1] + sign(1, keccak(body))]))
+    seen = why(transaction(greedy + 1))
+    check("nothing waits behind a transaction that gives its sender code", "delegated" in seen, seen)
+    two = client.make(one["blockHash"], at + 24)["executionPayload"]
+    check("it is in the next block", ask("eth_getCode", ME, "latest") == "0xef0100" + "22" * 20 and len(two["transactions"]) == 1)
+    ask("eth_sendRawTransaction", transaction(greedy + 2))
+    seen = why(transaction(greedy + 3))
+    check("an account with code has one transaction here", "delegated" in seen, seen)
 
 
 def raw(port, data, wait=5, close=False):
@@ -631,7 +670,58 @@ def restart(client):
     check("the client goes on after that", receipts and client.public("eth_blockNumber") == later["blockNumber"])
 
 
-PARTS = {f.__name__: f for f in (blocks, blobs, abuse, fuzz, busy, steady, restart)}
+def codes(client):
+    """Codes that are nodes of a trie as well: the shortest leaf there is, and the storage of another account. A client that keeps
+    both under their hashes can lose one of them."""
+    short = bytes.fromhex("c22001")
+    leaf = rlp([b"\x20" + keccak(b"\0" * 32), 1])
+    a, b, c, reader = (bytes([n]) * 20 for n in (0xA1, 0xB1, 0xC1, 0xD1))
+    # Puts the first 32 bytes of the code of `a` into slot 0, and those of `b` into slot 1
+    run = b"\x60\x20\x5f\x5f\x73%s\x3c\x5f\x51\x5f\x55\x60\x20\x5f\x5f\x73%s\x3c\x5f\x51\x60\x01\x55" % (a, b)
+    genesis = json.load(open(GENESIS))
+    one = {"0x" + "00" * 32: "0x" + "00" * 31 + "01"}
+    genesis["alloc"] |= {
+        a.hex(): {"balance": "0x1", "nonce": "0x1", "code": hexed(short), "storage": one},
+        b.hex(): {"balance": "0x1", "nonce": "0x1", "code": hexed(leaf)},
+        c.hex(): {"balance": "0x1", "nonce": "0x1", "code": hexed(run), "storage": one},
+        reader.hex(): {"balance": "0x1", "nonce": "0x1", "code": hexed(run)},
+    }
+    file = client.folder + "/genesis.json"
+    with open(file, "w") as f:
+        json.dump(genesis, f)
+    os.mkdir(client.folder + "/codes")
+    client = Client(client.program, client.folder + "/codes", file)
+    try:
+        ask = client.public
+        proof = ask("eth_getProof", hexed(b), [], "latest")
+        root = ask("eth_getProof", hexed(c), [], "latest")["storageHash"]
+        check("a code that is another account's storage", proof["codeHash"] == root, (proof["codeHash"], root))
+        head, at = client.first()
+        for turn in range(3):
+            what = "from the start" if turn == 0 else "after a kill"
+            seen = [ask("eth_getCode", hexed(x), "latest") for x in (a, b)] + [ask("eth_getStorageAt", hexed(x), "0x0", "latest")[-1] for x in (a, c)]
+            check("codes that are nodes, " + what, seen == [hexed(short), hexed(leaf), "1", "1"], seen)
+            sent = [ask("eth_sendRawTransaction", transaction(3 * turn + i, to)) for i, to in enumerate((a, b, reader))]
+            at += 12
+            head = client.make(head, at)["executionPayload"]["blockHash"]
+            receipts = [ask("eth_getTransactionReceipt", x) for x in sent]
+            # The first byte of both is no instruction, so a call takes all of the gas.
+            check("a block that calls them, " + what, [x["status"] for x in receipts] == ["0x0", "0x0", "0x1"] and int(receipts[0]["gasUsed"], 16) == 100_000)
+            seen = [ask("eth_getStorageAt", hexed(reader), n, "latest") for n in ("0x0", "0x1")]
+            check("and copies them, " + what, seen == [hexed((x + b"\0" * 32)[:32]) for x in (short, leaf)], seen)
+            client.kill()
+            client.start()
+            ask = client.public
+        client.kill()
+        examine = [client.program, "--genesis", file, "--folder", client.folder + "/data", "--jwt-secret", client.folder + "/jwt.hex", "--examine", "on"]
+        out = subprocess.run(examine, stderr=subprocess.STDOUT, stdout=subprocess.PIPE, text=True)
+        check("all of the state is right", out.returncode == 0, out.stdout)
+        client.start()
+    finally:
+        client.kill()
+
+
+PARTS = {f.__name__: f for f in (blocks, blobs, crowd, abuse, fuzz, busy, steady, restart, codes)}
 
 
 def main():
