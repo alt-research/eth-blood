@@ -1,0 +1,200 @@
+/// Numbers modulo secp256k1's prime p, which is 2²⁵⁶ - EXCESS. What is above 2²⁵⁶ can be put back at the lower end, times
+/// EXCESS, so the numbers stay as they are and need no special form.
+namespace signer
+
+/// Below p. The lowest limb comes first.
+@derive(Copy, Eq)
+pub struct Fp { priv l: [u64; 4] }
+
+priv const EXCESS: u64 = 0x1_0000_03d1
+/// The lowest limb of p. All bits of the others are set.
+priv const LOWEST: u64 = 0xffff_fffe_ffff_fc2f
+
+priv const ZERO: Fp = Fp { l: [0; 4] }
+priv const ONE: Fp = Fp { l: [1, 0, 0, 0] }
+
+/// A number times a limb. The upper half of each product goes to the lower half of the next, in one chain of carries.
+@inline(always)
+priv fn row(a: [u64; 4], y: u64) -> (u64, u64, u64, u64, u64) {
+    let p0 = std.u64.mul_wide(a[0], y)
+    let p1 = std.u64.mul_wide(a[1], y)
+    let p2 = std.u64.mul_wide(a[2], y)
+    let p3 = std.u64.mul_wide(a[3], y)
+    let (r1, c) = p1.lo.carrying_add(p0.hi, false)
+    let (r2, c) = p2.lo.carrying_add(p1.hi, c)
+    let (r3, c) = p3.lo.carrying_add(p2.hi, c)
+    let (r4, _) = p3.hi.carrying_add(0, c)
+    (p0.lo, r1, r2, r3, r4)
+}
+
+/// Takes p away from a number below 2²⁵⁶ if it isn't below p, which next to none are.
+@inline(always)
+@overflow(wrap)
+priv fn below(a: [u64; 4]) -> Fp {
+    if a[3] == std.u64.MAX && a[0] >= LOWEST && a[1] & a[2] == std.u64.MAX { return Fp { l: [a[0] - LOWEST, 0, 0, 0] } }
+    Fp { l: a }
+}
+
+/// A sum whose bit above 2²⁵⁶ is `is_over`. Without that bit it is at most 2p.
+@inline(always)
+priv fn fold(a: [u64; 4], is_over: bool) -> Fp {
+    let (s0, c) = a[0].carrying_add(if is_over { EXCESS } else { 0 }, false)
+    let (s1, c) = a[1].carrying_add(0, c)
+    let (s2, c) = a[2].carrying_add(0, c)
+    let (s3, _) = a[3].carrying_add(0, c)
+    below([s0, s1, s2, s3])
+}
+
+/// Eight limbs modulo p
+@inline(always)
+priv fn reduced(low: [u64; 4], high: [u64; 4]) -> Fp {
+    let (r0, r1, r2, r3, r4) = row(high, EXCESS)
+    let (s0, c) = low[0].carrying_add(r0, false)
+    let (s1, c) = low[1].carrying_add(r1, c)
+    let (s2, c) = low[2].carrying_add(r2, c)
+    let (s3, c) = low[3].carrying_add(r3, c)
+    let (top, _) = r4.carrying_add(0, c)
+    // `top` is at most EXCESS, so this is below 2⁶⁷.
+    let last = std.u64.mul_wide(top, EXCESS)
+    let (s0, c) = s0.carrying_add(last.lo, false)
+    let (s1, c) = s1.carrying_add(last.hi, c)
+    let (s2, c) = s2.carrying_add(0, c)
+    let (s3, c) = s3.carrying_add(0, c)
+    // If this is over, then what is left is tiny.
+    fold([s0, s1, s2, s3], c)
+}
+
+@inline(always)
+pub fn Fp.times(a: Fp, b: Fp) -> Fp {
+    let (t0, a1, a2, a3, a4) = row(a.l, b.l[0])
+    let (r0, r1, r2, r3, r4) = row(a.l, b.l[1])
+    let (t1, c) = a1.carrying_add(r0, false)
+    let (a2, c) = a2.carrying_add(r1, c)
+    let (a3, c) = a3.carrying_add(r2, c)
+    let (a4, c) = a4.carrying_add(r3, c)
+    let (a5, _) = r4.carrying_add(0, c)
+    let (r0, r1, r2, r3, r4) = row(a.l, b.l[2])
+    let (t2, c) = a2.carrying_add(r0, false)
+    let (a3, c) = a3.carrying_add(r1, c)
+    let (a4, c) = a4.carrying_add(r2, c)
+    let (a5, c) = a5.carrying_add(r3, c)
+    let (a6, _) = r4.carrying_add(0, c)
+    let (r0, r1, r2, r3, r4) = row(a.l, b.l[3])
+    let (t3, c) = a3.carrying_add(r0, false)
+    let (t4, c) = a4.carrying_add(r1, c)
+    let (t5, c) = a5.carrying_add(r2, c)
+    let (t6, c) = a6.carrying_add(r3, c)
+    let (t7, _) = r4.carrying_add(0, c)
+    reduced([t0, t1, t2, t3], [t4, t5, t6, t7])
+}
+
+/// The six products of different limbs count twice.
+@inline(always)
+pub fn Fp.square(a: Fp) -> Fp {
+    let l = a.l
+    let p01 = std.u64.mul_wide(l[0], l[1])
+    let p02 = std.u64.mul_wide(l[0], l[2])
+    let p03 = std.u64.mul_wide(l[0], l[3])
+    let p12 = std.u64.mul_wide(l[1], l[2])
+    let p13 = std.u64.mul_wide(l[1], l[3])
+    let p23 = std.u64.mul_wide(l[2], l[3])
+    let (m2, c) = p02.lo.carrying_add(p01.hi, false)
+    let (m3, c) = p03.lo.carrying_add(p02.hi, c)
+    let (m4, c) = p13.lo.carrying_add(p03.hi, c)
+    let (m5, c) = p23.lo.carrying_add(p13.hi, c)
+    let (m6, _) = p23.hi.carrying_add(0, c)
+    let (m3, c) = m3.carrying_add(p12.lo, false)
+    let (m4, c) = m4.carrying_add(p12.hi, c)
+    let (m5, c) = m5.carrying_add(0, c)
+    let (m6, _) = m6.carrying_add(0, c)
+    let q0 = std.u64.mul_wide(l[0], l[0])
+    let q1 = std.u64.mul_wide(l[1], l[1])
+    let q2 = std.u64.mul_wide(l[2], l[2])
+    let q3 = std.u64.mul_wide(l[3], l[3])
+    let (t1, c) = q0.hi.carrying_add(p01.lo << 1, false)
+    let (t2, c) = q1.lo.carrying_add(m2 << 1 | p01.lo >> 63, c)
+    let (t3, c) = q1.hi.carrying_add(m3 << 1 | m2 >> 63, c)
+    let (t4, c) = q2.lo.carrying_add(m4 << 1 | m3 >> 63, c)
+    let (t5, c) = q2.hi.carrying_add(m5 << 1 | m4 >> 63, c)
+    let (t6, c) = q3.lo.carrying_add(m6 << 1 | m5 >> 63, c)
+    let (t7, _) = q3.hi.carrying_add(m6 >> 63, c)
+    reduced([q0.lo, t1, t2, t3], [t4, t5, t6, t7])
+}
+
+@inline(always)
+pub fn Fp.plus(a: Fp, b: Fp) -> Fp {
+    let (s0, c) = a.l[0].carrying_add(b.l[0], false)
+    let (s1, c) = a.l[1].carrying_add(b.l[1], c)
+    let (s2, c) = a.l[2].carrying_add(b.l[2], c)
+    let (s3, c) = a.l[3].carrying_add(b.l[3], c)
+    fold([s0, s1, s2, s3], c)
+}
+
+@inline(always)
+pub fn Fp.minus(a: Fp, b: Fp) -> Fp {
+    let (d0, c) = a.l[0].borrowing_sub(b.l[0], false)
+    let (d1, c) = a.l[1].borrowing_sub(b.l[1], c)
+    let (d2, c) = a.l[2].borrowing_sub(b.l[2], c)
+    let (d3, c) = a.l[3].borrowing_sub(b.l[3], c)
+    // 2²⁵⁶ too much, where p would have been right
+    let (d0, c) = d0.borrowing_sub(if c { EXCESS } else { 0 }, false)
+    let (d1, c) = d1.borrowing_sub(0, c)
+    let (d2, c) = d2.borrowing_sub(0, c)
+    let (d3, _) = d3.borrowing_sub(0, c)
+    Fp { l: [d0, d1, d2, d3] }
+}
+
+/// The number whose double is this one
+@inline(always)
+pub fn Fp.half(a: Fp) -> Fp {
+    // The prime is odd, so either the number or its sum with the prime is even.
+    let is_odd = a.l[0] & 1 == 1
+    let (s0, c) = a.l[0].carrying_add(if is_odd { LOWEST } else { 0 }, false)
+    let rest = if is_odd { std.u64.MAX } else { 0 }
+    let (s1, c) = a.l[1].carrying_add(rest, c)
+    let (s2, c) = a.l[2].carrying_add(rest, c)
+    let (s3, c) = a.l[3].carrying_add(rest, c)
+    Fp { l: [s0 >> 1 | s1 << 63, s1 >> 1 | s2 << 63, s2 >> 1 | s3 << 63, s3 >> 1 | (if c { 1 << 63 } else { 0 })] }
+}
+
+@inline
+pub fn Fp.is_zero(a: Fp) -> bool { a.l[0] | a.l[1] | a.l[2] | a.l[3] == 0 }
+
+pub fn Fp.squares(a: Fp, count: u64) -> Fp {
+    let x = a
+    for _ in 0..count { x = x.square() }
+    x
+}
+
+/// The powers with 2, 22 and 223 bits, all of them set. From the top, p has 223 of those, a zero and 22 more.
+pub fn Fp.long_powers(a: Fp) -> (Fp, Fp, Fp) {
+    let b2 = a.square().times(a)
+    let b3 = b2.square().times(a)
+    let b6 = b3.squares(3).times(b3)
+    let b9 = b6.squares(3).times(b3)
+    let b11 = b9.squares(2).times(b2)
+    let b22 = b11.squares(11).times(b11)
+    let b44 = b22.squares(22).times(b22)
+    let b88 = b44.squares(44).times(b44)
+    let b176 = b88.squares(88).times(b88)
+    let b220 = b176.squares(44).times(b44)
+    (b2, b22, b220.squares(3).times(b3))
+}
+
+/// The inverse, which is the power of p - 2. That of 0 is 0.
+pub fn Fp.inverse(a: Fp) -> Fp {
+    let (b2, b22, b223) = a.long_powers()
+    b223.squares(23).times(b22).squares(5).times(a).squares(3).times(b2).squares(2).times(a)
+}
+
+/// One of the two square roots, if there are any. As p is 3 modulo 4, it is the power of (p + 1) / 4.
+pub fn Fp.root(a: Fp) -> Option<Fp> {
+    let (b2, b22, b223) = a.long_powers()
+    let root = b223.squares(23).times(b22).squares(6).times(b2).squares(2)
+    if root.square() == a { .Some(root) } else { .None }
+}
+
+/// These limbs as a number, if it is below p
+priv fn read(l: [u64; 4]) -> Option<Fp> {
+    if l[3] == std.u64.MAX && l[0] >= LOWEST && l[1] & l[2] == std.u64.MAX { .None } else { .Some(Fp { l }) }
+}

@@ -1,0 +1,178 @@
+/// Numbers modulo n, the order of the group on secp256k1, and what it takes to multiply a point by one in fewer steps
+namespace signer
+
+priv const N: [u64; 4] = [0xbfd2_5e8c_d036_4141, 0xbaae_dce6_af48_a03b, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff]
+
+/// -1 / n modulo 2⁶⁴
+priv const K: u64 = 0x4b0dff665588b13f
+
+/// 2⁵¹² modulo n
+priv const SQUARE: [u64; 4] = [0x896c_f214_67d7_d140, 0x7414_96c2_0e7c_f878, 0xe697_f5e4_5bcd_07c6, 0x9d67_1cd5_81c6_9bc5]
+
+/// LAMBDA times a point (x, y) is the point (BETA·x, y).
+priv const BETA: Fp = Fp { l: [0xc139_6c28_7195_01ee, 0x9cf0_4975_12f5_8995, 0x6e64_479e_ac34_34e9, 0x7ae9_6a2b_657c_0710] }
+
+/// A number k is a + b·LAMBDA for many pairs a and b, and for one of them both are short. The differences between such
+/// pairs have a basis of two short pairs. SHARES says how much of each is in k, times 2³⁸⁴, and SECONDS what each takes
+/// off `b`, times 2²⁵⁶.
+priv const LAMBDA: [u64; 4] = [0xf07d_eb3d_c992_6c9e, 0x2c93_e7ad_83c6_944c, 0x73a9_6606_5269_7d91, 0x5328_4017_8558_d639]
+priv const SHARES: [[u64; 4]; 2] = [
+    [0xe893_209a_45db_b031, 0x3daa_8a14_71e8_ca7f, 0xe86c_90e4_9284_eb15, 0x3086_d221_a7d4_6bcd],
+    [0x1571_b4ae_8ac4_7f71, 0x2212_08ac_9df5_06c6, 0x6f54_7fa9_0abf_e4c4, 0xe443_7ed6_010e_8828],
+]
+priv const SECONDS: [[u64; 4]; 2] = [
+    [0xc504_68d0_0ad9_263c, 0x1b1c_8205_faa6_ed42, 0x1571_b4ae_8ac4_7f71, 0x2212_08ac_9df5_06c6],
+    [0x0cac_5e50_6a14_4696, 0x1e8a_8dc5_f3ba_5939, 0x176c_df65_ba24_4fce, 0xc255_75eb_8e17_3580],
+]
+
+@inline(always)
+priv fn is_below(a: [u64; 4], b: [u64; 4]) -> bool {
+    let (_, c) = a[0].borrowing_sub(b[0], false)
+    let (_, c) = a[1].borrowing_sub(b[1], c)
+    let (_, c) = a[2].borrowing_sub(b[2], c)
+    let (_, c) = a[3].borrowing_sub(b[3], c)
+    c
+}
+
+@inline(always)
+priv fn sum_of(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (s0, c) = a[0].carrying_add(b[0], false)
+    let (s1, c) = a[1].carrying_add(b[1], c)
+    let (s2, c) = a[2].carrying_add(b[2], c)
+    let (s3, c) = a[3].carrying_add(b[3], c)
+    ([s0, s1, s2, s3], c)
+}
+
+@inline(always)
+priv fn difference(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d0, c) = a[0].borrowing_sub(b[0], false)
+    let (d1, c) = a[1].borrowing_sub(b[1], c)
+    let (d2, c) = a[2].borrowing_sub(b[2], c)
+    let (d3, _) = a[3].borrowing_sub(b[3], c)
+    [d0, d1, d2, d3]
+}
+
+/// A number below 2n, whose bit above 2²⁵⁶ is `is_over`, modulo n
+@inline(always)
+priv fn below_n(a: [u64; 4], is_over: bool) -> [u64; 4] { if is_over || !is_below(a, N) { difference(a, N) } else { a } }
+
+priv fn plus(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s, is_over) = sum_of(a, b)
+    below_n(s, is_over)
+}
+
+priv fn negative(a: [u64; 4]) -> [u64; 4] { if a[0] | a[1] | a[2] | a[3] == 0 { a } else { difference(N, a) } }
+
+/// a·b / 2²⁵⁶ modulo n, after Montgomery. One of them has to be below n. Constants here come times 2²⁵⁶, so that with
+/// them this is a plain product.
+priv fn product(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let s: [u64; 4] = [0; 4]
+    let top: u64 = 0
+    for i in 0..4 {
+        let (r0, r1, r2, r3, r4) = row(a, b[i])
+        let (s0, c) = s[0].carrying_add(r0, false)
+        let (s1, c) = s[1].carrying_add(r1, c)
+        let (s2, c) = s[2].carrying_add(r2, c)
+        let (s3, c) = s[3].carrying_add(r3, c)
+        let (s4, over) = top.carrying_add(r4, c)
+        // This multiple of n makes the lowest limb 0, so that it can go.
+        let (r0, r1, r2, r3, r4) = row(N, s0.wrapping_mul(K))
+        let (_, c) = s0.carrying_add(r0, false)
+        let (s1, c) = s1.carrying_add(r1, c)
+        let (s2, c) = s2.carrying_add(r2, c)
+        let (s3, c) = s3.carrying_add(r3, c)
+        let (s4, c) = s4.carrying_add(r4, c)
+        s = [s1, s2, s3, s4]
+        top = (if over { 1 } else { 0 }) + if c { 1 } else { 0 }
+    }
+    below_n(s, top != 0)
+}
+
+/// 2²⁵⁶ / a, as the power of n - 2. Four bits of that go at a time.
+priv fn inverse(a: [u64; 4]) -> [u64; 4] {
+    let x = product(a, SQUARE)
+    let powers: [[u64; 4]; 16] = [x; 16]
+    for i in 2..16 { powers[i] = product(powers[i - 1], x) }
+    let exponent = [N[0] - 2, N[1], N[2], N[3]]
+    let out = powers[15]
+    for i in 1..64 {
+        for _ in 0..4 { out = product(out, out) }
+        let digit = exponent[3 - i / 16] >> (60 - 4 * (i % 16)) & 15
+        if digit != 0 { out = product(out, powers[digit]) }
+    }
+    out
+}
+
+/// a·b / 2³⁸⁴, rounded, which is below 2¹²⁸ here
+priv fn share(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let t: [u64; 8] = [0; 8]
+    for i in 0..4 {
+        let (r0, r1, r2, r3, r4) = row(a, b[i])
+        let (s0, c) = t[i].carrying_add(r0, false)
+        let (s1, c) = t[i + 1].carrying_add(r1, c)
+        let (s2, c) = t[i + 2].carrying_add(r2, c)
+        let (s3, c) = t[i + 3].carrying_add(r3, c)
+        t[i] = s0
+        t[i + 1] = s1
+        t[i + 2] = s2
+        t[i + 3] = s3
+        t[i + 4] = r4 + if c { 1 } else { 0 }
+    }
+    let (low, c) = t[6].carrying_add(t[5] >> 63, false)
+    let (high, _) = t[7].carrying_add(0, c)
+    [low, high, 0, 0]
+}
+
+/// The numbers a and b with k = a + b·LAMBDA of which either itself or its negative has at most 128 bits
+priv fn split(k: [u64; 4]) -> ([u64; 4], [u64; 4]) {
+    let b = plus(product(share(k, SHARES[0]), SECONDS[0]), product(share(k, SHARES[1]), SECONDS[1]))
+    (plus(k, negative(product(b, LAMBDA))), b)
+}
+
+/// A number as a sum of powers of two times odd numbers, which are few and small: the one at i stands for itself times 2ⁱ.
+/// The highest bit of a byte says that the rest of it is below 0.
+priv struct Digits { at: [u8; 264], count: u64 }
+
+/// Digits below 2^(width - 1), with at least `width` - 1 zeros after each. `width` is at most 8.
+priv fn digits(k: [u64; 4], is_negative: bool, width: u64) -> Digits {
+    let out = Digits { at: [0; 264], count: 0 }
+    // A digit below 0 makes the rest of the number one more.
+    let more: u64 = 0
+    let i: u64 = 0
+    while i < 256 {
+        let limb = i / 64
+        let left = k[limb] >> (i % 64)
+        if i % 64 != 0 && limb < 3 { left |= k[limb + 1] << (64 - i % 64) }
+        if left & 1 == more {
+            // Nothing is left if there is nothing more to add and no limb has anything.
+            if left | more == 0 && i % 64 == 0 {
+                let rest: u64 = 0
+                for j in limb..4 { rest |= k[j] }
+                if rest == 0 { break }
+            }
+            i += 1
+            continue
+        }
+        let digit = (left & ((1 << width) - 1)) + more
+        let size = digit
+        more = 0
+        if digit > 1 << (width - 1) {
+            size = (1 << width) - digit
+            more = 1
+        }
+        out.at[i] = size.to_u8() | if (more == 1) != is_negative { 128 } else { 0 }
+        out.count = i + 1
+        i += width
+    }
+    if more == 1 {
+        out.at[i] = if is_negative { 129 } else { 1 }
+        out.count = i + 1
+    }
+    out
+}
+
+/// The same for a number modulo n. The negative of one above the middle is shorter.
+priv fn digits_modulo(k: [u64; 4], width: u64) -> Digits {
+    let other = negative(k)
+    if is_below(other, k) { digits(other, true, width) } else { digits(k, false, width) }
+}

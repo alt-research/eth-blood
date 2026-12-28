@@ -1,0 +1,139 @@
+/// Points on y² = x³ + 7, and the recovery of a key from a signature
+namespace signer
+
+/// The point (x, y), which isn't the one at infinity
+@derive(Copy, Eq)
+pub struct Flat { priv x: Fp, priv y: Fp }
+
+/// The point (x / z², y / z³), or the one at infinity if z is 0
+@derive(Copy)
+pub struct Point { priv x: Fp, priv y: Fp, priv z: Fp }
+
+priv const NOWHERE: Point = Point { x: ONE, y: ONE, z: ZERO }
+
+/// Right for the point at infinity, too, and no other point here has y = 0. The slope and z are half of what they are
+/// usually, which takes fewer sums.
+@inline(always)
+pub fn Point.double(q: Point) -> Point {
+    let xx = q.x.square()
+    let yy = q.y.square()
+    let s = q.x.times(yy)
+    let m = xx.plus(xx).plus(xx).half()
+    let x = m.square().minus(s.plus(s))
+    Point { x, y: m.times(s.minus(x)).minus(yy.square()), z: q.y.times(q.z) }
+}
+
+/// Adds a point whose z is 1 while that of this one is `z`. Their real z may have another factor in common, as that
+/// changes nothing here.
+@inline(always)
+pub fn Point.add_over(q: Point, r: Flat, z: Fp) -> Point {
+    let zz = z.square()
+    let h = r.x.times(zz).minus(q.x)
+    let d = r.y.times(zz.times(z)).minus(q.y)
+    if h.is_zero() { return if d.is_zero() { q.double() } else { NOWHERE } }
+    let hh = h.square()
+    let hhh = hh.times(h)
+    let v = q.x.times(hh)
+    let x = d.square().minus(hhh).minus(v.plus(v))
+    Point { x, y: d.times(v.minus(x)).minus(q.y.times(hhh)), z: q.z.times(h) }
+}
+
+pub fn Point.add(q: Point, r: Flat) -> Point {
+    if q.z.is_zero() { return Point { x: r.x, y: r.y, z: ONE } }
+    q.add_over(r, q.z)
+}
+
+/// Adds a point to one whose z lacks `factor`.
+pub fn Point.add_without(q: Point, r: Flat, factor: Fp) -> Point {
+    if q.z.is_zero() {
+        let square = factor.square()
+        return Point { x: r.x.times(square), y: r.y.times(square.times(factor)), z: ONE }
+    }
+    q.add_over(r, q.z.times(factor))
+}
+
+/// The first eight odd multiples of a point, as if their z were 1, and the z that all of them have
+priv fn odd_multiples(q: Flat) -> ([Flat; 8], Fp) {
+    let double = Point { x: q.x, y: q.y, z: ONE }.double()
+    let step = Flat { x: double.x, y: double.y }
+    // As long as nobody counts the double's z, the double is as easy to add as a point whose z is 1.
+    let square = double.z.square()
+    let last = Point { x: q.x.times(square), y: q.y.times(square.times(double.z)), z: ONE }
+    let all: [Point; 8] = [last; 8]
+    // The product of the z before each one, and after the loop of all
+    let before: [Fp; 8] = [ONE; 8]
+    let product = ONE
+    for i in 1..8 {
+        last = last.add(step)
+        all[i] = last
+        before[i] = product
+        product = product.times(last.z)
+    }
+    let out: [Flat; 8] = [q; 8]
+    let after = ONE
+    for j in 0..8 {
+        let i = 7 - j
+        let factor = before[i].times(after)
+        let square = factor.square()
+        out[i] = Flat { x: all[i].x.times(square), y: all[i].y.times(square.times(factor)) }
+        after = after.times(all[i].z)
+    }
+    (out, product.times(double.z))
+}
+
+/// How many bits the digits have for multiples of the generator, and of other points
+priv const WIDE: u64 = 8
+priv const NARROW: u64 = 5
+
+@inline(always)
+priv fn pick(table: [Flat], digit: u8) -> Flat {
+    let q = table[((digit & 127) / 2).to_u64()]
+    if digit > 127 { Flat { x: q.x, y: ZERO.minus(q.y) } } else { q }
+}
+
+/// The point u·G + v·q, where G is the generator
+priv fn sum_of_two(u: [u64; 4], q: Flat, v: [u64; 4]) -> Point {
+    let (own, z) = odd_multiples(q)
+    let turned = own
+    for i in 0..8 { turned[i].x = own[i].x.times(BETA) }
+    let (a, b) = split(v)
+    let a = digits_modulo(a, NARROW)
+    let b = digits_modulo(b, NARROW)
+    let low = digits([u[0], u[1], 0, 0], false, WIDE)
+    let high = digits([u[2], u[3], 0, 0], false, WIDE)
+    let i = std.num.max(std.num.max(a.count, b.count), std.num.max(low.count, high.count))
+    let sum = NOWHERE
+    while i > 0 {
+        i -= 1
+        sum = sum.double()
+        if a.at[i] != 0 { sum = sum.add(pick(own, a.at[i])) }
+        if b.at[i] != 0 { sum = sum.add(pick(turned, b.at[i])) }
+        if low.at[i] != 0 { sum = sum.add_without(pick(LOW, low.at[i]), z) }
+        if high.at[i] != 0 { sum = sum.add_without(pick(HIGH, high.at[i]), z) }
+    }
+    Point { x: sum.x, y: sum.y, z: sum.z.times(z) }
+}
+
+pub fn Point.flat(q: Point) -> Option<Flat> {
+    if q.z.is_zero() { return .None }
+    let i = q.z.inverse()
+    let ii = i.square()
+    .Some(Flat { x: q.x.times(ii), y: q.y.times(ii.times(i)) })
+}
+
+/// The key, as x and y, whose signature of `hash` is (r, s), or nothing if there is none. `is_odd` says which of the two
+/// points with the x coordinate r the signer had. An x above the order can't be told to this function, as Ethereum has no
+/// way to say it either. All numbers are four limbs with the lowest one first.
+pub fn recover(hash: [u64; 4], r: [u64; 4], s: [u64; 4], is_odd: bool) -> Option<([u64; 4], [u64; 4])> {
+    if r[0] | r[1] | r[2] | r[3] == 0 || s[0] | s[1] | s[2] | s[3] == 0 { return .None }
+    if !is_below(r, N) || !is_below(s, N) { return .None }
+    let .Some(x) = read(r) else { return .None }
+    let .Some(y) = x.square().times(x).plus(Fp { l: [7, 0, 0, 0] }).root() else { return .None }
+    if (y.l[0] & 1 == 1) != is_odd { y = ZERO.minus(y) }
+    // The key is (s·R - hash·G) / r, where R is the signer's point.
+    let i = inverse(r)
+    let u = negative(product(below_n(hash, false), i))
+    let v = product(s, i)
+    let .Some(key) = sum_of_two(u, Flat { x, y }, v).flat() else { return .None }
+    .Some((key.x.l, key.y.l))
+}

@@ -5,6 +5,7 @@
 | Package | What it does | Access to the host |
 |---|---|---|
 | `vendor/evm` | The EVM of evm-blood, with RLP, transactions, headers, signatures and the rules of blocks | none |
+| `pkg/signer` | Who has signed a transaction: secp256k1, about six times as fast as the EVM's plain way | none |
 | `pkg/mpt` | Merkle Patricia tries that change a little at a time | none |
 | `pkg/state` | The part of a state that a block needs, and what the block changes in it | none |
 | `pkg/store` | State and blocks on disk | files |
@@ -41,7 +42,7 @@ let (out, world) = chain.run_on(mut part, mut s, wants) { mut world, mut codes =
 
 ## The EVM
 
-evm-blood is a private repository, and the machines that build this one have no keys for it. So `vendor/evm` is a copy of its folder `evm` at the commit in `vendor/evm.commit`, with the changes in `vendor/evm.patch`. `tools/evm.sh check CLONE` says whether that is so, and `tools/evm.sh update CLONE COMMIT` makes it anew. The patch makes two fields public that `pkg/state` reads.
+evm-blood is a private repository, and the machines that build this one have no keys for it. So `vendor/evm` is a copy of its folder `evm` at the commit in `vendor/evm.commit`, with the changes in `vendor/evm.patch`. `tools/evm.sh check CLONE` says whether that is so, and `tools/evm.sh update CLONE COMMIT` makes it anew. The patch makes two fields public that `pkg/state` reads, adds the pairing of `pkg/bn254`, and lets `pkg/signer` find the signers.
 
 ## Unloaded state
 
