@@ -79,14 +79,16 @@ Lighthouse and Teku drive ethblood on a private network that begins with Osaka, 
 | Three nodes on one network, with transactions to each: ethblood behind Lighthouse, ethblood behind Teku 26.12.1, and Geth 1.17.12 behind Lighthouse | 271 blocks, of which the two ethblood have built 131, with 5,386 transactions of all five types, 854 blobs and 7,118 logs. Blocks, headers and receipts as JSON and as bytes, logs, 549 transactions, 260 proofs, balances and codes, 15 calls and estimates: no difference between either ethblood and Geth |
 | Two nodes before that: ethblood behind Lighthouse, and behind Teku, beside Geth | 243 blocks with 3,625 transactions, and 186 with 2,104. No difference, but 4 calls and 4 estimates in the first run asked ethblood for a state more than 128 blocks back, which it doesn't have |
 | ethblood killed, both stopped, its folder lost, both folders lost | Comes back to the head by itself each time, in 5 to 30 seconds for up to 157 blocks. If a folder is lost, it needs another node to fetch from |
-| Reads while a block runs that takes 0.35 s on a laptop, and 0.7 to 1.3 s on a busy server | Blocks, receipts, logs, waiting transactions and `getBlobs` take 6 ms at most, but in one run 63 ms once. What needs the state still waits |
+| Requests while a block of 50 million gas is built and imported, which takes 0.35 s on a laptop | Blocks, receipts, logs, waiting transactions, `getBlobs`, balances, codes, slots, proofs, calls, estimates and new transactions: 13 ms at most on the laptop, 3 to 6 ms on a server with 2, 4 and 32 threads |
+| Whether each answer comes from one state | 6 callers while 300 blocks came, 3,500 to 4,000 looks: always. A call took 0.7 ms at the median and 14 ms at most |
+| Blocks that write about 2,200 new slots each, 400 in a row, on a server that keeps 128 states | 1 of 100 `eth_getBalance` took longer than 12 ms, and before this 306 ms. The longest took 2.2 s, while the database put its files together |
 
 A block that needs something that this client lacks gets `SYNCING`, never `VALID`.
 
 ### Next
 
-1. Reads of the state that don't wait for a block
-2. `debug_trace*`, `eth_simulateV1` and `eth_createAccessList`
+1. `eth_createAccessList`, `eth_simulateV1` and `debug_trace*`
+2. Hours on the private network, with kills and branches
 3. Prysm, Nimbus and Lodestar
 
 ### Not tested

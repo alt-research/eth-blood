@@ -543,12 +543,14 @@ def steady(client):
     head, at = client.first()
     client.public("eth_sendRawTransaction", transaction(0, b"", data=b"\x60" + bytes([len(run)]) + b"\x80\x60\x09\x5f\x39\x5f\xf3" + run, gas=300_000))
     head = client.make(head, at + 12)["executionPayload"]["blockHash"]
-    is_over, wrong, asked = threading.Event(), [], [0] * 6
+    is_over, wrong, asked, took = threading.Event(), [], [0] * 6, []
 
     def look(i):
         port, newest = Port(client.public.number), 0
         while not is_over.is_set():
+            start = time.time()
             out = bytes.fromhex(port("eth_call", {"to": contract, "data": "0x01"}, "latest")[2:])
+            took.append(time.time() - start)
             one, two, number, balance = [int.from_bytes(out[k:k + 32], "big") for k in range(0, 128, 32)]
             back = hex(max(1, number - 5 * i))
             then = int(port("eth_getStorageAt", contract, "0x1", back), 16)
@@ -567,7 +569,9 @@ def steady(client):
     is_over.set()
     for it in threads:
         it.join()
-    check("%d looks at the state from %d callers while 300 blocks came" % (sum(asked), len(asked)), not wrong and min(asked) > 20, wrong[:3])
+    took.sort()
+    check("%d looks at the state from %d callers while 300 blocks came, a call in %.1f ms, one of 100 in %.1f ms, at most %.1f ms" % (
+        sum(asked), len(asked), *[1000 * took[len(took) * k // 100 - (k == 100)] for k in (50, 99, 100)]), not wrong and min(asked) > 20, wrong[:3])
 
 
 def restart(client):

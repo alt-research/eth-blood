@@ -16,11 +16,16 @@ pub linear struct Database {
     priv pins: Vec<u64>
     /// The number of the one that stays until another one does
     priv held: Option<u64>
+    /// How much was written since the database last emptied its table in memory, and how much fits
+    priv written: u64
+    priv room: u64
 }
 
 linear struct Disk { inside: std.sync.Shared<std.sync.Mutex<Database>> }
 
-fn Disk.new(move db: kv.KvDb) -> Disk { Disk { inside: std.sync.Shared.new_mutex(Database { db: move db, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None }) } }
+fn Disk.new(move db: kv.KvDb, room: u64) -> Disk {
+    Disk { inside: std.sync.Shared.new_mutex(Database { db: move db, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, written: 0, room }) }
+}
 
 /// Closes the database, or lets the last one do it who still has it.
 fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
@@ -51,15 +56,43 @@ fn Disk.contains(d: Disk, key: [u8]) -> bool needs { std.sys.Fs } fails { kv.Err
     std.sync.Shared.with_mutex(d.inside) { mut i => i.db.contains(key)? }
 }
 
+/// Writes a batch: all of it, or nothing. If the table in memory is almost full, the housekeeping comes right after it.
 fn Disk.write_batch(d: Disk, batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
-    std.sync.Shared.with_mutex(d.inside) { mut i => i.db.write_batch(batch)? }
+    std.sync.Shared.with_mutex(d.inside) { mut i =>
+        i.db.write_batch(batch)?
+        i.written += batch.byte_len()
+        if i.written > i.room / 4 * 3 {
+            i.empty()?
+            while i.db.compact_step()? { }
+        }
+    }
+}
+
+/// Writes the table in memory to a file.
+priv fn Database.empty(mut i: Database) needs { std.sys.Fs } fails { kv.Error } {
+    i.db.flush()?
+    i.written = 0
+}
+
+/// Does the database's housekeeping if it is due soon. Call it between blocks, when nobody waits: otherwise a block has to wait for it
+/// now and then. The lock is free after each step, so that reads can go on in between.
+pub fn rest(states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.Fs } fails { Broken } {
+    let is_due = std.sync.Shared.with_mutex(states) { mut i =>
+        let is_due = i.written >= i.room / 4
+        if is_due { i.empty() ?? fail Broken { what: .Disk } }
+        is_due
+    }
+    while is_due { is_due = std.sync.Shared.with_mutex(states) { mut i => i.db.compact_step() ?? fail Broken { what: .Disk } } }
 }
 
 fn Disk.put(d: Disk, key: [u8], value: [u8]) needs { std.sys.Fs } fails { kv.Error } {
     std.sync.Shared.with_mutex(d.inside) { mut i => i.db.put(key, value)? }
 }
 
-fn Disk.flush(d: Disk) needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.db.flush()? } }
+fn Disk.flush(d: Disk) needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.empty()? } }
+
+/// Joins some files. Says whether there is more to join.
+fn Disk.compact_step(d: Disk) -> bool needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.db.compact_step()? } }
 
 fn Disk.compact(d: Disk) needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.db.compact()? } }
 

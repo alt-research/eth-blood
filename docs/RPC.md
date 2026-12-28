@@ -117,18 +117,25 @@ The limit on runs is there because the EVM can't ask for state while it runs, so
 
 Each port answers up to four requests at once, and each connection one after the other. At the engine's port, `newPayload`, `forkchoiceUpdated` and `getPayload` wait for each other, in the order in which they get their turn. `getBlobs` and everything else overtakes them.
 
-One thing at a time happens to the node, so it is behind one lock. In front of it is what most callers want, behind a lock of its own that is held for a moment only (`pkg/live/front.blood`): the head, the last blocks that lead to it (at most 128, and 64 MB) with their receipts and the places of their transactions, and the pool. Whatever these can answer waits for no block. That is the block number, blocks, headers, receipts, transactions, logs, gas prices, `eth_syncing` and `getBlobs`. Whoever holds the lock in front never asks for the node's.
+One thing at a time happens to the node, so it is behind one lock. In front of it is what callers ask for most, behind a lock of its own that is held for a moment only (`pkg/live/front.blood`): the head, the last blocks that lead to it (at most 128, and 64 MB) with their receipts and the places of their transactions, and the pool. Whatever these can answer waits for no block. That is the block number, blocks, headers, receipts, transactions, logs, gas prices, `eth_syncing` and `getBlobs`. Whoever holds the lock in front never asks for the node's.
 
-A block that arrives is read, and its signatures are checked on all cores, before the node is locked. A moment after the head has moved, the database does its housekeeping, so that no block has to wait for that.
+Balances, nonces, codes, slots, proofs, calls, estimates and new transactions don't ask for the node's lock either (`pkg/live/ask.blood`, `pkg/store/views.blood`). The database has a third, short lock, which is taken for one read, or for one block's batch. After each block the store keeps a snapshot of the database, and one of the head. Whoever asks for a state reads all of it at one snapshot, which stays for as long as that takes. So nobody sees half a block, and a block that runs keeps nobody waiting for longer than its batch takes. While one with 50 million gas was built and imported, 1,300 to 2,200 such questions took 13 ms at most on a laptop, and 3 to 6 ms on a server.
+
+- ethblood keeps 3 of these, or 128 if other nodes can connect to it, since the protocol asks for those.
+- A state up to 128 blocks before a kept one comes from it and from what the blocks since then have changed. The nodes of the tries aren't among that. So a proof for such a block moves the state back and forward again, under the node's lock.
+- Beyond that, the answer is an error, as with Geth. If a read fails, that is an error too, never a zero.
+
+The ideas come from others: Geth finds a state by its root and lets readers of an old layer start again, Reth reads in one transaction of its database, and Nethermind lends out snapshots until the last reader has given them back.
+
+A block that arrives is read, and its signatures are checked on all cores, before the node is locked. A moment after the head has moved, the database does its housekeeping, so that no block has to wait for that. It needs only the database's lock, and gives that up between its steps.
 
 ## Known gaps
 
-- What needs the state (balances, nonces, codes, slots, proofs, calls, estimates, new transactions) still waits while a block is run, and the other way round. So does the search for blocks and transactions that aren't among the last ones, or nowhere at all. The database has one owner, also for reading, so this takes a change in `pkg/kv` and `pkg/store`. An older block's proof moves the state back and forward again under that lock: 0.3 s for one that lies 127 blocks back.
+- Reads and blocks wait for each single step of the housekeeping. With 400 blocks in a row that write about 2,200 new slots each, on a server with 128 snapshots, one `eth_getBalance` of 100 took longer than 12 ms, one of 1,000 longer than 27 ms, and the longest one 2.2 s. On a laptop with 3 snapshots the longest one took 0.4 s. With usual blocks nobody noticed it.
+- The search for blocks and transactions that aren't among the last ones, or nowhere at all, waits for the node. So does a proof for a block before the kept ones: 0.3 s for one that lies 127 blocks back.
 - The start takes about 2 s longer than it had to, since two trusted setups are loaded: one for the EVM's contract and one for the proofs of blobs. The proofs of six blobs take 0.03 s then.
 - Only networks that begin with Osaka. A genesis file with a later start of Osaka is refused.
 - A block on an old parent moves the state back to it, however far that is, at about 4.5 ms for each block on a laptop. 1,200 blocks back and forward again work. -38006 for reorganizations that are too deep isn't used.
-
-What this part needs from others: state that the EVM asks for while it runs (core).
 
 ## Tests
 
