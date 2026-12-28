@@ -85,7 +85,7 @@ The token has to be HS256, and its signature is compared in constant time. The p
 | Slots of a proof | 1,024 | `pkg/rpc/eth.blood` | - |
 | `eth_simulateV1`: blocks, calls in one, calls in all, bytes of transfers | 256, 5,000, 10,000, 64 MiB | `pkg/rpc/simulate.blood`, `pkg/live/simulate.blood` | 256 blocks |
 | A trace: bytes in memory, bytes of the answer | 64 MiB, 128 MiB | `pkg/rpc/traces.blood` | - |
-| Bodies and blobs for the consensus client | 1,024, 128 | `pkg/rpc/engine.blood` | Geth the same |
+| Bodies and blobs for the consensus client | 1,024, 128. Bodies end at 256 MiB of text, before the next one is read | `pkg/rpc/engine.blood` | Geth the same numbers |
 | Blocks before the head whose states are there | 128 | `pkg/store/views.blood` | Geth 128 |
 
 ## Blocks
@@ -133,18 +133,18 @@ A cut or changed file ends in a clear error or an older head, never in a wrong a
 
 ## Which of these a test holds
 
-On 29 December 2026 each limit was taken away, one at a time, and the tests of its package ran. If none of them fails, nobody would notice that the limit is gone.
+On 29 December 2026 each limit was taken away, one at a time, and the tests of its package ran. A third of them were in no test then. Since then each has one, with the plain number and not the constant's name, so that a change of the limit fails as well.
 
-| Package | Noticed | Not noticed |
-|---|---|---|
-| `pkg/net` | Starting connections, those of one network, calls of one address, all times but two, unasked bytes and what counts more, a question's length, questions and transactions that wait in bytes, the number of these questions, transactions that are wanted, wrong and refused ones, known nodes | All 50 connections, questions to one node, transactions wanted of one node, remembered hashes, sources, the number of groups for the pool, what waits to be told or sent, 10 MiB for an answer and the 60 s for late ones, calls at once, callers, steps and bodies on the way |
-| `pkg/wire` | The handshake, the first message, announced hashes, wanted things | Entries of a list, parts, proofs and nodes of `snap`, records, packets of discovery |
-| `pkg/peers`, `pkg/seek` | Payloads that wait, nodes that a user names | The bytes of those payloads, blocks and bytes for others, invalid blocks, transactions in line and those seen before, older headers, misses, pings and nodes that were asked |
-| `pkg/live` | Everything of the pool, blobs of one transaction, the blocks in front | Invalid blocks, bytes of transfers |
-| `pkg/rpc` | Batches, values, depth, rounds, accesses, changes, blocks and bytes of logs, their topics and values, fee history, slots of a proof, `eth_simulateV1`, bodies, blobs, orders | The size of a body and of an answer, gas of calls and estimates, blobs of a call, bytes of traces, entries of a payload |
-| `pkg/rpc_server` | The age of a token, long work | 20 s for the work, which its test sets to less |
+What no test holds:
 
-"Not noticed" means that the limit is only in the code, and was read there. Some of them were tried on a running client all the same, on this machine only:
+- `MOST_OLDER` and `MOST_MISSES` in `pkg/peers/gather.blood`: how many headers the search for older blocks holds, and how often a node may lack one.
+- The 1,000 sessions of discovery v5. The tests of `vendor/discv5` set fewer.
+- The connections of both ports and their times for slow callers. They are numbers that Blood's HTTP gets, and `tools/drive.py` tries the connections.
+- 1,000,000 entries in a list of a payload. It isn't needed: a request can't have more values than that. It is there since the function that reads a list wants a number.
+
+The tests are in `limits_tests.blood` of `pkg/net`, `pkg/wire`, `pkg/peers`, `pkg/live` and `pkg/rpc`, in `pkg/net/table_limits_tests.blood`, `pkg/rpc/sizes_tests.blood`, `pkg/rpc_server/waits_tests.blood`, and beside what they are about.
+
+Some limits were also tried on a running client, on this machine only:
 
 - `tools/drive.py` has the body and the head of a request, chunks, tokens, connections, calls and estimates with 50 million gas, batches, and callers that leave.
 - Slow senders: 128 connections that each promise 5 MiB and send nothing cost 13 MiB, and a new caller got in after 11 s. 127 bodies that never end cost 654 MiB, which are free again after 60 s.
