@@ -1,0 +1,250 @@
+/// Numbers modulo bn254's prime p, which has 254 bits.
+///
+/// A number x is kept in Montgomery's form, as x·R modulo p for R = 2²⁵⁶: then a product needs no long division. Sums of
+/// products get one reduction for all of them, as reductions are half of the work otherwise (Longa, "Efficient
+/// Algorithms for Large Prime Characteristic Fields and Their Application to Bilinear Pairings").
+namespace bn254
+
+/// Below p. The lowest limb comes first.
+@derive(Copy, Eq)
+pub struct Fp { priv limbs: [u64; 4] }
+
+priv const P: [u64; 4] = [0x3c20_8c16_d87c_fd47, 0x9781_6a91_6871_ca8d, 0xb850_45b6_8181_585d, 0x3064_4e72_e131_a029]
+
+/// -1 / p modulo 2⁶⁴
+priv const K: u64 = 0x87d2_0782_e486_6389
+
+/// R² modulo p
+priv const SQUARE: Fp = Fp { limbs: [0xf32c_fc5b_538a_fa89, 0xb5e7_1911_d445_01fb, 0x47ab_1eff_0a41_7ff6, 0x06d8_9f71_cab8_351f] }
+
+priv const ZERO: Fp = Fp { limbs: [0; 4] }
+priv const ONE: Fp = Fp { limbs: [0xd35d_438d_c58f_0d9d, 0x0a78_eb28_f5c7_0b3d, 0x666e_a36f_7879_462c, 0x0e0a_77c1_9a07_df2f] }
+
+/// A sum of products, while a reduction takes one limb after the other from its lower end
+@derive(Copy)
+priv struct Sum { s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64 }
+
+priv const NOTHING: Sum = Sum { s0: 0, s1: 0, s2: 0, s3: 0, s4: 0, s5: 0 }
+
+/// A number times a limb. The upper half of each product goes to the lower half of the next, in one chain of carries.
+@inline(always)
+priv fn row(a: [u64; 4], y: u64) -> (u64, u64, u64, u64, u64) {
+    let p0 = std.u64.mul_wide(a[0], y)
+    let p1 = std.u64.mul_wide(a[1], y)
+    let p2 = std.u64.mul_wide(a[2], y)
+    let p3 = std.u64.mul_wide(a[3], y)
+    let (r1, c) = p1.lo.carrying_add(p0.hi, false)
+    let (r2, c) = p2.lo.carrying_add(p1.hi, c)
+    let (r3, c) = p3.lo.carrying_add(p2.hi, c)
+    let (r4, _) = p3.hi.carrying_add(0, c)
+    (p0.lo, r1, r2, r3, r4)
+}
+
+/// Adds a·y where the sum stays below 2³²⁰.
+@inline(always)
+priv fn Sum.add(s: Sum, a: Fp, y: u64) -> Sum {
+    let (r0, r1, r2, r3, r4) = row(a.limbs, y)
+    let (s0, c) = s.s0.carrying_add(r0, false)
+    let (s1, c) = s.s1.carrying_add(r1, c)
+    let (s2, c) = s.s2.carrying_add(r2, c)
+    let (s3, c) = s.s3.carrying_add(r3, c)
+    let (s4, _) = s.s4.carrying_add(r4, c)
+    Sum { s0, s1, s2, s3, s4, s5: 0 }
+}
+
+/// The same where it may be more
+@inline(always)
+priv fn Sum.add_over(s: Sum, a: Fp, y: u64) -> Sum {
+    let (r0, r1, r2, r3, r4) = row(a.limbs, y)
+    let (s0, c) = s.s0.carrying_add(r0, false)
+    let (s1, c) = s.s1.carrying_add(r1, c)
+    let (s2, c) = s.s2.carrying_add(r2, c)
+    let (s3, c) = s.s3.carrying_add(r3, c)
+    let (s4, c) = s.s4.carrying_add(r4, c)
+    let (s5, _) = s.s5.carrying_add(0, c)
+    Sum { s0, s1, s2, s3, s4, s5 }
+}
+
+/// Adds the multiple of p that makes the lowest limb 0, and takes that limb away.
+@inline(always)
+priv fn Sum.step(s: Sum) -> Sum {
+    let (r0, r1, r2, r3, r4) = row(P, s.s0.wrapping_mul(K))
+    let (_, c) = s.s0.carrying_add(r0, false)
+    let (s0, c) = s.s1.carrying_add(r1, c)
+    let (s1, c) = s.s2.carrying_add(r2, c)
+    let (s2, c) = s.s3.carrying_add(r3, c)
+    let (s3, c) = s.s4.carrying_add(r4, c)
+    let (s4, _) = s.s5.carrying_add(0, c)
+    Sum { s0, s1, s2, s3, s4, s5: 0 }
+}
+
+/// Takes p away from a number below 2²⁵⁶ if it isn't below p.
+@inline(always)
+priv fn reduced(a: [u64; 4]) -> [u64; 4] {
+    let (rest, is_below) = difference(a, P)
+    if is_below { a } else { rest }
+}
+
+/// What the last step leaves is below 2²⁵⁶.
+@inline(always)
+priv fn Sum.end(s: Sum) -> [u64; 4] { reduced([s.s0, s.s1, s.s2, s.s3]) }
+
+/// The sum of two numbers, if it is below 2²⁵⁶
+@inline(always)
+priv fn sum(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s0, c) = a[0].carrying_add(b[0], false)
+    let (s1, c) = a[1].carrying_add(b[1], c)
+    let (s2, c) = a[2].carrying_add(b[2], c)
+    let (s3, _) = a[3].carrying_add(b[3], c)
+    [s0, s1, s2, s3]
+}
+
+/// The difference, and whether it went below 0
+@inline(always)
+priv fn difference(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (d0, c) = a[0].borrowing_sub(b[0], false)
+    let (d1, c) = a[1].borrowing_sub(b[1], c)
+    let (d2, c) = a[2].borrowing_sub(b[2], c)
+    let (d3, c) = a[3].borrowing_sub(b[3], c)
+    ([d0, d1, d2, d3], c)
+}
+
+/// `a` times any number of four limbs. Each step leaves less than 2p, and the last one less than p·b / R + p.
+@inline(always)
+priv fn product(a: Fp, b: [u64; 4]) -> Fp {
+    Fp { limbs: NOTHING.add(a, b[0]).step().add(a, b[1]).step().add(a, b[2]).step().add(a, b[3]).step().end() }
+}
+
+@inline(always)
+pub fn Fp.times(a: Fp, b: Fp) -> Fp { product(a, b.limbs) }
+
+@inline(always)
+pub fn Fp.plus(a: Fp, b: Fp) -> Fp { Fp { limbs: reduced(sum(a.limbs, b.limbs)) } }
+
+@inline(always)
+pub fn Fp.minus(a: Fp, b: Fp) -> Fp {
+    let (rest, is_below) = difference(a.limbs, b.limbs)
+    Fp { limbs: if is_below { sum(rest, P) } else { rest } }
+}
+
+@inline(always)
+pub fn Fp.half(a: Fp) -> Fp {
+    // The prime is odd, so either the number or its sum with the prime is even.
+    let even = if a.limbs[0] & 1 == 1 { sum(a.limbs, P) } else { a.limbs }
+    Fp {
+        limbs: [
+            even[0] >> 1 | even[1] << 63, even[1] >> 1 | even[2] << 63, even[2] >> 1 | even[3] << 63, even[3] >> 1,
+        ],
+    }
+}
+
+/// a·(b + c). The sum needs no reduction, as `product` takes any number there.
+@inline(always)
+pub fn Fp.times_sum(a: Fp, b: Fp, c: Fp) -> Fp { product(a, sum(b.limbs, c.limbs)) }
+
+/// The prime less `a`. For 0 that is the prime itself, which only the second factors of products may be.
+@inline(always)
+pub fn Fp.mirrored(a: Fp) -> Fp {
+    let (rest, _) = difference(P, a.limbs)
+    Fp { limbs: rest }
+}
+
+pub fn Fp.power(a: Fp, exponent: [u64; 4]) -> Fp {
+    let result = ONE
+    for i in 0..256 {
+        let at = 255 - i
+        result = result.times(result)
+        if exponent[at / 64] >> (at % 64) & 1 == 1 { result = result.times(a) }
+    }
+    result
+}
+
+/// By Fermat's little theorem. That of 0 is 0.
+pub fn Fp.inverse(a: Fp) -> Fp { a.power([P[0] - 2, P[1], P[2], P[3]]) }
+
+/// Reads 32 bytes from `at` on, the highest first, if they are a number below p.
+pub fn Fp.read(bytes: [u8], at: u64) -> Option<Fp> {
+    let limbs: [u64; 4] = [0; 4]
+    for i in 0..4 { limbs[i] = std.bytes.load_u64_be(bytes, at + 24 - 8 * i) }
+    let (_, is_below) = difference(limbs, P)
+    if is_below { .Some(product(SQUARE, limbs)) } else { .None }
+}
+
+/// The number itself, out of Montgomery's form
+pub fn Fp.leave(a: Fp) -> [u64; 4] { product(a, [1, 0, 0, 0]).limbs }
+
+/// c0 + c1·u, where u² is -1
+@derive(Copy, Eq)
+pub struct Pair { priv c0: Fp, priv c1: Fp }
+
+priv const PAIR_ZERO: Pair = Pair { c0: ZERO, c1: ZERO }
+priv const PAIR_ONE: Pair = Pair { c0: ONE, c1: ZERO }
+
+/// a.c0·b.c0 + a.c1·b.c1, where all four may be as large as p. Each step leaves less than 3p.
+@inline(always)
+priv fn dot(a: Pair, b: Pair) -> Fp {
+    let s = NOTHING
+    for i in 0..4 { s = s.add(a.c0, b.c0.limbs[i]).add(a.c1, b.c1.limbs[i]).step() }
+    Fp { limbs: s.end() }
+}
+
+/// The sum of three such. As p is 0.19·R, each step leaves less than 7p, which may take a fifth limb, and the last one
+/// less than 6p·p / R + p, which is 2.14·p.
+@inline
+priv fn dot_three(a: Pair, b: Pair, c: Pair, d: Pair, e: Pair, f: Pair) -> Fp {
+    let s = NOTHING
+    for i in 0..4 {
+        s = s.add(a.c0, b.c0.limbs[i]).add(a.c1, b.c1.limbs[i])
+        s = s.add(c.c0, d.c0.limbs[i]).add_over(c.c1, d.c1.limbs[i])
+        s = s.add_over(e.c0, f.c0.limbs[i]).add_over(e.c1, f.c1.limbs[i]).step()
+    }
+    Fp { limbs: reduced(s.end()) }
+}
+
+@inline(always)
+pub fn Pair.plus(a: Pair, b: Pair) -> Pair { Pair { c0: a.c0.plus(b.c0), c1: a.c1.plus(b.c1) } }
+
+@inline(always)
+pub fn Pair.minus(a: Pair, b: Pair) -> Pair { Pair { c0: a.c0.minus(b.c0), c1: a.c1.minus(b.c1) } }
+
+@inline(always)
+pub fn Pair.twice(a: Pair) -> Pair { a.plus(a) }
+
+@inline(always)
+pub fn Pair.thrice(a: Pair) -> Pair { a.plus(a).plus(a) }
+
+@inline(always)
+pub fn Pair.half(a: Pair) -> Pair { Pair { c0: a.c0.half(), c1: a.c1.half() } }
+
+@inline(always)
+pub fn Pair.opposite(a: Pair) -> Pair { PAIR_ZERO.minus(a) }
+
+@inline(always)
+pub fn Pair.conjugate(a: Pair) -> Pair { Pair { c0: a.c0, c1: ZERO.minus(a.c1) } }
+
+@inline
+pub fn Pair.times(a: Pair, b: Pair) -> Pair {
+    Pair { c0: dot(a, Pair { c0: b.c0, c1: b.c1.mirrored() }), c1: dot(a, Pair { c0: b.c1, c1: b.c0 }) }
+}
+
+/// (a0 + a1)·(a0 - a1) and 2·a0·a1
+@inline
+pub fn Pair.square(a: Pair) -> Pair {
+    Pair { c0: a.c0.minus(a.c1).times_sum(a.c0, a.c1), c1: a.c1.times_sum(a.c0, a.c0) }
+}
+
+/// Times a number of the field below
+@inline
+pub fn Pair.scale(a: Pair, by: Fp) -> Pair { Pair { c0: a.c0.times(by), c1: a.c1.times(by) } }
+
+/// Times ξ = 9 + u, of which the tower takes the sixth root
+@inline
+pub fn Pair.times_xi(a: Pair) -> Pair {
+    let nine = a.twice().twice().twice().plus(a)
+    Pair { c0: nine.c0.minus(a.c1), c1: nine.c1.plus(a.c0) }
+}
+
+pub fn Pair.inverse(a: Pair) -> Pair {
+    let i = dot(a, a).inverse()
+    Pair { c0: a.c0.times(i), c1: ZERO.minus(a.c1.times(i)) }
+}

@@ -1,0 +1,213 @@
+/// The optimal ate pairing (Vercauteren), and the check that a product of pairings is 1.
+///
+/// bn254 is y² = x³ + 3. Its first group has all points with coordinates in `Fp`, its second one those of order r on the
+/// twist y² = x³ + 3 / ξ with coordinates in `Pair`. A point (x, y) of the twist is (x·w², y·w³) on the curve. The
+/// curve's parameter is x = 4965661367192848881, and all else follows from it: p, r, and 6·x + 2 for the loop.
+namespace bn254
+
+/// 3 / ξ, and three times that
+priv const TWIST: Pair = Pair {
+    c0: Fp { limbs: [0x3bf9_38e3_77b8_02a8, 0x020b_1b27_3633_535d, 0x26b7_edf0_4975_5260, 0x2514_c632_4384_a86d] },
+    c1: Fp { limbs: [0x38e7_eccc_d1dc_ff67, 0x65f0_b37d_93ce_0d3e, 0xd749_d0dd_22ac_00aa, 0x0141_b9ce_4a68_8d4d] },
+}
+priv const TWIST_3: Pair = Pair {
+    c0: Fp { limbs: [0x3baa_927c_b62e_0d6a, 0xd71e_7c52_d1b6_64fd, 0x0387_3e63_d95d_4664, 0x0e75_b5b1_082a_b8f4] },
+    c1: Fp { limbs: [0xaab7_c666_7596_fe35, 0x31d2_1a78_bb6a_27ba, 0x85dd_7297_6804_01ff, 0x03c5_2d6a_df39_a7e9] },
+}
+
+/// 3, for the curve itself
+priv const THREE: Fp = Fp { limbs: [0x7a17_caa9_50ad_28d7, 0x1f6a_c17a_e155_21b9, 0x334b_ea4e_696b_d284, 0x2a1f_6744_ce17_9d8e] }
+
+/// 6·x + 2 and x as sums of powers of 2 with these factors, the lowest first. The digits other than 0 are odd, and few.
+priv const LOOP: [i8; 66] = [
+    0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 0, 0, 0, -1, 0, 0,
+    1, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 1,
+]
+priv const X: [i8; 63] = [
+    1, 0, 0, 0, -1, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, -7, 0, 0, 0, 7, 0, 0, 0, 0, 5, 0, 0, 0, 0, 1, 0,
+    0, 0, -3, 0, 0, 0, -5, 0, 0, 0, 5, 0, 0, 0, 0, 3, 0, 0, 0, -3, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 1,
+]
+
+/// A point of the twist other than the one at infinity
+@derive(Copy, Eq)
+pub struct G2 { priv x: Pair, priv y: Pair }
+
+/// A point (x / z, y / z) of the twist. It is at infinity if z is 0.
+@derive(Copy)
+pub struct Runner { x: Pair, y: Pair, z: Pair }
+
+/// A line on the twist. At the curve's point (x, y) it is `at_y`·y + `at_x`·x·w + `rest`·w³, up to a factor from `Pair`,
+/// which the last power of a pairing turns into 1.
+@derive(Copy)
+pub struct Line { at_y: Pair, at_x: Pair, rest: Pair }
+
+/// A pair of points in a product of pairings. If the first one is at infinity, the pairing is 1, but the second one is
+/// followed all the same to check its order.
+@derive(Copy)
+priv struct Duo { is_one: bool, x: Fp, y: Fp, q: G2, t: Runner }
+
+/// Doubles the point, and gives the tangent there. The formulas of this and of `add` are those of Aranha, Karabina,
+/// Longa, Gebotys and López, "Faster explicit formulas for computing pairings over ordinary curves".
+pub fn Runner.double(mut t: Runner) -> Line {
+    let a = t.x.times(t.y).half()
+    let b = t.y.square()
+    let c = t.z.square()
+    let e = c.times(TWIST_3)
+    let f = e.thrice()
+    let g = b.plus(f).half()
+    let h = t.y.plus(t.z).square().minus(b.plus(c))
+    let line = Line { at_y: h.opposite(), at_x: t.x.square().thrice(), rest: e.minus(b) }
+    t.x = a.times(b.minus(f))
+    t.y = g.square().minus(e.square().thrice())
+    t.z = b.times(h)
+    line
+}
+
+/// Adds another point, and gives the line through both. If they are the same or opposite, z becomes 0 and stays so.
+pub fn Runner.add(mut t: Runner, q: G2) -> Line {
+    let o = t.y.minus(q.y.times(t.z))
+    let l = t.x.minus(q.x.times(t.z))
+    let d = l.square()
+    let e = l.times(d)
+    let g = t.x.times(d)
+    let h = e.plus(t.z.times(o.square())).minus(g.twice())
+    t.x = l.times(h)
+    t.y = o.times(g.minus(h)).minus(e.times(t.y))
+    t.z = e.times(t.z)
+    Line { at_y: l, at_x: o.opposite(), rest: o.times(q.x).minus(l.times(q.y)) }
+}
+
+/// The map of the twist that is (x, y) → (xᵖ, yᵖ) on the curve
+pub fn G2.psi(q: G2) -> G2 { G2 { x: q.x.conjugate().times(GAMMA[2]), y: q.y.conjugate().times(GAMMA[3]) } }
+
+pub fn G2.opposite(q: G2) -> G2 { G2 { x: q.x, y: q.y.opposite() } }
+
+@inline
+priv fn Duo.apply(d: Duo, line: Line, mut f: Fp12) {
+    if !d.is_one { f = f.times_line(line.at_y.scale(d.y), line.at_x.scale(d.x), line.rest) }
+}
+
+/// The product of the pairings before their last power, or nothing if some point of the twist has the wrong order.
+///
+/// The loop shows the latter by itself. It ends with (6·x + 2)·q + ψ(q) - ψ²(q) for each point q. On the points of order
+/// r, ψ multiplies by p, and r divides 6·x + 2 + p - p² + p³, so that this is -ψ³(q). For any other point where it is so,
+/// 6·x + 2 + ψ - ψ² + ψ³ gives infinity, and then the point's order divides the norm of that. But this norm and the number
+/// of points of the twist have only r in common. A step that would add the same point or its opposite, which the formulas
+/// can't do, never comes for the right order, and leaves z = 0 for any other. (All this is from eth-rattle.)
+priv fn miller_loop(mut duos: Vec<Duo>) -> Option<Fp12> {
+    let f = FP12_ONE
+    for i in 1..LOOP.len() {
+        let digit = LOOP[LOOP.len() - 1 - i]
+        if i != 1 { f = f.square() }
+        for d in mut duos {
+            let line = d.t.double()
+            d.apply(line, mut f)
+            if digit != 0 {
+                let line = d.t.add(if digit > 0 { d.q } else { d.q.opposite() })
+                d.apply(line, mut f)
+            }
+        }
+    }
+    for d in mut duos {
+        let q1 = d.q.psi()
+        let q2 = q1.psi()
+        let line = d.t.add(q1)
+        d.apply(line, mut f)
+        let line = d.t.add(q2.opposite())
+        d.apply(line, mut f)
+        let end = q2.psi().opposite()
+        if d.t.z == PAIR_ZERO || d.t.x != end.x.times(d.t.z) || d.t.y != end.y.times(d.t.z) { return .None }
+    }
+    .Some(f)
+}
+
+/// The power x of an element that conjugation inverts
+pub fn Fp12.to_x(a: Fp12) -> Fp12 {
+    let square = a.square_unitary()
+    let a3 = a.times(square)
+    let a5 = a3.times(square)
+    let odd = [a, a3, a5, a5.times(square)]
+    let result = a
+    for i in 1..X.len() {
+        result = result.square_unitary()
+        let digit = X[X.len() - 1 - i]
+        if digit > 0 { result = result.times(odd[digit.to_u64() / 2]) }
+        if digit < 0 { result = result.times(odd[(-digit).to_u64() / 2].conjugate()) }
+    }
+    result
+}
+
+/// The power (p¹² - 1) / r, up to a factor that doesn't matter for a comparison with 1. First p⁶ - 1 and p² + 1, and then
+/// (p⁴ - p² + 1) / r in the way of Scott, Benger, Charlemagne, Dominguez Perez and Kachisa, "On the final exponentiation
+/// for calculating pairings on ordinary elliptic curves".
+pub fn Fp12.last_power(a: Fp12) -> Fp12 {
+    let f = a.conjugate().times(a.inverse())
+    f = f.frobenius().frobenius().times(f)
+    let fp = f.frobenius()
+    let fp2 = fp.frobenius()
+    let fx = f.to_x()
+    let fx2 = fx.to_x()
+    let fx3 = fx2.to_x()
+    let fx2p = fx2.frobenius()
+    let y0 = fp.times(fp2).times(fp2.frobenius())
+    let y1 = f.conjugate()
+    let y2 = fx2p.frobenius()
+    let y3 = fx.frobenius().conjugate()
+    let y4 = fx.times(fx2p).conjugate()
+    let y5 = fx2.conjugate()
+    let y6 = fx3.times(fx3.frobenius()).conjugate()
+    let t0 = y6.square_unitary().times(y4).times(y5)
+    let t1 = y3.times(y5).times(t0).square_unitary().times(t0.times(y2)).square_unitary()
+    t1.times(y1).square_unitary().times(t1.times(y0))
+}
+
+/// A point of the first group from 64 bytes, where only zeros stand for the one at infinity
+pub enum First { Bad, Infinity, At { x: Fp, y: Fp } }
+
+pub fn First.read(input: [u8], at: u64) -> First {
+    let .Some(x) = Fp.read(input, at) else { return .Bad }
+    let .Some(y) = Fp.read(input, at + 32) else { return .Bad }
+    if x == ZERO && y == ZERO { return .Infinity }
+    if y.times(y) != x.times(x).times(x).plus(THREE) { return .Bad }
+    .At { x, y }
+}
+
+/// The same for the twist, from 128 bytes. In each coordinate, the part with u comes first. The point may have the wrong
+/// order.
+pub enum Second { Bad, Infinity, At(G2) }
+
+pub fn Second.read(input: [u8], at: u64) -> Second {
+    let .Some(x1) = Fp.read(input, at) else { return .Bad }
+    let .Some(x0) = Fp.read(input, at + 32) else { return .Bad }
+    let .Some(y1) = Fp.read(input, at + 64) else { return .Bad }
+    let .Some(y0) = Fp.read(input, at + 96) else { return .Bad }
+    let x = Pair { c0: x0, c1: x1 }
+    let y = Pair { c0: y0, c1: y1 }
+    if x == PAIR_ZERO && y == PAIR_ZERO { return .Infinity }
+    if y.square() != x.square().times(x).plus(TWIST) { return .Bad }
+    .At(G2 { x, y })
+}
+
+/// Whether the product of the pairings of all pairs of points is 1, for pairs of 192 bytes each. Nothing if the length
+/// is wrong, or something isn't a point of its group. The product of no pairings is 1.
+pub fn check_pairing(input: [u8]) -> Option<bool> {
+    if input.len() % 192 != 0 { return .None }
+    let duos: Vec<Duo> = Vec.with_capacity(input.len() / 192)
+    for i in 0..input.len() / 192 {
+        let p = First.read(input, 192 * i)
+        if p is .Bad { return .None }
+        match Second.read(input, 192 * i + 64) {
+            .Bad => return .None,
+            .Infinity => {}
+            .At(q) => {
+                let t = Runner { x: q.x, y: q.y, z: PAIR_ONE }
+                duos.push(match p {
+                    .At { x, y } => Duo { is_one: false, x, y, q, t },
+                    _ => Duo { is_one: true, x: ZERO, y: ZERO, q, t },
+                })
+            }
+        }
+    }
+    let .Some(f) = miller_loop(mut duos) else { return .None }
+    .Some(f == FP12_ONE || f.last_power() == FP12_ONE)
+}

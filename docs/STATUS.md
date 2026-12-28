@@ -17,3 +17,12 @@ Only blocks from Osaka on, with BPO1 and BPO2. Earlier forks aren't covered, and
 1. Tests with real kills
 2. Reorganizations
 3. Speed
+
+## Crypto: precompiled contracts on curves
+
+[CRYPTO.md](CRYPTO.md) says how they work.
+
+| Contract | State |
+|---|---|
+| 8, bn254 pairing | Works. All official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3) that call no other missing contract pass on the EVM alone: 29,567 passed, 0 failed |
+| 10, KZG point evaluation, and 11 to 17, BLS12-381 | Missing: 2,964 of these tests aren't checked for that reason |
