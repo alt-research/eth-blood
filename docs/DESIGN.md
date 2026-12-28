@@ -121,9 +121,9 @@ No task reads anymore when the block is over, whether it ended well or not, sinc
 A run ahead has a price beside the transaction's own work: somebody writes down what it leaves, the others hear of it, and the block compares and takes it. On a server that was 8 µs for each plain transfer, and the block needs 1 to 3 µs to run one itself. In a block with 2,857 transfers of one sender, each one depends on the one before, so everybody ran after the same account. That block took 51 ms with 12 helpers and 27 without. So:
 
 - **What only moves ether doesn't run ahead** (`is_simple`): a transaction to an account without code, with no input, access list, blobs or delegations. A helper reads the two accounts, 16 transactions at a time, so that the block doesn't wait for the disk. If it finds a code at the target, the transaction runs ahead like any other. Whoever sends something else in the same block and gets ether from such a transaction may not have been able to pay before, so the others are told of these gifts at the start (`show_gifts`).
-- **One task runs the transactions of a sender, one after the other** (`run_line`). They almost always depend on each other, at least by the nonce. The second one may begin only when the first one has run, ahead or in the block.
-- **Small blocks get fewer helpers** (`worth`): one for each 2^20 of gas, and one for each 64 that only move ether.
-- **Only news that may matter wakes somebody.** If nobody has begun a transaction that comes later, a changed guess makes nothing old (`Signals.furthest`).
+- **One task runs the transactions of a sender, one after the other** (`run_line`). They almost always depend on each other, at least by the nonce. The second one may begin only when the first one has run, ahead or in the block. If a whole block has only one sender, there is nothing to win, and nothing runs ahead
+- **Small blocks get fewer helpers** (`worth`): one for each 2^20 of gas, but no more than there are senders, and one more for each 64 transactions that only move ether
+- **Only news that may matter wakes somebody.** If nobody has begun a transaction that comes later, a changed guess makes nothing old (`Signals.furthest`)
 - **What a lock guards is small.** Blood moves all of it out of its place and back at every look ([BLOOD.md](BLOOD.md)), and tasks without work look at all places. What a transaction has left takes 800 bytes, so it lies in a list of one behind the lock.
 
 None of this decides what is right. That is still only `World.agrees`.
