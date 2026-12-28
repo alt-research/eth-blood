@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""What does ethblood make of its files after a power cut, or if they don't belong together?
+
+    tools/torn-store.py cuts ETHBLOOD COUNT [SEED]
+    tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
+
+First a client builds a chain, with kills and starts on the way, and with small tables, so that the database saves and merges its
+files all the time.
+
+`cuts` has strace write down each call of the client that changes a file. From that it makes the folder as a disk could have it if
+the power went away at some moment: what was synced is there, and of the rest any part, by pages or sectors. The same goes for the
+names in a folder, of which any number of the last ones that weren't synced may be missing. After each cut the client has to
+start, have every block that it had been told to take as its head, know the right state, and go on with the next blocks. This
+needs Linux and strace, but no root and no disk of its own. What a drive loses although it has called it written isn't covered.
+
+`mixed` puts files of two moments together, or changes two files. Then the client may refuse to start if it says why, and it may
+come back with an older head. What it may never do is to give a wrong answer or to call a right block invalid.
+
+THREADS says how many clients run at once (8). The end is 1 if anything was wrong, and KEEP=1 keeps the folders of such cases.
+"""
+import collections
+import concurrent.futures
+import http.client
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from drive import GENESIS, ZERO, Client, Port, free_port, hexed, keccak, transaction
+
+ME = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
+SLOTS = (1, 40, 77, 400)
+# For i from 40 to 1: slot i * input becomes i + the number of the block
+WRITER = bytes.fromhex("60285b8043018160003502556001900380600257" + "00")
+CREATE = b"\x60" + bytes([len(WRITER)]) + b"\x80\x60\x09\x5f\x39\x5f\xf3" + WRITER
+CALLS = "openat,creat,write,pwrite64,writev,pwritev,pwritev2,fsync,fdatasync,rename,renameat,renameat2,unlink,unlinkat,rmdir"
+CALLS += ",mkdir,mkdirat,ftruncate,truncate,fallocate,close,lseek,dup,dup2,dup3,link,linkat,copy_file_range,sendfile"
+
+
+class Quiet(Client):
+    """A client that writes its news into a file, with small tables, and maybe under strace"""
+
+    calls = None
+
+    def start(self):
+        engine, public, secret = free_port(), free_port(), self.folder + "/jwt.hex"
+        args = [self.program, "--genesis", self.genesis, "--folder", self.folder + "/data", "--jwt-secret", secret]
+        args += ["--engine-port", str(engine), "--port", str(public), "--test-tables", "20000"]
+        if self.calls:
+            args = ["strace", "-f", "-qq", "-ttt", "-xx", "-s", "1000000000", "-e", "trace=" + CALLS, "-o", self.calls] + args
+        with open(self.folder + "/said.txt", "w") as said:
+            self.process = subprocess.Popen(args, stderr=said, stdout=said)
+        until = time.time() + 60
+        while True:
+            if self.process.poll() is not None:
+                raise SystemError(self.said())
+            try:
+                socket.create_connection(("127.0.0.1", public), timeout=5).close()
+                break
+            except ConnectionRefusedError:
+                assert time.time() < until, "it doesn't open its ports"
+                time.sleep(0.02)
+        self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
+        self.engine, self.public = Port(engine, self.key), Port(public)
+
+    def said(self):
+        return open(self.folder + "/said.txt").read()
+
+    def stop(self, how):
+        pid = self.process.pid
+        if self.calls:
+            pid = int(open("/proc/%d/task/%d/children" % (pid, pid)).read().split()[0])
+        os.kill(pid, how)
+        self.process.wait()
+
+
+def state_of(client):
+    """What the client says of a few things at its head, and None for an error"""
+    ask = [client.public.full("eth_getBalance", ME, "latest")]
+    ask += [client.public.full("eth_getStorageAt", client.contract, hex(k), "latest") for k in SLOTS]
+    return [it.get("result") for it in ask]
+
+
+class Chain:
+    """Blocks with their payloads, and what is true after each. `stops` has what to do after some of them."""
+
+    def __init__(self, client, count, dice, after):
+        self.blocks, self.at = [], {}
+        head, time_of = client.first()
+        client.public("eth_sendRawTransaction", transaction(0, b"", data=CREATE, gas=300_000))
+        nonce = 1
+        for i in range(count):
+            for _ in range(dice.randrange(1, 5)):
+                to = bytes.fromhex(self.contract[2:]) if i and dice.random() < 0.7 else dice.randbytes(20)
+                data = dice.randrange(1, 40).to_bytes(32, "big")
+                client.public("eth_sendRawTransaction", transaction(nonce, to, 0, data, 2_000_000 if i else 30_000))
+                nonce += 1
+            time_of += 12
+            built = client.build(head, time_of)
+            head = built["executionPayload"]["blockHash"]
+            safe = self.blocks[-1][0] if self.blocks else ZERO
+            client.choose(head, safe=safe, finalized=self.blocks[-5][0] if i >= 5 else ZERO)
+            told = time.time()
+            if i == 0:
+                raw = bytes.fromhex(built["executionPayload"]["transactions"][0][2:])
+                self.contract = client.public("eth_getTransactionReceipt", hexed(keccak(raw)))["contractAddress"]
+                client.contract = self.contract
+            self.at[head] = i
+            self.blocks.append((head, built, state_of(client), told))
+            after(i)
+
+    def judge(self, program, folder, more):
+        """Starts a client on a folder. Gives what became of it, and the block of its head or None."""
+        client = Quiet.__new__(Quiet)
+        client.program, client.folder, client.genesis, client.contract = program, folder, GENESIS, self.contract
+
+        def end():
+            why = client.said().strip().split("\n")[-1]
+            if not why or "panic" in why:
+                return "WRONG: it stops without a reason", None
+            return "doesn't start: " + re.sub(r"/\S+|[0-9a-f]{6,}|\d+", "#", why)[:110], None
+
+        try:
+            try:
+                client.start()
+                return self.judge_running(client, more)
+            except SystemError:
+                return end()
+            except (OSError, http.client.HTTPException) as why:
+                # It can end just after its ports are open.
+                time.sleep(1)
+                return ("no answer: %r" % why, None) if client.process.poll() is None else end()
+        finally:
+            if hasattr(client, "process"):
+                client.kill()
+
+    def judge_running(self, client, more):
+        now = client.public.full("eth_getBlockByNumber", "latest", False).get("result")
+        if not now:
+            return "an error for its head", None
+        if now["hash"] not in self.at and now["number"] != "0x0":
+            return "WRONG: a head that nobody has chosen", None
+        first = i = self.at.get(now["hash"], -1)
+        if i >= 0 and self.differs(client, i):
+            return "WRONG: another state at its head: " + self.differs(client, i), first
+        errors = 0
+        for k in range(i + 1, min(i + 1 + more, len(self.blocks))):
+            head, built, _, _ = self.blocks[k]
+            given = [built["executionPayload"], built["hashes"], built["root"], built["executionRequests"]]
+            answer = client.engine.full("engine_newPayloadV4", *given)
+            if "error" in answer:
+                return "a payload gets an error", first
+            if answer["result"]["status"] == "INVALID":
+                return "WRONG: a right block is invalid: " + str(answer["result"]), first
+            if answer["result"]["status"] != "VALID":
+                return "a payload gets " + answer["result"]["status"], first
+            state = {"headBlockHash": head, "safeBlockHash": ZERO, "finalizedBlockHash": ZERO}
+            if "error" in client.engine.full("engine_forkchoiceUpdatedV3", state, None):
+                return "a choice gets an error", first
+            if self.differs(client, k):
+                return "WRONG: another state after the next blocks: " + self.differs(client, k), first
+            i = k
+        for k in range(0, i + 1, max(1, i // 8)):
+            answer = client.public.full("eth_getBlockByNumber", hex(k + 1), False)
+            errors += "error" in answer
+            if "error" not in answer and (answer["result"] or {}).get("hash") != self.blocks[k][0]:
+                return "WRONG: another block %d" % (k + 1), first
+        client.kill()
+        args = [client.program, "--genesis", GENESIS, "--folder", client.folder + "/data", "--jwt-secret", client.folder + "/jwt.hex"]
+        out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if out.returncode:
+            return "goes on, but a look at everything finds a fault", first
+        return "an error for an older block" if errors else "all right", first
+
+    def differs(self, client, i):
+        for got, right in zip(state_of(client), self.blocks[i][2]):
+            if got is not None and got != right:
+                return "%s and not %s" % (got, right)
+        return ""
+
+
+class File:
+    def __init__(self, folder=False):
+        # What is safe, and the changes since then. A folder has names, and a file has bytes.
+        self.is_folder, self.safe, self.later = folder, {} if folder else b"", []
+
+    def with_changes(self, count):
+        """What is there after the first `count` changes"""
+        if self.is_folder:
+            out = dict(self.safe)
+            for old, new, what in self.later[:count]:
+                if old is not None:
+                    out.pop(old, None)
+                if new is not None:
+                    out[new] = what
+            return out
+        out = bytearray(self.safe)
+        for at, data in self.later[:count]:
+            if data is None:
+                out = out[:at] + bytes(max(0, at - len(out)))
+            else:
+                out += bytes(max(0, at - len(out)))
+                out[at : at + len(data)] = data
+        return bytes(out)
+
+    def sync(self, count):
+        self.safe = self.with_changes(count)
+        del self.later[:count]
+
+
+class Disk:
+    """The files below a folder as the calls leave them, with what is certainly on the disk"""
+
+    def __init__(self, top):
+        self.top, self.root, self.open, self.unknown = top, File(True), {}, collections.Counter()
+
+    def find(self, path):
+        """The folder of a path and its name there, or nothing if it isn't one of ours"""
+        if path != self.top and not path.startswith(self.top + "/"):
+            return None, None
+        parts, at = path[len(self.top) + 1 :].split("/") if path != self.top else [""], self.root
+        for part in parts[:-1]:
+            at = at.with_changes(len(at.later)).get(part) if at else None
+        return at, parts[-1]
+
+    def get(self, path):
+        folder, name = self.find(path)
+        if folder is None:
+            return None
+        return folder if name == "" else folder.with_changes(len(folder.later)).get(name)
+
+    def take(self, name, args, result, began):
+        """One call that is over. `began` has how many changes each file had when it began."""
+        text = [bytes.fromhex(s.replace("\\x", "")) for s in re.findall(r'"((?:\\x[0-9a-f]{2})*)"', args)]
+        path = text[0].decode() if text and name not in ("write", "pwrite64", "writev", "pwritev", "pwritev2") else ""
+        numbers = [int(n) for n in re.findall(r"(?<![\w.])-?\d+(?![\w.])", re.sub(r'"[^"]*"(?:\.\.\.)?', "", args))]
+        if name in ("openat", "creat"):
+            here = self.get(path)
+            if here is None:
+                folder, short = self.find(path)
+                if folder is None:
+                    return self.open.pop(result, None)
+                assert "O_CREAT" in args, args
+                here = File()
+                folder.later.append((None, short, here))
+            elif "O_TRUNC" in args:
+                here.later.append((0, None))
+            self.open[result] = [here, len(here.with_changes(len(here.later))) if "O_APPEND" in args else 0]
+        elif name in ("mkdir", "mkdirat"):
+            if path == self.top:
+                return
+            folder, short = self.find(path)
+            if folder is not None:
+                folder.later.append((None, short, File(True)))
+        elif name in ("rename", "renameat", "renameat2"):
+            (old, a), (new, b) = self.find(path), self.find(text[1].decode())
+            if old is not None or new is not None:
+                assert old is new, "a rename from folder to folder"
+                old.later.append((a, b, self.get(path)))
+        elif name in ("unlink", "unlinkat", "rmdir"):
+            folder, short = self.find(path)
+            if folder is not None:
+                folder.later.append((short, None, None))
+        elif numbers and numbers[0] in self.open:
+            here = self.open[numbers[0]]
+            if name == "close":
+                del self.open[numbers[0]]
+            elif name in ("fsync", "fdatasync"):
+                here[0].sync(min(began.get(id(here[0]), 0), len(here[0].later)))
+                # What others have counted must stay right.
+                return here[0]
+            elif name == "pwrite64":
+                here[0].later.append((numbers[-1], text[0][:result]))
+            elif name in ("write", "writev"):
+                here[0].later.append((here[1], b"".join(text)[:result]))
+                here[1] += result
+            elif name == "lseek":
+                here[1] = result
+            elif name == "ftruncate":
+                here[0].later.append((numbers[-1], None))
+            else:
+                self.unknown[name] += 1
+        elif name in ("truncate", "link", "linkat") and any(self.find(t.decode())[0] is not None for t in text):
+            self.unknown[name] += 1
+
+    def torn(self, here, dice, how):
+        """What the disk could have of a file or a folder"""
+        count = len(here.later)
+        if how == "none":
+            count = 0
+        elif how != "all":
+            count = dice.randint(0, count)
+        new = here.with_changes(count)
+        if here.is_folder or how in ("none", "all", "some"):
+            return new
+        old, size = here.safe, 4096 if how == "pages" else 512
+        out = bytearray(new)
+        for at in range(0, len(new), size):
+            if dice.random() < 0.5:
+                was = old[at : at + size]
+                out[at : at + size] = was + bytes(len(out[at : at + size]) - len(was)) if len(was) < size else was
+        if len(new) > len(old) and dice.random() < 0.3:
+            del out[dice.randrange(len(old), len(new)) :]
+        return bytes(out)
+
+    def write(self, to, dice, how, here=None):
+        os.makedirs(to)
+        for name, what in self.torn(here or self.root, dice, how).items():
+            if what.is_folder:
+                self.write(to + "/" + name, dice, how, what)
+            else:
+                with open(to + "/" + name, "wb") as f:
+                    f.write(self.torn(what, dice, how if how != "any" else dice.choice(("none", "all", "some", "pages", "sectors"))))
+
+    def whole(self, here=None, before=""):
+        out, here = {}, here or self.root
+        for name, what in here.with_changes(len(here.later)).items():
+            out |= self.whole(what, before + name + "/") if what.is_folder else {before + name: what.with_changes(len(what.later))}
+        return out
+
+
+def calls_in(path):
+    """The calls of a file of strace in the order of their ends, each with the time and the name, and before that its begin"""
+    begun = {}
+    for line in open(path):
+        m = re.match(r"(\d+) +([\d.]+) (.*)\n", line)
+        if not m or m[3].startswith(("---", "+++")):
+            continue
+        pid, now, text = m[1], float(m[2]), m[3]
+        if text.endswith("<unfinished ...>"):
+            begun[pid] = text[: -len("<unfinished ...>")]
+            yield now, "begin", pid, None
+            continue
+        rest = re.match(r"<\.\.\. \w+ resumed>(.*)", text)
+        if rest:
+            text = begun.pop(pid) + rest[1]
+        else:
+            yield now, "begin", pid, None
+        call = re.match(r"(\w+)\((.*)\) += (-?\d+)", text)
+        if call and int(call[3]) >= 0:
+            yield now, call[1], pid, (call[2], int(call[3]))
+
+
+def files_in(top):
+    return {os.path.relpath(os.path.join(d, f), top): open(os.path.join(d, f), "rb").read() for d, _, fs in os.walk(top) for f in fs}
+
+
+def tell(counts, wrong):
+    for (kind, what), n in sorted(counts.items()):
+        print("%6d  %-14s %s" % (n, kind, what))
+    print("%d wrong" % wrong)
+    return 1 if wrong else 0
+
+
+def cuts(program, count, dice, top):
+    client = Quiet.__new__(Quiet)
+    os.mkdir(top + "/first")
+    client.program, client.folder, client.genesis, client.calls = program, top + "/first", GENESIS, top + "/calls0"
+    client.start()
+    logs, first, ready = [client.calls], top + "/first", time.time()
+
+    def after(i):
+        # Three times it ends and starts again, once in an orderly way.
+        if i % 16 == 15 and i < 60:
+            client.stop(signal.SIGTERM if i == 31 else signal.SIGKILL)
+            client.calls = top + "/calls%d" % len(logs)
+            logs.append(client.calls)
+            client.start()
+
+    chain = Chain(client, 64, dice, after)
+    client.stop(signal.SIGKILL)
+
+    times = [it[0] for log in logs for it in calls_in(log) if it[1] != "begin"]
+    # The first start makes all files in a few calls, so every fourth cut is there.
+    total, early = len(times), sum(1 for now in times if now < ready)
+    moments = collections.Counter(dice.randrange(early if i % 4 == 0 else total) for i in range(count))
+    disk, seen, counts, wrong, jobs = Disk(first), 0, collections.Counter(), 0, []
+    pool = concurrent.futures.ThreadPoolExecutor(int(os.environ.get("THREADS", 8)))
+
+    def one(number, how, now):
+        folder = top + "/cut%d" % number
+        had = max([k for k, block in enumerate(chain.blocks) if block[3] < now], default=-1)
+        what, first = chain.judge(program, folder, 6)
+        lost = had - first if first is not None else 0
+        return number, how, what, lost
+
+    def finish():
+        nonlocal wrong
+        number, how, what, lost = jobs.pop(0).result()
+        is_wrong = what != "all right" or lost > 0
+        what += ", but %d chosen blocks are gone" % lost if lost > 0 else ""
+        counts[how, what] += 1
+        wrong += is_wrong
+        if is_wrong and wrong <= 10:
+            print("cut %d, %s: %s" % (number, how, what), "| said:", open(top + "/cut%d/said.txt" % number).read()[-300:], flush=True)
+        if not (is_wrong and os.environ.get("KEEP")):
+            shutil.rmtree(top + "/cut%d" % number)
+
+    number = 0
+    for log in logs:
+        disk.open, began = {}, {}
+        for now, name, pid, call in calls_in(log):
+            if name == "begin":
+                began[pid] = {id(here[0]): len(here[0].later) for here in disk.open.values()}
+                continue
+            synced = disk.take(name, *call, began.get(pid, {}))
+            if synced:
+                left = len(synced.later)
+                for other in began.values():
+                    other[id(synced)] = min(other.get(id(synced), 0), left)
+            for _ in range(moments[seen]):
+                how = dice.choice(("none", "all", "some", "pages", "sectors", "any", "any", "any"))
+                disk.write(top + "/cut%d" % number, dice, how)
+                jobs.append(pool.submit(one, number, how, now))
+                number += 1
+                while len(jobs) > 32:
+                    finish()
+            seen += 1
+    while jobs:
+        finish()
+    # Does the list of calls have everything? Then it leads to the same files.
+    assert not disk.unknown, disk.unknown
+    here, there = disk.whole(), files_in(first)
+    # That one is mine.
+    del there["said.txt"]
+    assert here.keys() == there.keys() and all(here[k] == there[k] for k in here), "strace has missed something"
+    print("%d calls, %d of them in the first start, %d blocks, %d cuts" % (total, early, len(chain.blocks), number))
+    return tell(counts, wrong)
+
+
+def mixed(program, count, dice, top):
+    client = Quiet.__new__(Quiet)
+    os.mkdir(top + "/first")
+    client.program, client.folder, client.genesis = program, top + "/first", GENESIS
+    client.start()
+    copies = []
+
+    def after(i):
+        if i % 12 == 11:
+            client.stop(dice.choice((signal.SIGKILL, signal.SIGTERM)))
+            copies.append(files_in(top + "/first/data"))
+            client.start()
+
+    chain = Chain(client, 60, dice, after)
+    client.stop(signal.SIGKILL)
+    counts, wrong = collections.Counter(), 0
+
+    def one(number, how, files):
+        folder = top + "/mix%d" % number
+        for name, data in files.items():
+            os.makedirs(os.path.dirname(folder + "/data/" + name), exist_ok=True)
+            with open(folder + "/data/" + name, "wb") as f:
+                f.write(data)
+        shutil.copyfile(top + "/first/jwt.hex", folder + "/jwt.hex")
+        what, first = chain.judge(program, folder, len(chain.blocks))
+        if what == "all right" and first is not None and first < len(chain.blocks) - 1:
+            what += ", from an older head"
+        return number, how, what
+
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("THREADS", 8))) as pool:
+        jobs = []
+        for number in range(count):
+            how = dice.choice(("old in new", "new in old", "half", "one old", "logs old", "two changed"))
+            i, j = sorted(dice.sample(range(len(copies)), 2))
+            old, new = copies[i], copies[j if dice.random() < 0.3 and how != "two changed" else -1]
+            files, both = dict(old if how == "new in old" else new), [f for f in old if f in new and old[f] != new[f]]
+            if how == "old in new":
+                files |= {f: old[f] for f in old if dice.random() < 0.3}
+            elif how == "new in old":
+                files |= {f: new[f] for f in new if dice.random() < 0.5}
+            elif how == "half":
+                files = {f: (old if dice.random() < 0.5 else new).get(f) for f in old | new}
+                files = {f: data for f, data in files.items() if data is not None}
+            elif how == "one old":
+                files |= {f: old[f] for f in dice.sample(both, min(1, len(both)))}
+            elif how == "logs old":
+                files |= {f: old[f] for f in both if "wal" in f or f.endswith("CURRENT")}
+            else:
+                for f in dice.sample(sorted(f for f in files if files[f]), 2):
+                    data, at = bytearray(files[f]), dice.randrange(len(files[f]))
+                    kind = dice.randrange(3)
+                    if kind == 0:
+                        data[at] ^= 1 << dice.randrange(8)
+                    elif kind == 1:
+                        del data[at:]
+                    else:
+                        data[at : at + 512] = bytes(len(data[at : at + 512]))
+                    files[f] = bytes(data)
+            jobs.append(pool.submit(one, number, how, files))
+        for job in jobs:
+            number, how, what = job.result()
+            counts[how, what] += 1
+            if what.startswith(("WRONG", "no answer")):
+                wrong += 1
+                said = open(top + "/mix%d/said.txt" % number).read()[-300:]
+                print("mix %d, %s: %s" % (number, how, what), "| said:", said, flush=True)
+                if os.environ.get("KEEP"):
+                    continue
+            shutil.rmtree(top + "/mix%d" % number)
+    return tell(counts, wrong)
+
+
+def main():
+    if len(sys.argv) not in (4, 5) or sys.argv[1] not in ("cuts", "mixed"):
+        sys.exit(__doc__.strip())
+    seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(10**6)
+    print("seed %d" % seed, flush=True)
+    top, code = tempfile.mkdtemp(prefix="torn-store."), 1
+    run = cuts if sys.argv[1] == "cuts" else mixed
+    try:
+        code = run(os.path.abspath(sys.argv[2]), int(sys.argv[3]), random.Random(seed), top)
+    finally:
+        if code and os.environ.get("KEEP"):
+            print("kept in " + top)
+        else:
+            shutil.rmtree(top, ignore_errors=True)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
