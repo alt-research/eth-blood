@@ -58,6 +58,8 @@ class Node(Client):
     def point(self, head, safe=ZERO, finalized=ZERO):
         """What the client says to a new head"""
         state = {"headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": finalized}
+        # The server ends a connection that nobody has used for a while.
+        self.engine.connection.close()
         return self.engine("engine_forkchoiceUpdatedV3", state, None)["payloadStatus"]["status"]
 
     def give(self, built):
@@ -238,6 +240,148 @@ def sent(town, source, chain, nonce):
     town.leave(new)
 
 
+# Nodes that aren't honest
+
+
+class Liar:
+    """apps/peer with these blocks, which it may lie about"""
+
+    def __init__(self, program, folder, first, blocks, *options):
+        self.folder = folder
+        for name, lines in ("first", [first]), ("blocks", blocks):
+            with open("%s/%s.txt" % (folder, name), "w") as f:
+                f.write("\n".join(lines))
+        self.process = subprocess.Popen(
+            [program, "--network", "1337", "--first", folder + "/first.txt", "--blocks", folder + "/blocks.txt"]
+            + ["--seconds", "600"] + list(options),
+            stderr=open(folder + "/log.txt", "w"),
+        )
+        wait(lambda: "listens at" in tail(self), 20)
+        self.enode = tail(self).split("listens at ")[1].split()[0].split("?")[0]
+
+    def name(self):
+        return self.enode
+
+    def kill(self):
+        self.process.kill()
+        self.process.wait()
+
+
+def liar(town, program, source, blocks, *options):
+    folder = "%s/%d" % (town.folder, len(town.all))
+    os.mkdir(folder)
+    town.all.append(Liar(program, folder, source.public("debug_getRawHeader", "0x0"), blocks, *options))
+    return town.all[-1]
+
+
+def items(data):
+    """The items of an RLP list, each as RLP"""
+
+    def size(at):
+        kind = data[at]
+        if kind < 0x80:
+            return 0, 1
+        if kind < 0xB8:
+            return 1, kind - 0x80
+        if kind < 0xC0:
+            return 1 + kind - 0xB7, int.from_bytes(data[at + 1 : at + 1 + kind - 0xB7], "big")
+        if kind < 0xF8:
+            return 1, kind - 0xC0
+        return 1 + kind - 0xF7, int.from_bytes(data[at + 1 : at + 1 + kind - 0xF7], "big")
+
+    head, length = size(0)
+    assert head + length == len(data)
+    at, out = head, []
+    while at < len(data):
+        head, length = size(at)
+        out.append(data[at : at + head + length])
+        at += head + length
+    return out
+
+
+def as_list(parts):
+    body = b"".join(parts)
+    if len(body) < 56:
+        return bytes([0xC0 + len(body)]) + body
+    size = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+    return bytes([0xF7 + len(size)]) + size + body
+
+
+def spoil(raws, number):
+    """The same chain with a wrong state root in block `number`, and the blocks after it on top of that one. Gives its hashes too."""
+    out, hashes, parent = [], [], None
+    for i, raw in enumerate(raws, 1):
+        block = items(bytes.fromhex(raw[2:]))
+        header = items(block[0])
+        if i == number:
+            header[3] = b"\xa0" + b"\x77" * 32
+        if parent:
+            header[0] = b"\xa0" + parent
+        block[0] = as_list(header)
+        if i >= number:
+            parent = drive.keccak(block[0])
+        out.append("0x" + as_list(block).hex())
+        hashes.append("0x" + drive.keccak(block[0]).hex())
+    return out, hashes
+
+
+def lies(town, program, source, chain, raws):
+    at = LENGTH // 4
+    for lie in "headers", "bodies", "nothing", "silence":
+        bad = liar(town, program, source, raws, "--lie", lie, "--from", str(at))
+        alone = town.node("--peers", bad.name())
+        check("connected with one that lies about " + lie, wait(lambda: alone.public("net_peerCount") == "0x1", 10) is not None)
+        alone.point(hash_of(chain[-1]))
+        both = town.node("--peers", bad.name() + "," + source.name())
+        wait(lambda: both.public("net_peerCount") == "0x2", 10)
+        both.point(hash_of(chain[-1]))
+        took = both.reach(chain[-1], 90)
+        check("%s: with an honest one beside it, all blocks in %s s" % (lie, took), took is not None, tail(both))
+        gone = wait(lambda: alone.public("net_peerCount") == "0x0", 90)
+        check("%s: it has to go, after %s s more" % (lie, gone), gone is not None, tail(alone))
+        said = alone.point(hash_of(chain[-1])), alone.number() < at
+        check("%s: alone, no block after the last good one" % lie, said == ("SYNCING", True), (said, alone.number()))
+        town.leave(bad, alone, both)
+
+
+def invalid(town, program, source, chain, raws):
+    """A chain whose hashes and bodies fit, with one block that is wrong"""
+    at = LENGTH // 4
+    blocks, hashes = spoil(raws, at)
+    assert hashes[at - 2] == hash_of(chain[at - 2]) and hashes[at - 1] != hash_of(chain[at - 1])
+    bad = liar(town, program, source, blocks)
+    new = town.node("--peers", bad.name())
+    wait(lambda: new.public("net_peerCount") == "0x1", 10)
+    check("a head after an invalid block", new.point(hashes[-1]) == "SYNCING")
+    took = wait(lambda: new.point(hashes[-1]) == "INVALID", 30)
+    state = {"headBlockHash": hashes[-1], "safeBlockHash": ZERO, "finalizedBlockHash": ZERO}
+    said = new.engine("engine_forkchoiceUpdatedV3", state, None)["payloadStatus"]
+    last = said["latestValidHash"] == hash_of(chain[at - 2])
+    check("is INVALID with the last valid block, after %s s" % took, took is not None and last, (said, tail(new)))
+    check("the one that sent it has to go", wait(lambda: new.public("net_peerCount") == "0x0", 10) is not None, tail(new))
+    check("the head is a valid one", new.number() < at, new.number())
+    town.leave(bad, new)
+
+
+def stops(town, source, chain):
+    """The only other node is killed while the client fetches, and comes back later."""
+    middle = town.node("--peers", source.name())
+    middle.point(hash_of(chain[-1]))
+    assert middle.reach(chain[-1]) is not None
+    new = town.node("--peers", middle.name())
+    new.point(hash_of(chain[-1]))
+    wait(lambda: new.number() >= LENGTH // 4, 30)
+    middle.kill()
+    time.sleep(1)
+    at = new.number()
+    check("the other node has stopped, at block %d" % at, at < LENGTH, at)
+    check("SYNCING meanwhile", new.point(hash_of(chain[-1])) == "SYNCING" and new.public("eth_syncing") is not False)
+    middle.start()
+    took = new.reach(chain[-1], 90)
+    check("it is back, and all blocks are here after %s s" % took, took is not None, tail(new))
+    town.leave(middle, new)
+
+
 def main():
     args, options, parts = sys.argv[1:], {}, []
     program = os.path.abspath(args.pop(0))
@@ -258,17 +402,26 @@ def main():
             other, _ = build(source, hash_of(half), time_of(half) + 1, 60, 0, sent=0)
             source.choose(hash_of(chain[-1]))
             print("built %d blocks in %.1f s" % (LENGTH + 60, time.time() - begun))
+            peer = options.get("--peer")
+            raws = [source.public("debug_getRawBlock", it["executionPayload"]["blockNumber"]) for it in chain] if peer else []
             for name, run in [
                 ("fetch", lambda: fetch(town, source, chain)),
                 ("moving", lambda: moving(town, source, chain)),
                 ("held", lambda: held(town, source, chain)),
                 ("branches", lambda: branches(town, source, chain, other)),
                 ("killed", lambda: killed(town, source, chain)),
+                ("stops", lambda: stops(town, source, chain)),
+                ("lies", peer and (lambda: lies(town, peer, source, chain, raws))),
+                ("invalid", peer and (lambda: invalid(town, peer, source, chain, raws))),
                 ("sent", lambda: sent(town, source, chain, nonce)),
             ]:
-                if not parts or name in parts:
-                    print("-- " + name)
+                if parts and name not in parts:
+                    continue
+                print("-- " + name)
+                if run:
                     run()
+                else:
+                    skip("without --peer")
         finally:
             town.leave()
     print("%d failed, %d skipped" % (drive.failed, skipped))

@@ -1,15 +1,16 @@
 /// `peer --first FILE --network N [--forks TIME,TIME,..] [--port N] [--peer enode://..]... [--want HASH] [--states N,N,..]
-/// [--send FILE] [--find] [--workers N] [--seconds N]`
+/// [--send FILE] [--blocks FILE] [--lie KIND --from N] [--find] [--workers N] [--seconds N]`
 ///
 /// `--first` names a file with the header of the first block, in base 16. With `--want`, the program fetches the chain up to
 /// that block with its receipts, and with `--states` also the states after the blocks with these numbers. It serves all it has until the time is over.
-/// `--send` names a file with transactions in base 16, one in each line. Everything stays on this machine: it listens at
+/// `--send` names a file with transactions in base 16, one in each line, and `--blocks` one with blocks that it has from the
+/// start, whether they are valid or not. `--lie` is one of the ways in `Lie`, for blocks from the number `--from` on. Everything stays on this machine: it listens at
 /// 127.0.0.1, and calls no other address.
 namespace peer
 
 struct NoStart { why: str }
 
-const USAGE: str = "usage: peer --first FILE --network N [--forks TIME,..] [--port N] [--peer NODE].. [--want HASH] [--states N,..] [--send FILE] [--find] [--workers N] [--seconds N]"
+const USAGE: str = "usage: peer --first FILE --network N [--forks TIME,..] [--port N] [--peer NODE].. [--want HASH] [--states N,..] [--send FILE] [--blocks FILE] [--lie headers|bodies|nothing|silence] [--from N] [--find] [--workers N] [--seconds N]"
 
 struct Wishes {
     first: str = ""
@@ -20,6 +21,9 @@ struct Wishes {
     want: Option<[u8; 32]> = .None
     states: Vec<u64> = []
     send: str = ""
+    blocks: str = ""
+    lie: Option<Lie> = .None
+    from: u64 = 0
     is_finding: bool = false
     workers: u64 = 2
     seconds: u64 = 10
@@ -42,6 +46,13 @@ priv fn bytes_of(text: str) -> Vec<u8> fails { NoStart } {
     let part = std.text.trim(text)
     let digits = if part.starts_with("0x") { "${part[2..]}" } else { "$part" }
     std.enc.hex_decode_vec(digits) ?? fail NoStart { why: "not in base 16" }
+}
+
+/// A block without its receipts
+priv fn block_of(block: [u8]) -> net.MemoryBlock fails { wire.Bad } {
+    let l = wire.List.open(block)?
+    let header = std.slice.to_vec(l.raw()?)
+    net.MemoryBlock.new(header, wire.as_list(l.rest()), [])?
 }
 
 fn read_wishes(args: Vec<str>) -> Wishes fails { NoStart } {
@@ -73,6 +84,9 @@ fn read_wishes(args: Vec<str>) -> Wishes fails { NoStart } {
                 w.want = .Some(keys.take_32(hash))
             },
             "--send" => w.send = "$value",
+            "--blocks" => w.blocks = "$value",
+            "--lie" => w.lie = .Some(lie_of(value) ?? fail NoStart { why: USAGE }),
+            "--from" => w.from = number_of(name, value, std.u64.MAX)?,
             "--workers" => w.workers = number_of(name, value, 32)?,
             "--seconds" => w.seconds = number_of(name, value, 1_000_000)?,
             _ => fail NoStart { why: "unknown setting $name\n$USAGE" },
@@ -162,6 +176,13 @@ priv fn start(args: Vec<str>) -> bool
             memory.pool.push(net.Pooled { it, bytes: move bytes })
         }
     }
+    if !w.blocks.is_empty() {
+        let text = std.sys.Fs.read_text(w.blocks) ?? fail NoStart { why: "${w.blocks} can't be read" }
+        for line in std.text.lines(text) {
+            if line.is_empty() { continue }
+            memory.blocks.push(block_of(bytes_of(line)?) ?? fail NoStart { why: "${w.blocks} has something else than blocks" })
+        }
+    }
     let own = keys.Key.fresh() ?? fail NoStart { why: "no random numbers" }
     let settings = net.Settings.new(.Machine)
     settings.name = "eth-blood/peer"
@@ -183,7 +204,9 @@ priv fn start(args: Vec<str>) -> bool
     defer std.sync.Shared.release_mutex(move shared)
     provide { net.Chain.Memory(chain.share()), Guided(shared.share(), chain.share()) } {
         if w.want is .Some(hash) { h.node.want_block(hash) }
-        try { h.run(w.workers)? } catch { net.NoStart { why } => fail NoStart { why } }
+        try {
+            if w.lie is .Some(lie) { provide { Lying(lie, w.from) } { h.run(w.workers)? } } else { h.run(w.workers)? }
+        } catch { net.NoStart { why } => fail NoStart { why } }
         h.close()
     }
     shared.with_mutex { t => t.stage == .Over }

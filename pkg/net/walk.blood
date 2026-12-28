@@ -17,7 +17,8 @@ pub enum Fault {
     NotChecked,
 }
 
-priv struct Step { facts: Facts, header: Vec<u8>, body: Vec<u8>, is_asked: bool }
+/// A block on the way: whom this node asks for its body now, and who has given it, 0 if nobody
+priv struct Step { facts: Facts, header: Vec<u8>, body: Vec<u8>, asked: u64, giver: u64 }
 
 priv struct Walk {
     target: Option<[u8; 32]>
@@ -28,7 +29,8 @@ priv struct Walk {
     is_linked: bool
     /// The first step that isn't in the chain yet
     at: u64
-    is_asked: bool
+    /// Whom this node asks for headers now, 0 if nobody
+    asked: u64
     is_adding: bool
     /// Nobody has said yet whether the wanted block is in the chain already.
     is_looking: bool
@@ -44,7 +46,7 @@ priv struct Walk {
 
 fn Walk.new(now: u64) -> Walk {
     Walk {
-        target: .None, next: .None, steps: [], is_linked: false, at: 0, is_asked: false, is_adding: false,
+        target: .None, next: .None, steps: [], is_linked: false, at: 0, asked: 0, is_adding: false,
         is_looking: false, held: 0, lacking: [], givers: [], moved: now,
     }
 }
@@ -86,14 +88,40 @@ priv fn Node.find_helper(mut n: Node) -> Option<u64> {
     let now = n.now
     n.walk.lacking.retain { it => it.1 > now }
     let start = n.roll(count)
-    for k in 0..count {
-        let i = (start + k) % count
-        let conn = n.peers[i].conn
-        if !n.can_ask(i) || n.peers[i].asked.any({ it => it.purpose == .Walk }) { continue }
-        if n.walk.lacking.any({ it => it.0 == conn }) { continue }
-        return .Some(i)
+    for is_slow in [false, true] {
+        let is_any = false
+        for k in 0..count {
+            let i = (start + k) % count
+            let conn = n.peers[i].conn
+            if n.peers[i].is_slow != is_slow || !n.peers[i].is_ready() { continue }
+            if n.walk.lacking.any({ it => it.0 == conn }) { continue }
+            is_any = true
+            if n.can_ask(i) && !n.peers[i].asked.any({ it => it.purpose == .Walk }) { return .Some(i) }
+        }
+        // A slow one has to do only if there is no other, not if the others are busy.
+        if is_any { return .None }
     }
     .None
+}
+
+/// Lets others be asked for what a node hasn't answered for a while. If its answer comes first after all, it counts.
+priv fn Node.pass_over_slow(mut n: Node) {
+    for i in 0..n.peers.len() {
+        if n.peers[i].is_slow { continue }
+        let conn = n.peers[i].conn
+        let now = n.now
+        if !n.peers[i].asked.any({ it => it.purpose == .Walk && it.until + SLOW_TIME < now + ANSWER_TIME }) { continue }
+        n.peers[i].is_slow = true
+        n.free_asked(conn)
+    }
+}
+
+/// Nothing is asked from this node any more.
+priv fn Node.free_asked(mut n: Node, conn: u64) {
+    if n.walk.asked == conn { n.walk.asked = 0 }
+    for k in n.walk.at..std.num.min(n.walk.steps.len(), n.walk.at + MOST_AHEAD) {
+        if n.walk.steps[k].asked == conn { n.walk.steps[k].asked = 0 }
+    }
 }
 
 /// Asks for the next part, and gives finished parts to the chain.
@@ -114,36 +142,38 @@ fn Node.go_on(mut n: Node) {
     }
     if n.walk.is_looking { return }
     let .Some(target) = n.walk.target else { return }
+    n.pass_over_slow()
     if n.walk.is_linked {
         n.ask_bodies()
         n.add_next()
         return
     }
-    if n.walk.is_asked { return }
+    if n.walk.asked != 0 { return }
     let count = n.walk.steps.len()
     let from = if count == 0 { target } else { n.walk.steps[count - 1].facts.parent }
     let .Some(i) = n.find_helper() else { return }
     let question = Question.Headers(wire.GetHeaders {
         id: 0, start: wire.Start.Hash(from), limit: HEADERS_AT_ONCE, skip: 0, is_reverse: true,
     })
-    n.walk.is_asked = n.ask_peer(i, move question, .Walk).is_some()
+    if n.ask_peer(i, move question, .Walk).is_some() { n.walk.asked = n.peers[i].conn }
 }
 
 priv fn Node.ask_bodies(mut n: Node) {
     let most = std.num.min(n.walk.steps.len(), n.walk.at + MOST_AHEAD)
     let k = n.walk.at
     while n.walk.held < MOST_HELD {
-        while k < most && (n.walk.steps[k].is_asked || !n.walk.steps[k].body.is_empty()) { k += 1 }
+        while k < most && (n.walk.steps[k].asked != 0 || !n.walk.steps[k].body.is_empty()) { k += 1 }
         if k >= most { return }
         let .Some(i) = n.find_helper() else { return }
         let hashes: Vec<[u8; 32]> = []
         let from = k
-        while k < most && k < from + BODIES_AT_ONCE && !n.walk.steps[k].is_asked && n.walk.steps[k].body.is_empty() {
+        while k < most && k < from + BODIES_AT_ONCE && n.walk.steps[k].asked == 0 && n.walk.steps[k].body.is_empty() {
             hashes.push(n.walk.steps[k].facts.hash)
             k += 1
         }
         if n.ask_peer(i, Question.Bodies(move hashes), .Walk) == .None { return }
-        for j in from..k { n.walk.steps[j].is_asked = true }
+        let conn = n.peers[i].conn
+        for j in from..k { n.walk.steps[j].asked = conn }
     }
 }
 
@@ -184,6 +214,9 @@ fn Node.walk_added(mut n: Node, count: u64, last: Added) {
     n.walk.moved = n.now
     if last != .Fine {
         let why = if last == .Bad { Fault.Bad } else { Fault.NotChecked }
+        // Whoever has a block says with it that the block is fine.
+        let giver = if n.walk.at < n.walk.steps.len() { n.walk.steps[n.walk.at].giver } else { 0 }
+        if last == .Bad && n.find(giver) is .Some(i) { n.end(i, .Breach, "an invalid block", false) }
         n.stop_walk(News.NotFetched { hash: target, why })
     } else if n.walk.at == n.walk.steps.len() {
         n.stop_walk(News.Fetched(target))
@@ -221,7 +254,7 @@ priv fn Node.take_headers(mut n: Node, conn: u64, question: Question, headers: V
     let from = if count == 0 { target } else { n.walk.steps[count - 1].facts.parent }
     // It may be an answer for a block that nobody wants any more.
     if n.walk.is_linked || g.start != wire.Start.Hash(from) { return }
-    n.walk.is_asked = false
+    n.walk.asked = 0
     if headers.is_empty() { return n.note_lack(conn) }
     n.note_giver(conn)
     n.walk.moved = n.now
@@ -229,7 +262,7 @@ priv fn Node.take_headers(mut n: Node, conn: u64, question: Question, headers: V
         let facts = try { read_facts(headers[i])? } catch { wire.Bad { .. } => return }
         if facts.number == 0 { return n.stop_walk(News.NotFetched { hash: target, why: .OtherChain }) }
         if n.walk.steps.len() >= MOST_STEPS { return n.stop_walk(News.NotFetched { hash: target, why: .TooFar }) }
-        n.walk.steps.push(Step { facts, header: headers[i].clone(), body: [], is_asked: false })
+        n.walk.steps.push(Step { facts, header: headers[i].clone(), body: [], asked: 0, giver: 0 })
         if base != .Some(i) { continue }
         n.walk.is_linked = true
         let forward: Vec<Step> = []
@@ -247,12 +280,15 @@ priv fn Node.take_bodies(mut n: Node, conn: u64, question: Question, bodies: Vec
     let given: u64 = 0
     for hash in hashes {
         let .Some(k) = n.find_step(hash) else { continue }
-        n.walk.steps[k].is_asked = false
+        if n.walk.steps[k].asked == conn { n.walk.steps[k].asked = 0 }
         if given == bodies.len() || !n.walk.steps[k].facts.has_body(roots[given]) { continue }
-        n.walk.held += bodies[given].len()
-        n.walk.steps[k].body = bodies[given].clone()
-        n.walk.moved = n.now
         given += 1
+        // Somebody else was faster.
+        if !n.walk.steps[k].body.is_empty() { continue }
+        n.walk.held += bodies[given - 1].len()
+        n.walk.steps[k].body = bodies[given - 1].clone()
+        n.walk.steps[k].giver = conn
+        n.walk.moved = n.now
     }
     if bodies.is_empty() { n.note_lack(conn) } else { n.note_giver(conn) }
     // What is left belongs to none of the blocks, if they are still wanted.
@@ -271,15 +307,7 @@ priv fn Node.find_step(n: Node, hash: [u8; 32]) -> Option<u64> {
 }
 
 /// A question that a node didn't answer
-fn Node.walk_failed(mut n: Node, conn: u64, question: Question) {
+fn Node.walk_failed(mut n: Node, conn: u64) {
     n.walk.lacking.push((conn, n.now + LACKS_TIME))
-    match question {
-        .Headers(g) => {
-            let count = n.walk.steps.len()
-            let from = if count == 0 { n.walk.target ?? [0; 32] } else { n.walk.steps[count - 1].facts.parent }
-            if g.start == wire.Start.Hash(from) { n.walk.is_asked = false }
-        },
-        .Bodies(hashes) => { for hash in hashes { if n.find_step(hash) is .Some(k) { n.walk.steps[k].is_asked = false } } },
-        _ => {},
-    }
+    n.free_asked(conn)
 }
