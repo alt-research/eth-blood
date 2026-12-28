@@ -9,6 +9,7 @@ but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs t
 import base64
 import collections
 import copy
+import fcntl
 import hashlib
 import hmac
 import importlib.util
@@ -189,21 +190,30 @@ class Port:
         return answer["result"]
 
 
-GIVEN = collections.deque(maxlen=1000)
+GIVEN, ONE_AT_A_TIME, PORTS = collections.deque(), threading.Lock(), "/tmp/ethblood-ports-%d" % os.getuid()
 
 
 def free_port():
     """A port that nobody has, and not one of the last thousand from here. It isn't one of those that the system gives to callers, since
-    such a caller could take it before the client does. By chance, so that processes with a common start don't all get the same ones."""
-    while True:
-        port = 10_000 + random.SystemRandom().randrange(20_000)
-        with socket.socket() as s:
+    such a caller could take it before the client does. Between this and the client's start, another tool could find it free as well. So
+    each port is a byte of a file, and whoever gives it to a client has a lock on that byte."""
+    global LOCKS
+    with ONE_AT_A_TIME:
+        if not GIVEN:
+            LOCKS = os.open(PORTS, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        while True:
+            port = 10_000 + random.SystemRandom().randrange(20_000)
+            if port in GIVEN:
+                continue
             try:
-                s.bind(("127.0.0.1", port))
+                fcntl.lockf(LOCKS, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", port))
             except OSError:
                 continue
-        if port not in GIVEN:
             GIVEN.append(port)
+            if len(GIVEN) > 1000:
+                fcntl.lockf(LOCKS, fcntl.LOCK_UN, 1, GIVEN.popleft())
             return port
 
 
