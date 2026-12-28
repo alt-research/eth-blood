@@ -29,12 +29,18 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 
 ## Crypto: precompiled contracts on curves
 
-[CRYPTO.md](CRYPTO.md) says how they work.
+All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work.
 
-| Contract | State |
+| What | State |
 |---|---|
-| 8, bn254 pairing | Works. All official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3) that call no other missing contract pass on the EVM alone: 29,567 passed, 0 failed |
-| 10, KZG point evaluation, and 11 to 17, BLS12-381 | Missing: 2,964 of these tests aren't checked for that reason |
+| Official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3) | 32,531 passed, 0 failed, 0 skipped, on the EVM alone and again through the import with its database. Before this work 3,541 of them weren't checked |
+| 8, bn254 pairing | 14 of 14 cases of Geth |
+| 10, KZG point evaluation | 122 of 122 cases of `verify_kzg_proof` (consensus-specs v1.6.1) |
+| 11 to 17, BLS12-381 | 473 of 473 cases in the files of EIP-2537 |
+
+Each case with an output ran with just enough gas, with less and with more. `contracts check` does that.
+
+Not done: nobody has audited `pkg/bn254`, and no fuzzing against other implementations ran.
 
 ## Runner of the official tests
 

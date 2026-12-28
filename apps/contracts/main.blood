@@ -1,0 +1,183 @@
+/// Runs files with tests of precompiled contracts on the EVM's own way to them, with exact gas.
+namespace contracts
+
+const USAGE: str = """
+    usage: contracts check NUMBER FILE...
+           contracts speed NUMBER FILE...
+
+    NUMBER is that of a precompiled contract. A FILE is one of two kinds:
+      .json  a list of cases as Geth and EIP-2537 have them, with Input, Name, and Expected and Gas or ExpectedError
+      .yaml  a case of `verify_kzg_proof` from the consensus specs, for contract 10
+
+    `check` runs each case with just enough gas, with less and with more. It ends with 0 if all are right.
+    `speed` says for each case that succeeds how long it takes.
+    """
+
+/// What a case has to give: an output for some gas, or a failure
+struct Case { name: str, input: Vec<u8>, output: Option<Vec<u8>>, gas: Option<u64> }
+
+/// The file isn't as it has to be.
+@derive(Eq, Show)
+struct Bad { what: str }
+
+fn unhex(text: str) -> Vec<u8> fails { Bad } {
+    let digits: view str = if text.starts_with("0x") { text[2..] } else { text[..] }
+    let out: Vec<u8> = []
+    try { let _ = out.push_hex_decoded(digits)? } catch { std.Malformed { .. } => fail Bad { what: "no hex digits" } }
+    out
+}
+
+priv fn read_json(text: str) -> Vec<Case> fails { Bad, std.json.Bad } {
+    let cases: Vec<Case> = []
+    let list = std.json.Cursor.new(text)
+    while list.next_elem()? is .Some(it) {
+        let fails_so = it.opt_field("ExpectedError")? is .Some(_)
+        let output: Option<Vec<u8>> = if fails_so { .None } else { .Some(unhex(it.field("Expected")?.as_str()?)?) }
+        let gas: Option<u64> = if it.opt_field("Gas")? is .Some(gas) { .Some(gas.as_u64()?) } else { .None }
+        cases.push(Case { name: it.field("Name")?.as_str()?, input: unhex(it.field("Input")?.as_str()?)?, output, gas })
+    }
+    cases
+}
+
+/// The value after a name in a file so simple that its lines are enough
+priv fn value_of(text: str, name: str) -> str fails { Bad } {
+    for line in text.lines() {
+        let words = line.trim()
+        if words.starts_with("$name:") { return words[name.len() + 1..].trim().trim_matches("'") }
+    }
+    fail Bad { what: "no $name" }
+}
+
+/// Makes the input of the contract from a case of the consensus specs. There the bytes may be too few or too many, and
+/// here only the whole input can be, so that such a case has to fail too.
+priv fn read_yaml(path: str, text: str) -> Case fails { Bad } {
+    let commitment = unhex(value_of(text, "commitment")?)?
+    let hash = std.crypto.sha256(commitment)
+    hash[0] = 1
+    let input: Vec<u8> = std.slice.to_vec(hash)
+    input.push_bytes(unhex(value_of(text, "z")?)?)
+    input.push_bytes(unhex(value_of(text, "y")?)?)
+    input.push_bytes(commitment)
+    input.push_bytes(unhex(value_of(text, "proof")?)?)
+    let says = value_of(text, "output")?
+    let output: Option<Vec<u8>> = match says {
+        "true" => .Some(unhex(PROVED)?)
+        "false" | "null" => .None
+        _ => fail Bad { what: "the output $says" }
+    }
+    Case { name: path.clone(), input, output, gas: .Some(50_000) }
+}
+
+const PROVED: str =
+    "000000000000000000000000000000000000000000000000000000000000100073eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001"
+
+priv fn read_cases(path: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    if path.ends_with(".yaml") { return [read_yaml(path, text)?] }
+    try { read_json(text)? } catch {
+        std.json.Bad { .. } => fail Bad { what: "the JSON of $path" }
+        Bad { what } => fail Bad { what: "$path: $what" }
+    }
+}
+
+/// More gas than any case needs
+const MUCH: u64 = 1_000_000_000
+
+/// What is wrong with a contract's answer to a case, if anything is
+priv fn problem_of(mut m: evm.Machine, number: u64, c: Case) -> Option<str> needs { evm.Curves } {
+    m.missing = 0
+    let ending = m.run_builtin(number, c.input, MUCH)
+    if m.missing != 0 { return .Some("nobody knows the answer") }
+    let .Some(output) = c.output else {
+        if ending.is_ok { return .Some("it succeeds, but has to fail") }
+        return if ending.gas == 0 { .None } else { .Some("it fails, but leaves gas") }
+    }
+    if !ending.is_ok { return .Some("it fails") }
+    if ending.output != output { return .Some("the output is wrong") }
+    let .Some(gas) = c.gas else { return .Some("the case has no gas") }
+    if MUCH - ending.gas != gas { return .Some("it takes ${MUCH - ending.gas} gas, not $gas") }
+    let exact = m.run_builtin(number, c.input, gas)
+    if !exact.is_ok || exact.gas != 0 || exact.output != output { return .Some("it fails with just enough gas") }
+    let less = m.run_builtin(number, c.input, gas - 1)
+    if less.is_ok || less.gas != 0 || !less.output.is_empty() { return .Some("it doesn't fail with too little gas") }
+    .None
+}
+
+priv fn check(number: u64, paths: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, evm.Curves } fails { std.sys.IoError, std.Malformed, Bad } {
+    let m = evm.Machine.new()
+    let right: u64 = 0
+    let wrong: u64 = 0
+    for path in paths {
+        for c in read_cases(path)? {
+            if problem_of(mut m, number, c) is .Some(what) {
+                wrong += 1
+                std.sys.Stdio.write_out("$path: ${c.name}: $what\n")?
+            } else { right += 1 }
+        }
+    }
+    std.sys.Stdio.write_out("contract $number: $right right, $wrong wrong\n")?
+    if wrong == 0 && right != 0 { 0 } else { 1 }
+}
+
+/// The least time that a case takes in several rounds, in nanoseconds
+priv fn time_of(mut m: evm.Machine, number: u64, c: Case) -> u64 needs { evm.Curves } {
+    let least = std.u64.MAX
+    let all: u64 = 0
+    let rounds: u64 = 0
+    while rounds < 5 || all < 50_000_000 && rounds < 1000 {
+        let start = std.perf.now_ns()
+        let ending = m.run_builtin(number, c.input, MUCH)
+        let time = std.perf.now_ns() - start
+        assert ending.is_ok
+        least = std.num.min(least, time)
+        all += time
+        rounds += 1
+    }
+    least
+}
+
+priv fn speed(number: u64, paths: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, evm.Curves } fails { std.sys.IoError, std.Malformed, Bad } {
+    let m = evm.Machine.new()
+    for path in paths {
+        for c in read_cases(path)? {
+            let .Some(gas) = c.gas else { continue }
+            if c.output is .None { continue }
+            // One round first, in which the trusted setup may be loaded
+            let _ = m.run_builtin(number, c.input, MUCH)
+            let time = time_of(mut m, number, c)
+            std.sys.Stdio.write_out("$number\t$gas\t$time\t${gas * 1000 / std.num.max(time, 1)}\t${c.name}\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bls12.Blst, kzg.Ckzg, precompiles.Native() } {
+        let args = std.os.args()
+        let number = if args.len() >= 3 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+        if number == 0 || args[0] != "check" && args[0] != "speed" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let paths = args.slice(2, args.len())
+        try {
+            if args[0] == "check" { return check(number, paths)? }
+            speed(number, paths)?
+            0
+        } catch {
+            Bad { what } => {
+                std.sys.Stdio.eprintln("contracts: $what")
+                2
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("contracts: a file isn't text")
+                2
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("contracts: $path: $kind")
+                2
+            }
+        }
+    }
+}

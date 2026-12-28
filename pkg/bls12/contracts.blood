@@ -1,0 +1,193 @@
+/// The seven contracts of EIP-2537. Each takes the input of a call and gives its output, or nothing if the input breaks
+/// the rules, so that the call has to fail. The gas is the caller's part.
+///
+/// A number takes 64 bytes, of which the first 16 are zeros. The point at infinity is all zeros.
+namespace bls12
+
+/// The bytes of a number, a point of each group, and a factor
+priv const NUMBER: u64 = 64
+pub const G1_SIZE: u64 = 128
+pub const G2_SIZE: u64 = 256
+priv const FACTOR: u64 = 32
+
+/// p in 64 bytes
+priv const P: [u8; 64] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x1a, 0x01, 0x11, 0xea, 0x39, 0x7f, 0xe6, 0x9a, 0x4b, 0x1b, 0xa7, 0xb6, 0x43, 0x4b, 0xac, 0xd7,
+    0x64, 0x77, 0x4b, 0x84, 0xf3, 0x85, 0x12, 0xbf, 0x67, 0x30, 0xd2, 0xa0, 0xf6, 0xb0, 0xf6, 0x24,
+    0x1e, 0xab, 0xff, 0xfe, 0xb1, 0x53, 0xff, 0xff, 0xb9, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xaa, 0xab,
+]
+
+/// The number at `at`, if it is below p
+priv fn read_fp(input: [u8], at: u64) -> Option<Fp> needs { Blst } {
+    let bytes: view [u8] = input[at..at + NUMBER]
+    // This covers the first 16 bytes as well.
+    if std.slice.cmp(bytes, P) != .Less { return .None }
+    let out = NO_FP
+    Blst.read_fp(mut out, bytes[16..NUMBER])
+    .Some(out)
+}
+
+priv fn read_fp2(input: [u8], at: u64) -> Option<Fp2> needs { Blst } {
+    .Some(Fp2 { c0: read_fp(input, at)?, c1: read_fp(input, at + NUMBER)? })
+}
+
+/// The point at `at`, if it is on the curve. It may be outside of the group.
+priv fn read_p1(input: [u8], at: u64) -> Option<P1Affine> needs { Blst } {
+    let p = P1Affine { x: read_fp(input, at)?, y: read_fp(input, at + NUMBER)? }
+    if Blst.p1_on_curve(p) == 0 { .None } else { .Some(p) }
+}
+
+priv fn read_p2(input: [u8], at: u64) -> Option<P2Affine> needs { Blst } {
+    let p = P2Affine { x: read_fp2(input, at)?, y: read_fp2(input, at + 2 * NUMBER)? }
+    if Blst.p2_on_curve(p) == 0 { .None } else { .Some(p) }
+}
+
+/// The point at `at`, if it is in the group
+priv fn read_g1(input: [u8], at: u64) -> Option<P1Affine> needs { Blst } {
+    let p = read_p1(input, at)?
+    if p != NO_P1_AFFINE && Blst.p1_in_group(p) == 0 { .None } else { .Some(p) }
+}
+
+priv fn read_g2(input: [u8], at: u64) -> Option<P2Affine> needs { Blst } {
+    let p = read_p2(input, at)?
+    if p != NO_P2_AFFINE && Blst.p2_in_group(p) == 0 { .None } else { .Some(p) }
+}
+
+priv fn write_fp(mut out: Vec<u8>, a: Fp) needs { Blst } {
+    let bytes: [u8; 64] = [0; 64]
+    Blst.write_fp(mut bytes[16..], a)
+    out.push_bytes(bytes)
+}
+
+priv fn write_p1(p: P1) -> Vec<u8> needs { Blst } {
+    let it = NO_P1_AFFINE
+    Blst.p1_to_affine(mut it, p)
+    let out: Vec<u8> = Vec.with_capacity(G1_SIZE)
+    write_fp(mut out, it.x)
+    write_fp(mut out, it.y)
+    out
+}
+
+priv fn write_p2(p: P2) -> Vec<u8> needs { Blst } {
+    let it = NO_P2_AFFINE
+    Blst.p2_to_affine(mut it, p)
+    let out: Vec<u8> = Vec.with_capacity(G2_SIZE)
+    write_fp(mut out, it.x.c0)
+    write_fp(mut out, it.x.c1)
+    write_fp(mut out, it.y.c0)
+    write_fp(mut out, it.y.c1)
+    out
+}
+
+/// BLS12_G1ADD. The points may be outside of the group.
+pub fn add_g1(input: [u8]) -> Option<Vec<u8>> needs { Blst } {
+    if input.len() != 2 * G1_SIZE { return .None }
+    let a = read_p1(input, 0)?
+    let b = read_p1(input, G1_SIZE)?
+    let first = NO_P1
+    Blst.p1_from_affine(mut first, a)
+    let sum = NO_P1
+    Blst.p1_add(mut sum, first, b)
+    .Some(write_p1(sum))
+}
+
+/// BLS12_G2ADD. The points may be outside of the group.
+pub fn add_g2(input: [u8]) -> Option<Vec<u8>> needs { Blst } {
+    if input.len() != 2 * G2_SIZE { return .None }
+    let a = read_p2(input, 0)?
+    let b = read_p2(input, G2_SIZE)?
+    let first = NO_P2
+    Blst.p2_from_affine(mut first, a)
+    let sum = NO_P2
+    Blst.p2_add(mut sum, first, b)
+    .Some(write_p2(sum))
+}
+
+/// The factor at `at`. It may be any number, and counts modulo the order of the groups. Nothing if that makes it zero.
+priv fn read_factor(input: [u8], at: u64) -> Option<[u8; 32]> needs { Blst } {
+    let out: [u8; 32] = [0; 32]
+    if Blst.read_factor(mut out, input[at..at + FACTOR], FACTOR) == 0 { .None } else { .Some(out) }
+}
+
+/// BLS12_G1MSM: the sum of points, each times its factor
+pub fn sum_g1(input: [u8]) -> Option<Vec<u8>> needs { Blst } {
+    let size = G1_SIZE + FACTOR
+    if input.is_empty() || input.len() % size != 0 { return .None }
+    let points: Vec<P1Affine> = []
+    let factors: Vec<[u8; 32]> = []
+    for i in 0..input.len() / size {
+        let p = read_g1(input, size * i)?
+        if p == NO_P1_AFFINE { continue }
+        let .Some(factor) = read_factor(input, size * i + G1_SIZE) else { continue }
+        points.push(p)
+        factors.push(factor)
+    }
+    let sum = NO_P1
+    let count = points.len()
+    if count != 0 {
+        let scratch: Vec<u64> = Vec.filled((Blst.p1_scratch(count) + 7) / 8, 0)
+        Blst.p1_sum(mut sum, points, factors, count, mut scratch)
+    }
+    .Some(write_p1(sum))
+}
+
+/// BLS12_G2MSM
+pub fn sum_g2(input: [u8]) -> Option<Vec<u8>> needs { Blst } {
+    let size = G2_SIZE + FACTOR
+    if input.is_empty() || input.len() % size != 0 { return .None }
+    let points: Vec<P2Affine> = []
+    let factors: Vec<[u8; 32]> = []
+    for i in 0..input.len() / size {
+        let p = read_g2(input, size * i)?
+        if p == NO_P2_AFFINE { continue }
+        let .Some(factor) = read_factor(input, size * i + G2_SIZE) else { continue }
+        points.push(p)
+        factors.push(factor)
+    }
+    let sum = NO_P2
+    let count = points.len()
+    if count != 0 {
+        let scratch: Vec<u64> = Vec.filled((Blst.p2_scratch(count) + 7) / 8, 0)
+        Blst.p2_sum(mut sum, points, factors, count, mut scratch)
+    }
+    .Some(write_p2(sum))
+}
+
+/// BLS12_PAIRING_CHECK: whether the product of the pairings of all pairs is 1, as a number of 32 bytes
+pub fn check_pairing(input: [u8]) -> Option<bool> needs { Blst } {
+    let size = G1_SIZE + G2_SIZE
+    if input.is_empty() || input.len() % size != 0 { return .None }
+    let pairing: Vec<u64> = Vec.filled((Blst.pairing_size() + 7) / 8, 0)
+    Blst.pairing_start(mut pairing, 0, [])
+    let count: u64 = 0
+    for i in 0..input.len() / size {
+        let p = read_g1(input, size * i)?
+        let q = read_g2(input, size * i + G1_SIZE)?
+        // The pairing with a point at infinity is 1.
+        if p == NO_P1_AFFINE || q == NO_P2_AFFINE { continue }
+        Blst.pairing_add(mut pairing, q, p)
+        count += 1
+    }
+    if count == 0 { return .Some(true) }
+    Blst.pairing_commit(mut pairing)
+    .Some(Blst.pairing_is_one(pairing, .None) != 0)
+}
+
+/// BLS12_MAP_FP_TO_G1: a point of the group for a number
+pub fn map_to_g1(input: [u8]) -> Option<Vec<u8>> needs { Blst } {
+    if input.len() != NUMBER { return .None }
+    let u = read_fp(input, 0)?
+    let p = NO_P1
+    Blst.p1_map(mut p, u, .None)
+    .Some(write_p1(p))
+}
+
+/// BLS12_MAP_FP2_TO_G2
+pub fn map_to_g2(input: [u8]) -> Option<Vec<u8>> needs { Blst } {
+    if input.len() != 2 * NUMBER { return .None }
+    let u = read_fp2(input, 0)?
+    let p = NO_P2
+    Blst.p2_map(mut p, u, .None)
+    .Some(write_p2(p))
+}

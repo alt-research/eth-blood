@@ -1,0 +1,106 @@
+/// Answers for the EVM from blst and c-kzg-4844
+namespace precompiles
+
+/// The trusted setup for KZG proofs. Loading it takes seconds, so this waits for the first proof.
+priv linear struct Loaded { priv setup: Option<kzg.Setup> }
+
+/// A client had better call `are_ready` at its start, so that no block has to wait for the trusted setup.
+pub layer Native(): evm.Curves needs { bls12.Blst, kzg.Ckzg } {
+    let loaded: std.sync.Mutex<Loaded> = std.sync.Mutex.new(Loaded { setup: .None })
+    defer put_away(move loaded)
+
+    fn run(number: u64, input: [u8]) -> evm.Answer {
+        match number {
+            10 => loaded.with { mut it => it.check_point(input) }
+            11 => answer(bls12.add_g1(input))
+            12 => answer(bls12.sum_g1(input))
+            13 => answer(bls12.add_g2(input))
+            14 => answer(bls12.sum_g2(input))
+            15 => answer(check_pairing(input))
+            16 => answer(bls12.map_to_g1(input))
+            17 => answer(bls12.map_to_g2(input))
+            _ => .Unknown
+        }
+    }
+}
+
+priv fn put_away(move loaded: std.sync.Mutex<Loaded>) needs { kzg.Ckzg } {
+    let Loaded { setup } = std.sync.Mutex.into_inner(move loaded)
+    if move setup is .Some(it) { it.free() }
+}
+
+priv fn answer(output: Option<Vec<u8>>) -> evm.Answer {
+    if output is .Some(bytes) { .Output { bytes: bytes.clone() } } else { .Refused }
+}
+
+priv fn check_pairing(input: [u8]) -> Option<Vec<u8>> needs { bls12.Blst } {
+    let word: [u8; 32] = [0; 32]
+    word[31] = if bls12.check_pairing(input)? { 1 } else { 0 }
+    .Some(std.slice.to_vec(word))
+}
+
+priv fn part_32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out[..], bytes)
+    out
+}
+
+priv fn part_48(bytes: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut out[..], bytes)
+    out
+}
+
+/// What the point evaluation says if the proof is right: 4096, the numbers in a blob, and the order of the groups
+priv const PROVED: [u8; 64] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x73, 0xed, 0xa7, 0x53, 0x29, 0x9d, 0x7d, 0x48, 0x33, 0x39, 0xd8, 0x08, 0x09, 0xa1, 0xd8, 0x05,
+    0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+]
+
+/// The KZG point evaluation (EIP-4844): whether the blob behind a versioned hash has the value y at z. The input is that
+/// hash, z, y, the commitment and the proof.
+priv fn Loaded.check_point(mut loaded: Loaded, input: [u8]) -> evm.Answer needs { kzg.Ckzg } {
+    if input.len() != 192 { return .Refused }
+    let commitment = part_48(input[96..144])
+    let hash = std.crypto.sha256(commitment)
+    hash[0] = 1
+    if !std.slice.eq(hash, input[0..32]) { return .Refused }
+    if loaded.setup is .None {
+        // Whatever goes wrong here, it isn't the block's fault.
+        let setup = try { kzg.Setup.load(0)? } catch { _ => return .Unknown }
+        let nothing = std.mem.replace(mut loaded.setup, .Some(move setup))
+        if move nothing is .Some(it) { it.free() }
+    }
+    let .Some(setup) = loaded.setup else { return .Unknown }
+    let z = part_32(input[32..64])
+    let y = part_32(input[64..96])
+    let proof = part_48(input[144..192])
+    let is_right = try { kzg.verify_kzg_proof(setup, commitment, z, y, proof)? } catch {
+        kzg.Error.BadInput => return .Refused
+        kzg.Error.Broken => return .Unknown
+    }
+    if is_right { .Output { bytes: std.slice.to_vec(PROVED) } } else { .Refused }
+}
+
+/// A proof for the polynomial X at 0: its versioned hash, z, y, the commitment, which is the setup's second point, and the
+/// proof, which is the first
+priv const PROOF_OF_X: str = """
+    014fa3bb4018340ca2fa8eb239e23af6ba465f6d5bc31db78988445da078db76
+    0000000000000000000000000000000000000000000000000000000000000000
+    0000000000000000000000000000000000000000000000000000000000000000
+    ad3eb50121139aa34db1d545093ac9374ab7bca2c0f3bf28e27c8dcd8fc7cb42d25926fc0c97b336e9f0fb35e5a04c81
+    97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb
+    """
+
+/// Whether the point evaluation says yes to a right proof and no to a wrong one. The first call loads the trusted setup.
+pub fn are_ready() -> bool needs { evm.Curves } {
+    let input: Vec<u8> = []
+    for line in PROOF_OF_X.lines() {
+        try { let _ = input.push_hex_decoded(line)? } catch { std.Malformed { .. } => return false }
+    }
+    let says_yes = evm.Curves.run(10, input) is .Output { .. }
+    input[95] = 1
+    says_yes && evm.Curves.run(10, input) is .Refused
+}
