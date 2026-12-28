@@ -1,6 +1,7 @@
 /// Shows that it makes no difference whether the state is there from the start or is asked for while the EVM runs.
 ///
-/// `reads FOLDER [SHARD OF]` takes Ethereum's official tests of blocks for Osaka and later.
+/// `reads FOLDER [SHARD OF]` takes Ethereum's official tests of blocks for Osaka and later. `reads --time HELPERS FILE...`
+/// says how long the first block of each test takes, with and without transactions that run ahead.
 namespace reads
 
 fn digit(c: u8) -> u8 { if c <= 0x39 { c - 0x30 } else { (c | 0x20) - 0x57 } }
@@ -60,7 +61,18 @@ fn kinds_of(raw: Vec<u8>) -> Vec<u8> fails { evm.NotRlp } {
     kinds
 }
 
-fn run_test(it: std.json.Cursor, mut tally: Tally) -> Option<str> needs { evm.Curves } fails { std.json.Bad, evm.NotRlp } {
+/// The network of a test, by the name of its fork
+fn network_of(name: str) -> chain.Network {
+    let blobs: Vec<chain.Blobs> = match name {
+        "BPO1" => [chain.Blobs { from: 0, schedule: evm.BPO1 }]
+        "BPO2" => [chain.Blobs { from: 0, schedule: evm.BPO2 }]
+        "BPO1ToBPO2AtTime15k" => [chain.Blobs { from: 0, schedule: evm.BPO1 }, chain.Blobs { from: 15000, schedule: evm.BPO2 }]
+        _ => [chain.Blobs { from: 0, schedule: evm.OSAKA }]
+    }
+    chain.Network { chain_id: 1, blobs: move blobs }
+}
+
+fn run_test(it: std.json.Cursor, mut tally: Tally) -> Option<str> needs { evm.Curves, std.tasks.Tasks } fails { std.json.Bad, evm.NotRlp } {
     let network = it.field("network")?.as_str()?
     let codes: Vec<evm.Code> = [evm.Code.empty()]
     let w = load_world(it.field("pre")?, mut codes)?
@@ -85,6 +97,9 @@ fn run_test(it: std.json.Cursor, mut tally: Tally) -> Option<str> needs { evm.Cu
         if run_block(mut codes, mut w, rules, parent, block, kinds_of(raw)?, mut is_valid, mut tally) is .Some(what) {
             return .Some("block $at: $what")
         }
+        if check_together(raw, network_of(network), parent, hashes, before, before_codes, is_valid, block.header.gas_used, block.header.gas_limit, mut tally) is .Some(what) {
+            return .Some("block $at: $what")
+        }
         if is_valid != item.opt_str("expectException")?.is_none() { return .Some("block $at: the test says something else about it") }
         if is_valid {
             parent = block.header.clone()
@@ -100,7 +115,7 @@ fn run_test(it: std.json.Cursor, mut tally: Tally) -> Option<str> needs { evm.Cu
     .None
 }
 
-fn run_file(path: str, mut tally: Tally) needs { std.sys.Fs, evm.Curves } fails { std.sys.IoError, std.json.Bad } {
+fn run_file(path: str, mut tally: Tally) needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
     let text = std.sys.Fs.read(path)?
     let tests = std.json.Cursor.new(text)
     while tests.next_field()? is .Some(field) {
@@ -127,22 +142,38 @@ fn decimal(s: str) -> u64 {
     x
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
     let args = std.os.args()
     if args.is_empty() { std.sys.Stdio.eprintln("usage: reads FOLDER [SHARD OF]"); return 2 }
+    if args[0] == "--time" {
+        provide { std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native() } {
+            for path in args[2..] {
+                let text = std.sys.Fs.read(path)?
+                let tests = std.json.Cursor.new(text)
+                while tests.next_field()? is .Some(field) {
+                    let line = try { time_test(field.value, field.key_str()?, decimal(args[1]))? } catch {
+                        evm.NotRlp { } => "$path: not RLP"
+                        it => fail it
+                    }
+                    std.sys.Stdio.write_out("$line\n")?
+                }
+            }
+        }
+        return 0
+    }
     let shard: u64 = 0
     let of: u64 = 1
     if args.len() == 3 { shard = decimal(args[1]); of = decimal(args[2]) }
     let files: Vec<str> = []
     if args[0].ends_with(".json") { files.push(args[0].clone()) } else { find_files(args[0], mut files)? }
     files.sort()
-    let tally = Tally { passed: 0, failed: 0, lines: [], blocks: 0, transactions: 0, asked: 0, broken: 0, waits: [0; 256] }
-    provide { bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native() } {
+    let tally = Tally { passed: 0, failed: 0, lines: [], blocks: 0, transactions: 0, asked: 0, broken: 0, taken: 0, again: 0, helped: 0, taken_then: 0, again_then: 0, ended: 0, stops: 0, waits: [0; 256] }
+    provide { std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native() } {
         for i in 0..files.len() { if i % of == shard { run_file(files[i], mut tally)? } }
     }
     for line in tally.lines { std.sys.Stdio.write_out("FAIL $line\n")? }
     for i in 0..256 { if tally.waits[i] > 0 { std.sys.Stdio.write_out("WAITS $i ${tally.waits[i]}\n")? } }
-    std.sys.Stdio.write_out("RAN ${tally.blocks} blocks ${tally.transactions} transactions ${tally.asked} reads ${tally.broken} broken\n")?
+    std.sys.Stdio.write_out("RAN ${tally.blocks} blocks ${tally.transactions} transactions ${tally.asked} reads ${tally.broken} broken ${tally.taken} taken ${tally.again} again ${tally.helped} helped ${tally.taken_then} taken_then ${tally.again_then} again_then ${tally.ended} ended ${tally.stops} stops\n")?
     std.sys.Stdio.write_out("TOTAL ${tally.passed} passed, ${tally.failed} failed\n")?
     if tally.failed > 0 { 1 } else { 0 }
 }

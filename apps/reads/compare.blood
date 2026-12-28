@@ -15,12 +15,14 @@ fn Source.give(mut from: Source, mut w: evm.World, mut codes: Vec<evm.Code>, wan
         .Slot { address, key } => {
             let own = from.world.find(address)
             let value = from.world.slots[from.world.find_slot(own, key)].value
-            let at = w.find(address)
-            if at != evm.NOT_HERE { w.give_slot(at, key, value) }
+            w.give_slot_of(address, key, value)
         }
         .Code { address, .. } => {
             let own = from.world.find(address)
-            w.give_code(mut codes, address, from.codes[from.world.accounts[own].code].clone())
+            let code = from.codes[from.world.accounts[own].code].clone()
+            let is_modest = !evm.looks_at_itself(code.view())
+            w.give_code(mut codes, address, move code)
+            if is_modest { w.know_modest(address) }
         }
     }
 }
@@ -28,7 +30,7 @@ fn Source.give(mut from: Source, mut w: evm.World, mut codes: Vec<evm.Code>, wan
 fn Source.record(mut from: Source, address: uint.U256) -> Option<evm.Record> {
     let at = from.world.find(address)
     let has_slots = !from.world.filled_slots(at).is_empty()
-    if from.world.is_empty(at) && !has_slots { return .None }
+    if from.world.has_nothing(at) && !has_slots { return .None }
     let it = from.world.accounts[at]
     // Only whether there are slots counts here, so any other root will do.
     .Some(evm.Record {
@@ -47,6 +49,16 @@ struct Tally {
     asked: u64
     /// Runs with a reader that failed or that kept something back
     broken: u64
+    /// Transactions that ran ahead of the block and were taken, and those that ran again
+    taken: u64
+    again: u64
+    /// How often a block was checked with tasks that run ahead, and the same two numbers for these
+    helped: u64
+    taken_then: u64
+    again_then: u64
+    /// How often runs ahead ended before the block did, and how many runs by themselves were stopped
+    ended: u64
+    stops: u64
     /// How often each opcode has waited
     waits: [u64; 256]
 }
@@ -86,7 +98,20 @@ priv fn is_as_warm(mut all: evm.World, some: evm.World) -> bool {
     balance == 0
 }
 
-fn asking() -> evm.World { evm.World.new(std.crypto.SipKey.from_bytes([0x77; 16])) }
+/// The same by address and key. Which account or slot was read first may differ.
+priv fn in_order(move all: Vec<evm.AccountChange>) -> Vec<evm.AccountChange> {
+    all.sort_by { x, y => x.address.cmp(y.address) }
+    for i in 0..all.len() { all[i].slots.sort_by { x, y => x.key.cmp(y.key) } }
+    all
+}
+
+fn key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([0x77; 16]) }
+
+fn asking() -> evm.World { evm.World.new(key()) }
+
+priv fn env_of(rules: evm.Chain, header: evm.Header) -> evm.Env fails { chain.Invalid } {
+    chain.env_of(rules, header) ?? fail chain.Invalid { why: .ExcessBlobGas }
+}
 
 /// What the EVM's own function for blocks says: "" if the block is valid
 priv fn verdict(
@@ -140,6 +165,37 @@ priv fn both(
         return .Some("other gas, receipts, logs or requests")
     }
     for i in 0..256 { tally.waits[i] += n.waits[i] }
+
+    // Once more, and here all transactions run ahead by themselves on the state before the block.
+    let early: Vec<Option<evm.Left>> = []
+    let env = env_of(rules, block.header)?
+    for tx in block.transactions {
+        let nth = tally.blocks * 31 + early.len()
+        let left = try { run_after_stops(mut m, mut env, tx, mut from, nth, mut tally.stops)? } catch {
+            it => return .Some("a transaction that was stopped has left something, or went on: $it")
+        }
+        early.push(move left)
+    }
+    let u = asking()
+    let u_codes: Vec<evm.Code> = [evm.Code.empty()]
+    let three = chain.Run.begin(mut m, mut u_codes, mut u, rules, block.header) { mut v, mut own, want => from.give(mut v, mut own, want) }?
+    for i in 0..block.transactions.len() {
+        let tx: view evm.Transaction = block.transactions[i]
+        if std.mem.replace(mut early[i], .None) is .Some(left) {
+            if three.take_early(mut u_codes, mut u, tx, kinds[i], mut left) { tally.taken += 1; continue }
+            tally.again += 1
+        }
+        let done = three.try_one(mut m, mut u_codes, mut u, tx) { mut v, mut own, want => from.give(mut v, mut own, want) }?
+        match move done {
+            .Ok(it) => three.take(mut u, tx, kinds[i], it)
+            .Err(why) => return .Some("transaction $i is refused after others ran ahead: $why")
+        }
+    }
+    let r = three.end(mut m, mut u_codes, mut u, block.withdrawals) { mut v, mut own, want => from.give(mut v, mut own, want) }?
+    if p.gas_used != r.gas_used || p.blob_gas_used != r.blob_gas_used || p.bloom != r.bloom || p.receipts != r.receipts || p.requests != r.requests {
+        return .Some("transactions that ran ahead have other gas, receipts, logs or requests")
+    }
+    if !is_same_change(in_order(w.changed(codes)), in_order(u.changed(u_codes))) { return .Some("transactions that ran ahead change other things") }
 
     // The changes, put into the state from before, make the state from after.
     let after = from.world.clone()

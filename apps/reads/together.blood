@@ -1,0 +1,78 @@
+/// Checks a block from a witness of all of the state, with other numbers of tasks that run transactions ahead and that take
+/// pauses by chance.
+namespace reads
+
+/// All nodes and codes of a state
+priv fn witness_of(w: evm.World, codes: Vec<evm.Code>) -> chain.Witness {
+    let out = chain.Witness.new([3; 16])
+    let all = state.first_changes(w, codes)
+    let accounts = mpt.Trie.new(mpt.EMPTY_ROOT)
+    let nodes: Vec<state.NodeChanges> = []
+    try { let _ = all.apply(mut accounts, mut nodes) { _, _ => fail chain.NotInWitness { hash: uint.U256.ZERO } }? } catch {
+        chain.NotInWitness { .. } | mpt.BadNode { } | state.Unfit { } => return out
+    }
+    for some in nodes { for it in some.nodes { if !it.bytes.is_empty() { out.add_node(it.bytes.clone()) } } }
+    for code in codes { out.add_code(std.slice.to_vec(code.view())) }
+    out
+}
+
+/// What the client says of the block: "" if it is valid
+priv fn check(mut c: chain.Chain, raw: Vec<u8>, parent: evm.Header, hashes: Vec<uint.U256>, w: chain.Witness) -> str
+    needs { evm.Curves, std.tasks.Tasks } {
+    try {
+        let _ = c.check_alone(raw, parent, hashes, w)?
+        ""
+    } catch {
+        evm.TooLong { } => "too long"
+        chain.NotInWitness { .. } => "the witness lacks something"
+        evm.NotRlp { } => "not RLP"
+        evm.BadSignature { } => "a bad signature"
+        chain.Invalid { why } => "$why"
+        chain.NotChecked.Contracts { .. } => "missing contracts"
+        chain.NotChecked.Fork => "fork"
+        chain.NotChecked.Parent => "parent"
+        chain.NotChecked.State { .. } => "something wasn't given"
+    }
+}
+
+/// How many tasks help whoever runs the block. Without any, nothing runs ahead.
+const HELPERS: [u64; 7] = [1, 2, 5, 16, 5, 5, 5]
+
+/// When the runs ahead end: never, at a transaction by chance, or as the client itself decides, which depends on the clock.
+/// The first four times, the tasks also take pauses, are told lies and are stopped by chance.
+priv fn patience(i: u64, seed: u64) -> chain.Patience {
+    match i {
+        0 | 2 => .Endless
+        3 | 4 => .Until { at: seed % 8 }
+        5 => .Until { at: 0 }
+        _ => .Little
+    }
+}
+
+/// The most gas that runs ahead may burn: what the client allows, and what each task and the last ones had begun by then
+priv fn most_burnt(gas: u64, limit: u64, helpers: u64) -> u64 { chain.MOST_BURNT * (gas + limit) + (helpers + 1) * 0x100_0000 }
+
+fn check_together(
+    raw: Vec<u8>, move network: chain.Network, parent: evm.Header, hashes: Vec<uint.U256>, w: evm.World, codes: Vec<evm.Code>,
+    is_valid: bool, gas: u64, limit: u64, mut tally: Tally,
+) -> Option<str> needs { evm.Curves, std.tasks.Tasks } {
+    let witness = witness_of(w, codes)
+    let c = chain.Chain.new(move network, [5; 32])
+    let says = check(mut c, raw, parent, hashes, witness)
+    if says.is_empty() != is_valid { return .Some("from a witness: '$says'") }
+    for i in 0..7 {
+        c.helpers = HELPERS[i]
+        c.shake = if i < 4 { tally.blocks * 16 + 1 + i } else { 0 }
+        c.patience = patience(i, tally.blocks * 7 + i)
+        let other = check(mut c, raw, parent, hashes, witness)
+        if other != says { return .Some("'$other' with ${HELPERS[i]} tasks that run ahead, '$says' with none (shake ${c.shake}, ${c.patience})") }
+        if says.is_empty() && c.patience == .Little && c.early.burnt > most_burnt(gas, limit, HELPERS[i]) {
+            return .Some("${HELPERS[i]} tasks that run ahead have burnt ${c.early.burnt} gas in a block of $gas")
+        }
+        if c.early.is_off { tally.ended += 1 }
+        tally.helped += 1
+        tally.taken_then += c.early.taken
+        tally.again_then += c.early.again
+    }
+    .None
+}

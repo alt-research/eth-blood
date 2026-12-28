@@ -1,0 +1,48 @@
+/// Transactions that run by themselves and are stopped on the way. Nothing of such a run may count or stay.
+namespace reads
+
+/// Counts how often a run asks whether it has to stop, and says so from the question after the first `most` on.
+priv layer Asks(move asked: std.sync.Shared<std.sync.Atomic<u64>>, most: u64): evm.Curves needs { evm.Curves } {
+    defer let_go(move asked)
+
+    fn run(number: u64, input: [u8]) -> evm.Answer { evm.Curves.run(number, input) }
+    fn is_stopped() -> bool { std.sync.Shared.with(asked) { it => it.fetch_add(1, .Relaxed) >= most } }
+}
+
+priv fn let_go(move asked: std.sync.Shared<std.sync.Atomic<u64>>) { std.sync.Shared.release_atomic(move asked) }
+
+/// Runs a transaction by itself and stops it after so many questions. Also gives how many there were.
+priv fn run_until(
+    mut m: evm.Machine, mut env: evm.Env, tx: evm.Transaction, mut from: Source, most: u64,
+) -> (Option<evm.Left>, u64) needs { evm.Curves } {
+    let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move asked)
+    let mine = std.sync.Shared.share(asked)
+    let left = provide { Asks(move mine, most) } {
+        m.run_apart(mut env, tx, key()) { mut v, mut own, want => from.give(mut v, mut own, want) }
+    }
+    (move left, std.sync.Shared.with(asked) { it => it.load(.Relaxed) })
+}
+
+/// Runs a transaction by itself to its end, after it was stopped at its first question, at its last one and at one between
+/// them, all on the same machine. `nth` says at which.
+fn run_after_stops(
+    mut m: evm.Machine, mut env: evm.Env, tx: evm.Transaction, mut from: Source, nth: u64, mut stops: u64,
+) -> Option<evm.Left> needs { evm.Curves } fails { Stayed } {
+    let (_, many) = run_until(mut m, mut env, tx, mut from, std.u64.MAX)
+    if many > 0 {
+        for most in [0u64, nth % many, many - 1] {
+            let (left, asked) = run_until(mut m, mut env, tx, mut from, most)
+            // Each frame that was open goes on after the failed call, and may ask once more.
+            if left is .Some(_) || asked <= most || asked > most + 1025 { fail Stayed { most, many, asked } }
+            stops += 1
+        }
+    }
+    let (left, again) = run_until(mut m, mut env, tx, mut from, many)
+    if again != many { fail Stayed { most: many, many, asked: again } }
+    move left
+}
+
+/// A run that was stopped has left something, or it went on.
+@derive(Copy, Eq, Show)
+struct Stayed { most: u64, many: u64, asked: u64 }
