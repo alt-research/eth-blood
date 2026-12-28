@@ -146,7 +146,7 @@ A leaf has its whole key and an extension a key that leads through it, not only 
 
 ## The database
 
-`kv` of Blood's own packages, an LSM tree. The tables are at the top of `pkg/store/keys.blood`. The accounts and slots are there twice: flat, so that reading one takes one lookup, and as nodes of the tries, by their places, so that a changed node takes the old one's room.
+`kv` of Blood's own packages, an LSM tree. `vendor/kv` is a copy of it, since a client needs a few things that it doesn't have: `vendor/kv*.patch` are the changes, and `tools/kv.sh` makes the copy anew. The tables are at the top of `pkg/store/keys.blood`. The accounts and slots are there twice: flat, so that reading one takes one lookup, and as nodes of the tries, by their places, so that a changed node takes the old one's room.
 
 A block is one batch: accounts, slots, codes, nodes, the block, what it changed, and which block the state now belongs to. `kv` writes a batch with a checksum and syncs it, so either all of it is there afterwards or nothing. The root is compared before anything is written.
 
