@@ -138,18 +138,21 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 | Clients with each other on 127.0.0.1 (`tools/net_sync.py`, with the next two rows 78 checks: all passed) | A new client fetches 800 blocks from the newest head alone, in 2 to 4 seconds, to the same state root. Also with a head that moves, another branch, payloads before their parents, SIGKILL on the way, and beside nodes that lie, say nothing, stop in the middle, or have an invalid block |
 | Beside eth-rattle 0.3.0 on a chain of 800 blocks that begins with Osaka (`tools/net_sync.py --other`) | eth-rattle fetches it from this client, and a new one of this client from eth-rattle, to the same state root. Transactions go both ways, with blobs from eth-rattle to here |
 | States for others (`tools/net_sync.py`, parts `states` and `snap`) | Whole states after blocks 800, 736 and 673 of 800, with every proof checked by `apps/peer`. eth-rattle 0.3.0 with `--sync snap` gets its state from this client |
+| A state from others, for networks that began before Osaka (`tools/snap_sync.sh`) | A million accounts, three contracts with 150,000 slots each and 20,000 with codes, from Geth 1.17.12, from eth-rattle 0.3.0 and from both, while a block comes every 0.3 to 0.4 seconds. Whole after 42 to 51 seconds, and with up to 19 times SIGKILL after 72 to 192 seconds. 9 of 9 clients had the right state, found by reading all of it again |
 | go-ethereum's own tests of devp2p, on a chain that begins with Osaka (`tools/devp2p.sh`) | Discovery v4: 15 passed. `eth`: 23 passed, 3 not possible without `eth/72`. `snap/1`: 3 passed, 2 not possible because they have values of another chain in them; Geth 1.17.12 and eth-rattle 0.3.0 give the same answers there |
 | Beside Geth 1.17 behind Lighthouse 9 on a private network (`tools/network.py`) | Comes back to the head from an empty folder in about 30 seconds, 101 blocks, with Geth as its only peer. 137 blocks compared afterwards: no difference |
-| Tests of the packages `keys`, `wire`, `net`, `curve` and `peers` | 77 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
+| Tests of the packages `keys`, `wire`, `net`, `curve`, `peers` and `snap` | 101 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
 | Hostile nodes | Tests for bad starts, floods, silence, false answers and random changes. All limits are in one file |
 | Secrets | libsecp256k1 does the work with the key. AES has no branches or places that depend on secrets in its source, but nobody has looked at the machine code |
 
 ### Next
 
-1. A driver for the sync by snapshots
-2. `eth/72`, and discovery v5
+1. Discovery v5, with the package of our consensus client
+2. Speed for states as large as that of mainnet: one task does all of the writing and hashing
+3. `eth/72`
 
 ### Not tested
 
 - A public network, and other clients than eth-rattle and Geth
+- A state larger than about 1.5 million values
 - `eth/69` and `eth/70` with another client, IPv6 with real sockets, speed, and long runs

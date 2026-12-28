@@ -12,6 +12,7 @@ How eth-blood finds other nodes and what it exchanges with them: devp2p with RLP
 | `pkg/wire` | Everything that has a form on the wire: handshake, frames, Hello, node records, packets of discovery, fork identifiers, messages of `eth` and `snap`. It does no input or output |
 | `pkg/net` | The node: whom it calls, what it answers and asks, all limits, the sockets and the tasks |
 | `pkg/peers` | The client's own chain among other nodes: what they get, what is fetched, and who goes first |
+| `pkg/snap` | The sync by snapshots: a whole state out of parts from other nodes. It does no input or output but through `snap.Stock` |
 | `apps/peer` | The node to try things with |
 
 ## How a node works
@@ -63,6 +64,7 @@ ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex \
 | `--peers NODES` | Nodes to stay connected with | None |
 | `--bootnodes NODES` | Looks for nodes, beginning with these | None |
 | `--discovery on` | Looks for nodes, beginning with those that it knows from before | It looks for none |
+| `--sync snap` or `--sync blocks` | How a new folder gets to the head: with the state from others, or by running all blocks from the first one on | `snap` if the network begins before Osaka, which this client can't run, and `blocks` otherwise |
 | `--admin on` | `admin_addPeer` names more nodes to stay connected with | It is refused, since everybody who reaches the port could let the client call any address |
 
 At 127.0.0.1 it talks only to nodes on the same machine, and at a private address, or 0.0.0.0 without `--public`, also to those in private networks. With a public address it calls private ones only if `--peers` names them.
@@ -99,6 +101,38 @@ What it costs, with blocks that each change 500 of 1,200 accounts and 8 slots in
 Beside six nodes that ask for all blocks, receipts and a whole state, a small block with its choice as head took 7 to 8 ms in the median, as without them.
 
 Snapshots don't outlive the program. After a restart there is only the state after the head, and the others come back with new blocks.
+
+### A state from others
+
+`pkg/snap` gets the state after one block by `snap/1`, so that a client can begin in the middle of a chain. This client knows no fork before Osaka, so it is the only way into an older network.
+
+**Whom it believes.** Only the consensus client. The head that it names is a hash. The headers from there down are linked by their hashes, and the block 64 before the head, the pivot, has the root of the wanted state. Each range is proved by that root, each code by its hash, each node of a trie by the one above it. Then the client fetches the blocks after the pivot and runs them, and says `VALID` only to what it has run. Until then it says `SYNCING`.
+
+**What it does**, one phase after the other:
+
+1. *Clear.* What an earlier attempt or the first block left behind goes away.
+2. *Fill.* The accounts come in 16 shares, from several nodes at once, and with them their slots and codes. Large accounts come in up to 16 pieces of their own. Leaves only: what comes with proofs at the edges isn't kept.
+3. *Build.* The tries are made from the leaves on the disk, in the order of their keys. Nothing is asked for anymore, except for codes that are missing.
+4. *Heal.* While the client was filling, the chain went on, and the parts come from different states. So it walks down from the root of the newest one, asks for each node that is another than its own, and puts that and what belongs to it right.
+5. *Look.* It reads all of the state once more, makes all tries anew from the leaves, and compares every node, every root and every code. The state counts only after that, and one batch makes the pivot the head.
+
+**The rule at all times**: if a node of a trie is in the database, all below its place is there and fits it. A node goes away before anything below it changes, and comes only when all below it is right. So healing can stop at every node that it has, and a kill between any two batches does no harm. How far it has come is written in the same batches, and a new start goes on from there.
+
+**When the head moves on**, others forget old states after 128 blocks. When the pivot is 112 blocks behind the head, or isn't in the chain anymore, a newer one takes its place. Answers for the old one don't count from then on.
+
+**Whom it asks.** The node that will probably be done first, by how fast it was so far, with at most 4 questions for each and 32 in all. Who answers fast gets asked for more at once, up to 512 KiB, and who gives only crumbs counts as slow. One that has nothing for this state rests for 5 seconds, or until the pivot moves. One that lies has to go at once: a wrong proof, a gap, a value too many, or a range that ends too early. So does one that leaves three questions in a row without an answer, each for 15 seconds.
+
+**Meanwhile** the store has a mark of its own, which a kill doesn't take away. With it, no block runs, the pool is empty, questions about the state get an error, and other nodes get no states. `--sync blocks` refuses such a folder.
+
+**Afterwards** the pivot is the oldest block here. Of the 256 blocks before it the headers are here, which the opcode `BLOCKHASH` needs, and more if the finalized block is older than those. Bodies and receipts of older blocks aren't fetched. Nobody can go back behind the pivot, and a choice of an older block as head changes nothing, as the Engine API allows.
+
+**`snap/2`** (EIP-8189), which comes with Amsterdam, gives the access lists of blocks instead of nodes of tries. Then the fourth phase would become the second: bring the leaves to one state with the access lists of the blocks in between, and only then make the tries. The other phases stay.
+
+What it doesn't do yet:
+
+- Everything is written and hashed by one task. A state of mainnet's size was never tried, and by the speed below it would take many hours.
+- It doesn't fetch old blocks and receipts.
+- If the whole network has fewer than 65 blocks since Osaka, it waits.
 
 ### Who goes first
 
@@ -160,12 +194,7 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 
 ## What the client still needs
 
-1. **A driver for the sync by snapshots**: which ranges to ask, and how to repair the tries when the state changes meanwhile. `apps/peer/tour.blood` shows the questions, but holds everything in memory. Until then a new client runs all blocks from the first one on, and a chain that doesn't begin with Osaka can't be followed at all.
-   The plan for the store's side, agreed on but not written:
-   - While a state is being filled, a mark of its own is on the disk, and it stays there after a kill. With that mark no block runs on the state, and neither the RPC nor answers to other nodes read from it.
-   - Checked ranges go in with how far each one has come, in one batch. Then the tries are made from the leaves and corrected from above. A node is deleted before anything below it changes, and written only when all below it is there.
-   - One last batch takes the mark away, after a look through the whole state, table by table.
-   - Tests: kills at random moments, a wrong range, a range with a gap, and the right range for another root.
+1. **Speed for large states**: more tasks for the sync by snapshots, and old blocks and receipts for those who want them.
 2. **Access lists** for `eth/71`, once Amsterdam is there, and `eth/72`, in which blobs go around in cells.
 
 ## Tests
@@ -188,7 +217,24 @@ The rest are nodes with each other: in memory, on a simulated network that cuts,
 
 ### Clients with each other
 
-`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. With `--peer`, the program of `apps/peer`, other nodes lie: about headers or bodies, about having blocks, by silence, and with a whole chain whose hashes fit but which has an invalid block. It also sends transactions with and without blobs from one client to the other, and reads blocks from files with `--import`. With `--other`, eth-rattle's client, it does the same beside that one, in both directions.
+`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. With `--peer`, the program of `apps/peer`, other nodes lie: about headers or bodies, about having blocks, by silence, and with a whole chain whose hashes fit but which has an invalid block. It also sends transactions with and without blobs from one client to the other, and reads blocks from files with `--import`. With `--other`, eth-rattle's client, it does the same beside that one, in both directions. `--at-once N` runs so many of its parts at the same time, each with its own folder and ports.
+
+### A large state from Geth and eth-rattle
+
+`tools/snap_sync.sh` builds a chain on Geth 1.17.12 and syncs this client from it, from eth-rattle 0.3.0, or from both, in containers without a network. The chain begins with Prague, comes to Osaka at block 128, and has a million accounts, three contracts with 150,000 slots each, and 20,000 small ones, each with a code of its own. While the client syncs, a new block comes every 0.3 to 1 seconds, which changes, adds and removes accounts, slots and contracts.
+
+Afterwards the client has to call the newest ten blocks valid, give the same answers as Geth to 701 questions about accounts, slots and codes, and pass `ethblood --examine on`, which reads everything again with code of the store that the sync doesn't use.
+
+| State from | Kills | Whole after | Blocks meanwhile |
+|---|---|---|---|
+| Geth | 0, 4, 6 | 49, 72, 103 s | not counted; one came each 0.3 s |
+| eth-rattle | 0, 6 | 51, 103 s | 40, 122 |
+| Both | 0, 0 | 42, 42 s | 22, 22 |
+| Both | 5, 19 | 85, 192 s | 23, 147 |
+
+These are clients that ran beside each other on a machine with other work, so the times only show the order of magnitude. A kill is a SIGKILL at a random moment, up to 22 seconds after the last start, and a new start at once. All 9 came to the right state, and none ever called a block invalid. The whole state was then read again in 92 to 134 seconds each.
+
+In memory, `pkg/snap` has the same with small states and hostile nodes: ranges that end too early, have a gap or a forged value, are for another root, or are empty although there is something, wrong codes and nodes, and nodes that are slow, silent, give crumbs or go away. Kills come at random moments in all phases. For the last look, single faults of ten kinds are put into a finished state, and it finds each. Deliberate faults in the code itself show whether the tests see them.
 
 ### Beside eth-rattle
 
@@ -234,3 +280,5 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 ## Where the ideas are from
 
 The [specifications of devp2p](https://github.com/ethereum/devp2p), the EIPs named above, go-ethereum, and eth-rattle's own network code. No code was copied, except for the binding of libsecp256k1.
+
+For the sync by snapshots: go-ethereum has the pivot 64 blocks behind the head, the 16 shares of all accounts, pieces for large contracts, healing from the root down, and questions that fit how fast a node answers. Leaves first and the tries from them afterwards is how Reth and eth-rattle do it. Nethermind showed how to keep several nodes busy, and what to do with those that have nothing. That a node is there only if all below it is right, and the last look at everything, are from this client's own design.
