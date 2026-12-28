@@ -1,0 +1,325 @@
+/// The limits that keep others from using up this node. The tests have plain numbers, not the names of the limits, so whoever changes one
+/// has to change its test too.
+namespace net
+
+/// Connections that are ready, from so many different nodes on this machine. The first one has the number and the key 1.
+priv fn call_with_many(mut n: Node, from: u64, count: u64, mut all: Vec<Puppet>) needs { Chain, keys.Curve, std.sys.Random } fails { std.NotFound, wire.Bad } {
+    for i in from..from + count {
+        let p = call_node(mut n, i, i.to_u8(), 1000)?
+        p.start(mut n)?
+        all.push(move p)
+    }
+}
+
+/// How many connections the node still has
+priv fn close_ended(mut n: Node, last: u64) -> u64 {
+    for conn in 1..last + 1 { if n.is_over(conn) { n.lost(conn) } }
+    n.peers.len()
+}
+
+test "50 connections, and no more, but for those that the user wants" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(90, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let key = keys.Key.new([200; 32]).get()?
+            let n = Node.new(move key, Settings.new(.Machine), 1000).get()?
+            let all: Vec<Puppet> = []
+            call_with_many(mut n, 1, 50, mut all)?
+            assert n.ready().len() == 50
+            let _ = heard(mut n)
+
+            // Whoever comes then hears why it has to go.
+            for conn in 51..60u64 {
+                let p = call_node(mut n, conn, conn.to_u8(), 1000)?
+                p.start(mut n)?
+                assert ending(mut n) == "no room" && n.ready().len() == 50
+                assert p.count(wire.DISCONNECT) == 1 && wire.Reason.decode(p.got[p.got.len() - 1].1) == .TooMany
+            }
+            n.tick(4000)
+            assert close_ended(mut n, 60) == 50
+
+            // This node calls nobody of its own accord either.
+            n.add_contact(some_key(100)?.public, HOME, false)
+            assert n.calls().is_empty()
+            // But somebody whom the user has named gets in.
+            n.add_contact(some_key(101)?.public, HOME, true)
+            let calls = n.calls()
+            assert calls.len() == 1 && calls[0].is_named
+
+            // One leaves, and one may come. Then it's full again.
+            n.lost(7)
+            for (conn, is_in) in [(61u64, true), (62, false)] {
+                let p = call_node(mut n, conn, conn.to_u8(), 4000)?
+                p.start(mut n)?
+                assert n.ready().any({ it => it.0 == conn }) == is_in && n.ready().len() == 50
+            }
+        }
+    }
+}
+
+test "eight questions wait for a node at once" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(91, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            let taken: u64 = 0
+            for _ in 0..20 { if n.ask(1, Question.Codes([[7; 32]])) is .Some(_) { taken += 1 } }
+            assert taken == 8
+            // An answer makes room for one more.
+            p.swap(mut n)?
+            let codes = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
+            let first = n.peers[0].asked[0].id
+            p.link.send(codes.at + wire.CODES, wire.Parts { id: first, parts: [] }.encode())?
+            p.swap(mut n)?
+            assert ending(mut n) == "still there"
+            assert n.ask(1, Question.Codes([[7; 32]])) is .Some(_) && n.ask(1, Question.Codes([[7; 32]])) is .None
+        }
+    }
+}
+
+test "an answer of 10 MiB is the longest, and it may come a minute late" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(92, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            for (size, is_right) in [(10_485_760u64, true), (10_485_761, false)] {
+                let (n, p) = ready_node(2)?
+                let snap = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
+                assert n.ask(1, Question.Codes([[7; 32]])) is .Some(_)
+                p.link.send(snap.at + wire.CODES, long_question(size))?
+                n.feed(1, p.link.going)
+                // The shorter one is unpacked, and only then it turns out to be no answer.
+                assert (ending(mut n) == "too long a message") != is_right
+            }
+
+            // This node stops waiting after 15 seconds, and the other one may still answer for another 60.
+            for (time, why) in [(74_000u64, "still there"), (77_000, "an answer to nothing")] {
+                let (n, p) = ready_node(2)?
+                let snap = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
+                let id = n.ask(1, Question.Codes([[7; 32]])) ?? fail std.NotFound {}
+                while p.now < 1000 + time {
+                    p.wait(mut n, 1000)?
+                    // Not silent, but not an answer either
+                    p.link.send(wire.PONG, [0xc0])?
+                }
+                p.link.send(snap.at + wire.CODES, wire.Parts { id, parts: [] }.encode())?
+                p.swap(mut n)?
+                assert ending(mut n) == why
+            }
+        }
+    }
+}
+
+/// So many transactions that nobody has, the first with this number
+priv fn new_names(from: u64, count: u64) -> Vec<wire.Announced> {
+    let all: Vec<wire.Announced> = []
+    for i in from..from + count {
+        let hash: [u8; 32] = [0xaa; 32]
+        std.bytes.store_u64_be_slice(mut hash, 0, i)
+        all.push(wire.Announced { hash, kind: 2, size: 200 })
+    }
+    all
+}
+
+test "what one node announces is wanted only up to 4096, and four nodes can have the same" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(93, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            for k in 0..5u64 { p.link.send(16 + wire.ANNOUNCED, wire.encode_announced(new_names(4000 * k, 4000)))? }
+            n.feed(1, p.link.going)
+            p.link.going = []
+            // 256 of them were asked for after the first message.
+            assert n.wants.len() == 4096 + 256 && n.peers[0].wants.len() - n.peers[0].taken == 4096
+            // So others still have a say.
+            let all: Vec<Puppet> = []
+            call_with_many(mut n, 11, 6, mut all)?
+            for i in 0..all.len() {
+                all[i].link.send(16 + wire.ANNOUNCED, wire.encode_announced(new_names(1_000_000, 10)))?
+                all[i].swap(mut n)?
+            }
+            assert n.wants.len() == 4096 + 256 + 10
+            let one = n.wants.get_view(Id { bytes: new_names(1_000_000, 1)[0].hash }) ?? fail std.NotFound {}
+            assert one.sources.len() == 4 && one.sources[0].conn == 11 && one.sources[3].conn == 14
+        }
+    }
+}
+
+test "the hashes that a node is known to have, and those that it hears of" {
+    let m = Memo.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let all = new_names(0, 100_000)
+    for i in 0..all.len() {
+        m.add(all[i].hash)
+        assert m.new.len() + m.old.len() <= 20_000
+    }
+    // At least the last 10,000 are there.
+    for i in 90_000..all.len() { assert m.has(all[i].hash) }
+    assert !m.has(all[0].hash)
+
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(94, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            // All of these come before the node has time to tell anybody.
+            for k in 0..5u64 { n.tell(new_names(4000 * k, 4000)) }
+            assert n.peers[0].to_tell.len() == 16_384
+            p.wait(mut n, 5000)?
+            assert n.peers[0].to_tell.is_empty() && p.count(16 + wire.ANNOUNCED) == 4
+        }
+    }
+}
+
+test "four groups of transactions wait for the pool, and nothing more is read until then" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(95, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            for number in 0..9u64 { p.link.send(16 + wire.TRANSACTIONS, wire.encode_transactions([hollow_transaction(number, 100)]))? }
+            n.feed(1, p.link.going)
+            p.link.going = []
+            assert n.jobs.len() == 4 && !n.wants_bytes(1)
+            p.wait(mut n, 2000)?
+            assert n.jobs.is_empty() && n.wants_bytes(1) && n.peers[0].judged == 9 && ending(mut n) == "still there"
+        }
+    }
+}
+
+test "four calls start at once, and 4096 callers are remembered" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(96, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let n = public_node()?
+            for i in 0..20 { n.add_contact([10 + i.to_u8(); 64], address("8.8.${i}.1:30303")?, false) }
+            assert n.calls().len() == 4 && n.calls().len() == 4
+
+            for i in 0..4096u64 {
+                assert n.open(i + 1, address("9.${i / 256}.${i % 256}.1:1")?, .None)
+                n.lost(i + 1)
+            }
+            // Then a new one has to wait, and nobody is forgotten for it.
+            assert !n.open(5000, address("7.7.7.7:1")?, .None) && n.callers.len() == 4096
+            assert !n.open(5001, address("9.0.0.1:1")?, .None)
+            n.tick(1000 + 30_001)
+            assert n.open(5002, address("7.7.7.7:1")?, .None) && n.callers.len() == 1
+        }
+    }
+}
+
+test "whoever takes nothing gets no more than an answer beyond 1 MiB" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(97, 1100, 3)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            let question = wire.GetHeaders { id: 1, start: wire.Start.Number(0), limit: 1024, skip: 0, is_reverse: false }
+            for _ in 0..16 { p.link.send(16 + wire.GET_HEADERS, question.encode())? }
+            n.feed(1, p.link.going)
+            p.link.going = []
+            let one: u64 = 0
+            while !n.jobs.is_empty() {
+                let before = n.unsent(1).len()
+                let .Some(job) = move take_at(mut n.jobs, 0) else { break }
+                n.finish(move job.run())
+                one = n.unsent(1).len() - before
+            }
+            let there = n.unsent(1).len()
+            assert there >= 1_048_576 && there < 1_048_576 + one && !n.peers[0].queue.is_empty()
+
+            // No answers to pings then, no news about transactions, and none about the chain
+            let ping = wire.PING
+            p.link.send(ping, [0xc0])?
+            n.feed(1, p.link.going)
+            p.link.going = []
+            n.tell(new_names(0, 10))
+            std.sync.Shared.with_mutex(state) { mut m => m.blocks.truncate(500) }
+            n.tick(1500)
+            assert n.unsent(1).len() == there && n.peers[0].to_tell.len() == 10
+
+            // All of it comes once somebody reads.
+            p.wait(mut n, 2000)?
+            assert p.count(16 + wire.HEADERS) == 16 && p.count(16 + wire.ANNOUNCED) == 1 && ending(mut n) == "still there"
+        }
+    }
+}
+
+/// So many blocks on the way, each with a hash of its own
+priv fn some_steps(count: u64, facts: Facts) -> Vec<Step> {
+    let all: Vec<Step> = []
+    for i in 0..count {
+        let own = facts
+        std.bytes.store_u64_be_slice(mut own.hash, 0, i)
+        all.push(Step { facts: own, header: [], body: [], asked: 0, giver: 0 })
+    }
+    all
+}
+
+test "100,000 blocks back, 1024 bodies ahead and 64 MiB of them" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let chain = some_chain(98, 5, 1)?
+                let facts = chain.blocks[5].facts
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(99, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            for (count, is_far) in [(99_998u64, false), (99_999, true)] {
+                let n = some_node(1, 1000)?
+                n.walk.target = .Some([7; 32])
+                n.walk.steps = some_steps(count, facts)
+                let question = Question.Headers(wire.GetHeaders { id: 0, start: wire.Start.Hash(facts.parent), limit: 512, skip: 0, is_reverse: true })
+                let headers: Vec<Vec<u8>> = [chain.blocks[4].header.clone(), chain.blocks[3].header.clone()]
+                n.walk_answered(1, question, Reply.Headers(move headers), .None)
+                let said = heard(mut n)
+                assert said.any({ it => it is .NotFetched { why: .TooFar, .. } }) == is_far
+                assert n.walk.steps.len() == if is_far { 0 } else { 100_000 }
+            }
+
+            // 20 nodes could be asked for 64 bodies each.
+            let n = some_node(1, 1000)?
+            let all: Vec<Puppet> = []
+            call_with_many(mut n, 11, 20, mut all)?
+            for (held, count) in [(0u64, 1024u64), (67_108_863, 1024), (67_108_864, 0)] {
+                n.walk = Walk.new(n.now)
+                n.walk.target = .Some([7; 32])
+                n.walk.is_linked = true
+                n.walk.steps = some_steps(3000, facts)
+                n.walk.held = held
+                for i in 0..n.peers.len() { n.peers[i].asked = [] }
+                n.go_on()
+                let asked: u64 = 0
+                for it in n.walk.steps { if it.asked != 0 { asked += 1 } }
+                assert asked == count
+            }
+        }
+    }
+}
+
+test "a block that nobody has makes way after 5 seconds if another one is wanted, and after a minute otherwise" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(89, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let n = some_node(1, 1000)?
+            n.want_block([7; 32])
+            let _ = work(mut n)
+            for (time, is_there) in [(1000u64 + 60_000, true), (1000 + 60_001, false)] {
+                n.tick(time)
+                let _ = work(mut n)
+                assert n.fetching().is_some() == is_there
+            }
+            n.want_block([8; 32])
+            let _ = work(mut n)
+            n.want_block([9; 32])
+            for (time, hash) in [(61_001u64 + 5000, [8u8; 32]), (61_001 + 5001, [9; 32])] {
+                n.tick(time)
+                let _ = work(mut n)
+                let (now, _, _) = n.fetching() ?? fail std.NotFound {}
+                assert now == hash
+            }
+        }
+    }
+}
