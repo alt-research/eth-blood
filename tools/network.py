@@ -10,7 +10,7 @@
     tools/network.py status FOLDER
     tools/network.py remove FOLDER
 
-A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96. The network begins 45 s after `make`, with
+A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96, or with 0 for a node that only follows. The network begins 45 s after `make`, with
 Osaka and Fulu from its first block, two changes of the number of blobs in epochs 1 and 3, and no later fork. The genesis and the keys
 come from ethpandaops' tools, and the settings of the clients from their ethereum-package.
 
@@ -39,8 +39,8 @@ IMAGES = {
 }
 MNEMONIC = "sleep moment list remain like wall lake industry canvas wonder ecology elite duck salad naive syrup frame brass utility club odor country obey pudding"
 NETWORK = "ebl-net"
-# Accounts with money: those of the private keys 1 to 40
-RICH = 40
+# Accounts with money: those of the private keys 1 to 60
+RICH = 60
 
 # Lets the machine reach what listens on 127.0.0.1 in the box
 RELAY = """
@@ -135,7 +135,8 @@ def make(folder, nodes, slot_ms, program, alone, scores):
            "-v", mount("config/values.env", "/config/values.env:ro"), IMAGES["genesis"], "all")
     first = 0
     for i, p in enumerate(parts, 1):
-        for part in ("el", "cl", "vc"):
+        # Docker would make a folder that isn't there as root.
+        for part in ("el", "cl", "vc") + (() if int(p["validators"]) else ("keys",)):
             os.makedirs("%s/%d/%s" % (folder, i, part))
         p["validators"] = int(p["validators"])
         if p["validators"]:
