@@ -1,6 +1,6 @@
 # Other nodes
 
-How eth-blood finds other nodes and what it exchanges with them: devp2p with RLPx, discovery v4 and v5, `eth/69` to `eth/71` and `snap/1`.
+How eth-blood finds other nodes and what it exchanges with them: devp2p with RLPx, discovery v4 and v5, `eth/69` to `eth/72` and `snap/1`.
 
 `apps/ethblood` uses it: [in the client](#in-the-client) says how, and with which options. `apps/peer` is a node with its chain in memory, to try all of it against other clients.
 
@@ -43,7 +43,7 @@ provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, secp256k1.Native, curv
 ## What it speaks
 
 - **RLPx** with the handshake of EIP-8, and with version 5 of the basic protocol, so with Snappy. An older handshake without EIP-8 is refused.
-- **`eth/69`, `eth/70` and `eth/71`**, the highest that both know. Status, headers, bodies, receipts (from 70 on also in parts), announced and asked transactions with their blobs, and the range of blocks. From 69 on, blocks aren't announced any more. `eth/71` can ask for access lists. This node has none and says so. Geth offers 72 too, and this node doesn't.
+- **`eth/69` to `eth/72`**, the highest that both know. Status, headers, bodies, receipts (from 70 on also in parts), announced and asked transactions with their blobs, and the range of blocks. From 69 on, blocks aren't announced any more. `eth/71` can ask for access lists. This node has none and says so. With `eth/72`, [blobs go around in cells](#blobs-in-cells-eth72).
 - **`snap/1`**, all four questions, both ways. Each answer is checked against the root of the state with its proofs.
 - **Discovery v4** with node records (EIP-778, EIP-868). The records have the fork identifier (EIP-2124), so that nobody calls a node of another chain.
 - **Discovery v5.1**, at the same port and with the same record.
@@ -59,6 +59,30 @@ Most nodes of the network that v5 finds belong to consensus clients. `pkg/seek` 
 Blocks are fetched from the wanted one back, by hash. So nobody can make this node keep headers that don't lead to a block that its user has asked for. Bodies follow from the oldest block on, from several nodes at once.
 
 Transactions are only announced, never sent unasked. This node asks one of those who have a transaction, and the next one only if that one doesn't give it.
+
+### Blobs in cells: `eth/72`
+
+With EIP-8070, transactions with blobs come without them, and `GetCells` asks for the cells of chosen columns, 128 for each blob. So a node could take only an eighth of most blobs. This follows
+
+- [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070) as of 23 November 2026, in the state "Last Call",
+- `eth/72` in the devp2p repository as of 11 December 2026, where the cells of an answer stand blob after blob,
+- and for two things that these texts leave open, their open pull requests. Column i is the bit `i % 8` of the byte `i / 8` ([devp2p#293](https://github.com/ethereum/devp2p/pull/293)). The announced size of such a transaction is the one without blobs ([devp2p#281](https://github.com/ethereum/devp2p/pull/281)). Geth 1.17.12 does both.
+
+Of the released clients, Geth 1.17.12 and ethrex 35 offer `eth/72`. Reth 2.12.1 has the code and offers only 71.
+
+**What this node does.** It always takes whole blobs, and gives all that it has:
+
+- It announces all 128 columns, and with each transaction the size that the version of the other node needs.
+- It asks for a transaction only where all 64 columns with the blob itself are announced, and then asks the same node for these 64. The EIP wants a question for all 128 there and the devp2p text for more than half. The other 64 can be computed, so Geth also asks only for the first ones.
+- Commitments and the number of proofs have to fit the names in the transaction before it asks for blobs. The pool checks the proofs, when all is here.
+- Whoever gives other columns, a wrong number of cells, or a transaction that nobody asked for, has to go. What is left out is asked of the same node again if it comes after the last given one, and else of others.
+- Asked for the second half, it computes the cells, which takes 2.4 ms for each blob on a laptop. It doesn't keep them. One answer has at most 32 such blobs.
+
+**What it doesn't do:**
+
+- *Take only some columns*, as the EIP means it. The pool, `engine_getBlobs` and the making of blocks would have to live with parts of blobs. So this node costs the network as much as before, and a node that counts could hold that against it.
+- Put a blob together from any 64 cells. So it takes nothing from nodes that have only some columns.
+- Look at nonce, fee and balance before it asks for the blobs. `eth/72` would make that possible.
 
 ## In the client
 
@@ -193,7 +217,7 @@ All numbers are in [`limits.blood`](../pkg/net/limits.blood), each with its reas
 | Unasked bytes from one node | 16 MiB at once, and 2 MiB a second after that. Then nobody reads from it for a while |
 | A question | 128 KiB. The longest one that others send asks for 1,024 nodes of tries, in about 72 KB |
 | Questions of one node | One after the other, and 16 that wait, or 256 KiB. Then nobody reads from it |
-| An answer | 2 MiB, then it ends. Never above 10 MiB |
+| An answer | 2 MiB, then it ends. Never above 10 MiB, but 16 MiB for receipts from a node with `eth/69`, which can't send them in parts |
 | Bytes that a node doesn't take | No new answer above 1 MiB, and the end after 20 seconds |
 | Transactions that this node wants | 16,384, and 4,096 of one node |
 | Transactions of one node that the pool looks at | 4 groups, or 1 MiB. Then nobody reads from it |
@@ -201,6 +225,9 @@ All numbers are in [`limits.blood`](../pkg/net/limits.blood), each with its reas
 | Transactions in a body | The gas of its block, which the header says, divided by 12,000. That is the least that any transaction adds, from Amsterdam on; before, it was more. They are counted before anything else is done with them |
 | The shortest withdrawal in a body | 25 bytes |
 | Transactions that can't be right | The third one ends the connection. Whoever sends mostly refused ones has to pause |
+| Blobs in one question for cells | 16 in 64 transactions, but always at least one transaction |
+| Blobs in a transaction from others | 6 |
+| An answer with cells | 64 transactions, 32 blobs whose second half has to be computed, and 32 MiB read from the pool |
 | Headers on the way to a wanted block | 100,000, and 64 MiB of bodies that wait |
 | Packets of discovery v4 | 64 a second from one address or a /64 of IPv6, 2,000 from all |
 | Packets of discovery v5 | 100 at once from one address, and 50 a second after that |
@@ -224,8 +251,24 @@ A node's key is used for signatures and shared secrets. Both are done by **libse
 
 What isn't certain:
 
-- **AES is written without branches or places that depend on secrets**, sixteen blocks at a time in bits instead of with tables. But Blood promises nothing about the machine code that comes out of that, and nobody has looked at it or measured it. MACs are compared with the standard library's `ct_eq`, which is made for that.
+- **AES is written without branches or places that depend on secrets**, sixteen blocks at a time in bits instead of with tables. But Blood promises nothing about the machine code that comes out of that. [It was looked at once](#the-machine-code-of-aes), for one compiler and one machine, and never measured. MACs are compared with the standard library's `ct_eq`, which is made for that.
 - **Secrets are copied.** `keys.Key` can be wiped, but Blood passes arrays by value, and copies on the stack stay until something else is written there. The keys for one handshake are wiped after it, but those of the connection that follow from it aren't.
+
+### The machine code of AES
+
+On 29 December 2026, for `apps/ethblood` with `--release`, by Blood 0.0.25 (store vintage `#e480e909`) for x86-64 with AVX2. `--symbols` keeps the names of functions. All 20 functions of `pkg/keys` with a name there have the same instructions in the program without names, apart from addresses.
+
+A script followed all values through the ten functions of the cipher: `Aes.new`, `Aes.encrypt_batch`, `Aes.encrypt`, `Stream.new`, `Stream.refill`, `Stream.apply`, `turn`, `substitute`, `shift_rows` and `mix_columns`, 1,481 instructions. It took everything that is loaded for secret, but for the addresses of code and constants. Nine loads were then read by hand and called public: lengths, addresses of buffers, the place in the stream, the counter, and the widths of shifts.
+
+- **None of the 65 conditional branches, no address and no division depends on the key or the data.** What decides are the length of the key and of the data, the number of the round, the place in the stream, and the counter.
+- `substitute`, `shift_rows` and `mix_columns` have no branch at all. There is no table that is read at a place that depends on a value.
+- The one division, in `Aes.new`, divides the number of a word by the length of the key.
+
+In other functions of the package, 19 branches depend on something loaded: whether an answer is there, whether a sealed message begins with 4, and the state of the hash. So whether a number can be a key does decide, and that is meant so.
+
+The same script finds the planted fault in each of six small C functions (a table, a branch, a division, and three ways over the stack), and nothing in a seventh one without any.
+
+This says nothing about another version of the compiler, other options or other processors, about the standard library (`sha256`, HMAC, `ct_eq`) and libsecp256k1, or about how long an instruction takes. Nobody has measured times.
 
 ## What it doesn't check
 
@@ -238,7 +281,8 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 ## What the client still needs
 
 1. **Old blocks and receipts** for those who want them.
-2. **Access lists** for `eth/71`, once Amsterdam is there, and `eth/72`, in which blobs go around in cells.
+2. **Access lists** for `eth/71`, once Amsterdam is there.
+3. **Parts of blobs** in the pool, so that `eth/72` saves what it is made for.
 
 ## Tests
 
@@ -286,16 +330,22 @@ When the fill was new, this found the lists of slots that Geth cuts short: with 
 
 In memory, `pkg/snap` has the same with small states and hostile nodes: ranges that end too early, have a gap or a forged value, are for another root, or are empty although there is something, wrong codes and nodes, and nodes that are slow, silent, give crumbs or go away. Kills come at random moments in all phases. For the last look, single faults of ten kinds are put into a finished state, and it finds each. Deliberate faults in the code itself show whether the tests see them.
 
-### Beside eth-rattle
+### Beside eth-rattle and Geth
 
-`tools/net_beside_others.py` starts `apps/peer` and up to three of eth-rattle's clients on 127.0.0.1, with the private chain that go-ethereum has for its own tests: 600 blocks with the rules from Shanghai to Amsterdam. Its beginning says how to use it. With go-ethereum v1.17.12 and version 0.3.0 of eth-rattle, on 28 December 2026: 14 passed, 0 failed.
+`tools/net_beside_others.py` starts `apps/peer` and up to three other clients on 127.0.0.1, with the private chain that go-ethereum has for its own tests: 600 blocks with the rules from Shanghai to Amsterdam. Its beginning says how to use it. The first client has the chain, and is eth-rattle 0.3.0 or Geth 1.17.12. `--eth N` lets our node offer versions of `eth` only up to N. On 29 December 2026:
 
-- Our node gets all blocks, all receipts and two whole states, and all roots are right. One block has receipts for more than one answer, as `eth/70` allows.
-- One client gets the chain from our node and runs all of its blocks. Another one gets a state from it by `snap/1`, and then the last 64 blocks.
+| Highest version of our node | First client eth-rattle | First client Geth |
+|---|---|---|
+| `eth/69` | 15 passed, 0 failed | 11 passed, 0 failed |
+| `eth/70` | 15 passed, 0 failed | 11 passed, 0 failed |
+| `eth/71` | The same as in the next row | 11 passed, 0 failed |
+| `eth/72` | 15 passed, 0 failed, with `eth/71` | 15 passed, 0 failed |
+
+- Our node gets all blocks, all receipts and two whole states, and all roots are right. One block has more than 10 MiB of receipts. From `eth/70` on they come in two answers. With `eth/69` both others send them in one, and this node ended the connection until 29 December. Now it takes them.
+- One client, always eth-rattle, gets the chain from our node and runs all of its blocks. Another one gets a state from it by `snap/1`, and then the last 64 blocks.
 - Transactions of three kinds, also with a blob, go in both directions and through our node to others.
-- By discovery each of the four finds all others, though each knows only one at first.
-
-The two always agree on `eth/71`. So `eth/69` and `eth/70` are tested only between two of our nodes.
+- Without Geth: by discovery each of the four finds all others, though each knows only one at first.
+- With Geth and `eth/72`: Geth is told to keep 8 columns, 4 from each half. Two of our nodes have 9 transactions with 18 blobs and true proofs. Geth took 8 of them as 8 cells for each blob and one whole, and stayed connected with both nodes. With one wrong byte in a computed cell that it asks for, it ends the connection.
 
 ### Finding each other
 
@@ -308,16 +358,18 @@ What came of it:
 
 ### go-ethereum's own tests
 
-`tools/devp2p.sh` runs go-ethereum's test program for devp2p against a client, in containers without a network, on a chain of 600 blocks that begins with Osaka. The same tests ran against eth-rattle 0.3.0 and Geth 1.17.12, on 28 December 2026. Those of discovery ran while the client spoke v4 and v5 at one port.
+`tools/devp2p.sh` runs go-ethereum's test program for devp2p against a client, in containers without a network, on a chain of 600 blocks that begins with Osaka. This client ran them on 29 December 2026, and eth-rattle 0.3.0 and Geth 1.17.12 a day before. Those of discovery ran while the client spoke v4 and v5 at one port.
 
 | Tests | This client | eth-rattle 0.3.0 | Geth 1.17.12 |
 |---|---|---|---|
 | Discovery v4 (15) | 15 passed | Not possible: it has no discovery | 15 passed |
 | Discovery v5 (10) | 10 passed | Not possible | 10 passed |
-| `eth` (26) | 23 passed, 3 not possible | 23 passed, 3 not possible | 26 passed |
+| `eth` (26) | 25 passed, 1 failed, and that one passes alone | 23 passed, 3 skipped | 26 passed |
 | `snap/1` (5) | 3 passed, 2 not possible | 3 passed, 2 not possible | 3 passed, 2 not possible |
 
-The three of `eth` need `eth/72`, which this client doesn't speak. The program calls them passed, although it skips them. The two of `snap/1` (`AccountRange` and `GetTrieNodes`) have fixed values of go-ethereum's own chain in them, which begins with older forks. On this chain they fail with every client. All three clients gave the same answers there.
+The one of `eth` is `BlobTxWithInvalidCells`. It wants a node to end the connection with whoever gives wrong cells. Alone it passes. After `GetCells`, the pool has a transaction of the same account with the same number and the same fees, so this client refuses the new one before it looks at its blobs, since that is the most work of all checks. So it has nothing against the node. Geth checks the cells first.
+
+The three that are skipped need `eth/72`. The program itself calls them passed. The two of `snap/1` (`AccountRange` and `GetTrieNodes`) have fixed values of go-ethereum's own chain in them, which begins with older forks. On this chain they fail with every client. All three clients gave the same answers there.
 
 In the first run this client failed 7 of these tests that Geth passed. What was wrong, and is no longer:
 
@@ -334,6 +386,7 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 ### Not tested
 
 - Any public network, and any client but eth-rattle and Geth
+- `eth/72` with another client than Geth, and a Geth that keeps its blobs whole
 - Routers that change addresses, and slow or long connections
 - Speed, and how it holds up for hours
 
