@@ -202,9 +202,22 @@ class Client:
             text=True,
         )
         line = self.process.stderr.readline()
+        # First it says what it has lost, if anything.
+        while line.startswith("ethblood: ") and "is lost" in line:
+            print("        " + line.strip())
+            line = self.process.stderr.readline()
         assert "engine on" in line, line
         self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
-        time.sleep(0.2)
+        # It says so just before the ports are open.
+        for port in (engine, public):
+            until = time.time() + 20
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=5).close()
+                    break
+                except ConnectionRefusedError:
+                    assert self.process.poll() is None and time.time() < until, "port %d stays closed" % port
+                    time.sleep(0.01)
         self.engine, self.public = Port(engine, self.key), Port(public)
 
     def kill(self):
