@@ -3,140 +3,233 @@
 /// The leaves are read in the order of their keys, and every trie is made anew from them. So the roots come from the leaves alone. The
 /// nodes on the disk have to be exactly those of these tries. To see that without looking for each of them, both sides are added up:
 /// a number for each node, which depends on a secret, from the new tries and then from the table.
+///
+/// The keys are cut into parts by their first byte, and any number of tasks can read one part each. A second round reads the codes.
 namespace snap
 
 /// How many nodes there are, and the sum of their numbers
 @derive(Copy, Eq)
 priv struct Sum { count: u64, low: u64, high: u64 }
 
+priv const NOTHING: Sum = Sum { count: 0, low: 0, high: 0 }
+
 struct Look {
-    root: uint.U256
-    keys: (std.crypto.SipKey, std.crypto.SipKey)
-    stage: LookStage
-    /// The first account that hasn't been read yet
-    next: uint.U256
-    /// The next account that has slots
-    owner: Option<uint.U256>
-    top: mpt.Builder
-    made: Sum
-    here: Sum
-    at: Option<Vec<u8>>
-    /// Codes that accounts have, and whether they have been seen
-    codes: std.SecureMap<net.Id, bool>
-    first_code: uint.U256
-    accounts: u64
-    slots: u64
+    priv root: uint.U256
+    priv secret: Secret
+    /// Parts that nobody has read yet, the next one last
+    priv left: Vec<Glance>
+    /// How many are being read now
+    priv out: u64
+    /// How many of both rounds have been read
+    priv done: u64
+    priv are_leaves_done: bool
+    /// The accounts of each part as a part of their trie
+    priv twigs: Vec<Option<mpt.Twig>>
+    priv made: Sum
+    priv here: Sum
+    priv codes: std.SecureMap<net.Id, bool>
 }
 
-@derive(Copy, Eq, Show)
-priv enum LookStage { Start, Leaves, Nodes, Codes, Over }
+@derive(Copy)
+priv struct Secret { low: std.crypto.SipKey, high: std.crypto.SipKey, map: std.crypto.SipKey }
+
+priv enum What { Leaves, Codes(Vec<uint.U256>) }
+
+/// A part to read: everything whose keys begin with this byte
+pub struct Glance { priv first: u8, priv secret: Secret, priv what: What }
+
+/// What was in a part
+pub struct Seen { priv first: u8, priv twig: Option<mpt.Twig>, priv made: Sum, priv here: Sum, priv codes: std.SecureMap<net.Id, bool> }
 
 /// `secret` is 48 random bytes.
 fn Look.new(root: uint.U256, secret: [u8; 48]) -> Look {
     let part: [[u8; 16]; 3] = [[0; 16]; 3]
     for i in 0..48 { part[i / 16][i % 16] = secret[i] }
-    let none = Sum { count: 0, low: 0, high: 0 }
-    Look {
-        root, keys: (std.crypto.SipKey.from_bytes(part[0]), std.crypto.SipKey.from_bytes(part[1])), stage: .Start, next: uint.U256.ZERO,
-        owner: .None, top: mpt.Builder.new(), made: none, here: none, at: .None,
-        codes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(part[2])), first_code: uint.U256.ZERO, accounts: 0, slots: 0,
+    let own = Secret {
+        low: std.crypto.SipKey.from_bytes(part[0]), high: std.crypto.SipKey.from_bytes(part[1]), map: std.crypto.SipKey.from_bytes(part[2]),
     }
+    let l = Look {
+        root, secret: own, left: [], out: 0, done: 0, are_leaves_done: false, twigs: [], made: NOTHING, here: NOTHING,
+        codes: std.SecureMap.with_key(own.map),
+    }
+    for i in 0..256 {
+        l.left.push(Glance { first: (255 - i).to_u8(), secret: own, what: .Leaves })
+        l.twigs.push(.None)
+    }
+    l
+}
+
+/// How much has been read, in 1/1000
+fn Look.share(l: Look) -> u64 { l.done * 1000 / 512 }
+
+/// The next part for somebody to read, if there is one now
+fn Look.next(mut l: Look) -> Option<Glance> {
+    let it = l.left.try_pop() ?? return .None
+    l.out += 1
+    .Some(move it)
+}
+
+/// Takes what somebody has seen, and says whether that was all.
+fn Look.take(mut l: Look, move seen: Seen) -> bool fails { Wrong } {
+    let Seen { first, twig, made, here, codes } = move seen
+    l.out -= 1
+    l.done += 1
+    if !l.are_leaves_done { l.twigs[first.to_u64()] = move twig }
+    l.made.add(made)
+    l.here.add(here)
+    for id in codes.keys() { l.codes.insert(id, true) }
+    if l.out > 0 || !l.left.is_empty() { return false }
+    if l.are_leaves_done { return true }
+    l.are_leaves_done = true
+    l.join_parts()?
+    let wanted: Vec<Vec<uint.U256>> = []
+    for _ in 0..256 { wanted.push([]) }
+    for id in l.codes.keys() { wanted[id.bytes[0].to_u64()].push(uint.U256.from_be_bytes(id.bytes)) }
+    l.codes = std.SecureMap.with_key(l.secret.map)
+    let i: u64 = 0
+    for hashes in move wanted {
+        l.left.push(Glance { first: i.to_u8(), secret: l.secret, what: .Codes(move hashes) })
+        i += 1
+    }
+    false
+}
+
+/// All parts have been read, so the top of the trie of accounts can be made.
+priv fn Look.join_parts(mut l: Look) fails { Wrong } {
+    let top = mpt.Builder.new()
+    for it in move std.mem.take(mut l.twigs) { if move it is .Some(twig) { top.add_twig(move twig) } }
+    if top.finish() != l.root { fail wrong("the accounts have another root") }
+    l.secret.count_all(mut l.made, .None, mut top)
+    if l.here != l.made { fail wrong("${l.here.count} nodes are here, and the leaves make ${l.made.count}, or some are others") }
 }
 
 @overflow(wrap)
-priv fn Look.count(l: Look, mut sum: Sum, owner: Option<uint.U256>, place: mpt.Place, bytes: [u8]) {
-    let text: Vec<u8> = []
-    if owner is .Some(it) { text.push_bytes(it.to_be_bytes()) }
-    text.push(if owner is .Some(_) { 1 } else { 0 })
-    place.push_to(mut text)
-    text.push_bytes(bytes)
-    sum.count += 1
-    sum.low += l.keys.0.hash24(text)
-    sum.high += l.keys.1.hash24(text)
+priv fn Sum.add(mut s: Sum, other: Sum) {
+    s.count += other.count
+    s.low += other.low
+    s.high += other.high
+}
+
+/// Adds one node, whose key is that in its table.
+priv fn Secret.count(s: Secret, mut sum: Sum, mut text: Vec<u8>, is_slot: bool, key: [u8], value: [u8]) {
+    text.clear()
+    text.push(if is_slot { 1 } else { 0 })
+    text.push_bytes(key)
+    text.push_bytes(value)
+    sum.add(Sum { count: 1, low: s.low.hash24(text), high: s.high.hash24(text) })
+}
+
+/// Adds all nodes that a builder has finished.
+priv fn Secret.count_all(s: Secret, mut sum: Sum, owner: Option<uint.U256>, mut b: mpt.Builder) {
+    let (text, key): (Vec<u8>, Vec<u8>) = ([], [])
+    for it in std.mem.take(mut b.done) {
+        key.clear()
+        if owner is .Some(account) { key.push_bytes(account.to_be_bytes()) }
+        it.place.push_to(mut key)
+        s.count(mut sum, mut text, owner is .Some(_), key, it.bytes)
+    }
 }
 
 priv fn wrong(move why: str) -> Wrong { Wrong { why } }
 
-/// Reads some more, and says whether there is anything left to read.
-fn Look.step(mut l: Look) -> bool needs { Stock } fails { Trouble, Wrong } {
-    match l.stage {
-        .Start => {
-            l.owner = Stock.owner(uint.U256.ZERO)?
-            l.stage = .Leaves
-        }
-        .Leaves => l.read_accounts()?
-        .Nodes => l.read_nodes()?
-        .Codes => l.read_codes()?
-        .Over => {}
-    }
-    l.stage != .Over
+/// The rows of a part, one after the other
+priv struct Reader { table: store.Table, to: Vec<u8>, some: Stretch, at: u64 }
+
+priv fn Reader.new(table: store.Table, first: u8) -> Reader {
+    let to: Vec<u8> = if first == 255 { [] } else { [first + 1] }
+    Reader { table, to, some: Stretch { rows: no_rows(), next: .Some([first]) }, at: 0 }
 }
 
-priv fn Look.read_accounts(mut l: Look) needs { Stock } fails { Trouble, Wrong } {
-    let row = Stock.leaves(.None, l.next, uint.U256.MAX, READ_AT_ONCE)?
-    for (key, value) in row.leaves {
+/// Whether there is a row at `at`. This reads more if it has to.
+priv fn Reader.has_row(mut r: Reader) -> bool needs { Stock } fails { Trouble } {
+    while r.at == r.some.rows.at.len() {
+        let from = std.mem.replace(mut r.some.next, Option<Vec<u8>>.None) ?? return false
+        if std.tasks.scope_cancelled() { fail Trouble { why: "this has to end" } }
+        r.some = Stock.rows(r.table, from, r.to.clone(), READ_AT_ONCE)?
+        r.at = 0
+    }
+    true
+}
+
+/// Reads this part. Another task can do that.
+pub fn Glance.read(g: Glance) -> Seen needs { Stock } fails { Trouble, Wrong } {
+    let seen = Seen { first: g.first, twig: .None, made: NOTHING, here: NOTHING, codes: std.SecureMap.with_key(g.secret.map) }
+    match g.what {
+        .Leaves => {
+            g.read_leaves(mut seen)?
+            g.read_nodes(mut seen, .Nodes)?
+            g.read_nodes(mut seen, .SlotNodes)?
+        }
+        .Codes(wanted) => g.read_codes(wanted)?
+    }
+    seen
+}
+
+priv fn Glance.read_leaves(g: Glance, mut seen: Seen) needs { Stock } fails { Trouble, Wrong } {
+    let (accounts, slots) = (Reader.new(.Accounts, g.first), Reader.new(.Slots, g.first))
+    let top = mpt.Builder.new()
+    while accounts.has_row()? {
+        let bytes = accounts.some.rows.key(accounts.at)
+        if bytes.len != 32 { fail wrong("an account has a key of ${bytes.len} bytes") }
+        let key = word(bytes, 0)
+        let value = std.slice.to_vec(accounts.some.rows.value(accounts.at))
         let r = read_account(value)?
-        l.accounts += 1
-        if l.owner is .Some(owner) && owner.lt(key) { fail wrong("there are slots of an account that isn't there") }
-        if l.owner == .Some(key) {
-            if l.read_slots(key)? != r.root { fail wrong("the slots of an account have another root") }
-            l.owner = if after(key) is .Some(next) { Stock.owner(next)? } else { .None }
-        } else if r.root != mpt.EMPTY_ROOT {
-            fail wrong("the slots of an account are missing")
-        }
-        if r.code != state.NO_CODE { l.codes.insert(net.Id { bytes: r.code.to_be_bytes() }, false) }
-        l.top.add(key, value, false)
+        if g.root_of_slots(mut slots, mut seen, key)? != r.root { fail wrong("the slots of an account have another root") }
+        if r.code != state.NO_CODE { seen.codes.insert(net.Id { bytes: r.code.to_be_bytes() }, true) }
+        top.add(key, value, false)
+        g.secret.count_all(mut seen.made, .None, mut top)
+        accounts.at += 1
     }
-    let is_last = !row.is_cut
-    if is_last {
-        if l.owner is .Some(_) { fail wrong("there are slots of an account that isn't there") }
-        if l.top.finish() != l.root { fail wrong("the accounts have another root") }
-        l.stage = .Nodes
-    } else {
-        l.next = after(row.leaves[row.leaves.len() - 1].0) ?? fail wrong("there is an account after the last key")
-    }
-    for it in std.mem.take(mut l.top.done) { l.count(mut l.made, .None, it.place, it.bytes) }
+    if slots.has_row()? { fail wrong("there are slots of an account that isn't there") }
+    seen.twig = top.finish_twig()
+    g.secret.count_all(mut seen.made, .None, mut top)
 }
 
-/// The root of an account's slots
-priv fn Look.read_slots(mut l: Look, owner: uint.U256) -> uint.U256 needs { Stock } fails { Trouble, Wrong } {
+/// The root of an account's slots. `slots` is at the first one that wasn't read for the accounts before.
+priv fn Glance.root_of_slots(g: Glance, mut slots: Reader, mut seen: Seen, account: uint.U256) -> uint.U256 needs { Stock } fails { Trouble, Wrong } {
+    if !slots.has_row()? { return mpt.EMPTY_ROOT }
     let b = mpt.Builder.new()
-    let from = uint.U256.ZERO
     loop {
-        let row = Stock.leaves(.Some(owner), from, uint.U256.MAX, READ_AT_ONCE)?
-        for (key, value) in row.leaves { b.add(key, value, false) }
-        l.slots += row.leaves.len()
-        let root = if row.is_cut { uint.U256.ZERO } else { b.finish() }
-        for it in std.mem.take(mut b.done) { l.count(mut l.made, .Some(owner), it.place, it.bytes) }
-        if !row.is_cut { return root }
-        from = after(row.leaves[row.leaves.len() - 1].0) ?? fail wrong("there is a slot after the last key")
+        let bytes = slots.some.rows.key(slots.at)
+        if bytes.len != 64 { fail wrong("a slot has a key of ${bytes.len} bytes") }
+        let (owner, key) = (word(bytes, 0), word(bytes, 32))
+        if owner.lt(account) { fail wrong("there are slots of an account that isn't there") }
+        if owner != account { break }
+        b.add(key, std.slice.to_vec(slots.some.rows.value(slots.at)), false)
+        if b.done.len() > 256 { g.secret.count_all(mut seen.made, .Some(account), mut b) }
+        slots.at += 1
+        if !slots.has_row()? { break }
+    }
+    let root = b.finish()
+    g.secret.count_all(mut seen.made, .Some(account), mut b)
+    root
+}
+
+priv fn Glance.read_nodes(g: Glance, mut seen: Seen, table: store.Table) needs { Stock } fails { Trouble } {
+    let r = Reader.new(table, g.first)
+    let text: Vec<u8> = []
+    while r.has_row()? {
+        g.secret.count(mut seen.here, mut text, table == .SlotNodes, r.some.rows.key(r.at), r.some.rows.value(r.at))
+        r.at += 1
     }
 }
 
-priv fn Look.read_nodes(mut l: Look) needs { Stock } fails { Trouble, Wrong } {
-    let some = Stock.nodes(l.at, READ_AT_ONCE)?
-    for it in some.all { l.count(mut l.here, it.owner, it.place, it.bytes) }
-    l.at = some.next.clone()
-    if l.at is .Some(_) { return }
-    if l.here != l.made { fail wrong("${l.here.count} nodes are here, and the leaves make ${l.made.count}, or some are others") }
-    l.stage = .Codes
-}
-
-priv fn Look.read_codes(mut l: Look) needs { Stock } fails { Trouble, Wrong } {
-    let some = Stock.codes(l.first_code, READ_AT_ONCE)?
-    for (hash, bytes) in some.all {
-        let id = net.Id { bytes: hash.to_be_bytes() }
-        // More codes than those of the accounts do no harm.
-        if !l.codes.contains(id) { continue }
-        if evm.keccak(bytes) != hash { fail wrong("a code has another hash") }
-        l.codes.insert(id, true)
+/// Finds out whether all of these codes are here. More than those do no harm.
+priv fn Glance.read_codes(g: Glance, wanted: Vec<uint.U256>) needs { Stock } fails { Trouble, Wrong } {
+    let left = wanted.clone()
+    left.sort_unstable_by { a, b => if a.lt(b) { .Greater } else if a == b { .Equal } else { .Less } }
+    let from = uint.U256.from_u64(g.first.to_u64()).shl(248)
+    while !left.is_empty() {
+        if std.tasks.scope_cancelled() { fail Trouble { why: "this has to end" } }
+        let some = Stock.codes(from, READ_AT_ONCE)?
+        for (hash, bytes) in some.all {
+            let next = if left.is_empty() { break } else { left[left.len() - 1] }
+            if hash.lt(next) { continue }
+            if hash != next { fail wrong("${left.len()} codes are missing, or more") }
+            if evm.keccak(bytes) != hash { fail wrong("a code has another hash") }
+            let _ = left.try_pop()
+        }
+        if some.is_cut { from = after(some.all[some.all.len() - 1].0) ?? break } else { break }
     }
-    if some.is_cut {
-        l.first_code = after(some.all[some.all.len() - 1].0) ?? fail wrong("there is a code after the last hash")
-        return
-    }
-    let missing: u64 = 0
-    for id in l.codes.keys() { if l.codes.get_cloned(id) != .Some(true) { missing += 1 } }
-    if missing > 0 { fail wrong("$missing codes are missing") }
-    l.stage = .Over
+    if !left.is_empty() { fail wrong("${left.len()} codes are missing, or more") }
 }

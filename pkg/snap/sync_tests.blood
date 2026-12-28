@@ -102,7 +102,7 @@ priv struct Town {
     tally: Tally
     other_root: [u8; 32]
     /// Runs on their way to the disk
-    runs: Vec<Run>
+    jobs: Vec<Job>
 }
 
 priv fn Town.start(mut t: Town, target: Target) needs { Stock } fails { Trouble } {
@@ -115,7 +115,8 @@ priv fn Town.start(mut t: Town, target: Target) needs { Stock } fails { Trouble 
         t.s.fill.most_waiting = 0x4000 << t.plan.seed % 4
         t.s.build.run_size = 0x400 << t.plan.seed % 5
     }
-    t.runs = []
+    t.jobs = []
+    t.s.helpers = 1 + t.plan.seed % 5
     t.posts = []
     t.s.aim(target)
     for conn in 0..t.plan.manners.len() { if !t.away.any({ it => it.0 == conn }) { t.s.join(conn) } }
@@ -187,16 +188,22 @@ priv fn is_honest(manner: Manner) -> bool {
 priv fn Town.step(
     mut t: Town, right: std.sync.Shared<std.sync.Mutex<net.Memory>>, wrong: std.sync.Shared<std.sync.Mutex<net.Memory>>,
 ) needs { Stock } fails { Trouble } {
-    let has_more = try { t.s.work(t.now)? } catch {
+    let has_more = try {
+        let has_more = t.s.work(t.now)?
+        while move t.s.next_job() is .Some(job) { t.jobs.push(move job) }
+        // Somebody else does the jobs, in any order.
+        let most: u64 = if t.s.phase() == .Look { 50 } else { 1 }
+        for _ in 0..most {
+            if t.jobs.is_empty() || next(mut t.seed) % 3 != 0 { continue }
+            let job = t.jobs.remove(next(mut t.seed) % t.jobs.len()) ?? break
+            t.s.take_done(job.run(), t.now)?
+            has_more = true
+            while move t.s.next_job() is .Some(more) { t.jobs.push(move more) }
+        }
+        has_more
+    } catch {
         Wrong { why } => fail Trouble { why: "wrong: $why" }
         it => fail it
-    }
-    if t.s.next_run() is .Some(run) { t.runs.push(move run) }
-    if !t.runs.is_empty() && next(mut t.seed) % 3 == 0 {
-        let run = t.runs.remove(0) ?? return
-        run.put()?
-        t.s.run_is_in()
-        has_more = true
     }
     for order in move t.s.ask(t.now) {
         let due = t.now + t.delay(t.plan.manners[order.conn])
@@ -272,7 +279,7 @@ priv fn Town.go(mut t: Town, mut c: Chain) -> bool needs { Stock } fails { Troub
         t.tally.steps += 1
         if t.tally.steps > 20_000 {
             let n = t.s.numbers()
-            t.tally.stuck = "phase ${n.phase} share ${n.share} healed ${n.healed} seed ${t.plan.seed} kills ${t.tally.kills} moves ${t.tally.moves} posts ${t.posts.len()} left ${t.s.heal.left.len()} missing ${t.s.heal.missing.len()} asked ${t.s.heal.asked} open ${t.s.heal.open.len()} tickets ${t.s.tickets.len()} ${t.s.fill.says_front()} runs ${t.runs.len()} out ${t.s.runs_out} hands ${t.s.crew.hands.len()}"
+            t.tally.stuck = "phase ${n.phase} share ${n.share} healed ${n.healed} seed ${t.plan.seed} kills ${t.tally.kills} moves ${t.tally.moves} posts ${t.posts.len()} left ${t.s.heal.left.len()} missing ${t.s.heal.missing.len()} asked ${t.s.heal.asked} open ${t.s.heal.open.len()} tickets ${t.s.tickets.len()} ${t.s.fill.says_front()} jobs ${t.jobs.len()} out ${t.s.is_run_out} hands ${t.s.crew.hands.len()}"
             return true
         }
         if t.tally.moves < t.plan.blocks && t.s.can_move() && next(mut t.seed) % 12 == 0 {
@@ -290,7 +297,7 @@ priv fn Town.go(mut t: Town, mut c: Chain) -> bool needs { Stock } fails { Troub
 
 priv fn Town.new(move plan: Plan, seed: u64, other_root: uint.U256) -> Town needs { Stock } fails { Trouble } {
     Town {
-        plan: move plan, seed, now: 1000, s: Sync.open([7; 48])?, posts: [], away: [], other_root: other_root.to_be_bytes(), runs: [],
+        plan: move plan, seed, now: 1000, s: Sync.open([7; 48])?, posts: [], away: [], other_root: other_root.to_be_bytes(), jobs: [],
         tally: Tally { stuck: "", answers: 0, lies: 0, kills: 0, moves: 0, steps: 0, healed: 0, phases: [], pieces: 0 },
     }
 }
@@ -346,7 +353,7 @@ priv fn play(move plan: Plan) -> Tally fails { Trouble, mpt.Missing } {
 
 /// The same in the client's own database. After each kill it is opened anew.
 priv fn play_in_store(move plan: Plan) -> Tally
-    needs { std.sys.Fs } fails { Trouble, mpt.Missing, kv.Error, store.Broken, store.OtherRoot } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble, mpt.Missing, kv.Error, store.Broken, store.OtherRoot } {
     let seed = plan.seed
     let (other_root, other) = World.new(999, 60).ideal()?
     let c = Chain.new(World.new(next(mut seed), plan.people), other_root, other)?
@@ -459,7 +466,7 @@ priv fn lies_of(manner: Manner) -> (str, u64) fails { Trouble, mpt.Missing } {
 }
 
 test "the same in the client's own database" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let (kills, healed) = (0u64, 0u64)
         for seed in 111..121 {
             let p = plan(seed)
@@ -467,7 +474,7 @@ test "the same in the client's own database" {
             p.people = 80
             p.blocks = seed % 3 * 10
             p.manners = [.Honest, .Fickle, .Honest, .Gap]
-            let tally = try { play_in_store(move p)? } catch { Trouble { why } => { let _ = dbg(why); assert false; continue }, it => fail it }
+            let tally = try { play_in_store(move p)? } catch { Trouble { why } => { assert why == "fine"; continue }, it => fail it }
             assert tally.stuck == ""
             kills += tally.kills
             healed += tally.healed
@@ -547,8 +554,8 @@ priv fn what_look_says(move shelf: Shelf, root: uint.U256) -> str {
     provide { Stock.Shelf(shared.share()) } {
         let look = Look.new(root, [9; 48])
         try {
-            while look.step()? {}
-            "fine"
+            while look.next() is .Some(it) { if look.take(it.read()?)? { return "fine" } }
+            "not all was read"
         } catch { Trouble { why } => why, Wrong { why } => why }
     }
 }

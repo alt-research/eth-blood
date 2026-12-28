@@ -36,7 +36,7 @@ fn Shelf.make(mut s: Shelf, change: Change) {
     }
 }
 
-priv fn Shelf.take_in(mut s: Shelf, run: Run) {
+fn Shelf.take_in(mut s: Shelf, run: Run) {
     for owner in run.gone {
         for (at, _) in s.leaves.range_cloned(.Included(spot(.Some(owner), uint.U256.ZERO, 0)), .Included(spot(.Some(owner), uint.U256.MAX, 64))) {
             let _ = s.leaves.remove(at)
@@ -144,34 +144,33 @@ pub layer Stock.Shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf>>): Stock
         }
     }
 
-    fn nodes(from: Option<Vec<u8>>, most: u64) -> Nodes {
+    fn rows(t: store.Table, from: Vec<u8>, to: Vec<u8>, most: u64) -> Stretch {
         shelf.with_mutex { s =>
-            // The place to go on is the number of the next node.
-            let start: u64 = if from is .Some(bytes) { std.bytes.load_u64_be(bytes, 0) } else { 0 }
-            let out = Nodes { all: [], next: .None }
-            let all = s.nodes.entries_cloned()
-            let (i, size) = (start, 0u64)
-            while i < all.len() {
-                if size > most {
-                    out.next = .Some(std.slice.to_vec(uint.U256.from_u64(i).to_be_bytes()[24..]))
+            let out = Stretch { rows: no_rows(), next: .None }
+            let (is_slot, is_leaf) = (t == .Slots || t == .SlotNodes, t == .Accounts || t == .Slots)
+            // The first byte is that of the key too. After it, nodes have another order here.
+            let first = uint.U256.from_u64(if from.is_empty() { 0 } else { from[0].to_u64() }).shl(248)
+            let last = if to.is_empty() { uint.U256.MAX } else { uint.U256.from_u64(to[0].to_u64()).shl(248).bit_or(uint.U256.MAX.shr(8)) }
+            let (low, high): (std.Bound<Spot>, std.Bound<Spot>) = if is_slot {
+                (.Included(spot(.Some(first), uint.U256.ZERO, 0)), .Included(spot(.Some(last), uint.U256.MAX, 64)))
+            } else { (.Included(spot(.None, first, 0)), .Included(spot(.None, last, 64))) }
+            for (at, value) in if is_leaf { s.leaves.range_cloned(low, high) } else { s.nodes.range_cloned(low, high) } {
+                let key: Vec<u8> = []
+                if is_slot { key.push_bytes(at.owner.to_be_bytes()) }
+                if is_leaf { key.push_bytes(at.key.to_be_bytes()) } else { mpt.Place { key: at.key, depth: at.depth }.push_to(mut key) }
+                if std.bytes.cmp(key, from) == .Less || !to.is_empty() && std.bytes.cmp(key, to) != .Less { continue }
+                out.rows.add(key, value)
+            }
+            let order = out.rows.order()
+            let sorted = Stretch { rows: no_rows(), next: .None }
+            for i in order {
+                if sorted.rows.bytes.len() > most {
+                    sorted.next = .Some(std.slice.to_vec(out.rows.key(i.to_u64())))
                     break
                 }
-                let (at, bytes) = all[i]
-                size += 100 + bytes.len()
-                out.all.push(NodeAt {
-                    owner: if at.is_slot { .Some(at.owner) } else { .None }, place: mpt.Place { key: at.key, depth: at.depth }, bytes: bytes.clone(),
-                })
-                i += 1
+                sorted.rows.add(out.rows.key(i.to_u64()), out.rows.value(i.to_u64()))
             }
-            out
-        }
-    }
-
-    fn owner(from: uint.U256) -> Option<uint.U256> {
-        shelf.with_mutex { s =>
-            let last = spot(.Some(uint.U256.MAX), uint.U256.MAX, 64)
-            let all = s.leaves.range_cloned(.Included(spot(.Some(from), uint.U256.ZERO, 0)), .Included(last))
-            if all.is_empty() { .None } else { .Some(all[0].0.owner) }
+            sorted
         }
     }
 

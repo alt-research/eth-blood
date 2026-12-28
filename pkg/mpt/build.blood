@@ -10,7 +10,12 @@ priv struct Link { bytes: [u8; 32], len: u8 }
 @derive(Copy)
 priv struct Level { depth: u64, links: [Link; 16], is_open: bool }
 
-priv struct Pending { key: uint.U256, value: Vec<u8>, is_open: bool }
+/// The last leaf, or the top branch of a twig, until it is known what comes after it. It is a leaf if `top` is empty.
+priv struct Pending { key: uint.U256, value: Vec<u8>, top: Vec<Level>, is_open: bool }
+
+/// All leaves of a trie whose keys begin with the same digits, as one thing that another builder can take. So several builders can make
+/// the parts of one trie side by side.
+pub struct Twig { priv what: Pending }
 
 pub struct Builder {
     /// From the root down
@@ -24,9 +29,32 @@ pub fn Builder.new() -> Builder { Builder { levels: [], last: .None, done: [] } 
 
 /// Adds the next leaf. If it is open, something that belongs to it isn't here. Then no node above it is given out.
 pub fn Builder.add(mut b: Builder, key: uint.U256, value: Vec<u8>, is_open: bool) {
+    b.put(Pending { key, value: value.clone(), top: [], is_open })
+}
+
+/// Adds all leaves of a twig. No leaf outside of it may begin with the digits that those inside share.
+pub fn Builder.add_twig(mut b: Builder, move t: Twig) {
+    let Twig { what } = move t
+    b.put(move what)
+}
+
+priv fn Builder.put(mut b: Builder, move it: Pending) {
+    let before: Option<uint.U256> = if b.last is .Some(old) { .Some(old.key) } else { .None }
+    if before is .Some(old) { b.close(old, shared(old, it.key)) }
+    b.last = .Some(move it)
+}
+
+/// Ends the trie like `finish`, but for its top, which looks different in a larger trie. None if there are no leaves. The builder is a new
+/// one after that.
+pub fn Builder.finish_twig(mut b: Builder) -> Option<Twig> {
     let before: Option<uint.U256> = if b.last is .Some(it) { .Some(it.key) } else { .None }
-    if before is .Some(old) { b.close(old, shared(old, key)) }
-    b.last = .Some(Pending { key, value: value.clone(), is_open })
+    let .Some(old) = before else { return .None }
+    if !b.levels.is_empty() { b.close(old, b.levels[0].depth) }
+    let .Some(top) = b.levels.try_pop() else {
+        let .Some(it) = std.mem.replace(mut b.last, Option<Pending>.None) else { return .None }
+        return .Some(Twig { what: it })
+    }
+    .Some(Twig { what: Pending { key: old, value: [], top: [top], is_open: top.is_open } })
 }
 
 /// Ends the trie, and gives its root. The builder is a new one after that.
@@ -37,7 +65,7 @@ pub fn Builder.finish(mut b: Builder) -> uint.U256 {
     let link = Link { bytes: [0; 32], len: 0 }
     if b.levels.is_empty() {
         let .Some(it) = std.mem.replace(mut b.last, Option<Pending>.None) else { return EMPTY_ROOT }
-        link = b.seal_leaf(it, 0)
+        link = b.seal(it, 0)
     } else {
         let .Some(top) = b.levels.try_pop() else { return EMPTY_ROOT }
         link = b.seal_branch(top, old, 0)
@@ -50,7 +78,7 @@ pub fn Builder.finish(mut b: Builder) -> uint.U256 {
 priv fn Builder.close(mut b: Builder, key: uint.U256, until: u64) {
     let .Some(it) = std.mem.replace(mut b.last, Option<Pending>.None) else { return }
     let depth = b.make_level(until)
-    let link = b.seal_leaf(it, depth + 1)
+    let link = b.seal(it, depth + 1)
     b.hang(key, depth, link, it.is_open)
     while b.levels[b.levels.len() - 1].depth > until {
         let .Some(done) = b.levels.try_pop() else { return }
@@ -72,6 +100,10 @@ priv fn Builder.hang(mut b: Builder, key: uint.U256, depth: u64, link: Link, is_
     let i = b.levels.len() - 1
     b.levels[i].links[nibble(key, depth)] = link
     if is_open { b.levels[i].is_open = true }
+}
+
+priv fn Builder.seal(mut b: Builder, it: Pending, depth: u64) -> Link {
+    if it.top.is_empty() { b.seal_leaf(it, depth) } else { b.seal_branch(it.top[0], it.key, depth) }
 }
 
 priv fn Builder.seal_leaf(mut b: Builder, it: Pending, depth: u64) -> Link {

@@ -5,6 +5,7 @@ priv fn trouble(e: kv.Error) -> Trouble { Trouble { why: "the database: $e" } }
 
 /// Writes the rows of one table to a file.
 priv fn make_file(f: store.Filler, t: store.Table, rows: Rows) -> Option<kv.NewFile> needs { std.sys.Fs } fails { kv.Error } {
+    if rows.at.is_empty() { return .None }
     let file = f.new_file(t)?
     for i in rows.order() {
         if (try file.add(rows.key(i.to_u64()), rows.value(i.to_u64()))) is .Err(e) {
@@ -15,23 +16,35 @@ priv fn make_file(f: store.Filler, t: store.Table, rows: Rows) -> Option<kv.NewF
     file.finish()?
 }
 
-priv fn make_files(f: store.Filler, run: Run) -> Vec<kv.NewFile> needs { std.sys.Fs } fails { kv.Error } {
+/// Writes one file for each table that has rows, all at the same time.
+priv fn make_files(f: store.Filler, run: Run) -> Vec<kv.NewFile> needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error } {
     let out = Vec.new_linear<kv.NewFile>()
-    let tables: [store.Table; 4] = [.Accounts, .Slots, .Nodes, .SlotNodes]
-    for t in tables {
-        let rows: view Rows = match t { .Accounts => run.accounts, .Slots => run.slots, .Nodes => run.nodes, .SlotNodes => run.slot_nodes }
-        match move (try make_file(f, t, rows)) {
-            .Ok(made) => if move made is .Some(it) { out.push_linear(move it) }
-            .Err(e) => {
-                for it in move out { kv.NewFile.leave(move it) }
-                fail e
-            }
-        }
+    let fault: Option<kv.Error> = .None
+    scope {
+        let accounts = fork { make_file(f, .Accounts, run.accounts)? }
+        let slots = fork { make_file(f, .Slots, run.slots)? }
+        let nodes = fork { make_file(f, .Nodes, run.nodes)? }
+        let slot_nodes = fork { make_file(f, .SlotNodes, run.slot_nodes)? }
+        keep(mut out, mut fault, std.tasks.Task.join(move accounts))
+        keep(mut out, mut fault, std.tasks.Task.join(move slots))
+        keep(mut out, mut fault, std.tasks.Task.join(move nodes))
+        keep(mut out, mut fault, std.tasks.Task.join(move slot_nodes))
+    }
+    if fault is .Some(e) {
+        for it in move out { kv.NewFile.leave(move it) }
+        fail e
     }
     out
 }
 
-pub layer Stock.Table(f: store.Filler): Stock needs { std.sys.Fs } {
+priv fn keep(mut out: Vec<kv.NewFile>, mut fault: Option<kv.Error>, move made: std.Result<Option<kv.NewFile>, kv.Error>) {
+    match move made {
+        .Ok(it) => if move it is .Some(file) { out.push_linear(move file) }
+        .Err(e) => fault = .Some(e)
+    }
+}
+
+pub layer Stock.Table(f: store.Filler): Stock needs { std.sys.Fs, std.tasks.Tasks } {
     fn note() -> Option<Vec<u8>> fails { Trouble } { try { f.note()? } catch { e => fail trouble(e) } }
 
     fn write(changes: Vec<Change>) fails { Trouble } {
@@ -77,14 +90,20 @@ pub layer Stock.Table(f: store.Filler): Stock needs { std.sys.Fs } {
         Places { all: it.all, is_cut: it.is_cut }
     }
 
-    fn nodes(from: Option<Vec<u8>>, most: u64) -> Nodes fails { Trouble } {
-        let some = try { f.nodes(from, most)? } catch { e => fail trouble(e) }
-        let out = Nodes { all: [], next: some.next.clone() }
-        for it in some.all { out.all.push(NodeAt { owner: it.owner, place: it.place, bytes: it.bytes.clone() }) }
+    fn rows(t: store.Table, from: Vec<u8>, to: Vec<u8>, most: u64) -> Stretch fails { Trouble } {
+        let out = Stretch { rows: no_rows(), next: .None }
+        try {
+            f.rows(t, from, to) { key, value =>
+                if out.rows.bytes.len() > most {
+                    out.next = .Some(std.slice.to_vec(key))
+                    return false
+                }
+                out.rows.add(key, value)
+                true
+            }?
+        } catch { e => fail trouble(e) }
         out
     }
-
-    fn owner(from: uint.U256) -> Option<uint.U256> fails { Trouble } { try { f.owner(from)? } catch { e => fail trouble(e) } }
 
     fn has_code(hash: uint.U256) -> bool fails { Trouble } { try { f.has_code(hash)? } catch { e => fail trouble(e) } }
 

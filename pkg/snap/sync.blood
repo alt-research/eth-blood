@@ -20,7 +20,7 @@ priv struct Ticket { id: u64, conn: u64, asked: Asked, round: u64, since: u64, a
 @derive(Copy, Eq, Show)
 pub struct Numbers {
     pub phase: Phase
-    /// How much of all accounts is here, in 1/1000
+    /// How much of all accounts is here, or in the last look how much has been read, in 1/1000
     pub share: u64
     pub accounts: u64
     pub slots: u64
@@ -39,11 +39,13 @@ pub struct Sync {
     priv last_id: u64
     priv fill: Fill
     priv build: Build
-    /// Runs that were given out, and aren't in the stock yet
-    priv runs_out: u64
+    /// Whether a run was given out, and isn't in the stock yet
+    priv is_run_out: bool
     priv heal: Heal
     priv look: Look
     priv secret: [u8; 48]
+    /// How many tasks there are for the jobs of `next_job`. More of them aren't given out at once.
+    pub helpers: u64
     /// When something right has last come, or work was done
     priv moved: u64
 }
@@ -52,8 +54,8 @@ pub struct Sync {
 priv const NODES_AT_ONCE: u64 = 384
 /// How many places are looked at in one step
 priv const LOOKED_AT_ONCE: u64 = 1024
-/// How many runs may wait for the disk
-pub const MOST_RUNS: u64 = 2
+/// How many runs may wait for the disk, or be on their way there
+priv const MOST_RUNS: u64 = 2
 /// If everything waits for one answer and it hasn't come after so many milliseconds, somebody else is asked as well.
 priv const LATE: u64 = 2000
 
@@ -70,7 +72,7 @@ pub fn Sync.open(secret: [u8; 48]) -> Sync needs { Stock } fails { Trouble } {
     let phase: Phase = if note.phase == .Look { .Heal } else { note.phase }
     Sync {
         phase, target: .None, round: 0, crew: Crew.new(), tickets: [], last_id: 0, fill: Fill.new(note.mark), build: Build.new(note.mark),
-        runs_out: 0, heal: Heal.new(), look: Look.new(uint.U256.ZERO, secret), secret, moved: 0,
+        is_run_out: false, heal: Heal.new(), look: Look.new(uint.U256.ZERO, secret), secret, helpers: 1, moved: 0,
     }
 }
 
@@ -89,8 +91,8 @@ pub fn Sync.moved(s: Sync) -> u64 { s.moved }
 
 pub fn Sync.numbers(s: Sync) -> Numbers {
     Numbers {
-        phase: s.phase, share: if s.phase == .Clear || s.phase == .Fill { share_before(s.build.mark) } else { 1000 }, accounts: s.fill.accounts,
-        slots: s.fill.slots, codes: s.fill.code_count, healed: s.heal.given,
+        phase: s.phase, share: match s.phase { .Clear | .Fill => share_before(s.build.mark), .Look => s.look.share(), _ => 1000 },
+        accounts: s.fill.accounts, slots: s.fill.slots, codes: s.fill.code_count, healed: s.heal.given,
     }
 }
 
@@ -127,11 +129,11 @@ pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble,
             s.go_to(.Fill, now)?
         }
         .Fill => {
-            if s.build.ready.len() + s.runs_out < MOST_RUNS && s.fill.pour(mut s.build) {
+            if s.build.ready.len() + (if s.is_run_out { 1 } else { 0 }) < MOST_RUNS && s.fill.pour(mut s.build) {
                 s.moved = now
                 return true
             }
-            if !s.fill.is_done || !s.build.ready.is_empty() || s.runs_out > 0 { return false }
+            if !s.fill.is_done || !s.build.ready.is_empty() || s.is_run_out { return false }
             // The note of the last run says so already.
             s.phase = .Heal
             s.moved = now
@@ -146,12 +148,8 @@ pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble,
             s.look = Look.new(target.root, s.secret)
             s.go_to(.Look, now)?
         }
-        .Look => {
-            s.moved = now
-            if s.look.step()? { return true }
-            s.phase = .Over
-        }
-        .Over => return false
+        // Others read, and `take_done` hears of it.
+        .Look | .Over => return false
     }
     s.phase != .Over
 }
@@ -162,34 +160,53 @@ priv fn Sync.go_to(mut s: Sync, phase: Phase, now: u64) needs { Stock } fails { 
     s.moved = now
 }
 
-/// The next part of the state that is ready for the disk. Whoever takes it calls `Run.put` and then `Sync.run_is_in`, for one run after
-/// the other. Another task can do that meanwhile.
-pub fn Sync.next_run(mut s: Sync) -> Option<Run> {
-    if s.build.ready.is_empty() { return .None }
-    s.runs_out += 1
-    .Some(s.build.ready.remove(0) ?? return .None)
+/// Work that another task can do beside the sync: `run` does it, and what comes of it goes to `Sync.take_done`.
+pub enum Job { Put(Run), Read(Glance) }
+
+pub enum Done { IsIn, Seen(Seen), Trouble(str), Wrong(str) }
+
+pub fn Job.run(j: Job) -> Done needs { Stock } {
+    try {
+        match j {
+            .Put(run) => {
+                Stock.add(run)?
+                Done.IsIn
+            }
+            .Read(it) => Done.Seen(it.read()?)
+        }
+    } catch { Trouble { why } => Done.Trouble(why), Wrong { why } => Done.Wrong(why) }
 }
 
-pub fn Sync.run_is_in(mut s: Sync) { s.runs_out -= 1 }
+/// The next job, if there is one now. Of the runs for the disk only one is given out at a time, since they have to go there in order.
+pub fn Sync.next_job(mut s: Sync) -> Option<Job> {
+    if s.phase == .Look && s.look.out < s.helpers && s.look.next() is .Some(it) { return .Some(.Read(move it)) }
+    if s.is_run_out || s.build.ready.is_empty() { return .None }
+    s.is_run_out = true
+    .Some(.Put(s.build.ready.remove(0) ?? return .None))
+}
 
-/// Puts runs into the stock until there are no more, as a task of its own. Says for each one that it is in, with an empty text, or what
-/// went wrong. After that it does nothing more.
-pub fn put_runs(runs: std.sync.Channel<Run>, done: std.sync.Channel<str>) needs { Stock } {
+pub fn Sync.take_done(mut s: Sync, move it: Done, now: u64) fails { Trouble, Wrong } {
+    s.moved = now
+    match move it {
+        .IsIn => s.is_run_out = false
+        .Seen(seen) => if s.look.take(move seen)? { s.phase = .Over }
+        .Trouble(why) => fail Trouble { why }
+        .Wrong(why) => fail Wrong { why }
+    }
+}
+
+/// Does jobs until there are no more, or until one goes wrong, as a task of its own.
+pub fn do_jobs(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { Stock } {
     loop {
-        let run = runs.recv() ?? break
-        let why = try { run.put()?; "" } catch { Trouble { why } => why }
-        let is_over = why != ""
-        if done.send(move why) is .Err(_) || is_over { break }
+        let job = jobs.recv() ?? break
+        if done.send(job.run()) is .Err(_) { break }
     }
 }
 
-/// Hands runs to that task, and notes which ones are in. The channel has to have room for `MOST_RUNS`.
-pub fn Sync.pass_runs(mut s: Sync, runs: std.sync.Channel<Run>, done: std.sync.Channel<str>) fails { Trouble } {
-    while move done.try_recv() is .Ok(why) {
-        if why != "" { fail Trouble { why } }
-        s.run_is_in()
-    }
-    while s.next_run() is .Some(run) { if runs.try_send(move run) is .Err(_) { fail Trouble { why: "nobody writes any more" } } }
+/// Hands jobs to such tasks, and takes what they have done. The channel for jobs has to have room for one more than there are helpers.
+pub fn Sync.pass_jobs(mut s: Sync, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, now: u64) fails { Trouble, Wrong } {
+    while move done.try_recv() is .Ok(it) { s.take_done(move it, now)? }
+    while s.next_job() is .Some(job) { if jobs.try_send(move job) is .Err(_) { fail Trouble { why: "nobody does the jobs any more" } } }
 }
 
 /// How many bytes others have been asked for

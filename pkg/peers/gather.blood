@@ -171,28 +171,35 @@ pub fn Office.gather(o: Office)
 
 priv enum End { Fine, Wrong(str), Failed(str) }
 
-/// The same with a second task that writes what is ready to the disk
+/// The same with other tasks that write what is ready to the disk, and in the end read all of it once more
 priv fn Office.gather_and_write(o: Office, mut g: Gather, osaka: u64) -> End
     needs { snap.Stock, Ground, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
-    let runs = std.sync.Channel.new<snap.Run>(snap.MOST_RUNS)
-    let done = std.sync.Channel.unbounded<str>()
+    // One of those that the machine has room for is left to the rest of the client.
+    let count = std.num.max(2, std.tasks.Tasks.width()) - 1
+    let jobs = std.sync.Channel.new<snap.Job>(count + 1)
+    let done = std.sync.Channel.unbounded<snap.Done>()
     let end = End.Fine
+    g.s.helpers = count
     scope {
-        let writer: std.tasks.Task<(), std.tasks.NoError> = fork { snap.put_runs(runs, done) }
+        let helpers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..count {
+            let one: std.tasks.Task<(), std.tasks.NoError> = fork { snap.do_jobs(jobs, done) }
+            helpers.push_linear(move one)
+        }
         end = try {
-            o.gather_with(mut g, osaka, runs, done)?
+            o.gather_with(mut g, osaka, jobs, done)?
             End.Fine
         } catch { snap.Wrong { why } => End.Wrong(why), snap.Trouble { why } => End.Failed(why), rpc.Unavailable { why } => End.Failed(why) }
-        runs.close()
-        std.tasks.Task.join_ok(move writer)
+        jobs.close()
+        for one in move helpers { std.tasks.Task.join_ok(move one) }
     }
-    runs.release()
+    jobs.release()
     done.release()
     end
 }
 
-priv fn Office.gather_with(o: Office, mut g: Gather, osaka: u64, runs: std.sync.Channel<snap.Run>, done: std.sync.Channel<str>)
+priv fn Office.gather_with(o: Office, mut g: Gather, osaka: u64, jobs: std.sync.Channel<snap.Job>, done: std.sync.Channel<snap.Done>)
     needs { snap.Stock, Ground, std.sys.Clock, std.sys.Stdio } fails { rpc.Unavailable, snap.Trouble, snap.Wrong }
 {
     while !std.tasks.scope_cancelled() {
@@ -208,7 +215,7 @@ priv fn Office.gather_with(o: Office, mut g: Gather, osaka: u64, runs: std.sync.
         if !orders.is_empty() { o.send_mail(move orders, g.road) }
         let has_more = g.s.work(now)?
         while has_more && now_ms() < now + WORK_TIME { has_more = g.s.work(now_ms())? }
-        g.s.pass_runs(runs, done)?
+        g.s.pass_jobs(jobs, done, now)?
         g.say(now)
         if g.s.phase() == .Over && g.block is .Some(block) && g.s.target() is .Some(target) && g.older_parent() is .None {
             let headers = std.mem.take(mut g.older)
@@ -354,7 +361,7 @@ priv fn Gather.read_older(mut g: Gather, move reply: Option<net.Reply>, now: u64
 priv fn says(n: snap.Numbers) -> str {
     match n.phase {
         .Clear => "clearing the old one", .Heal => "${n.healed} nodes put right",
-        .Look => "reading all of it once more", .Over => "${n.healed} nodes put right",
+        .Look => "read ${n.share / 10}.${n.share % 10}% of it once more", .Over => "${n.healed} nodes put right",
         .Fill => "${n.share / 10}.${n.share % 10}% of the accounts, ${n.accounts} accounts, ${n.slots} slots and ${n.codes} codes this time",
     }
 }

@@ -101,8 +101,8 @@ priv fn go(root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, tasks
     needs { net.Chain, snap.Stock, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { snap.Trouble, snap.Wrong } {
     let orders = std.sync.Channel.unbounded<snap.Order>()
     let answers = std.sync.Channel.unbounded<Answer>()
-    let runs = std.sync.Channel.new<snap.Run>(snap.MOST_RUNS)
-    let done = std.sync.Channel.unbounded<str>()
+    let jobs = std.sync.Channel.new<snap.Job>(tasks + 1)
+    let done = std.sync.Channel.unbounded<snap.Done>()
     let spent = std.sync.Shared.new_mutex(Beside { serving: 0, checking: 0, answers: 0, bytes: 0 })
     let why = ""
     scope {
@@ -110,17 +110,17 @@ priv fn go(root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, tasks
         for _ in 0..tasks {
             let one: std.tasks.Task<(), std.tasks.NoError> = fork { answer(orders, answers, spent) }
             all.push_linear(move one)
+            let other: std.tasks.Task<(), std.tasks.NoError> = fork { snap.do_jobs(jobs, done) }
+            all.push_linear(move other)
         }
-        let writer: std.tasks.Task<(), std.tasks.NoError> = fork { snap.put_runs(runs, done) }
-        why = try { watch(root, times, orders, answers, runs, done, spent, is_flow)?; "" } catch { snap.Trouble { why } | snap.Wrong { why } => why }
+        why = try { watch(root, times, orders, answers, jobs, done, tasks, spent, is_flow)?; "" } catch { snap.Trouble { why } | snap.Wrong { why } => why }
         orders.close()
-        runs.close()
+        jobs.close()
         for one in move all { std.tasks.Task.join_ok(move one) }
-        std.tasks.Task.join_ok(move writer)
     }
     orders.release()
     answers.release()
-    runs.release()
+    jobs.release()
     done.release()
     let _ = std.sync.Shared.release_mutex(move spent)
     if why != "" { fail snap.Trouble { why } }
@@ -128,9 +128,11 @@ priv fn go(root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, tasks
 
 priv fn watch(
     root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, orders: std.sync.Channel<snap.Order>, answers: std.sync.Channel<Answer>,
-    runs: std.sync.Channel<snap.Run>, done: std.sync.Channel<str>, spent: std.sync.Shared<std.sync.Mutex<Beside>>, is_flow: bool,
+    jobs: std.sync.Channel<snap.Job>, done: std.sync.Channel<snap.Done>, tasks: u64, spent: std.sync.Shared<std.sync.Mutex<Beside>>,
+    is_flow: bool,
 ) needs { snap.Stock, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { snap.Trouble, snap.Wrong } {
     let s = snap.Sync.open([7; 48])?
+    s.helpers = tasks
     for conn in 1..NODES + 1 { s.join(conn) }
     s.aim(snap.Target { number: 1, hash: uint.U256.ONE, root })
     let o = Own { asking: 0, taking: 0, working: 0, waiting: 0, rounds: 0 }
@@ -155,7 +157,7 @@ priv fn watch(
         let t2 = now()
         o.taking += t2 - t1
         let has_more = s.work(t2 / 1_000_000)?
-        s.pass_runs(runs, done)?
+        s.pass_jobs(jobs, done, t2 / 1_000_000)?
         let t3 = now()
         o.working += t3 - t2
         if !has_any && !has_more {
