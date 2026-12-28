@@ -111,7 +111,24 @@ The second limit looks at a clock, so it differs from run to run. It can only de
 
 **Nothing of a stopped run counts or stays.** To the contract, the call or the loop where it stops looks like any other failure, so it might even come to its end in a normal way. But the world keeps in mind that it was cut (`World.is_cut`), all frames that are still open end at their next question, and `Machine.run_apart` then gives nothing at all. The next transaction clears the machine as always. `apps/reads` stops each transaction of all official tests at its first question, at its last one and at one between them, on the machine that then runs it for good. The tests in `pkg/chain/ahead_tests.blood` do that with a trap, and `apps/reads/blocks` has blocks full of them.
 
-@@NUMBERS@@
+These blocks were made to lose as much time as possible, by eth-rattle's tool for random blocks with a part for this. Each has as many transactions as fit into 60 million gas, or 300 for the first three, which need little gas if all goes well. The times are milliseconds from the witness to the root, the middle one of several runs, with 12 helpers and without any, on a server with 32 cores where nothing else ran. "Before" is without the limits and the stops.
+
+| What each transaction does | Alone | Before | Now | |
+|---|---|---|---|---|
+| Loops with a hash if the slot isn't what the one before left | 22.7 | 291.6 | 23.7 | 1.05 times |
+| The same with many hashes in a line, without any jump | 22.6 | 488.1 | 24.0 | 1.06 |
+| The same with a long call of a precompiled contract | 22.6 | 888.9 | 22.3 | 0.98 |
+| Adds one to the same slot | 89.5 | 382.5 | 90.2 | 1.01 |
+| Adds one to the same slot of many contracts | 88.7 | 366.9 | 88.3 | 1.00 |
+| Writes one slot very often, and then others | 6.8 | 22.5 | 10.2 | **1.50** |
+| Asks for the sizes of 600 long codes | 12.1 | 39.6 | 17.8 | 1.47 |
+| Reads and writes many slots, a million gas each | 6.8 | 22.3 | 9.0 | 1.33 |
+| The same with 15 million each | 20.2 | 50.3 | 27.5 | 1.36 |
+| Reads the slots that hashes of a common one name | 91.0 | 99.5 | 100.6 | 1.11 |
+| Hashes its own balance, which each one before has raised | 155.2 | 296.3 | 154.1 | 0.99 |
+| Reads much, and at the end the slot that all write | 79.9 | 238.8 | 47.9 | 0.60 |
+
+So the longest of these blocks lose a tenth, and short ones up to half, which is 3 ms. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
 
 The idea to let a transaction read what the last one before it has written, and to run it again if that changes, is Block-STM's. Reth takes results that ran ahead in the same way, with balances that are added, and so does eth-rattle. Unlike Block-STM, the block here has one task that goes through it in order, so nothing has to be marked for others to wait, and nobody has to find out when all is done.
 
