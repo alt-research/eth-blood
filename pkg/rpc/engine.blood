@@ -2,12 +2,13 @@
 namespace rpc
 
 /// All methods but `engine_exchangeCapabilities`, which doesn't name itself
-const METHODS: [str; 18] = [
-    "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_getBlobsV1",
-    "engine_getBlobsV2", "engine_getBlobsV3", "engine_getClientVersionV1", "engine_getPayloadBodiesByHashV1",
-    "engine_getPayloadBodiesByRangeV1", "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3",
-    "engine_getPayloadV4", "engine_getPayloadV5", "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3",
-    "engine_newPayloadV4",
+const METHODS: [str; 24] = [
+    "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
+    "engine_getBlobsV1", "engine_getBlobsV2", "engine_getBlobsV3", "engine_getBlobsV4", "engine_getClientVersionV1",
+    "engine_getPayloadBodiesByHashV1", "engine_getPayloadBodiesByHashV2", "engine_getPayloadBodiesByRangeV1",
+    "engine_getPayloadBodiesByRangeV2", "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3",
+    "engine_getPayloadV4", "engine_getPayloadV5", "engine_getPayloadV6", "engine_newPayloadV1", "engine_newPayloadV2",
+    "engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5",
 ]
 
 const UNKNOWN_PAYLOAD: i32 = -38001
@@ -50,7 +51,8 @@ priv fn show_status(mut w: std.json.Writer, status: Status) {
     w.end_object()
 }
 
-/// Whether a version of `newPayload` or `getPayload` is for this fork
+/// Whether a version of `getPayload` is for this fork. Those of `newPayload` are the same up to version 4, which is for Osaka
+/// too, so that Amsterdam has version 5 there.
 priv fn is_for(version: u64, fork: Fork) -> bool {
     match version {
         1 => fork == .Paris
@@ -58,12 +60,16 @@ priv fn is_for(version: u64, fork: Fork) -> bool {
         3 => fork == .Cancun
         4 => fork == .Prague
         5 => fork == .Osaka
+        6 => fork == .Amsterdam
         _ => false
     }
 }
 
+/// The version of a payload in a version of `newPayload`
+priv fn payload_of(version: u64) -> u64 { if version >= 5 { 4 } else if version > 3 { 3 } else { version } }
+
 priv fn new_payload(p: Params, version: u64) -> Status needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
-    let count: u64 = if version < 3 { 1 } else { version }
+    let count: u64 = if version < 3 { 1 } else { std.num.min(version, 4) }
     p.check(count, count)?
     for i in 0..count { let _ = p.need(i)? }
     let beacon_root: Option<uint.U256> = .None
@@ -77,7 +83,7 @@ priv fn new_payload(p: Params, version: u64) -> Status needs { Chain } fails { j
         beacon_root = .Some(read_word(p.need(2)?, "parentBeaconBlockRoot")?)
     }
     if version >= 4 { requests_hash = .Some(hash_requests(read_requests(p.need(3)?)?)) }
-    let it = read_payload(p.need(0)?, if version > 3 { 3 } else { version }, beacon_root, requests_hash)?
+    let it = read_payload(p.need(0)?, payload_of(version), beacon_root, requests_hash)?
 
     let fork = Chain.network().fork_at(it.header.timestamp)
     let has_withdrawals = it.header.withdrawals_root is .Some(_)
@@ -85,7 +91,8 @@ priv fn new_payload(p: Params, version: u64) -> Status needs { Chain } fails { j
     if version == 2 && fork <= .Shanghai && has_withdrawals != (fork == .Shanghai) {
         fail wrong("withdrawals have to be there since Shanghai, and not before")
     }
-    if !is_for(version, fork) && !(version == 4 && fork == .Osaka) { fail wrong_fork("payload") }
+    let is_right = if version == 5 { fork == .Amsterdam } else { is_for(version, fork) || version == 4 && fork == .Osaka }
+    if !is_right { fail wrong_fork("payload") }
     if it.hash != it.claimed {
         return .Invalid { latest_valid: .None, why: "blockhash mismatch: the block has ${word(it.hash)}, not ${word(it.claimed)}" }
     }
@@ -105,6 +112,7 @@ priv fn new_payload(p: Params, version: u64) -> Status needs { Chain } fails { j
         .Invalid(latest_valid) => return .Invalid { latest_valid, why: "the block was invalid before" }
         .Unknown | .NotChecked => {}
     }
+    if fork == .Amsterdam && fault_before_run(it)? is .Some(status) { return status }
     match Chain.import(it.block)? {
         .Valid => .Valid(it.hash)
         .Invalid { latest_valid, why } => .Invalid { latest_valid, why: why.clone() }
@@ -149,17 +157,25 @@ priv fn read_attributes(v: std.json.Value, version: u64) -> Attributes fails { j
     if version >= 3 && (withdrawals is .None || beacon_root is .None) {
         fail wrong("version $version needs withdrawals and a beacon root")
     }
+    let slot = member(v, "slotNumber")
+    let target = member(v, "targetGasLimit")
+    if (slot is .Some(_)) != (version >= 4) || (target is .Some(_)) != (version >= 4) {
+        fail wrong(if version < 4 { "version $version has no slot and no target" } else { "version $version needs a slot and a target" })
+    }
     Attributes {
         timestamp: read_u64(need(v, "timestamp")?, "timestamp")?,
         random: read_word(need(v, "prevRandao")?, "prevRandao")?,
         coinbase: read_address(need(v, "suggestedFeeRecipient")?, "suggestedFeeRecipient")?,
         withdrawals: if withdrawals is .Some(it) { .Some(read_withdrawals(it)?) } else { .None },
         beacon_root: if beacon_root is .Some(it) { .Some(read_word(it, "parentBeaconBlockRoot")?) } else { .None },
+        slot: if slot is .Some(it) { .Some(read_u64(it, "slotNumber")?) } else { .None },
+        gas_target: if target is .Some(it) { .Some(read_u64(it, "targetGasLimit")?) } else { .None },
     }
 }
 
-/// Orders a block on the head. The new head stays, also if the attributes are wrong.
-priv fn order_block(v: std.json.Value, version: u64, head: uint.U256) -> u64 needs { Chain, Desk } fails { jsonrpc.RpcError, Unavailable } {
+/// Orders a block on the head. The new head stays, also if the attributes are wrong. Nothing comes back for a block that this
+/// client can't build.
+priv fn order_block(v: std.json.Value, version: u64, head: uint.U256) -> Option<u64> needs { Chain, Desk } fails { jsonrpc.RpcError, Unavailable } {
     let a = try { read_attributes(v, version)? } catch {
         e => fail if version == 1 { e } else { bad_attributes(e.message) }
     }
@@ -171,24 +187,27 @@ priv fn order_block(v: std.json.Value, version: u64, head: uint.U256) -> u64 nee
             fail bad_attributes("withdrawals have to be there since Shanghai, and not before")
         }
     }
-    if version == 3 && (fork < .Cancun || fork > .Osaka) { fail wrong_fork("block") }
+    if version == 3 && (fork < .Cancun || fork > .Osaka) || version == 4 && fork != .Amsterdam { fail wrong_fork("block") }
     if a.timestamp <= header_of(head)?.timestamp { fail bad_attributes("the timestamp isn't after the head's") }
+    if fork == .Amsterdam && !Chain.network().builds_amsterdam { return .None }
     let id = order_id(head, a, version)
     Desk.place(id, Order { parent: head, attributes: move a, built: .None })
-    id
+    .Some(id)
 }
 
 priv fn update_forkchoice(
     mut w: std.json.Writer, p: Params, version: u64,
 ) needs { Chain, Desk } fails { jsonrpc.RpcError, Unavailable } {
-    p.check(1, 2)?
+    p.check(1, if version >= 4 { 3 } else { 2 })?
+    // Nothing uses the columns yet: the pool keeps whole blobs, which have all of them.
+    if version >= 4 && p.get(2) is .Some(v) { let _ = read_columns(v, "custodyColumns")? }
     let state = p.need(0)?
     let head = read_word(need(state, "headBlockHash")?, "headBlockHash")?
     let safe = read_word(need(state, "safeBlockHash")?, "safeBlockHash")?
     let finalized = read_word(need(state, "finalizedBlockHash")?, "finalizedBlockHash")?
     let id: Option<u64> = .None
     let status = choose(Named { head, safe, finalized })?
-    if status.0 is .Valid(_) && status.1 && p.get(1) is .Some(v) { id = .Some(order_block(v, version, head)?) }
+    if status.0 is .Valid(_) && status.1 && p.get(1) is .Some(v) { id = order_block(v, version, head)? }
     w.begin_object()
     w.key("payloadStatus")
     show_status(mut w, status.0)
@@ -249,12 +268,12 @@ priv fn get_payload(
         new
     }
     if version == 1 {
-        show_payload(mut w, built.block, 1)?
+        show_payload(mut w, built.block, built.accesses, 1)?
         return
     }
     w.begin_object()
     w.key("executionPayload")
-    show_payload(mut w, built.block, if version > 3 { 3 } else { version })?
+    show_payload(mut w, built.block, built.accesses, if version == 6 { 4 } else if version > 3 { 3 } else { version })?
     w.field_str("blockValue", quantity(built.value))
     if version >= 3 {
         w.key("blobsBundle")
@@ -277,11 +296,11 @@ priv fn too_large(what: str, most: u64) -> jsonrpc.RpcError {
     jsonrpc.RpcError.new(TOO_LARGE, "Too large request: at most $most $what")
 }
 
-priv fn show_body_of(mut w: std.json.Writer, hash: Option<uint.U256>) needs { Chain } fails { Unavailable, evm.NotRlp } {
-    if hash is .Some(it) && Chain.known(it)? is .Valid { show_body(mut w, block_of(it)?)? } else { w.null() }
+priv fn show_body_of(mut w: std.json.Writer, hash: Option<uint.U256>, version: u64) needs { Chain } fails { Unavailable, evm.NotRlp } {
+    if hash is .Some(it) && Chain.known(it)? is .Valid { show_body(mut w, block_of(it)?, version)? } else { w.null() }
 }
 
-priv fn show_bodies(mut w: std.json.Writer, p: Params, by_hash: bool) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+priv fn show_bodies(mut w: std.json.Writer, p: Params, version: u64, by_hash: bool) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
     if by_hash {
         p.check(1, 1)?
         let list = p.need(0)?
@@ -290,7 +309,7 @@ priv fn show_bodies(mut w: std.json.Writer, p: Params, by_hash: bool) needs { Ch
         let hashes: Vec<uint.U256> = []
         for i in 0..many { hashes.push(read_word(item(list, i)?, "block hash")?) }
         w.begin_array()
-        for hash in hashes { show_body_of(mut w, .Some(hash))? }
+        for hash in hashes { show_body_of(mut w, .Some(hash), version)? }
         w.end_array()
         return
     }
@@ -303,15 +322,17 @@ priv fn show_bodies(mut w: std.json.Writer, p: Params, by_hash: bool) needs { Ch
     w.begin_array()
     for i in 0..count {
         if first > head || i > head - first { break }
-        show_body_of(mut w, Chain.hash_at(first + i)?)?
+        show_body_of(mut w, Chain.hash_at(first + i)?, version)?
     }
     w.end_array()
 }
 
 /// The blobs that wait in the pool. Version 1 is for the proofs before Osaka, 2 gives all or nothing, and 3 has a null for
-/// each one that is missing.
+/// each one that is missing. Version 4 gives single cells.
 priv fn show_blobs(mut w: std.json.Writer, p: Params, version: u64) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
-    p.check(1, 1)?
+    let count: u64 = if version >= 4 { 2 } else { 1 }
+    p.check(count, count)?
+    let columns: Columns = if version >= 4 { read_columns(p.need(1)?, "indices_bitarray")? } else { Columns { bits: [0; 16] } }
     let list = p.need(0)?
     let many = read_list(list, "versioned hashes", std.u64.MAX)?
     if many > MOST_BLOBS { fail too_large("blobs", MOST_BLOBS) }
@@ -332,7 +353,9 @@ priv fn show_blobs(mut w: std.json.Writer, p: Params, version: u64) needs { Chai
     w.begin_array()
     for it in found {
         // The pool has only the proofs of cells, which version 1 doesn't know.
-        if version > 1 && it is .Some(one) {
+        if version >= 4 && it is .Some(one) {
+            show_cells(mut w, one, columns)
+        } else if version > 1 && it is .Some(one) {
             w.begin_object()
             w.field_str("blob", data(one.blob))
             show_nodes(mut w, "proofs", one.proofs)
@@ -375,19 +398,25 @@ pub fn answer_engine(
         "engine_newPayloadV2" => show_status(mut w, new_payload(p, 2)?)
         "engine_newPayloadV3" => show_status(mut w, new_payload(p, 3)?)
         "engine_newPayloadV4" => show_status(mut w, new_payload(p, 4)?)
+        "engine_newPayloadV5" => show_status(mut w, new_payload(p, 5)?)
         "engine_forkchoiceUpdatedV1" => update_forkchoice(mut w, p, 1)?
         "engine_forkchoiceUpdatedV2" => update_forkchoice(mut w, p, 2)?
         "engine_forkchoiceUpdatedV3" => update_forkchoice(mut w, p, 3)?
+        "engine_forkchoiceUpdatedV4" => update_forkchoice(mut w, p, 4)?
         "engine_getPayloadV1" => get_payload(mut w, p, 1)?
         "engine_getPayloadV2" => get_payload(mut w, p, 2)?
         "engine_getPayloadV3" => get_payload(mut w, p, 3)?
         "engine_getPayloadV4" => get_payload(mut w, p, 4)?
         "engine_getPayloadV5" => get_payload(mut w, p, 5)?
-        "engine_getPayloadBodiesByHashV1" => show_bodies(mut w, p, true)?
-        "engine_getPayloadBodiesByRangeV1" => show_bodies(mut w, p, false)?
+        "engine_getPayloadV6" => get_payload(mut w, p, 6)?
+        "engine_getPayloadBodiesByHashV1" => show_bodies(mut w, p, 1, true)?
+        "engine_getPayloadBodiesByHashV2" => show_bodies(mut w, p, 2, true)?
+        "engine_getPayloadBodiesByRangeV1" => show_bodies(mut w, p, 1, false)?
+        "engine_getPayloadBodiesByRangeV2" => show_bodies(mut w, p, 2, false)?
         "engine_getBlobsV1" => show_blobs(mut w, p, 1)?
         "engine_getBlobsV2" => show_blobs(mut w, p, 2)?
         "engine_getBlobsV3" => show_blobs(mut w, p, 3)?
+        "engine_getBlobsV4" => show_blobs(mut w, p, 4)?
         _ => return false
     }
     true

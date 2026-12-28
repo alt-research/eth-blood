@@ -4,7 +4,7 @@ namespace rpc
 /// byte of its extra data.
 priv layer Script(first: Vec<u8>, cancun: u64): Chain {
     fn network() -> Network {
-        Network { chain_id: 7, shanghai: 100, cancun, prague: 300, osaka: 400, amsterdam: 500, blobs: [Blobs { from: 200, schedule: evm.OSAKA }] }
+        Network { chain_id: 7, shanghai: 100, cancun, prague: 300, osaka: 400, amsterdam: 500, builds_amsterdam: true, blobs: [Blobs { from: 200, schedule: evm.OSAKA }] }
     }
     fn heads() -> Heads { Heads { head: Place { hash: script_hash(first), number: 0 }, safe: .None, finalized: .None } }
     fn progress() -> Option<Progress> { .None }
@@ -89,15 +89,19 @@ priv fn script_block(time: u64, extra: u8, parent: uint.U256) -> Vec<u8> {
         timestamp: time, extra: [extra], random: zero, nonce: 0, base_fee: .Some(uint.U256.from_u64(7)),
         withdrawals_root: if time >= 100 { .Some(NO_TRIE) } else { .None }, blob_gas_used: if has_blobs { .Some(0) } else { .None },
         excess_blob_gas: if has_blobs { .Some(0) } else { .None }, beacon_root: if has_blobs { .Some(zero) } else { .None },
-        requests_hash: if time >= 300 { .Some(hash_requests([])) } else { .None }, access_list_hash: .None, slot: .None,
+        requests_hash: if time >= 300 { .Some(hash_requests([])) } else { .None },
+        access_list_hash: if time >= 500 { .Some(evm.keccak([0xc0])) } else { .None }, slot: if time >= 500 { .Some(9) } else { .None },
     }
     as_block(header.encode(), [], if time >= 100 { .Some(move none) } else { .None })
 }
 
 /// The parameters of `newPayload` for this block
-priv fn as_params(block: [u8], version: u64) -> str {
+priv fn as_params(block: [u8], version: u64) -> str { with_list(block, [0xc0], version) }
+
+/// The same with another list of accesses, which a block has since version 5
+priv fn with_list(block: [u8], list: [u8], version: u64) -> str {
     let w = std.json.Writer.new()
-    let _ = show_payload(mut w, block, std.num.min(version, 3)) ?? {}
+    let _ = show_payload(mut w, block, list, payload_of(version)) ?? {}
     let payload = std.text.from_utf8_slice(w.view_of()) ?? ""
     let root = word(uint.U256.ZERO)
     match version {
@@ -195,9 +199,9 @@ test "each version of a method is for its forks" {
     provide { Script(first.clone(), 200), Desk.Live } {
         // At these times Paris, Shanghai, Cancun, Prague, Osaka and Amsterdam are the forks.
         let times: [u64; 6] = [60, 160, 260, 360, 460, 560]
-        // What the versions 1 to 4 say of a block of each. The first letter is the first fork's.
-        let wanted: [str; 4] = ["vpppff", "vvffff", "ffvfff", "fffvvf"]
-        for v in 1..5 {
+        // What the versions 1 to 5 say of a block of each. The first letter is the first fork's.
+        let wanted: [str; 5] = ["vpppff", "vvffff", "ffvfff", "fffvvf", "fffffv"]
+        for v in 1..6 {
             for i in 0..6 {
                 let out = ask_engine("engine_newPayloadV$v", as_params(script_block(times[i], 0, parent), v))
                 match std.bytes.of_str(wanted[v - 1])[i] {
@@ -212,9 +216,10 @@ test "each version of a method is for its forks" {
         let choice = "{\"headBlockHash\":\"${word(parent)}\",\"safeBlockHash\":\"$zero\",\"finalizedBlockHash\":\"$zero\"}"
         let common = "\"prevRandao\":\"$zero\",\"suggestedFeeRecipient\":\"${zero[..42]}\""
         // With the version that asks for a block: its time, what else it says, and the versions of getPayload that may have it
-        let orders: [(u64, u64, str, u64); 5] = [
+        let orders: [(u64, u64, str, u64); 6] = [
             (1, 60, "", 1), (2, 160, ",\"withdrawals\":[]", 2), (3, 260, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\"", 3),
             (3, 360, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\"", 4), (3, 460, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\"", 5),
+            (4, 560, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\",\"slotNumber\":\"0x9\",\"targetGasLimit\":\"0x1\"", 6),
         ]
         for (version, time, more, right) in orders {
             let out = ask_engine("engine_forkchoiceUpdatedV$version", "[$choice,{\"timestamp\":\"${quantity(uint.U256.from_u64(time))}\",$common$more}]")
@@ -222,7 +227,7 @@ test "each version of a method is for its forks" {
             let at = out.find("\"payloadId\":\"") ?? 0
             assert at > 0
             let id = out[at + 13..at + 31]
-            for v in 1..6 {
+            for v in 1..7 {
                 let payload = ask_engine("engine_getPayloadV$v", "[\"$id\"]")
                 if v == right { assert payload.contains("\"blockHash\"") } else {
                     assert payload.contains("\"code\":-38005") || v == 2 && right == 1
@@ -237,6 +242,113 @@ test "each version of a method is for its forks" {
             let out = ask_engine("engine_forkchoiceUpdatedV3", "[$choice,{\"timestamp\":\"${quantity(uint.U256.from_u64(time))}\",$common$more}]")
             assert out.contains("\"code\":$code")
         }
+    }
+}
+
+test "Amsterdam's version of a choice" {
+    let first = script_block(400, 0, uint.U256.ZERO)
+    provide { Script(first.clone(), 200), Desk.Live } {
+        let zero = word(uint.U256.ZERO)
+        let choice = "{\"headBlockHash\":\"${word(script_hash(first))}\",\"safeBlockHash\":\"$zero\",\"finalizedBlockHash\":\"$zero\"}"
+        let older = "\"prevRandao\":\"$zero\",\"suggestedFeeRecipient\":\"${zero[..42]}\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\""
+        let newer = "$older,\"slotNumber\":\"0x9\",\"targetGasLimit\":\"0x1\""
+        // Without attributes it is for all forks. The columns are nothing or 16 bytes.
+        for (rest, wanted) in [
+            ("", "\"VALID\""), (",null", "\"VALID\""), (",null,null", "\"VALID\""), (",null,\"0x${"ff".repeat(16)}\"", "\"VALID\""),
+            (",null,\"0x${"ff".repeat(15)}\"", "-32602"), (",null,\"0x${"ff".repeat(17)}\"", "-32602"), (",null,7", "-32602"), (",null,null,7", "-32602"),
+            (",{\"timestamp\":\"0x1f4\",$newer},null", "\"payloadId\":\"0x"), (",{\"timestamp\":\"0x1f3\",$newer}", "-38005"),
+            (",{\"timestamp\":\"0x1f4\",$older}", "-38003"), (",{\"timestamp\":\"0x1f4\",$older,\"slotNumber\":\"0x9\"}", "-38003"),
+        ] {
+            assert ask_engine("engine_forkchoiceUpdatedV4", "[$choice$rest]").contains(wanted)
+        }
+        // The version before has neither columns nor a slot.
+        assert ask_engine("engine_forkchoiceUpdatedV3", "[$choice,null,\"0x${"ff".repeat(16)}\"]").contains("-32602")
+        assert ask_engine("engine_forkchoiceUpdatedV3", "[$choice,{\"timestamp\":\"0x1a4\",$newer}]").contains("-38003")
+        // Another slot or another target is another block.
+        let one = ask_engine("engine_forkchoiceUpdatedV4", "[$choice,{\"timestamp\":\"0x1f4\",$newer}]")
+        assert one == ask_engine("engine_forkchoiceUpdatedV4", "[$choice,{\"timestamp\":\"0x1f4\",$newer}]")
+        assert one != ask_engine("engine_forkchoiceUpdatedV4", "[$choice,{\"timestamp\":\"0x1f4\",${newer.replace("0x9", "0xa")}}]")
+        assert one != ask_engine("engine_forkchoiceUpdatedV4", "[$choice,{\"timestamp\":\"0x1f4\",${newer.replace("\"0x1\"", "\"0x2\"")}}]")
+    }
+}
+
+/// A block of Amsterdam after `parent`, in which `change` may change the header
+priv fn changed_block(parent: uint.U256, list: [u8], change: |mut Header|) -> Vec<u8> {
+    let h = read_header(header_bytes(script_block(560, 2, parent)) ?? []) ?? return []
+    h.access_list_hash = .Some(evm.keccak(list))
+    change(mut h)
+    as_block(h.encode(), [], .Some([]))
+}
+
+test "a block of Amsterdam is refused for what is certainly wrong, and otherwise isn't checked" {
+    let first = script_block(400, 0, uint.U256.ZERO)
+    let parent = script_hash(first)
+    provide { Script(first.clone(), 200), Desk.Live } {
+        let empty: [u8] = [0xc0]
+        let right = changed_block(parent, empty) { mut _h => {} }
+        let good = ask_engine("engine_newPayloadV5", with_list(right, empty, 5))
+        assert good.contains("\"SYNCING\",\"latestValidHash\":null")
+        // The list isn't one, isn't in order, or isn't the block's.
+        let account: Vec<u8> = [0xda, 0x94]
+        account.append_copy(Vec.filled(20, 7))
+        account.append_copy([0xc0, 0xc0, 0xc0, 0xc0, 0xc0])
+        let two = account.clone()
+        two.append_copy(account)
+        let bads: Vec<Vec<u8>> = [[], [0xc1], [0xc1, 0xc0], evm.as_list(two)]
+        for bad in bads {
+            let block = changed_block(parent, bad) { mut _h => {} }
+            let out = ask_engine("engine_newPayloadV5", with_list(block, bad, 5))
+            assert out.contains("\"INVALID\",\"latestValidHash\":null") && out.contains("the list of accesses")
+        }
+        assert ask_engine("engine_newPayloadV5", with_list(right, evm.as_list(account), 5)).contains("blockhash mismatch")
+        let one = evm.as_list(account)
+        assert ask_engine("engine_newPayloadV5", with_list(changed_block(parent, one) { mut _h => {} }, one, 5)).contains("\"SYNCING\"")
+        // The parent is here and valid, so it is the last valid block.
+        let wrong = changed_block(parent, empty) { mut h => h.gas_limit = 60_000_000 }
+        assert ask_engine("engine_newPayloadV5", with_list(wrong, empty, 5)).contains("\"INVALID\",\"latestValidHash\":\"${word(parent)}\"")
+        // Without the parent nobody can say it.
+        wrong = changed_block(uint.U256.from_u64(3), empty) { mut h => h.gas_limit = 60_000_000 }
+        assert ask_engine("engine_newPayloadV5", with_list(wrong, empty, 5)).contains("\"SYNCING\"")
+        // Both new fields have to be there, and only in this version.
+        let whole = with_list(right, empty, 5)
+        for name in ["blockAccessList", "slotNumber"] {
+            assert ask_engine("engine_newPayloadV5", whole.replace(name, "other")).contains("-32602")
+            assert ask_engine("engine_newPayloadV4", as_params(script_block(412, 2, parent), 4).replace("\"gasUsed\"", "\"$name\":\"0x\",\"gasUsed\"")).contains("-32602")
+        }
+        let head = word(parent)
+        assert ask_engine("engine_getPayloadBodiesByHashV2", "[[\"$head\",\"$head\"]]").contains("{\"transactions\":[],\"withdrawals\":[],\"blockAccessList\":null},{")
+        assert ask_engine("engine_getPayloadBodiesByRangeV2", "[\"0x1\",\"0x2\"]").contains("\"result\":[]")
+    }
+}
+
+test "cells of blobs" {
+    let columns = Columns { bits: [0; 16] }
+    columns.bits[0] = 0x81
+    columns.bits[8] = 0x02
+    for i in 0..128 { assert columns.has(i) == (i == 0 || i == 7 || i == 65) }
+    let blob = Vec.zeroed_u8(BLOB_BYTES)
+    // A polynomial with the same value everywhere
+    for i in 0..NUMBERS { blob[32 * i + 31] = 5 }
+    assert std.slice.eq(second_half(blob), blob)
+    blob[7 * CELL_BYTES + 31] = 6
+    let it = BlobAndProofs { blob: blob.clone(), proofs: [] }
+    for i in 0..128 { it.proofs.push([i.to_u8()]) }
+    let w = std.json.Writer.new()
+    show_cells(mut w, it, columns)
+    let out = std.text.from_utf8_slice(w.view_of()) ?? ""
+    assert out.ends_with("],\"proofs\":[\"0x00\",\"0x07\",\"0x41\"]}")
+    let cell = data(blob[7 * CELL_BYTES..8 * CELL_BYTES])
+    assert out.starts_with("{\"blob_cells\":[\"${data(blob[..CELL_BYTES])}\",\"$cell\",\"${data(second_half(blob)[CELL_BYTES..2 * CELL_BYTES])}\"]")
+    provide { Script(script_block(400, 0, uint.U256.ZERO), 200), Desk.Live } {
+        let zero = word(uint.U256.ZERO)
+        // The script's blobs have a wrong size.
+        assert ask_engine("engine_getBlobsV4", "[[\"$zero\",\"$zero\"],\"0x${"01".repeat(16)}\"]").contains("\"result\":[null,null]")
+        for bad in ["[[\"$zero\"]]", "[[\"$zero\"],null]", "[[\"$zero\"],\"0x01\"]"] {
+            assert ask_engine("engine_getBlobsV4", bad).contains("-32602")
+        }
+        let many: Vec<str> = []
+        for _ in 0..129 { many.push("\"$zero\"") }
+        assert ask_engine("engine_getBlobsV4", "[[${std.text.join(many, ",")}],\"0x${"01".repeat(16)}\"]").contains("-38004")
     }
 }
 

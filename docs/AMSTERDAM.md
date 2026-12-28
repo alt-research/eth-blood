@@ -28,8 +28,9 @@ These rules follow the [execution-specs](https://github.com/ethereum/execution-s
 - **`pkg/access_list`** reads and writes the list, finds its hash, builds it from notes of what the block's parts have looked at, and says where two lists differ first.
 - **`pkg/amsterdam`** has the rules that hold without a run: header with 23 fields, block, transactions, gas of the block, contracts for requests, and the state that a list leads to.
 - **`apps/ethtest --through parts`** runs the official tests against these two. [TESTS.md](TESTS.md) says what it can't tell.
+- **`pkg/rpc`** has the methods of the Engine API for this fork, and refuses with `pkg/amsterdam` what is certainly wrong. [RPC.md](RPC.md) says what they answer.
 
-Neither package changes anything elsewhere, and the client doesn't use them yet.
+Everything else in the client is as before. It imports, builds and keeps no block of Amsterdam, and it can't begin with one.
 
 ### The list
 
@@ -108,4 +109,6 @@ One rule makes this safe: **the list of a payload is only a claim until the bloc
 
 ## What the store has to keep
 
-Other nodes and the consensus client may ask for the lists of the last 14,299 epochs, about 64 days (`engine_getPayloadBodiesByHashV2`). So `pkg/store` needs the bytes of each block's list beside the block. It is needed again after a restart, and is never made anew.
+Other nodes and the consensus client may ask for the lists of the last 14,299 epochs, about 64 days (`engine_getPayloadBodiesByHashV2`). So `pkg/store` needs the bytes of each block's list beside the block. It is needed again after a restart, and is never made anew. `rpc.Chain` then gets a function for it, `access_list(hash)`: the bytes that the header's hash is about, or nothing if the block isn't here or its list was given up.
+
+The store and `pkg/chain` read headers with 21 fields only, so a node can't begin with a block of Amsterdam, and couldn't open a store that has one.

@@ -1,0 +1,92 @@
+/// What the Engine API has only since Amsterdam
+///
+/// The EVM can't run this fork yet, so no block of it is ever called valid here. But a block that breaks a rule which shows
+/// before a run is refused, and the consensus client doesn't have to wait for that.
+namespace rpc
+
+priv fn no(move why: str) -> Option<Status> { .Some(.Invalid { latest_valid: .None, why: move why }) }
+
+/// What is certainly wrong with a block of Amsterdam whose hash is the one that the payload names. Nothing means only that
+/// nothing was found.
+fn fault_before_run(it: Assembled) -> Option<Status> needs { Chain } fails { Unavailable } {
+    let block = try {
+        amsterdam.read_block_with(it.block) { sent => [evm.read_transaction(raw)? for raw in sent] }?
+    } catch {
+        evm.TooLong { } => return no("the block has too many bytes")
+        evm.NotRlp { } => return no("the block can't be read")
+        evm.BadSignature { } => return no("a transaction has a wrong signature")
+    }
+    let list = try { amsterdam.read_accesses(block, it.accesses)? } catch { why => return no("the list of accesses: $why") }
+
+    let last = it.header.parent_hash
+    let known = Chain.known(last)?
+    if known is .Invalid(latest_valid) { return .Some(.Invalid { latest_valid, why: "the block before it is invalid" }) }
+    if known is .Unknown { return .None }
+    let parent = header_of(last)?.for_evm(last)
+    let network = Chain.network()
+    let .Some(schedule) = network.schedule_at(it.header.timestamp) else { return .None }
+    // Only a block that was run has a state in which the senders can be looked up.
+    let is_run = known is .Valid
+    let why = amsterdam.certain_problem(network.chain_id, schedule, parent, block) { i, address =>
+        let before: Option<amsterdam.Sender> = if is_run { sender_after(last, address) } else { .None }
+        if before is .Some(sender) { .Some(sender.at(list, address, i + 1)) } else { .None }
+    }
+    let .Some(fault) = why else { return .None }
+    .Some(.Invalid { latest_valid: if is_run { .Some(last) } else { .None }, why: "$fault" })
+}
+
+/// Who somebody is after the block `at`, or nothing if the chain can't say it any more
+priv fn sender_after(at: uint.U256, address: uint.U256) -> Option<amsterdam.Sender> needs { Chain } {
+    try {
+        let .Some(it) = Chain.account(at, address)? else {
+            return .Some(amsterdam.Sender { nonce: 0, balance: uint.U256.ZERO, has_code: false })
+        }
+        let has_code = it.code != evm.keccak([]) && amsterdam.is_own_code(Chain.code(at, address)?)
+        .Some(amsterdam.Sender { nonce: it.nonce, balance: it.balance, has_code })
+    } catch { Unavailable { .. } => .None }
+}
+
+/// Some of the 128 columns of the network's blobs. Column `i` is bit `i % 8` of byte `i / 8`, as in SSZ.
+@derive(Copy)
+struct Columns { bits: [u8; 16] }
+
+fn Columns.has(c: Columns, i: u64) -> bool { c.bits[i / 8].to_u64() >> (i % 8) & 1 == 1 }
+
+fn read_columns(v: std.json.Value, what: str) -> Columns fails { jsonrpc.RpcError } {
+    let bytes = read_bytes(v, what)?
+    if bytes.len() != 16 { fail wrong("$what isn't 16 bytes of data") }
+    let c = Columns { bits: [0; 16] }
+    for i in 0..16 { c.bits[i] = bytes[i] }
+    c
+}
+
+/// The cells of a blob in these columns, each with its proof
+fn show_cells(mut w: std.json.Writer, it: BlobAndProofs, columns: Columns) {
+    if it.blob.len() != BLOB_BYTES || it.proofs.len() != 128 {
+        w.null()
+        return
+    }
+    // The first 64 cells are the blob itself.
+    let second: Vec<u8> = []
+    for i in 64..128 {
+        if columns.has(i) {
+            second = second_half(it.blob)
+            break
+        }
+    }
+    w.begin_object()
+    w.key("blob_cells")
+    w.begin_array()
+    for i in 0..128 {
+        if columns.has(i) {
+            let at = i % 64 * CELL_BYTES
+            w.str(data(if i < 64 { it.blob[at..at + CELL_BYTES] } else { second[at..at + CELL_BYTES] }))
+        }
+    }
+    w.end_array()
+    w.key("proofs")
+    w.begin_array()
+    for i in 0..128 { if columns.has(i) { w.str(data(it.proofs[i])) } }
+    w.end_array()
+    w.end_object()
+}

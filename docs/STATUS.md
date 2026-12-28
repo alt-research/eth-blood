@@ -58,8 +58,9 @@ The fork of 26 January 2027. Its blocks are "not checked" until the EVM has it. 
 | Block access lists (EIP-7928): read, write, hash, build, compare | Done, in `pkg/access_list`. In all blocks of the official tests each list comes back with the same bytes and the hash of the header, and leads from the state before to the state root |
 | Headers, transactions, room in a block, refunds, addresses for requests | Done, in `pkg/amsterdam` |
 | Official tests for Amsterdam with only these parts (tests@v21.0.3) | 12,696 passed, 0 failed, 58,439 not checked. Passed are only tests in which each bad block or transaction is refused for the right reason, and 94 of transactions alone. No valid block counts as passed |
-| Use in the client | None yet |
-| EVM, building of blocks, keeping of lists | Missing |
+| Engine API | All methods of the fork answer. `newPayloadV5` refuses what is certainly wrong and says `SYNCING` to the rest, and `forkchoiceUpdatedV4` starts no block |
+| Import | Still "not checked" |
+| EVM, building of blocks, keeping of lists, beginning with a block of this fork | Missing |
 
 ## Engine API and JSON-RPC
 

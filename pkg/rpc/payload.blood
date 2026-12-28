@@ -11,6 +11,8 @@ pub struct Assembled {
     pub hash: uint.U256
     pub claimed: uint.U256
     pub transactions: Vec<Vec<u8>>
+    /// The list of accesses that came with it, since version 4
+    pub accesses: Vec<u8>
 }
 
 priv fn need(v: std.json.Value, key: str) -> view std.json.Value fails { jsonrpc.RpcError } {
@@ -50,13 +52,16 @@ pub fn read_requests(v: std.json.Value) -> Vec<Vec<u8>> fails { jsonrpc.RpcError
     all
 }
 
-/// Reads a payload of the version 1, 2 or 3. What a version doesn't have must not be there, and all else has to be.
+/// Reads a payload of the version 1 to 4. What a version doesn't have must not be there, and all else has to be.
 pub fn read_payload(
     v: std.json.Value, version: u64, beacon_root: Option<uint.U256>, requests_hash: Option<uint.U256>,
 ) -> Assembled fails { jsonrpc.RpcError } {
     if !v.is_object() { fail wrong("the payload has to be an object") }
     if version < 3 && (member(v, "blobGasUsed") is .Some(_) || member(v, "excessBlobGas") is .Some(_)) {
         fail wrong("a payload of version $version has no blobs")
+    }
+    if version < 4 && (member(v, "blockAccessList") is .Some(_) || member(v, "slotNumber") is .Some(_)) {
+        fail wrong("a payload of version $version has no list of accesses and no slot")
     }
     if version < 2 && member(v, "withdrawals") is .Some(_) { fail wrong("a payload of version 1 has no withdrawals") }
     let bloom = read_bytes(need(v, "logsBloom")?, "logsBloom")?
@@ -72,6 +77,14 @@ pub fn read_payload(
         withdrawals = .Some(move all)
     } else if version >= 3 {
         fail wrong("missing withdrawals")
+    }
+    let accesses: Vec<u8> = []
+    let access_list_hash: Option<uint.U256> = .None
+    let slot: Option<u64> = .None
+    if version >= 4 {
+        accesses = read_bytes(need(v, "blockAccessList")?, "blockAccessList")?
+        access_list_hash = .Some(evm.keccak(accesses))
+        slot = .Some(read_u64(need(v, "slotNumber")?, "slotNumber")?)
     }
     let header = Header {
         parent_hash: read_word(need(v, "parentHash")?, "parentHash")?,
@@ -93,17 +106,17 @@ pub fn read_payload(
         withdrawals_root: if withdrawals is .Some(all) { .Some(evm.ordered_root(all)) } else { .None },
         blob_gas_used: if version >= 3 { .Some(read_u64(need(v, "blobGasUsed")?, "blobGasUsed")?) } else { .None },
         excess_blob_gas: if version >= 3 { .Some(read_u64(need(v, "excessBlobGas")?, "excessBlobGas")?) } else { .None },
-        beacon_root, requests_hash, access_list_hash: .None, slot: .None,
+        beacon_root, requests_hash, access_list_hash, slot,
     }
     let claimed = read_word(need(v, "blockHash")?, "blockHash")?
     let head = header.encode()
     let hash = evm.keccak(head)
     let block = as_block(head, transactions, withdrawals)
-    Assembled { header: move header, block: move block, hash, claimed, transactions: move transactions }
+    Assembled { header: move header, block: move block, hash, claimed, transactions: move transactions, accesses: move accesses }
 }
 
-/// A block as a payload of the version 1, 2 or 3
-pub fn show_payload(mut w: std.json.Writer, block: [u8], version: u64) fails { evm.NotRlp } {
+/// A block as a payload of the version 1 to 4. `accesses` is its list of accesses, which only version 4 has.
+pub fn show_payload(mut w: std.json.Writer, block: [u8], accesses: [u8], version: u64) fails { evm.NotRlp } {
     let head: [u8] = header_bytes(block)?
     let h = read_header(head)?
     let parts = read_parts(block)?
@@ -127,6 +140,10 @@ pub fn show_payload(mut w: std.json.Writer, block: [u8], version: u64) fails { e
         w.field_str("blobGasUsed", number(h.blob_gas_used ?? 0))
         w.field_str("excessBlobGas", number(h.excess_blob_gas ?? 0))
     }
+    if version >= 4 {
+        w.field_str("blockAccessList", data(accesses))
+        w.field_str("slotNumber", number(h.slot ?? 0))
+    }
     w.end_object()
 }
 
@@ -148,11 +165,13 @@ priv fn show_returned(mut w: std.json.Writer, block: [u8], parts: Parts) fails {
     w.end_array()
 }
 
-/// The transactions and withdrawals of a block, without its header
-pub fn show_body(mut w: std.json.Writer, block: [u8]) fails { evm.NotRlp } {
+/// The transactions and withdrawals of a block, without its header. Version 2 has the list of accesses, too. It is always
+/// null here: blocks before Amsterdam have none, and this client can't find a block of Amsterdam valid yet.
+pub fn show_body(mut w: std.json.Writer, block: [u8], version: u64) fails { evm.NotRlp } {
     let parts = read_parts(block)?
     w.begin_object()
     show_sent(mut w, block, parts)
     show_returned(mut w, block, parts)?
+    if version >= 2 { w.field_null("blockAccessList") }
     w.end_object()
 }

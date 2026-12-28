@@ -26,8 +26,8 @@ A block whose parent isn't here gets `SYNCING`. Once `forkchoiceUpdated` names i
 
 Engine port, with a token:
 
-- `engine_newPayloadV1` to `V4`, `engine_forkchoiceUpdatedV1` to `V3`, `engine_getPayloadV1` to `V5`
-- `engine_getPayloadBodiesByHashV1`, `engine_getPayloadBodiesByRangeV1`, `engine_getBlobsV1` to `V3`
+- `engine_newPayloadV1` to `V5`, `engine_forkchoiceUpdatedV1` to `V4`, `engine_getPayloadV1` to `V6`
+- `engine_getPayloadBodiesByHashV1` and `V2`, `engine_getPayloadBodiesByRangeV1` and `V2`, `engine_getBlobsV1` to `V4`
 - `engine_exchangeCapabilities`, `engine_getClientVersionV1`
 - the `eth_` methods that the Engine API asks for: `blockNumber`, `call`, `chainId`, `getCode`, `getBlockByHash`, `getBlockByNumber`, `getLogs`, `sendRawTransaction`, `syncing`
 
@@ -39,6 +39,13 @@ Public port, without a token:
 - `net_`: `listening`, `peerCount`, `version`
 - `web3_`: `clientVersion`, `sha3`
 - `debug_`: `getRawBlock`, `getRawHeader`, `getRawReceipts`, `getRawTransaction`
+
+The newest version of each is for Amsterdam, which this client can't run yet ([AMSTERDAM.md](AMSTERDAM.md)):
+
+- `engine_newPayloadV5` says `INVALID` for what is certainly wrong before a run, and otherwise `SYNCING`. It never says `VALID`. A block that was refused isn't remembered, so it is `SYNCING` as the head, and so are those that come after it.
+- `engine_forkchoiceUpdatedV4` gives no `payloadId`, since no block of Amsterdam can be built. It checks `custodyColumns`, and nothing uses them.
+- `engine_getPayloadBodiesBy…V2` always has null as `blockAccessList`.
+- `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing.
 
 Not there: `eth_config`, `eth_createAccessList`, `eth_simulateV1`, `eth_capabilities`, filters and subscriptions, `debug_trace*`, `txpool_*`, `testing_*`, WebSocket.
 

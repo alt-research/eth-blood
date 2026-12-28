@@ -1,0 +1,81 @@
+/// The second half of a blob's cells (EIP-7594)
+///
+/// A blob has the values of a polynomial at the 4096 roots of 1 of that order, in the order of their reversed bits. The
+/// network's 128 cells have its values at all 8192 roots of twice that order. The first half of those is the blob. For the
+/// second half, the polynomial's coefficients come out of the blob by a transform, each is multiplied so that the polynomial
+/// moves by one root, and a transform back gives the values. Both take and leave the numbers in the order that the other one
+/// needs, so nothing has to be put in order.
+namespace rpc
+
+const BLOB_BYTES: u64 = 0x2_0000
+const CELL_BYTES: u64 = 2048
+const NUMBERS: u64 = 4096
+
+/// The order of BLS12-381's groups, modulo which the numbers in blobs are. 7 generates all others by its powers.
+const MODULUS: uint.U256 =
+    uint.U256.from_limbs([0xffff_ffff_0000_0001, 0x53bd_a402_fffe_5bfe, 0x3339_d808_09a1_d805, 0x73ed_a753_299d_7d48])
+
+/// The first `count` powers of `x`
+priv fn powers(f: evm.Field, x: uint.U256, count: u64) -> Vec<uint.U256> {
+    let all: Vec<uint.U256> = []
+    let next = f.enter(uint.U256.from_u64(1))
+    for _ in 0..count {
+        all.push(next)
+        next = f.times(next, x)
+    }
+    all
+}
+
+/// The cells 64 to 127 of a blob with 131,072 bytes, one after the other
+pub fn second_half(blob: [u8]) -> Vec<u8> {
+    let f = evm.Field.new(MODULUS)
+    // A root of 1 of the order 8192. Its square is one of the order 4096.
+    let shift = f.power(f.enter(uint.U256.from_u64(7)), MODULUS.wrapping_sub(uint.U256.from_u64(1)).shr(13))
+    let root = f.times(shift, shift)
+
+    let a: Vec<uint.U256> = []
+    for i in 0..NUMBERS { a.push(f.enter(uint.U256.from_be_slice(blob[32 * i..32 * i + 32]) ?? uint.U256.ZERO)) }
+
+    let back = powers(f, f.inverse(root), NUMBERS / 2)
+    let half: u64 = 1
+    while half < NUMBERS {
+        let step = NUMBERS / 2 / half
+        for block in 0..NUMBERS / (2 * half) {
+            for k in 0..half {
+                let i = 2 * half * block + k
+                let x = a[i]
+                let y = f.times(a[i + half], back[k * step])
+                a[i] = f.plus(x, y)
+                a[i + half] = f.minus(x, y)
+            }
+        }
+        half *= 2
+    }
+
+    // The transform has made everything 4096 times too large.
+    let factor = f.inverse(f.enter(uint.U256.from_u64(NUMBERS)))
+    for i in 0..NUMBERS {
+        a[i] = f.times(a[i], factor)
+        factor = f.times(factor, shift)
+    }
+
+    let forth = powers(f, root, NUMBERS / 2)
+    half = NUMBERS / 2
+    while half > 0 {
+        let step = NUMBERS / 2 / half
+        for block in 0..NUMBERS / (2 * half) {
+            for k in 0..half {
+                let i = 2 * half * block + k
+                let x = a[i]
+                let y = a[i + half]
+                a[i] = f.plus(x, y)
+                a[i + half] = f.times(f.minus(x, y), forth[k * step])
+            }
+        }
+        half = half / 2
+    }
+
+    let out: Vec<u8> = []
+    for x in a { out.push_bytes(f.leave(x).to_be_bytes()) }
+    out
+}
