@@ -68,13 +68,27 @@ priv fn rules_of(network: rpc.Network) -> chain.Network {
     chain.Network { chain_id: network.chain_id, blobs: move blobs }
 }
 
+/// What was chosen before the client stopped, as far as the store has it. Otherwise the head is the block that ran last.
+priv fn kept_heads(x: Index, mut s: store.Store) -> rpc.Heads
+    needs { std.sys.Fs } fails { kv.Error, store.Broken, store.OtherRoot } {
+    let at = s.head()
+    let last = rpc.Heads { head: rpc.Place { hash: at.hash, number: at.number }, safe: .None, finalized: .None }
+    let .Some(kept) = x.heads else { return last }
+    if !s.knows(kept.head.hash)? { return last }
+    if s.hash_at(kept.head.number)? != .Some(kept.head.hash) { chain.go_to(mut s, kept.head.hash)? }
+    let out = rpc.Heads { head: kept.head, safe: .None, finalized: .None }
+    if kept.safe is .Some(it) && s.hash_at(it.number)? == .Some(it.hash) { out.safe = .Some(it) }
+    if kept.finalized is .Some(it) && s.hash_at(it.number)? == .Some(it.hash) { out.finalized = .Some(it) }
+    out
+}
+
 /// Opens the node's folder. A new one gets the state of the network's first block.
 pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { std.sys.Fs } fails { rpc.Unavailable } {
     try {
         std.sys.Fs.make_dir_all(dir)?
         let s = store.Store.open("$dir/state", kv.Config { })?
         let x = try { open_index("$dir/index")? } catch { it => { s.close_quiet(); fail it } }
-        try {
+        let heads = try {
             if s.is_new() {
                 s.put(state.first_changes(first.world, first.codes)?, store.Next {
                     hash: evm.keccak(first.header), number: first.number, root: rpc.read_header(first.header)?.state_root,
@@ -82,14 +96,15 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
                 })?
             }
             if s.hash_at(first.number)? != .Some(evm.keccak(first.header)) { fail rpc.Unavailable { why: "this folder belongs to another network" } }
-            let _ = x.go_to(mut s, s.head().hash)?
+            let kept = kept_heads(x, mut s)?
+            let _ = x.go_to(mut s, kept)?
+            kept
         } catch { it => { x.close_quiet(); s.close_quiet(); fail it } }
-        let at = s.head()
         let rules = rules_of(options.network)
         let secret = options.secret
         Node {
             store: move s, index: move x, chain: chain.Chain.new(move rules, secret), options: move options,
-            heads: rpc.Heads { head: rpc.Place { hash: at.hash, number: at.number }, safe: .None, finalized: .None },
+            heads,
             bad: [], pool: Pool.new(), machine: evm.Machine.new(), past: no_past(), is_broken: false,
             unchecked: "", burnt: 0,
         }
@@ -255,11 +270,12 @@ fn Node.nonces_in_state(mut n: Node) -> std.Map<uint.U256, u64> needs { std.sys.
 }
 
 fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, BlobCheck } fails { rpc.Unavailable } {
+    if heads == n.heads { return }
     let is_new = heads.head.hash != n.heads.head.hash
     n.heads = heads
+    if is_new { n.settle()? }
+    let lost = n.index.go_to(mut n.store, heads) ?? fail n.failed("the index of transactions can't be written")
     if !is_new { return }
-    n.settle()?
-    let lost = n.index.go_to(mut n.store, heads.head.hash) ?? fail n.failed("the index of transactions can't be written")
     let nonces = n.nonces_in_state()?
     n.pool.forget_old(nonces)
     // What was in a block that doesn't count anymore waits for the next one.

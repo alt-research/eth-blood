@@ -9,9 +9,18 @@ pub struct BadGenesis { pub why: str }
 
 priv fn bad(move why: str) -> BadGenesis { BadGenesis { why } }
 
+/// A member of an object. Geth doesn't look at the case of its letters, and the tools that make such files know that: some write
+/// `mixhash`.
+priv fn member_in(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    if rpc.member(v, key) is .Some(it) { return .Some(it) }
+    let .Object { keys, .. } = v else { return .None }
+    for i in 0..keys.len() { if keys[i].eq_ignore_ascii_case(key) { return rpc.member(v, keys[i]) } }
+    .None
+}
+
 /// A number: one of JSON, or a string in base 16 or 10
 priv fn number_in(v: std.json.Value, key: str) -> Option<uint.U256> fails { BadGenesis } {
-    let .Some(it) = rpc.member(v, key) else { return .None }
+    let .Some(it) = member_in(v, key) else { return .None }
     if it.as_u64() is .Some(n) { return .Some(uint.U256.from_u64(n)) }
     let .Some(s) = it.as_str_view() else { fail bad("$key isn't a number") }
     if s.starts_with("0x") {
@@ -29,13 +38,16 @@ priv fn u64_in(v: std.json.Value, key: str, other: u64) -> u64 fails { BadGenesi
 }
 
 priv fn data_in(v: std.json.Value, key: str) -> Vec<u8> fails { BadGenesis } {
-    let .Some(it) = rpc.member(v, key) else { return [] }
-    rpc.read_data(it.as_str_view() ?? "?") ?? fail bad("$key isn't data")
+    let .Some(it) = member_in(v, key) else { return [] }
+    let text = it.as_str_view() ?? "?"
+    // Geth takes this for no bytes too.
+    if text.is_empty() { return [] }
+    rpc.read_data(text) ?? fail bad("$key isn't data")
 }
 
 priv fn schedule_in(config: std.json.Value, name: str) -> Option<evm.Schedule> fails { BadGenesis } {
-    let .Some(all) = rpc.member(config, "blobSchedule") else { return .None }
-    let .Some(it) = rpc.member(all, name) else { return .None }
+    let .Some(all) = member_in(config, "blobSchedule") else { return .None }
+    let .Some(it) = member_in(all, name) else { return .None }
     .Some(evm.Schedule {
         target: u64_in(it, "target", 0)?, most: u64_in(it, "max", 0)?, fraction: u64_in(it, "baseFeeUpdateFraction", 0)?,
     })
@@ -85,7 +97,7 @@ pub fn read_accounts(v: std.json.Value, mut codes: Vec<evm.Code>, secret: [u8; 3
             w.accounts[at].code = codes.len()
             codes.push(evm.Code.new(move code))
         }
-        let .Some(slots) = rpc.member(it, "storage") else { continue }
+        let .Some(slots) = member_in(it, "storage") else { continue }
         let .Object { keys: slot_keys, .. } = slots else { fail bad("storage isn't an object") }
         for j in 0..slot_keys.len() {
             let slot: view str = slot_keys[j]
@@ -102,12 +114,12 @@ pub fn read_accounts(v: std.json.Value, mut codes: Vec<evm.Code>, secret: [u8; 3
 /// Reads such a file. Only a network that starts with Osaka can be run, since the EVM has no rules before.
 pub fn read_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fails { BadGenesis } {
     let v = std.json.decode_value_bytes(text, 32) ?? fail bad("this isn't JSON")
-    let network = read_network(rpc.member(v, "config") ?? fail bad("no config"))?
+    let network = read_network(member_in(v, "config") ?? fail bad("no config"))?
     let timestamp = u64_in(v, "timestamp", 0)?
     if network.fork_at(timestamp) != .Osaka { fail bad("this client can only run networks that begin with Osaka") }
     if network.schedule_at(timestamp) is .None { fail bad("no blobSchedule for the first block") }
     let codes: Vec<evm.Code> = [evm.Code.empty()]
-    let world = read_accounts(rpc.member(v, "alloc") ?? fail bad("no alloc"), mut codes, secret)?
+    let world = read_accounts(member_in(v, "alloc") ?? fail bad("no alloc"), mut codes, secret)?
     let number = u64_in(v, "number", 0)?
     let header = rpc.Header {
         parent_hash: number_in(v, "parentHash")? ?? uint.U256.ZERO, ommers_hash: rpc.NO_OMMERS,
@@ -122,4 +134,12 @@ pub fn read_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fails 
         access_list_hash: .None, slot: .None,
     }
     (move network, First { number, header: header.encode(), world: move world, codes: move codes })
+}
+
+test "a genesis file as ethpandaops' generator writes it" {
+    let text = "{\"config\":{\"chainId\":3151908,\"shanghaiTime\":0,\"cancunTime\":0,\"pragueTime\":0,\"osakaTime\":0,\"bpo1Time\":1798460063,\"blobSchedule\":{\"bpo1\":{\"target\":10,\"max\":15,\"baseFeeUpdateFraction\":8346193}}},\"alloc\":{\"0x${"11".repeat(20)}\":{\"balance\":\"5\"}},\"extraData\":\"\",\"gasLimit\":\"0x3938700\",\"nonce\":\"0x1234\",\"mixhash\":\"0x${"ab".repeat(32)}\",\"timestamp\":\"1798459967\"}"
+    let (network, first) = read_genesis(std.bytes.of_str(text), [1; 32])?
+    let header = rpc.read_header(first.header)?
+    assert network.chain_id == 3151908 && header.timestamp == 1798459967 && header.extra.is_empty() && header.nonce == 0x1234
+    assert rpc.word(header.random) == "0x${"ab".repeat(32)}"
 }

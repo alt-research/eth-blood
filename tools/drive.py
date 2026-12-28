@@ -213,14 +213,23 @@ class Client:
         block = self.public("eth_getBlockByNumber", "0x0", False)
         return block["hash"], int(block["timestamp"], 16)
 
-    def choose(self, head, attributes=None, safe=ZERO):
-        state = {"headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": ZERO}
+    def choose(self, head, attributes=None, safe=ZERO, finalized=ZERO):
+        state = {"headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": finalized}
         out = self.engine("engine_forkchoiceUpdatedV3", state, attributes)
         assert out["payloadStatus"] == {"status": "VALID", "latestValidHash": head, "validationError": None}, out
         return out["payloadId"]
 
     def make(self, parent, at, withdrawals=()):
         """Has a block built on `parent`, gives it back to the client, and makes it the head. Gives all of getPayload."""
+        built = self.build(parent, at, withdrawals)
+        self.choose(built["executionPayload"]["blockHash"], safe=parent)
+        return built
+
+    def unchosen(self, parent, at):
+        """The same, but the head stays where it is."""
+        return self.build(parent, at)["executionPayload"]["blockHash"]
+
+    def build(self, parent, at, withdrawals=()):
         root = "0x" + "%064x" % at
         attributes = {"timestamp": hex(at), "prevRandao": root, "suggestedFeeRecipient": "0x" + "aa" * 20}
         attributes |= {"withdrawals": list(withdrawals), "parentBeaconBlockRoot": root}
@@ -229,7 +238,6 @@ class Client:
         hashes = ["0x01" + hashlib.sha256(bytes.fromhex(c[2:])).hexdigest()[2:] for c in built["blobsBundle"]["commitments"]]
         status = self.engine("engine_newPayloadV4", payload, hashes, root, built["executionRequests"])
         assert status["status"] == "VALID", status
-        self.choose(payload["blockHash"], safe=parent)
         return built | {"hashes": hashes, "root": root}
 
 
@@ -468,18 +476,26 @@ def fuzz(client, seconds=10):
 
 def restart(client):
     head, at = client.first()
+    first = head
     sent = []
     for turn in range(5):
         for _ in range(8):
             sent.append(client.public("eth_sendRawTransaction", transaction(len(sent), value=1)))
             at += 12
+            before = head
             head = client.make(head, at)["executionPayload"]["blockHash"]
+        client.choose(head, safe=before, finalized=first)
+        # A block that is run but not chosen must not become the head.
+        aside = client.unchosen(head, at + 12)
         client.kill()
         client.start()
         same = client.public("eth_getBlockByNumber", "latest", False)["hash"] == head
         receipts = all(client.public("eth_getTransactionReceipt", h)["status"] == "0x1" for h in sent)
         money = int(client.public("eth_getBalance", TO, "latest"), 16) == len(sent)
         check("block %d after a kill" % len(sent), same and receipts and money)
+        marks = [client.public("eth_getBlockByNumber", tag, False)["hash"] for tag in ("safe", "finalized")]
+        check("its safe and its finalized block", marks == [before, first], marks)
+        check("the block that wasn't chosen is still known", client.public("eth_getBlockByHash", aside, False) is not None)
 
 
 PARTS = {f.__name__: f for f in (blocks, blobs, abuse, fuzz, restart)}

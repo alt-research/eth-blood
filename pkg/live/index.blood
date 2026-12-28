@@ -1,11 +1,12 @@
-/// Where each transaction is, in a database beside the store. It can be made anew from the blocks, so nothing here is lost
-/// for good.
+/// Where each transaction is, in a database beside the store, and which blocks the consensus client has chosen last. The first can
+/// be made anew from the blocks, and the second comes again with the next choice, so nothing here is lost for good.
 ///
 ///   t  hash of a transaction     the hash of its block, and its place there
 ///   m                            the block up to which the index is right
+///   h                            hash and number of the head, the safe and the finalized block, or zeros
 namespace live
 
-pub linear struct Index { priv db: kv.KvDb, priv tip: Option<uint.U256> }
+pub linear struct Index { priv db: kv.KvDb, priv tip: Option<uint.U256>, priv heads: Option<rpc.Heads> }
 
 /// How many blocks go into the index at once
 const BLOCKS_AT_ONCE: u64 = 256
@@ -14,6 +15,28 @@ priv fn key_of(hash: uint.U256) -> Vec<u8> {
     let key: Vec<u8> = [0x74]
     key.push_bytes(hash.to_be_bytes())
     key
+}
+
+priv fn write_heads(heads: rpc.Heads) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let all: [Option<rpc.Place>; 3] = [.Some(heads.head), heads.safe, heads.finalized]
+    for it in all {
+        let place = it ?? rpc.Place { hash: uint.U256.ZERO, number: 0 }
+        out.push_bytes(place.hash.to_be_bytes())
+        out.push_bytes(uint.U256.from_u64(place.number).to_be_bytes()[24..])
+    }
+    out
+}
+
+priv fn read_heads(bytes: [u8]) -> Option<rpc.Heads> {
+    if bytes.len() != 120 { return .None }
+    let all: Vec<Option<rpc.Place>> = []
+    for i in 0..3 {
+        let place = rpc.Place { hash: evm.load_word(bytes, i * 40), number: std.bytes.load_u64_be(bytes, i * 40 + 32) }
+        all.push(if place.hash.is_zero() { .None } else { .Some(place) })
+    }
+    let .Some(head) = all[0] else { return .None }
+    .Some(rpc.Heads { head, safe: all[1], finalized: all[2] })
 }
 
 /// Opens the index, or begins a new one if it has a fault.
@@ -26,8 +49,9 @@ priv fn open_index(dir: str) -> Index needs { std.sys.Fs } fails { kv.Error } {
         it => fail it
     }
     let bytes = try { db.get([0x6d])? } catch { it => { db.close_quiet(); fail it } }
+    let chosen = try { db.get([0x68])? } catch { it => { db.close_quiet(); fail it } }
     let tip: Option<uint.U256> = if bytes is .Some(it) && it.len() == 32 { .Some(evm.load_word(it, 0)) } else { .None }
-    Index { db: move db, tip }
+    Index { db: move db, tip, heads: if chosen is .Some(it) { read_heads(it) } else { .None } }
 }
 
 fn Index.close_quiet(move x: Index) needs { std.sys.Fs } {
@@ -59,12 +83,13 @@ priv fn transactions_of(mut s: store.Store, hash: uint.U256) -> Vec<Vec<u8>> nee
     all
 }
 
-/// Moves the index to another head. Gives the transactions of the blocks that don't lead to it anymore.
-fn Index.go_to(mut x: Index, mut s: store.Store, head: uint.U256) -> Vec<Vec<u8>>
+/// Moves the index to another head, and keeps what was chosen. Gives the transactions of the blocks that don't lead to it anymore.
+fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8>>
     needs { std.sys.Fs } fails { kv.Error, store.Broken } {
     let lost: Vec<Vec<u8>> = []
     let left: Vec<uint.U256> = []
     let joined: Vec<uint.U256> = []
+    let head = heads.head.hash
     let below = head
     if x.tip is .Some(tip) && s.knows(tip)? {
         let above = tip
@@ -113,7 +138,18 @@ fn Index.go_to(mut x: Index, mut s: store.Store, head: uint.U256) -> Vec<Vec<u8>
             }
             batch.put([0x6d], hash.to_be_bytes())
         }
+        // The last of these batches has the choice with it.
+        if joined.is_empty() {
+            batch.put([0x68], write_heads(heads))
+            x.heads = .Some(heads)
+        }
         x.db.write_batch(batch)?
+    }
+    if x.heads != .Some(heads) {
+        let batch = kv.WriteBatch.new()
+        batch.put([0x68], write_heads(heads))
+        x.db.write_batch(batch)?
+        x.heads = .Some(heads)
     }
     x.tip = .Some(head)
     lost
