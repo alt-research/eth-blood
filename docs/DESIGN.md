@@ -46,7 +46,7 @@ machine.execute(mut codes, env, mut w, message) { mut w, mut codes, want => s.gi
 
 ## The EVM
 
-evm-blood is a private repository, and the machines that build this one have no keys for it. So `vendor/evm` is a copy of its folder `evm` at the commit in `vendor/evm.commit`, with the changes in `vendor/evm.patch`. `tools/evm.sh check CLONE` says whether that is so, and `tools/evm.sh update CLONE COMMIT` makes it anew. The patch adds the contracts of `pkg/precompiles` and lets `pkg/signer` find the signers. `vendor/evm-reads.patch` comes on top of it, with all of the next section and nothing else.
+evm-blood is a private repository, and the machines that build this one have no keys for it. So `vendor/evm` is a copy of its folder `evm` at the commit in `vendor/evm.commit`, with the changes in `vendor/evm.patch`. `tools/evm.sh check CLONE` says whether that is so, and `tools/evm.sh update CLONE COMMIT` makes it anew. The patch adds the contracts of `pkg/precompiles` and lets `pkg/signer` find the signers. `vendor/evm-reads.patch` comes on top of it, with all of the next section and nothing else. `vendor/evm-ahead.patch` comes last, with what the EVM needs for transactions that run ahead: a file of its own, `apart.blood`, and a few lines that notice when something looks at a balance.
 
 ## State that is asked for
 
@@ -66,6 +66,40 @@ A block starts with an empty world and gets each account, slot and code from the
 `apps/reads` shows that this comes to the same as a whole world. It runs official blocks in both ways, compares each transaction, and has readers that fail or keep something back at some point.
 
 The idea that the EVM asks its caller, with codes apart from accounts and found by their hashes, is that of revm's `Database`. Keeping the value from the state beside the one that changes is like Geth's `stateObject`. Unlike there, an error stops the opcode at once: Geth goes on with a zero and looks at the error later. Blood's closures can fail with the caller's own error, so no type for errors is needed in between.
+
+## Transactions that run ahead
+
+While a block runs, other tasks run its transactions ahead, each in a world of its own (`Machine.run_apart`). The block goes through its transactions in order as before. It takes what a transaction has left if everything that it depended on is still the same (`World.agrees`), and else runs it again. So whatever runs ahead only has to be fast. It never has to be right, and the order of the tasks can't change what comes out. If two results could be told apart, the block has compared too little.
+
+A task tells the others what its transaction has written (`pkg/chain/guesses.blood`). Those after it start with the last such value, as a guess, and run again if it changes, up to 8 times. That way a transaction that depends on another one can still be ready when the block comes to it. If a guess was wrong, `World.agrees` finds that out like everything else, and what has only been guessed is never kept as if it were from the state (`World.learn`).
+
+Most transactions change balances that others change too: the miner's, or that of a contract that many send to. So a balance only has to be the same if something has looked at it. If not, it has to be enough for all that was spent, and what was added or taken away is added to the balance that is there then.
+
+| What a transaction can depend on | Where that is noticed | Test in `pkg/chain/ahead_tests.blood` |
+|---|---|---|
+| The nonce of its sender | It runs with the one that it names. `World.agrees` compares that with the block's, and says no if the block doesn't have the account | the nonce of the sender |
+| Other nonces: the address of a new contract, and whether one is there already | `World.agrees` | a contract at the same place |
+| A balance itself: BALANCE | `World.note`: whoever finds an account has looked at its balance, unless the next question is only whether it is empty or lacks its code | a balance that a contract asks for |
+| The balance of the running account: SELFBALANCE, SELFDESTRUCT | Before a code runs, `World.look_at`, if the code has one of these opcodes anywhere (`looks_at_itself`), or if it is the code of a creation. The opcode itself needs no change | a balance that a contract asks for; a new contract that asks for its own balance; the end of a contract that somebody else empties |
+| Whether a balance is enough, for the fee or for a value | `World.can_spend` keeps the least that the account needed at the start. If it wasn't enough, that counts as a look | whether the sender can pay; whether a contract has enough to send |
+| Whether an account is empty: the gas for a new one, EXTCODEHASH, the heir of SELFDESTRUCT, the refund for a delegation (EIP-7702) | `World.is_empty` counts as a look, unless a nonce or a code already says no | whether an account is empty; whether somebody who signs a delegation has been there |
+| A code, also through a delegation | `World.agrees` compares the hashes. If somebody before has given an account a new code, nobody guesses it, and the transaction runs in the block | a code |
+| A slot, and its original value, which decides about the gas of SSTORE | `World.agrees`. At the start of a transaction both are the same | a slot |
+| Storage that has to be empty for a creation (EIP-7610) | Only an account with a nonce or a code can get slots, and both are compared | - |
+| An account that came or went earlier in the block | Its nonce and its code. One that ends is gone only if it is as young as its transaction, and then it was never there for others | a code |
+| The miner | Nothing special: each fee is added like any other ether | all; and a balance that a contract asks for |
+| The gas and the blobs that are left in the block | `Run.has_room` | the room that is left in the block |
+| What the protocol's own calls have written before the first transaction | They are in the block's world, so these slots are compared like others | the official tests for EIP-2935 and EIP-4788 |
+| Withdrawals, and the calls of the two queues | They come after the last transaction, and nothing runs ahead of them | - |
+| Transient storage, warm accounts and slots, refunds | They begin anew with each transaction | transactions that have nothing to do with each other |
+| Number, time, prices, hashes of blocks | They are the same for the whole block | - |
+| A precompiled contract that the EVM lacks | The run ahead gives nothing, and the block says that it isn't checked | - |
+
+Each of these tests has two transactions. The second one runs ahead without a guess, with the right guess, and with a guess about a first one that isn't in the block at all or that is replaced by another one. The result has to be the same as with one after the other, and it has to be taken or not taken as it should.
+
+While a task runs the transaction that the block needs next, the block waits for it. In a block where each transaction depends on the one before, that would be in vain each time. So the block only waits while less than an eighth of its gas, and a million, was lost that way (`Signals.may_wait`).
+
+The idea to let a transaction read what the last one before it has written, and to run it again if that changes, is Block-STM's. Reth takes results that ran ahead in the same way, with balances that are added, and so does eth-rattle. Unlike Block-STM, the block here has one task that goes through it in order, so nothing has to be marked for others to wait, and nobody has to find out when all is done.
 
 ## Blocks with witnesses
 

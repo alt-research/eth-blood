@@ -63,3 +63,14 @@ Version 0.0.25. Each of these is something that the compiler has said.
       fn next() -> u64 { b.work.with_mutex { it => if it is .Some(_) { 1 } else { 0 } } }
   }
   ```
+- **A closure parameter can't go into a parallel callback.** `parallel_for(n) { i => read(i) }` is refused with "Generic captures … must be Shareable" if `read` is a parameter of the function around it. Build the closure inside of the callback, or give the function a value with a trait.
+
+  ```
+  fn each(n: u64, read: |u64| -> ()) needs { std.tasks.Tasks } { std.tasks.parallel_for(n) { i => read(i) } }     // refused
+
+  pub trait Reader { fn read(from: Self, i: u64) }
+  fn each<R: Reader + std.Shareable>(n: u64, from: R) needs { std.tasks.Tasks } { std.tasks.parallel_for(n) { i => from.read(i) } }
+  ```
+- **Locks and atomic values in a `Vec` need detours**, since they are linear: `Vec.new_linear()`, `push_linear`, and `let all: [std.sync.Mutex<T>] = v.view_linear()` before `all[i].with { .. }`. In the end each has to be taken out by hand.
+- **There is no lock for many readers and one writer** in the standard library.
+- **`match` can't bind a part of an enum so that it can change.** `match turn { .Done { left, times, seen } => { seen = now } }` changes a copy or is refused. Put what changes into a struct beside the enum.
