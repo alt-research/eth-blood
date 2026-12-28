@@ -60,6 +60,8 @@ Not there: `eth_config`, `eth_createAccessList`, `eth_simulateV1`, `eth_capabili
 
 A block that wasn't checked can't become the head either: `forkchoiceUpdated` answers `SYNCING`. A call that would need a missing contract fails with "not checked: ...".
 
+The head, the safe and the finalized block are written down with each `forkchoiceUpdated`, and are there again after a restart, also after a kill. A block that was run but never chosen isn't the head then.
+
 A block to be built is only noted at `forkchoiceUpdated`, and built at the first `getPayload`, so it has all transactions that came until then. A second `getPayload` gives the same block. The last 16 orders are kept.
 
 ## Transactions that wait
@@ -103,7 +105,7 @@ The limit on runs is there because the EVM can't ask for state while it runs, so
 
 | Need | Used | Written here, and why |
 |---|---|---|
-| HTTP | `pkg/http`: its parser, reactor, limits and `HeadGate` | The loop around it. No ready `serve` takes a `HeadGate`, and the token has to be checked before the body is read |
+| HTTP | `pkg/http`: `serve_exchange_on` with its limits, and a `WorkerPool` for the answers | What the gate refuses before a body is read: `check_head` of an `Exchange` |
 | Paths and methods | | In the gate. A reactor with a single route hands on every path and every method |
 | JSON | `std.json`: views to read, `Writer` to write | Reading of quantities, hashes and byte strings, with the exact rules of the Ethereum APIs |
 | JSON-RPC 2.0 | `pkg/jsonrpc`: requests, batches and errors | The loop over a batch. Its `Server` takes a handler without access to services, and has no limit on the answers |
@@ -112,11 +114,18 @@ The limit on runs is there because the EVM can't ask for state while it runs, so
 
 `"params": null` is refused with -32600, since JSON-RPC 2.0 allows only a list or an object there. Some clients take it as an empty list.
 
+## Who waits for whom
+
+Each port answers up to four requests at once, and each connection one after the other. At the engine's port, `newPayload`, `forkchoiceUpdated` and `getPayload` wait for each other, in the order in which they get their turn. `getBlobs` and everything else overtakes them.
+
+One thing at a time happens to the node, so it is behind one lock. In front of it is what most callers want, behind a lock of its own that is held for a moment only (`pkg/live/front.blood`): the head, the last blocks that lead to it (at most 128, and 64 MB) with their receipts and the places of their transactions, and the pool. Whatever these can answer waits for no block. That is the block number, blocks, headers, receipts, transactions, logs, gas prices, `eth_syncing` and `getBlobs`. Whoever holds the lock in front never asks for the node's.
+
+A block that arrives is read, and its signatures are checked on all cores, before the node is locked. A moment after the head has moved, the database does its housekeeping, so that no block has to wait for that.
+
 ## Known gaps
 
-- One lock is around the whole node. Reads wait while a block is imported, and the other way round. An older block's proof moves the state back and forward again under that lock.
-- The first transaction with blobs loads the trusted setup, which takes about 1.7 s. Only that transaction waits for it. After that the proofs of six blobs take 0.03 s. The EVM's contract has a setup of its own, so it is in memory twice.
-- The safe and the finalized block aren't kept over a restart. The consensus client sends them again with its next `forkchoiceUpdated`.
+- What needs the state (balances, nonces, codes, slots, proofs, calls, estimates, new transactions) still waits while a block is run, and the other way round. So does the search for blocks and transactions that aren't among the last ones, or nowhere at all. The database has one owner, also for reading, so this takes a change in `pkg/kv` and `pkg/store`. An older block's proof moves the state back and forward again under that lock: 0.3 s for one that lies 127 blocks back.
+- The start takes about 2 s longer than it had to, since two trusted setups are loaded: one for the EVM's contract and one for the proofs of blobs. The proofs of six blobs take 0.03 s then.
 - Only networks that begin with Osaka. A genesis file with a later start of Osaka is refused.
 - A block on an old parent moves the state back to it, however far that is, at about 4.5 ms for each block on a laptop. 1,200 blocks back and forward again work. -38006 for reorganizations that are too deep isn't used.
 
@@ -134,12 +143,54 @@ blood build enginetest.main -o enginetest
 python apps/enginetest/example_states.py execution-apis/tests states.json
 ./enginetest --examples execution-apis/tests states.json
 
-tools/drive.py ./ethblood                                           # about 40 seconds
+tools/drive.py ./ethblood                                           # about a minute
 ```
 
 - The packages' own tests have round trips of headers, blocks and hex over random values, wrong requests of each kind, and 6,000 random requests over all methods, which may fail only with the codes that the specifications have.
 - `enginetest` sends the official tests through the handlers as JSON, with the database on files in memory. After each test it compares the accounts and slots with the expected state, by `eth_getProof`, and checks the proofs against the state root. `--all` says why a test was skipped.
 - `--examples` compares each answer with the one in execution-apis. The example chain begins before Osaka, and this client can't run those blocks. So Ethereum's specification in Python runs them first (`example_states.py`), and the client gets the changed accounts of each block, whose roots it checks.
-- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, plays a hostile caller, changes right requests at random, and kills the client with SIGKILL.
+- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, plays a hostile caller, changes right requests at random, reads while a block with 50 million gas is built and imported, and kills the client with SIGKILL.
 
-[STATUS.md](STATUS.md) has the results.
+`tools/network.py` and `tools/traffic.py` are for a network with real consensus clients, see below. [STATUS.md](STATUS.md) has the results.
+
+## A private network with real consensus clients
+
+```sh
+tools/network.py make net ethblood/lighthouse/32 geth/teku/96 --ethblood ./ethblood    # execution client/consensus client/validators
+tools/network.py start net
+tools/network.py status net
+tools/traffic.py send http://127.0.0.1:21545 1 trusted_setup.txt --seconds 600          # to ethblood, with key 1
+tools/traffic.py send http://127.0.0.1:22545 11 trusted_setup.txt --seconds 600         # to Geth, with key 11
+tools/traffic.py compare http://127.0.0.1:21545 http://127.0.0.1:22545
+tools/network.py remove net
+```
+
+This needs Docker and Python. `ethblood` has to be a program for Linux, and `trusted_setup.txt` is the one of c-kzg-4844. All containers and the network have names that begin with `ebl-`, so there can be one such network at a time. Its ports are on 127.0.0.1 only: node N has JSON-RPC at 2N545, the Engine API at 2N551 and the beacon API at 2N052.
+
+The genesis comes from ethpandaops' generator, with the preset of the main network: Osaka and Fulu from the first block, BPO1 at epoch 1, BPO2 at epoch 3, no later fork, slots of 3 s. The fee recipient of a block (`0x…eb01`) tells which node has built it. The execution clients know each other, unless `make` gets `--alone`.
+
+`send` makes 18 kinds of transactions: all five types, blobs with proofs, new contracts, precompiled contracts, reverts, too little gas, deposits, and requests to leave and to merge. `compare` asks both clients for the same things: each block, header and receipt as JSON and as bytes, logs, transactions, proofs, codes, balances, nonces, calls, estimates and the history of fees.
+
+| Program | Image | Digest |
+|---|---|---|
+| Lighthouse | `sigp/lighthouse:v9.0.0` | `sha256:4f6d24df92686fcaabe0b8e16b84fbbfde652ceec9a3f9c77f835cb801cfb91b` |
+| Teku | `consensys/teku:26.12.1` | `sha256:b93bd5ec93fe5726034fd76b81838a77ddd19b6cbe94e948b395fa8633c44673` |
+| Geth | `ethereum/client-go:v1.17.12` | `sha256:0574f31f1fa9b8327b59eea5ec347c4d3e9ea9ec63e958c8ed0c7a2c9d0a31e2` |
+| Genesis | `ethpandaops/ethereum-genesis-generator:6.2.15` | `sha256:64873c7e251f419a161e696138d4a7a6fa437797e0b3fc14200288c93c1b7a63` |
+| Keys of the validators | `ethpandaops/eth2-val-tools:latest` | `sha256:8a14f58d4b3d299e1d0c9ae9480c52a3b15983120c086c5baa71430231e6727b` |
+| Around ethblood | `ubuntu:24.04` | `sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09` |
+| From 127.0.0.1 in a container to the machine | `python:3.14-alpine` | `sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193` |
+
+### What a consensus client sends when ethblood is behind
+
+Seen with Lighthouse v9.0.0:
+
+| What happened | What it sends | What ethblood needs |
+|---|---|---|
+| ethblood was away for a while, and its folder is still there | Each block that was missed, in order | Nothing else |
+| ethblood's folder is lost | Only the new blocks. It never sends the old ones again, stays optimistic, and its validators do nothing | Other nodes to fetch from |
+| Both start late with empty folders | No block up to the finalized one, only choices of the head | The same. Or Lighthouse with `--disable-optimistic-finalized-sync`, which sends all blocks |
+
+With Geth as a peer, ethblood recovers from all three by itself, behind Lighthouse and behind Teku. (For Teku, the last one wasn't tried.) With no peer it stays behind in the last two, and answers `SYNCING` all the time. With that option and no peer it was at the head again after about 12 seconds, 124 blocks.
+
+When both folders were lost, the validators have to wait until the consensus client has caught up. Otherwise they make a block on the first one, and the other nodes break off the connection.

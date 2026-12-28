@@ -64,28 +64,34 @@ The fork of 26 January 2027. Its blocks are "not checked" until the EVM has it. 
 
 ## Engine API and JSON-RPC
 
-A consensus client can drive eth-blood over the Engine API on a network that begins with Osaka, but no real one has done it yet. The client doesn't fetch blocks from other nodes. [RPC.md](RPC.md) has the methods, the limits and the gaps.
+Lighthouse and Teku drive ethblood on a private network that begins with Osaka, and it builds blocks there that Geth takes. [RPC.md](RPC.md) has the methods, the limits, the network and the gaps.
 
 | What | State |
 |---|---|
 | Official Engine tests through the handlers and the database (tests@v21.0.3) for Osaka, BPO1, BPO2 and the changes between them | 17,911 passed, 0 failed, 0 skipped |
 | The same for reorganizations, Osaka | 83 passed, 0 failed, 0 skipped |
 | Examples of execution-apis (commit 074c220c), 470 files | 169 passed, 0 failed, 301 skipped: 283 want methods that this client doesn't have (148 `debug_trace*`, 107 `eth_simulateV1`, 14 `eth_createAccessList`, 14 others), 14 call in blocks of older forks, and 4 have Amsterdam's gas |
-| The real program over its two ports (`tools/drive.py`) | 63 checks passed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, and 5 kills with SIGKILL |
-| Tests of the packages | 24 passed, 0 failed, with those of `pkg/store` |
+| The real program over its two ports (`tools/drive.py`), on macOS and Linux, also with 2 and 4 cores | 80 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, 5 kills with SIGKILL, and a state that has lost its last blocks |
+| Tests of the packages | 27 passed, 0 failed |
+| ethblood behind Lighthouse 9.0.0 with all validators, alone on its network | It built every block. After SIGKILL it went on, and the chain was finalized |
+| Three nodes on one network, with transactions to each: ethblood behind Lighthouse, ethblood behind Teku 26.12.1, and Geth 1.17.12 behind Lighthouse | 271 blocks, of which the two ethblood have built 131, with 5,386 transactions of all five types, 854 blobs and 7,118 logs. Blocks, headers and receipts as JSON and as bytes, logs, 549 transactions, 260 proofs, balances and codes, 15 calls and estimates: no difference between either ethblood and Geth |
+| Two nodes before that: ethblood behind Lighthouse, and behind Teku, beside Geth | 243 blocks with 3,625 transactions, and 186 with 2,104. No difference, but 4 calls and 4 estimates in the first run asked ethblood for a state more than 128 blocks back, which it doesn't have |
+| ethblood killed, both stopped, its folder lost, both folders lost | Comes back to the head by itself each time, in 5 to 30 seconds for up to 157 blocks. If a folder is lost, it needs another node to fetch from |
+| Reads while a block runs that takes 0.35 s | Blocks, receipts, logs, waiting transactions and `getBlobs` take about 1 ms. What needs the state still waits |
 
 A block that needs something that this client lacks gets `SYNCING`, never `VALID`.
 
 ### Next
 
-1. A real consensus client, then hive
-2. Blocks and transactions from other nodes, through `pkg/net`
-3. Reads that don't wait for the import of a block
+1. Reads of the state that don't wait for a block
+2. `debug_trace*`, `eth_simulateV1` and `eth_createAccessList`
+3. Prysm, Nimbus and Lodestar
 
 ### Not tested
 
-- A consensus client, hive, and any network
-- Long runs, a large state, and speed
+- Other consensus clients than Lighthouse and Teku
+- Reorganizations on the private network, slots of 12 s, more than three nodes, and more than about 250 blocks at a stretch
+- A large state
 
 ## Runner of the official tests
 
