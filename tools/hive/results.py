@@ -16,7 +16,6 @@ import re
 import sys
 
 NOT_COVERED = "this client can only run networks that begin with Osaka"
-NO_IMPORT = "eth-blood can't import a chain from a file"
 
 FORKS = {"Osaka", "BPO1", "BPO2", "OsakaToBPO1AtTime15k", "BPO1ToBPO2AtTime15k"}
 
@@ -25,9 +24,8 @@ def reason(folder, test):
     for client in (test.get("clientInfo") or {}).values():
         with open(os.path.join(folder, client["logFile"]), errors="replace") as log:
             text = log.read()
-        for what in (NOT_COVERED, NO_IMPORT):
-            if what in text:
-                return what
+        if NOT_COVERED in text:
+            return NOT_COVERED
     return None
 
 
