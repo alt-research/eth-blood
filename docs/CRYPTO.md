@@ -84,7 +84,7 @@ Without `--lto full` the bn254 pairing takes 1.6 to 1.9 times as long.
 ## Tests
 
 - `blood test` checks laws: that pairings are bilinear and not always 1, the order of the groups, sums of 1 to 140 points against additions one by one, and each kind of bad input at each place.
-- 38 faults were put into the code on purpose. The tests notice 33. The other five can't change any answer: a pair whose first point is at infinity gives 1 even if it isn't left out (one fault in each package), and at the end of the bn254 loop each of the comparisons is enough alone.
+- 42 faults were put into the code on purpose, one at a time: 19 into `pkg/bn254/pairing.blood` and 23 into `pkg/bls12/contracts.blood`. The tests of the packages notice 38. The other four can't change an answer. In `pkg/bls12`, a pair whose first point is at infinity gives 1 even if it isn't left out. At the end of the bn254 loop, each of the three comparisons can go, as the others are enough.
 - `contracts check NUMBER FILE...` runs official vector files with exact gas.
 - `ethtest` runs the official tests of states and blocks.
 - `contracts answer NUMBER FILE...` says what a contract makes of any inputs. 180,000 of them went to eth-rattle's contracts as well: sums and pairings of random multiples of the generators, half of the pairings with the product 1, points outside the groups, factors around the order, and inputs with changed bits, numbers around p, exchanged or missing parts. All answers were the same. The script that made them isn't in this repository.
