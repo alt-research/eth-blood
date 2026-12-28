@@ -1,6 +1,9 @@
 /// What this node asks, and what counts as an answer
 namespace net
 
+/// A transaction that came without its blobs, and how many those are
+pub struct Half { pub hash: [u8; 32], pub bytes: Vec<u8>, pub blobs: u64 }
+
 pub enum Question {
     Headers(wire.GetHeaders),
     /// `gas` is what each of these blocks has used.
@@ -8,6 +11,8 @@ pub enum Question {
     /// `first` is how many of the first block's receipts are here already.
     Receipts { hashes: Vec<[u8; 32]>, first: u64 },
     Pooled(Vec<[u8; 32]>),
+    /// The blobs of these transactions, in cells. Only version 72 has it.
+    Cells(Vec<Half>),
     Accounts { root: [u8; 32], from: [u8; 32], to: [u8; 32], size: u64 },
     /// `roots` are those of the slots of each account.
     Slots { root: [u8; 32], accounts: Vec<[u8; 32]>, roots: Vec<[u8; 32]>, from: [u8; 32], to: [u8; 32], size: u64 },
@@ -24,8 +29,11 @@ pub enum Reply {
     Bodies { bodies: Vec<Vec<u8>>, roots: Vec<Roots> },
     /// Nothing. Compare with `are_receipts_of`.
     Receipts { lists: Vec<Vec<u8>>, is_cut: bool },
-    /// All were asked for, and are in the same order.
-    Pooled { all: Vec<Vec<u8>>, heard: Vec<wire.Announced> },
+    /// All were asked for, and are in the same order. `lacking` says how many blobs each of them lacks. From version 72 on that is all
+    /// blobs.
+    Pooled { all: Vec<Vec<u8>>, heard: Vec<wire.Announced>, lacking: Vec<u64> },
+    /// The transactions whose blobs were there, whole again. Whether the blobs are right has not been checked.
+    Cells { all: Vec<Vec<u8>>, heard: Vec<wire.Announced> },
     /// They are all accounts from the first key to the last one here, as the trie with the root has them.
     Accounts { leaves: Vec<wire.Leaf>, has_more: bool },
     /// They are all slots of each account. Of the last one there may be more. `is_torn` means that the other node gave some of the slots of
@@ -44,8 +52,8 @@ pub enum Reply {
 
 pub fn Question.protocol(q: Question) -> wire.Protocol {
     match q {
-        .Headers(_) => .Eth, .Bodies { .. } => .Eth, .Receipts { .. } => .Eth, .Pooled(_) => .Eth, .Accounts { .. } => .Snap,
-        .Slots { .. } => .Snap, .Codes(_) => .Snap, .Nodes { .. } => .Snap,
+        .Headers(_) => .Eth, .Bodies { .. } => .Eth, .Receipts { .. } => .Eth, .Pooled(_) => .Eth, .Cells(_) => .Eth,
+        .Accounts { .. } => .Snap, .Slots { .. } => .Snap, .Codes(_) => .Snap, .Nodes { .. } => .Snap,
     }
 }
 
@@ -53,7 +61,7 @@ pub fn Question.protocol(q: Question) -> wire.Protocol {
 priv fn message_of(q: Question) -> u64 {
     match q {
         .Headers(_) => wire.GET_HEADERS, .Bodies { .. } => wire.GET_BODIES, .Receipts { .. } => wire.GET_RECEIPTS,
-        .Pooled(_) => wire.GET_POOLED, .Accounts { .. } => wire.GET_ACCOUNTS, .Slots { .. } => wire.GET_SLOTS,
+        .Pooled(_) => wire.GET_POOLED, .Cells(_) => wire.GET_CELLS, .Accounts { .. } => wire.GET_ACCOUNTS, .Slots { .. } => wire.GET_SLOTS,
         .Codes(_) => wire.GET_CODES, .Nodes { .. } => wire.GET_NODES,
     }
 }
@@ -66,6 +74,11 @@ pub fn encode_question(q: Question, id: u64, version: u64) -> Vec<u8> {
         .Bodies { hashes, .. } => wire.GetByHash { id, first: 0, hashes: hashes.clone() }.encode(false),
         .Receipts { hashes, first } => wire.GetByHash { id, first, hashes: hashes.clone() }.encode(version >= 70),
         .Pooled(hashes) => wire.GetByHash { id, first: 0, hashes: hashes.clone() }.encode(false),
+        .Cells(halves) => {
+            let hashes: Vec<[u8; 32]> = []
+            for it in halves { hashes.push(it.hash) }
+            wire.GetCells { id, hashes: move hashes, columns: wire.BLOB_COLUMNS }.encode()
+        },
         .Accounts { root, from, to, size } => wire.GetAccounts { id, root, from, to, size }.encode(),
         .Slots { root, accounts, from, to, size, .. } => {
             wire.GetSlots { id, root, accounts: accounts.clone(), from, to, size }.encode()
@@ -96,6 +109,7 @@ pub fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.B
             let answer = wire.Answer.decode(body, false, hashes.len())?
             let all: Vec<Vec<u8>> = []
             let heard: Vec<wire.Announced> = []
+            let lacking: Vec<u64> = []
             let at: u64 = 0
             for item in answer.items {
                 let transaction = wire.transaction_of(item)?
@@ -103,11 +117,13 @@ pub fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.B
                 while at < hashes.len() && hashes[at] != it.hash { at += 1 }
                 if at == hashes.len() { fail wire.Bad { why: "a transaction that nobody asked for" } }
                 at += 1
+                lacking.push(if version >= 72 && it.kind == 3 { wire.count_missing_blobs(transaction)? } else { 0 })
                 all.push(move transaction)
                 heard.push(it)
             }
-            Reply.Pooled { all: move all, heard: move heard }
+            Reply.Pooled { all: move all, heard: move heard, lacking: move lacking }
         },
+        .Cells(halves) => read_cells(halves, wire.Cells.decode(body, halves.len())?)?,
         .Accounts { root, from, .. } => {
             let answer = wire.Accounts.decode(body)?
             if answer.leaves.is_empty() && answer.proof.is_empty() { return .NoState }
@@ -145,6 +161,28 @@ pub fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.B
             Reply.Nodes(sort_parts(wire.Parts.decode(body, hashes.len(), wire.MOST_NODE)?.parts, hashes)?)
         },
     }
+}
+
+/// Puts blobs back into their transactions. The other node may leave out what it wants, but it may not give anything else.
+priv fn read_cells(halves: Vec<Half>, answer: wire.Cells) -> Reply fails { wire.Bad } {
+    if !answer.columns.is_in(wire.BLOB_COLUMNS) { fail wire.Bad { why: "cells that nobody asked for" } }
+    let (all, heard): (Vec<Vec<u8>>, Vec<wire.Announced>) = ([], [])
+    let count = answer.columns.count()
+    for k in 0..answer.hashes.len() {
+        let hash = answer.hashes[k]
+        let .Some(i) = halves.find_index { it => it.hash == hash } else {
+            fail wire.Bad { why: "cells of a transaction that nobody asked for" }
+        }
+        for before in answer.hashes[..k] { if before == hash { fail wire.Bad { why: "the same cells twice" } } }
+        if answer.groups[k].len() != halves[i].blobs * count * wire.CELL_SIZE { fail wire.Bad { why: "a wrong number of cells" } }
+        // A part of a blob is of no use here.
+        if answer.columns != wire.BLOB_COLUMNS { continue }
+        let whole = wire.with_blobs(halves[i].bytes, answer.groups[k])?
+        let .Some(it) = announce(whole) else { fail wire.Bad { why: "not a transaction" } }
+        all.push(move whole)
+        heard.push(it)
+    }
+    Reply.Cells { all: move all, heard: move heard }
 }
 
 /// Puts each part to its hash. They have to come in the order of the hashes, and an empty one is one that is missing.

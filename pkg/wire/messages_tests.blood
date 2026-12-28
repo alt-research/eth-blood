@@ -31,7 +31,7 @@ priv fn is_refused(kind: u64, body: [u8]) -> bool {
             2 => { let _ = GetHeaders.decode(body)? },
             3 => { let _ = GetByHash.decode(body, true)? },
             4 => { let _ = Answer.decode(body, true, 100)? },
-            5 => { let _ = decode_announced(body)? },
+            5 => { let _ = decode_announced(body, 71)? },
             6 => { let _ = decode_transactions(body)? },
             7 => { let _ = GetAccounts.decode(body)? },
             8 => { let _ = GetSlots.decode(body)? },
@@ -40,6 +40,9 @@ priv fn is_refused(kind: u64, body: [u8]) -> bool {
             11 => { let _ = Accounts.decode(body)? },
             12 => { let _ = Slots.decode(body)? },
             13 => { let _ = Parts.decode(body, 100, 1000)? },
+            15 => { let _ = decode_announced(body, 72)? },
+            16 => { let _ = GetCells.decode(body)? },
+            17 => { let _ = Cells.decode(body, 5)? },
             _ => { let _ = Hello.decode(body)? },
         }
         false
@@ -50,6 +53,16 @@ priv fn random_bytes(mut seed: u64, most: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     for _ in 0..next(mut seed) % (most + 1) { out.push((next(mut seed) & 0xff).to_u8()) }
     out
+}
+
+/// Up to six of them, so that messages stay short
+priv fn random_columns(mut seed: u64) -> Columns {
+    let bits: [u8; 16] = [0; 16]
+    for _ in 0..next(mut seed) % 7 {
+        let i = next(mut seed) % 128
+        bits[i / 8] = bits[i / 8] | 1 << (i % 8).to_u8()
+    }
+    Columns { bits }
 }
 
 priv fn random_hash(mut seed: u64) -> [u8; 32] { std.crypto.keccak256(random_bytes(mut seed, 40)) }
@@ -100,10 +113,10 @@ priv fn random_message(kind: u64, mut seed: u64) -> Vec<u8> {
         },
         3 => GetByHash { id, first: size, hashes: random_hashes(mut seed) }.encode(true),
         4 => Answer { id, is_cut: size % 2 == 0, items: [as_list([]), as_list(random_bytes(mut seed, 100))] }.encode(true),
-        5 => {
+        5 | 15 => {
             let all: Vec<Announced> = []
-            for hash in random_hashes(mut seed) { all.push(Announced { kind: (size % 5).to_u8(), size: latest, hash }) }
-            encode_announced(all)
+            for hash in random_hashes(mut seed) { all.push(Announced { kind: (size % 5).to_u8(), size: latest, short: latest, hash }) }
+            encode_announced(all, if kind == 5 { 71 } else { 72 })
         },
         6 => {
             let list = as_list(random_bytes(mut seed, 100))
@@ -120,6 +133,13 @@ priv fn random_message(kind: u64, mut seed: u64) -> Vec<u8> {
             id, accounts: [random_leaves(mut seed, false), [], random_leaves(mut seed, false)], proof: random_strings(mut seed),
         }.encode(),
         13 => Parts { id, parts: random_strings(mut seed) }.encode(),
+        16 => GetCells { id, hashes: random_hashes(mut seed), columns: random_columns(mut seed) }.encode(),
+        17 => {
+            let (hashes, columns) = (random_hashes(mut seed), random_columns(mut seed))
+            let groups: Vec<Vec<u8>> = []
+            for i in 0..hashes.len() { groups.push(Vec.filled((1 + i % MOST_BLOBS) * columns.count() * CELL_SIZE, (i * 77 % 256).to_u8())) }
+            Cells { id, hashes: move hashes, groups: move groups, columns }.encode()
+        },
         _ => Hello {
             version: 5, client: random_bytes(mut seed, 30), capabilities: [Capability { name: [101], version: size }], port: 0,
             public: [7; 64],
@@ -135,7 +155,16 @@ priv fn again(kind: u64, body: [u8]) -> Vec<u8> fails { Bad } {
         2 => GetHeaders.decode(body)?.encode(),
         3 => GetByHash.decode(body, true)?.encode(true),
         4 => Answer.decode(body, true, 100)?.encode(true),
-        5 => encode_announced(decode_announced(body)?),
+        5 => encode_announced(decode_announced(body, 71)?.0, 71),
+        15 => {
+            // This node only ever says that it has all cells or none.
+            let (all, columns) = decode_announced(body, 72)?
+            let out = encode_announced(all, 72)
+            for i in 0..16 { out[out.len() - 16 + i] = columns.bits[i] }
+            out
+        },
+        16 => GetCells.decode(body)?.encode(),
+        17 => Cells.decode(body, 5)?.encode(),
         6 => encode_transactions(decode_transactions(body)?),
         7 => GetAccounts.decode(body)?.encode(),
         8 => GetSlots.decode(body)?.encode(),
@@ -151,7 +180,7 @@ priv fn again(kind: u64, body: [u8]) -> Vec<u8> fails { Bad } {
 test "every message there and back" {
     let seed: u64 = 3
     for _ in 0..60 {
-        for kind in 0..15 {
+        for kind in 0..18 {
             let body = random_message(kind, mut seed)
             assert again(kind, body)? == body
         }
@@ -162,7 +191,7 @@ test "broken messages are refused or read as something else, and written the sam
     let seed: u64 = 4
     let refused: u64 = 0
     for _ in 0..200 {
-        for kind in 0..15 {
+        for kind in 0..18 {
             let body = random_message(kind, mut seed)
             match next(mut seed) % 3 {
                 0 => {
@@ -172,7 +201,7 @@ test "broken messages are refused or read as something else, and written the sam
                 1 => body.truncate(next(mut seed) % body.len()),
                 _ => {
                     // The bytes of one message in the place of another
-                    body = random_message(next(mut seed) % 15, mut seed)
+                    body = random_message(next(mut seed) % 18, mut seed)
                 },
             }
             if is_refused(kind, body) {

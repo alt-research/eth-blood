@@ -8,6 +8,12 @@ priv const NO_CODE: [u8; 32] = std.crypto.keccak256([])
 /// No answer gets longer than this, not even with one thing in it.
 priv const MOST_SENT: u64 = 0xa0_0000
 priv const MOST_HEADERS: u64 = 1024
+/// Transactions in one answer with cells
+priv const MOST_CELL_GROUPS: u64 = 64
+/// Blobs whose second half one answer may cost. That half isn't kept anywhere, and making it is a lot of work.
+priv const MOST_SECOND_HALVES: u64 = 32
+/// What an answer may read from the pool, since it can be much shorter than that.
+priv const MOST_LOOKED_AT: u64 = 0x200_0000
 /// How many ways one question for nodes may cost
 priv const MOST_WAYS: u64 = 1024
 
@@ -18,7 +24,7 @@ pub struct Message { pub id: u64, pub body: Vec<u8> }
 pub fn is_question(lane: wire.Lane, id: u64) -> bool {
     match lane.protocol {
         .Eth => id == wire.GET_HEADERS || id == wire.GET_BODIES || id == wire.GET_POOLED || id == wire.GET_RECEIPTS
-            || lane.version >= 71 && id == wire.GET_ACCESS_LISTS,
+            || lane.version >= 71 && id == wire.GET_ACCESS_LISTS || lane.version >= 72 && id == wire.GET_CELLS,
         .Snap => id < 8 && id % 2 == 0,
     }
 }
@@ -31,8 +37,10 @@ pub fn serve(lane: wire.Lane, id: u64, body: [u8]) -> Message needs { Chain } fa
                 headers(wire.GetHeaders.decode(body)?).encode(false)
             } else if id == wire.GET_RECEIPTS {
                 receipts(wire.GetByHash.decode(body, lane.version >= 70)?, lane.version >= 70)?.encode(lane.version >= 70)
+            } else if id == wire.GET_CELLS {
+                cells(wire.GetCells.decode(body)?).encode()
             } else {
-                by_hash(id, wire.GetByHash.decode(body, false)?).encode(false)
+                by_hash(id, wire.GetByHash.decode(body, false)?, lane.version).encode(false)
             }
         },
         .Snap => {
@@ -81,15 +89,17 @@ priv fn headers(g: wire.GetHeaders) -> wire.Answer needs { Chain } {
 }
 
 /// Bodies, transactions or access lists
-priv fn by_hash(id: u64, g: wire.GetByHash) -> wire.Answer needs { Chain } {
+priv fn by_hash(id: u64, g: wire.GetByHash, version: u64) -> wire.Answer needs { Chain } {
     let items: Vec<Vec<u8>> = []
-    let size: u64 = 0
+    let (size, read) = (0u64, 0u64)
     for hash in g.hashes {
-        if size >= MOST_ANSWER { break }
+        if size >= MOST_ANSWER || read >= MOST_LOOKED_AT { break }
         let item: Option<Vec<u8>> = if id == wire.GET_BODIES {
             Chain.body(hash)
         } else if id == wire.GET_POOLED {
-            as_item(Chain.pooled(hash))
+            let whole = Chain.pooled(hash) ?? continue
+            read += whole.len()
+            as_item(whole, version)
         } else {
             // This node has no access lists, and an empty string says so.
             .Some([0x80])
@@ -102,12 +112,49 @@ priv fn by_hash(id: u64, g: wire.GetByHash) -> wire.Answer needs { Chain } {
     wire.Answer { id: g.id, is_cut: false, items: move items }
 }
 
-priv fn as_item(transaction: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    let .Some(bytes) = transaction else { return .None }
-    if bytes.is_empty() { return .None }
+/// A transaction as a version of `eth` sends it. From version 72 on, its blobs stay here.
+priv fn as_item(transaction: Vec<u8>, version: u64) -> Option<Vec<u8>> {
+    if transaction.is_empty() { return .None }
     let out: Vec<u8> = []
-    wire.push_transaction(mut out, bytes)
+    if version >= 72 && transaction[0] == 3 {
+        wire.push_transaction(mut out, try { wire.without_blobs(transaction)? } catch { wire.Bad { .. } => return .None })
+    } else {
+        wire.push_transaction(mut out, transaction)
+    }
     .Some(out)
+}
+
+/// The cells of blobs in the pool. This node always has all of them, so it gives either those that the question names or none.
+priv fn cells(g: wire.GetCells) -> wire.Cells needs { Chain } {
+    let out = wire.Cells { id: g.id, hashes: [], groups: [], columns: g.columns }
+    if g.columns == wire.NO_COLUMNS { return out }
+    let is_first_half = g.columns.is_in(wire.BLOB_COLUMNS)
+    let (size, read, made) = (0u64, 0u64, 0u64)
+    for hash in g.hashes {
+        if out.hashes.len() >= MOST_CELL_GROUPS || size >= MOST_ANSWER || read >= MOST_LOOKED_AT || made >= MOST_SECOND_HALVES { break }
+        let whole = Chain.pooled(hash) ?? continue
+        read += whole.len()
+        let blobs = try { wire.blobs_of(whole)? } catch { wire.Bad { .. } => continue }
+        if blobs.is_empty() || blobs.any({ it => it.len() != wire.BLOB_SIZE }) { continue }
+        let group: Vec<u8> = []
+        for blob in blobs {
+            let more: Vec<u8> = if is_first_half { [] } else { Chain.second_half(blob) }
+            if !is_first_half { made += 1 }
+            for i in 0..wire.CELLS_OF_A_BLOB {
+                if !g.columns.has(i) { continue }
+                let from = i * wire.CELL_SIZE
+                if from < wire.BLOB_SIZE {
+                    group.push_bytes(blob[from..from + wire.CELL_SIZE])
+                } else {
+                    group.push_bytes(more[from - wire.BLOB_SIZE..from - wire.BLOB_SIZE + wire.CELL_SIZE])
+                }
+            }
+        }
+        size += group.len()
+        out.hashes.push(hash)
+        out.groups.push(move group)
+    }
+    out
 }
 
 /// From version 70 on, the receipts of one block may come in parts. Before that, a list that is too long can't be sent.

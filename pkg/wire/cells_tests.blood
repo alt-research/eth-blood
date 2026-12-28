@@ -1,0 +1,116 @@
+/// Transactions with and without their blobs, and cells
+namespace wire
+
+/// A transaction with so many blobs. The commitments are those that it names, but they and the proofs are only numbers.
+fn wrapped(blobs: u64, data: u64) -> Vec<u8> {
+    let (names, commitments, proofs, all): (Vec<[u8; 32]>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [], [], [])
+    for i in 0..blobs {
+        let commitment: Vec<u8> = Vec.filled(48, (i + 1).to_u8())
+        let name = std.crypto.sha256(commitment)
+        name[0] = 1
+        names.push(name)
+        commitments.push(move commitment)
+        for k in 0..CELLS_OF_A_BLOB { proofs.push(Vec.filled(48, (i + k).to_u8())) }
+        let blob: Vec<u8> = []
+        for k in 0..BLOB_SIZE { blob.push((k / CELL_SIZE + 64 * i & 0xff).to_u8()) }
+        all.push(move blob)
+    }
+    let own: Vec<u8> = []
+    for n in [1u64, 7, 1, 1000, 21_000] { push_number(mut own, n) }
+    push_string(mut own, Vec.filled(20, 9u8))
+    push_number(mut own, 0)
+    push_string(mut own, Vec.filled(data, 5u8))
+    push_list(mut own, [])
+    push_number(mut own, 3)
+    push_hashes(mut own, names)
+    for n in [0u64, 12, 13] { push_number(mut own, n) }
+    let items = as_list(own)
+    push_number(mut items, 1)
+    push_strings(mut items, all)
+    push_strings(mut items, commitments)
+    push_strings(mut items, proofs)
+    join([3], as_list(items))
+}
+
+priv fn why_not(transaction: [u8]) -> str {
+    try { "${count_missing_blobs(transaction)?} blobs" } catch { Bad { why } => why }
+}
+
+test "a transaction without its blobs, and with them again" {
+    for (blobs, data) in [(1u64, 0u64), (1, 100), (2, 60_000), (3, 40_000), (6, 0), (6, 27_000), (6, 100_000)] {
+        let whole = wrapped(blobs, data)
+        let short = without_blobs(whole)?
+        assert count_missing_blobs(short)? == blobs && hash_of(short)? == hash_of(whole)?
+        assert size_without_blobs(whole.len(), blobs) == short.len()
+        assert short_size(whole) == short.len() && short_size(short) == short.len()
+        let all: Vec<u8> = []
+        for it in blobs_of(whole)? { all.append_copy(it) }
+        assert all.len() == blobs * BLOB_SIZE && with_blobs(short, all)? == whole
+        assert without_blobs(short)? == short && blobs_of(short)?.is_empty()
+        assert why_not(whole) == "blobs that this version leaves out"
+        assert (try { let _ = with_blobs(whole, all)?; false } catch { Bad { .. } => true })
+    }
+    // The head of the short form's list has one byte less below 65,536 bytes, and a list below 56 has none.
+    for size in [55u64, 56, 255, 256, 65_535, 65_536, 65_537] { assert list_size(size) == as_list(Vec.filled(size, 1u8)).len() }
+}
+
+priv fn put(own: [u8], version: [u8], blobs: [u8], commitments: [u8], proofs: [u8]) -> Vec<u8> {
+    let items = std.slice.to_vec(own)
+    items.push_bytes(version)
+    items.push_bytes(blobs)
+    items.push_bytes(commitments)
+    items.push_bytes(proofs)
+    join([3], as_list(items))
+}
+
+test "what can't be a transaction without its blobs" {
+    let short = without_blobs(wrapped(2, 10))?
+    let l = List.open(short[1..])?
+    let own = std.slice.to_vec(l.raw()?)
+    let (version, blobs) = (std.slice.to_vec(l.raw()?), std.slice.to_vec(l.raw()?))
+    let (commitments, proofs) = (std.slice.to_vec(l.raw()?), std.slice.to_vec(l.raw()?))
+    assert why_not(put(own, version, blobs, commitments, proofs)) == "2 blobs"
+    // The bare transaction, as blocks have it
+    assert why_not(join([3], own)) == "a transaction without its commitments"
+    assert why_not(put(own, [0x80], blobs, commitments, proofs)) == "not the proofs of cells"
+    // EIP-8070 wants an empty list and not an empty string.
+    assert why_not(put(own, version, [0x80], commitments, proofs)) == "not a list"
+    let other = commitments.clone()
+    other[5] = other[5] ^ 1
+    assert why_not(put(own, version, blobs, other, proofs)) == "another commitment than the transaction names"
+    assert why_not(put(own, version, blobs, as_list(commitments[2..51]), proofs)) == "not RLP"
+    let more = std.slice.to_vec(List.open(commitments)?.rest())
+    more.append_copy(std.slice.to_vec(more[..49]))
+    assert why_not(put(own, version, blobs, as_list(more), proofs)) == "too many items"
+    let inner = List.open(proofs)?.rest()
+    assert why_not(put(own, version, blobs, commitments, as_list(inner[49..]))) == "not RLP"
+    let long = std.slice.to_vec(inner)
+    long.append_copy(std.slice.to_vec(inner[..49]))
+    assert why_not(put(own, version, blobs, commitments, as_list(long))) == "too many items"
+    assert why_not(without_blobs(wrapped(7, 0))?) == "too many items"
+    assert why_not(without_blobs(wrapped(0, 0))?) == "no blobs in a transaction with blobs"
+}
+
+test "which cells" {
+    assert ALL_COLUMNS.count() == 128 && BLOB_COLUMNS.count() == 64 && NO_COLUMNS.count() == 0
+    assert BLOB_COLUMNS.has(63) && !BLOB_COLUMNS.has(64) && BLOB_COLUMNS.is_in(ALL_COLUMNS) && !ALL_COLUMNS.is_in(BLOB_COLUMNS)
+    // Cell 0 is the lowest bit of the first byte, as in Geth.
+    let some = Columns { bits: [1, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80] }
+    assert some.has(0) && some.has(15) && some.has(127) && some.count() == 3 && NO_COLUMNS.is_in(some)
+}
+
+/// What the reader says to an answer with so many hashes, and groups with so many cells
+priv fn say(hashes: u64, sizes: Vec<u64>, columns: Columns) -> str {
+    let groups: Vec<Vec<u8>> = []
+    for it in sizes { groups.push(Vec.filled(it * CELL_SIZE, 8u8)) }
+    let body = Cells { id: 1, hashes: Vec.filled(hashes, [1; 32]), groups: move groups, columns }.encode()
+    try { let _ = Cells.decode(body, 3)?; "fine" } catch { Bad { why } => why }
+}
+
+test "cells that don't fit what the message says" {
+    let three = Columns { bits: [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    assert say(2, [3, 6], three) == "fine" && say(0, [], three) == "fine" && say(1, [0], NO_COLUMNS) == "fine"
+    assert say(1, [4], three) == "other cells than it says" && say(1, [1], NO_COLUMNS) == "other cells than it says"
+    assert say(1, [3, 3], three) == "cells of a transaction without a name" && say(2, [3], three) == "a transaction without cells"
+    assert say(1, [769], three) == "too many cells" && say(4, [3, 3, 3, 3], three) == "too many items"
+}

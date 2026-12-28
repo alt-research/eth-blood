@@ -12,10 +12,19 @@ pub struct Settings {
     pub port: u16
     pub most_peers: u64
     pub most_called: u64
+    /// The highest version of `eth` that this node speaks. Only tests with other clients need one below the newest.
+    pub most_eth: u64
 }
 
 pub fn Settings.new(reach: Reach) -> Settings {
-    Settings { reach, name: "eth-blood", port: 0, most_peers: MOST_PEERS, most_called: MOST_CALLED }
+    Settings { reach, name: "eth-blood", port: 0, most_peers: MOST_PEERS, most_called: MOST_CALLED, most_eth: 72 }
+}
+
+/// The protocols that a node offers
+priv fn Settings.offers(s: Settings) -> Vec<wire.Offer> {
+    let out: Vec<wire.Offer> = []
+    for it in wire.OFFERS { if it.protocol != .Eth || it.version <= s.most_eth { out.push(it) } }
+    out
 }
 
 /// What the user of a node may want to know
@@ -152,7 +161,7 @@ pub fn Node.open(mut n: Node, conn: u64, at: std.sys.SocketAddr, call: Option<Ca
         conn, at, link: move open, is_called: call.is_some(), is_named, stage: .Shaking, public: .None, client: "",
         lanes: [], range: wire.Range { earliest: 0, latest: 0, hash: [0; 32] }, begun: n.now, heard: n.now, pinged: n.now,
         moved: n.now, left: 0, sent: 0, is_over: false, budget: MOST_UNASKED, counted: n.now, paused_until: 0, queue: [],
-        is_serving: false, asked: [], late: [], trouble: 0, is_slow: false, known: Memo.new(n.map_key), to_tell: [], wants: [], taken: 0,
+        is_serving: false, asked: [], late: [], trouble: 0, is_slow: false, known: Memo.new(n.map_key), to_tell: [], wants: [], taken: 0, halves: [],
         offered: 0, offered_size: 0, judged: 0, refused: 0, bad: 0, torn: 0,
     })
     true
@@ -247,6 +256,7 @@ fn Node.end(mut n: Node, i: u64, why: wire.Reason, note: str, is_theirs: bool) {
     let from = n.peers[i].taken
     let wants = std.mem.take(mut n.peers[i].wants)
     for hash in wants[from..] { n.pass_on(conn, hash) }
+    for it in std.mem.take(mut n.peers[i].halves) { n.pass_on(conn, it.hash) }
 }
 
 /// Handles everything that has come, as long as the other node may go on.
@@ -254,7 +264,7 @@ priv fn Node.pump(mut n: Node, i: u64) needs { Chain, keys.Curve, std.sys.Random
     while n.peers[i].stage != .Leaving && !n.peers[i].is_paused(n.now) {
         if n.peers[i].is_ready() {
             let is_waiting = !n.peers[i].asked.is_empty() || !n.peers[i].late.is_empty()
-            n.peers[i].link.most = if is_waiting { MOST_TAKEN } else { MOST_ALONE }
+            n.peers[i].link.most = if n.peers[i].waits_for_whole_receipts() { wire.MOST_MESSAGE } else if is_waiting { MOST_TAKEN } else { MOST_ALONE }
         }
         try {
             let .Some(event) = n.peers[i].link.next(n.own)? else { return }
@@ -284,7 +294,7 @@ priv fn Node.greet(mut n: Node, i: u64) {
     n.peers[i].public = n.peers[i].link.other
     n.peers[i].stage = .Greeting
     let capabilities: Vec<wire.Capability> = []
-    for it in wire.OFFERS {
+    for it in n.settings.offers() {
         let name = std.slice.to_vec(std.bytes.of_str(it.protocol.name()))
         capabilities.push(wire.Capability { name: move name, version: it.version })
     }
@@ -322,7 +332,7 @@ priv fn Node.take_hello(mut n: Node, i: u64, hello: wire.Hello) needs { Chain } 
     // Packing starts after Hello, with version 5.
     if hello.version < 5 { return n.end(i, .Version, "an old version", false) }
     n.peers[i].link.is_packed = true
-    let lanes = wire.shared_lanes(wire.OFFERS, hello.capabilities)
+    let lanes = wire.shared_lanes(n.settings.offers(), hello.capabilities)
     let .Some(lane) = lanes.find_index { it => it.protocol == .Eth } else {
         return n.end(i, .Useless, "no version of eth that both speak", false)
     }
@@ -396,7 +406,8 @@ priv fn Node.take(mut n: Node, i: u64, lane: wire.Lane, id: u64, move body: Vec<
 
 priv fn is_answer(lane: wire.Lane, id: u64) -> bool {
     match lane.protocol {
-        .Eth => id == wire.HEADERS || id == wire.BODIES || id == wire.POOLED || id == wire.RECEIPTS,
+        .Eth => id == wire.HEADERS || id == wire.BODIES || id == wire.POOLED || id == wire.RECEIPTS
+            || lane.version >= 72 && id == wire.CELLS,
         .Snap => id < 8 && id % 2 == 1,
     }
 }
@@ -423,6 +434,7 @@ fn Node.can_ask(n: Node, i: u64) -> bool {
 fn Node.ask_peer(mut n: Node, i: u64, move question: Question, purpose: Purpose) -> Option<u64> {
     if !n.can_ask(i) { return .None }
     let .Some(lane) = n.peers[i].lane(question.protocol()) else { return .None }
+    if question is .Cells(_) && lane.version < 72 { return .None }
     n.last_id += 1
     let id = n.last_id
     n.peers[i].send(lane, message_of(question), encode_question(question, id, lane.version), n.now)
@@ -450,7 +462,11 @@ priv fn Node.take_answer(mut n: Node, i: u64, lane: wire.Lane, id: u64, move bod
 priv fn Node.give_up(mut n: Node, conn: u64, asked: Asked) {
     match asked.purpose {
         .Outside => n.news.push(News.Unanswered { conn, id: asked.id }),
-        .Pool => { if asked.question is .Pooled(hashes) { for hash in hashes { n.pass_on(conn, hash) } } },
+        .Pool => match asked.question {
+            .Pooled(hashes) => { for hash in hashes { n.pass_on(conn, hash) } },
+            .Cells(halves) => { for it in halves { n.pass_on(conn, it.hash) } },
+            _ => {},
+        },
         .Walk => n.walk_failed(conn),
     }
 }
@@ -474,7 +490,7 @@ pub fn Node.finish(mut n: Node, move done: Done) needs { Chain, keys.Curve, std.
             let Asked { id, question, purpose, until: _ } = asked
             match purpose {
                 .Outside => n.news.push(News.Answer { conn, id, reply: move reply }),
-                .Pool => n.take_pooled(conn, question, move reply),
+                .Pool => { if question is .Cells(_) { n.take_cells(conn, move question, move reply) } else { n.take_pooled(conn, question, move reply) } },
                 .Walk => n.walk_answered(conn, question, move reply, base),
             }
             if has_torn_too_often && n.find(conn) is .Some(i) { n.end(i, .Breach, "slots that aren't whole, again and again", false) }

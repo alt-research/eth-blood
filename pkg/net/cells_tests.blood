@@ -1,0 +1,419 @@
+/// Version 72 of `eth`: transactions without their blobs, and cells
+namespace net
+
+priv fn Puppet.say(mut p: Puppet, mut n: Node, id: u64, body: Vec<u8>) needs { Chain, keys.Curve, std.sys.Random } fails { wire.Bad } {
+    p.link.send(16 + id, body)?
+    p.swap(mut n)?
+}
+
+/// The last message with a number
+priv fn Puppet.last(p: Puppet, id: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for it in p.got { if it.0 == 16 + id { out = it.1.clone() } }
+    out
+}
+
+/// Some transactions with blobs, and what a node hears of them
+priv struct Goods { all: Vec<Vec<u8>>, heard: Vec<wire.Announced> }
+
+priv fn some_goods(mut seed: u64, count: u64) -> Goods fails { std.NotFound } {
+    let out = Goods { all: [], heard: [] }
+    for _ in 0..count {
+        let it = some_transaction(mut seed, 3)
+        out.heard.push(announce(it).get()?)
+        out.all.push(move it)
+    }
+    out
+}
+
+priv fn Goods.find(g: Goods, hash: [u8; 32]) -> Option<u64> { g.heard.find_index { it => it.hash == hash } }
+
+/// The right answer to the last question for transactions
+priv fn Goods.halves(g: Goods, p: Puppet) -> Vec<u8> fails { wire.Bad, std.NotFound } {
+    let asked = wire.GetByHash.decode(p.last(wire.GET_POOLED), false)?
+    let items: Vec<Vec<u8>> = []
+    for hash in asked.hashes {
+        let item: Vec<u8> = []
+        wire.push_transaction(mut item, wire.without_blobs(g.all[g.find(hash).get()?])?)
+        items.push(move item)
+    }
+    wire.Answer { id: asked.id, is_cut: false, items: move items }.encode(false)
+}
+
+/// The right answer to the last question for cells
+priv fn Goods.cells(g: Goods, p: Puppet) -> wire.Cells fails { wire.Bad, std.NotFound } {
+    let asked = wire.GetCells.decode(p.last(wire.GET_CELLS))?
+    assert asked.columns == wire.BLOB_COLUMNS
+    let groups: Vec<Vec<u8>> = []
+    for hash in asked.hashes {
+        let group: Vec<u8> = []
+        for blob in wire.blobs_of(g.all[g.find(hash).get()?])? { group.append_copy(blob) }
+        groups.push(move group)
+    }
+    wire.Cells { id: asked.id, hashes: asked.hashes, groups: move groups, columns: asked.columns }
+}
+
+test "blobs come after their transactions, and the others hear the size that their version counts" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(41, 2, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let seed: u64 = 12
+            let n = some_node(1, 1000)?
+            let p = call_node(mut n, 1, 2, 1000)?
+            p.start_with(mut n, 72)?
+            let old = call_node(mut n, 2, 3, 1000)?
+            old.start(mut n)?
+            let new = call_node(mut n, 3, 4, 1000)?
+            new.start_with(mut n, 72)?
+            let g = some_goods(mut seed, 40)?
+            p.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
+            assert p.count(16 + wire.GET_POOLED) == 1 && p.count(16 + wire.GET_CELLS) == 0
+            p.say(mut n, wire.POOLED, g.halves(p)?)?
+            let (rounds, here) = (0u64, 0u64)
+            let order: Vec<[u8; 32]> = []
+            while here < 40 {
+                rounds += 1
+                assert p.count(16 + wire.GET_CELLS) == rounds
+                let answer = g.cells(p)?
+                for it in answer.hashes { order.push(it) }
+                let size: u64 = 0
+                for it in answer.groups { size += it.len() }
+                // Each question is as long as it may be, but for the last one.
+                assert size <= BLOBS_AT_ONCE * wire.BLOB_SIZE
+                assert size > (BLOBS_AT_ONCE - 2) * wire.BLOB_SIZE || here + answer.hashes.len() == 40
+                p.say(mut n, wire.CELLS, answer.encode())?
+                let now = state.with_mutex { m => m.pool.len() }
+                assert now == here + answer.hashes.len()
+                here = now
+            }
+            assert order == wire.GetByHash.decode(p.last(wire.GET_POOLED), false)?.hashes
+            assert rounds >= 3 && n.wants.is_empty() && n.peers[0].halves.is_empty()
+            for k in 0..40 {
+                let it = g.heard[k]
+                assert Chain.pooled(it.hash) == .Some(g.all[k].clone())
+            }
+
+            old.now = p.now
+            old.wait(mut n, 500)?
+            new.swap(mut n)?
+            p.swap(mut n)?
+            assert p.count(16 + wire.ANNOUNCED) == 0
+            let (all, _) = wire.decode_announced(old.last(wire.ANNOUNCED), 71)?
+            let (short, columns) = wire.decode_announced(new.last(wire.ANNOUNCED), 72)?
+            assert all.len() == 40 && short.len() == 40 && columns == wire.ALL_COLUMNS
+            for k in 0..40 {
+                let i = g.find(all[k].hash).get()?
+                assert all[k].size == g.all[i].len() && short[k].hash == all[k].hash
+                assert short[k].size == wire.without_blobs(g.all[i])?.len()
+            }
+        }
+    }
+}
+
+/// Answers of a node on version 72 that break a rule, by number, and what this node says to them
+priv fn give_badly(which: u64, mut seed: u64, g: Goods, mut p: Puppet, mut n: Node) -> str
+    needs { Chain, keys.Curve, std.sys.Random } fails { wire.Bad, std.NotFound } {
+    let asked = wire.GetByHash.decode(p.last(wire.GET_POOLED), false)?
+    if which < 2 {
+        let bytes = g.all[0].clone()
+        if which == 1 {
+            // The commitments and proofs of another one with as many blobs
+            let other = some_transaction(mut seed, 3)
+            while wire.blobs_of(other)?.len() != wire.blobs_of(bytes)?.len() { other = some_transaction(mut seed, 3) }
+            let (l, m) = (wire.List.open(bytes[1..])?, wire.List.open(other[1..])?)
+            let items = std.slice.to_vec(l.raw()?)
+            m.skip()?
+            items.push_bytes(m.rest())
+            let mixed: Vec<u8> = [3]
+            wire.push_list(mut mixed, items)
+            bytes = wire.without_blobs(mixed)?
+        }
+        let item: Vec<u8> = []
+        wire.push_transaction(mut item, bytes)
+        p.say(mut n, wire.POOLED, wire.Answer { id: asked.id, is_cut: false, items: [move item] }.encode(false))?
+        return if which == 0 { "blobs that this version leaves out" } else { "another commitment than the transaction names" }
+    }
+    p.say(mut n, wire.POOLED, g.halves(p)?)?
+    let c = g.cells(p)?
+    let why = "blobs that don't fit their transaction"
+    if which == 2 {
+        c.hashes[0] = [7; 32]
+        why = "cells of a transaction that nobody asked for"
+    } else if which == 3 {
+        c.hashes[1] = c.hashes[0]
+        c.groups[1] = c.groups[0].clone()
+        why = "the same cells twice"
+    } else if which == 4 {
+        c.groups[0].truncate(wire.CELL_SIZE * 63)
+        why = "other cells than it says"
+    } else if which == 5 {
+        c.groups[0].append_copy(std.slice.to_vec(c.groups[0][..wire.BLOB_SIZE]))
+        why = "a wrong number of cells"
+    } else if which == 6 {
+        // One cell of the other half, as it says
+        c.columns.bits[8] = 1
+        for k in 0..2 { c.groups[k] = Vec.filled(c.groups[k].len() / 64 * 65, 0u8) }
+        why = "cells that nobody asked for"
+    } else {
+        c.groups[0][5] = c.groups[0][5] ^ 1
+    }
+    p.say(mut n, wire.CELLS, c.encode())?
+    why
+}
+
+test "whoever gives wrong blobs has to go, and somebody else is asked" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        for which in 0..8 {
+            let state = std.sync.Shared.new_mutex<Memory>(some_chain(42, 2, 1)?)
+            defer std.sync.Shared.release_mutex(move state)
+            provide { Chain.Memory(state.share()) } {
+                let seed: u64 = 100 + which
+                let n = some_node(1, 1000)?
+                let p = call_node(mut n, 1, 2, 1000)?
+                p.start_with(mut n, 72)?
+                let q = call_node(mut n, 2, 3, 1000)?
+                q.start_with(mut n, 72)?
+                let _ = heard(mut n)
+                let g = some_goods(mut seed, 2)?
+                p.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
+                q.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
+                assert q.count(16 + wire.GET_POOLED) == 0
+                // Only the pool can tell whether blobs are right.
+                if which == 7 { state.with_mutex { m => m.verdict = .Some(.WrongBlobs) } }
+                let why = give_badly(which, mut seed, g, mut p, mut n)?
+                state.with_mutex { m => m.verdict = .None }
+                assert ending(mut n) == why
+                assert state.with_mutex { m => m.pool.is_empty() }
+
+                q.now = p.now
+                q.wait(mut n, 100)?
+                assert q.count(16 + wire.GET_POOLED) == 1
+                q.say(mut n, wire.POOLED, g.halves(q)?)?
+                q.say(mut n, wire.CELLS, g.cells(q)?.encode())?
+                assert state.with_mutex { m => m.pool.len() } == 2 && n.wants.is_empty() && n.ready().len() == 1
+            }
+        }
+    }
+}
+
+test "cells that aren't there come from somebody else, and those after them from the same node" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        for which in 0..5 {
+            let state = std.sync.Shared.new_mutex<Memory>(some_chain(43, 2, 1)?)
+            defer std.sync.Shared.release_mutex(move state)
+            provide { Chain.Memory(state.share()) } {
+                let seed: u64 = 200 + which
+                let n = some_node(1, 1000)?
+                let p = call_node(mut n, 1, 2, 1000)?
+                p.start_with(mut n, 72)?
+                let q = call_node(mut n, 2, 3, 1000)?
+                q.start_with(mut n, 72)?
+                let _ = heard(mut n)
+                let g = some_goods(mut seed, 5)?
+                p.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
+                q.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
+                p.say(mut n, wire.POOLED, g.halves(p)?)?
+                let c = g.cells(p)?
+                assert c.hashes.len() == 5
+                let from_other: u64 = 5
+                if which == 0 {
+                    // The first and the third. The second one isn't there, and the last two may have been too much.
+                    let some = wire.Cells {
+                        id: c.id, hashes: [c.hashes[0], c.hashes[2]], groups: [c.groups[0].clone(), c.groups[2].clone()], columns: c.columns,
+                    }
+                    p.say(mut n, wire.CELLS, some.encode())?
+                    assert state.with_mutex { m => m.pool.len() } == 2
+                    let again = g.cells(p)?
+                    assert again.hashes == [c.hashes[3], c.hashes[4]]
+                    p.say(mut n, wire.CELLS, again.encode())?
+                    assert state.with_mutex { m => m.pool.len() } == 4
+                    from_other = 1
+                } else if which == 1 {
+                    // Only the first cell of each blob, which says that the others aren't there
+                    let groups: Vec<Vec<u8>> = []
+                    for it in c.groups {
+                        let group: Vec<u8> = []
+                        for k in 0..it.len() / wire.BLOB_SIZE {
+                            group.push_bytes(it[k * wire.BLOB_SIZE..k * wire.BLOB_SIZE + wire.CELL_SIZE])
+                        }
+                        groups.push(move group)
+                    }
+                    let one = wire.Columns { bits: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+                    p.say(mut n, wire.CELLS, wire.Cells { id: c.id, hashes: c.hashes.clone(), groups: move groups, columns: one }.encode())?
+                } else if which == 2 {
+                    p.say(mut n, wire.CELLS, wire.Cells { id: c.id, hashes: [], groups: [], columns: c.columns }.encode())?
+                } else if which == 3 {
+                    p.wait(mut n, 16_000)?
+                } else {
+                    n.lost(1)
+                }
+                q.now = p.now
+                q.wait(mut n, 100)?
+                assert n.ready().len() == if which == 4 { 1 } else { 2 }
+                let asked = wire.GetByHash.decode(q.last(wire.GET_POOLED), false)?
+                assert asked.hashes.len() == from_other
+                if which == 0 { assert asked.hashes == [c.hashes[1]] }
+                q.say(mut n, wire.POOLED, g.halves(q)?)?
+                q.say(mut n, wire.CELLS, g.cells(q)?.encode())?
+                assert state.with_mutex { m => m.pool.len() } == 5 && n.wants.is_empty()
+            }
+        }
+    }
+}
+
+test "a node leaves while its answer is looked at, and nothing of it is lost" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        for has_cells in [false, true] {
+            let state = std.sync.Shared.new_mutex<Memory>(some_chain(47, 2, 1)?)
+            defer std.sync.Shared.release_mutex(move state)
+            provide { Chain.Memory(state.share()) } {
+                let seed: u64 = 500
+                let n = some_node(1, 1000)?
+                let p = call_node(mut n, 1, 2, 1000)?
+                p.start_with(mut n, 72)?
+                let q = call_node(mut n, 2, 3, 1000)?
+                q.start_with(mut n, 72)?
+                let g = some_goods(mut seed, 3)?
+                p.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
+                q.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
+                let left: u64 = 3
+                if has_cells {
+                    p.say(mut n, wire.POOLED, g.halves(p)?)?
+                    let c = g.cells(p)?
+                    c.hashes.truncate(2)
+                    c.groups.truncate(2)
+                    p.link.send(16 + wire.CELLS, c.encode())?
+                    left = 1
+                } else {
+                    p.link.send(16 + wire.POOLED, g.halves(p)?)?
+                }
+                n.feed(1, p.link.going)
+                assert n.jobs.len() == 1
+                n.lost(1)
+                let _ = work(mut n)
+                assert state.with_mutex { m => m.pool.len() } == 3 - left
+
+                q.now = p.now
+                q.wait(mut n, 100)?
+                assert wire.GetByHash.decode(q.last(wire.GET_POOLED), false)?.hashes.len() == left
+                q.say(mut n, wire.POOLED, g.halves(q)?)?
+                q.say(mut n, wire.CELLS, g.cells(q)?.encode())?
+                assert state.with_mutex { m => m.pool.len() } == 3 && n.wants.is_empty()
+            }
+        }
+    }
+}
+
+test "a node with only some cells isn't asked for transactions with blobs" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(44, 2, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let seed: u64 = 300
+            let n = some_node(1, 1000)?
+            let p = call_node(mut n, 1, 2, 1000)?
+            p.start_with(mut n, 72)?
+            let g = some_goods(mut seed, 1)?
+            let plain = announce(some_transaction(mut seed, 2)).get()?
+            let body = wire.encode_announced([g.heard[0], plain], 72)
+            // All cells but number 63
+            body[body.len() - 9] = 0x7f
+            p.say(mut n, wire.ANNOUNCED, body.clone())?
+            assert wire.GetByHash.decode(p.last(wire.GET_POOLED), false)?.hashes == [plain.hash]
+            // Those that are the blob are enough.
+            for i in 0..8 { body[body.len() - 8 + i] = 0 }
+            body[body.len() - 9] = 0xff
+            p.say(mut n, wire.ANNOUNCED, body)?
+            assert n.wants.len() == 2 && n.ready().len() == 1
+        }
+    }
+}
+
+/// What a node answers on version 72 to a question for cells
+priv fn cells_of(hashes: Vec<[u8; 32]>, columns: wire.Columns) -> wire.Cells needs { Chain } fails { wire.Bad } {
+    let lane = wire.Lane { protocol: .Eth, version: 72, at: 16, count: 22 }
+    let m = serve(lane, wire.GET_CELLS, wire.GetCells { id: 9, hashes: hashes.clone(), columns }.encode())?
+    assert m.id == wire.CELLS
+    let out = wire.Cells.decode(m.body, 64)?
+    assert out.id == 9 && out.columns == columns
+    out
+}
+
+test "what a node gives of its pool on version 72" {
+    let memory = some_chain(45, 1, 1)?
+    let seed: u64 = 400
+    let g = some_goods(mut seed, 70)?
+    for k in 0..70 { memory.pool.push(Pooled { it: g.heard[k], bytes: g.all[k].clone() }) }
+    let plain = some_transaction(mut seed, 2)
+    let other = announce(plain).get()?
+    memory.pool.push(Pooled { it: other, bytes: plain.clone() })
+    let state = std.sync.Shared.new_mutex<Memory>(move memory)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { Chain.Memory(state.share()) } {
+        // Transactions with and without blobs
+        for version in [71u64, 72] {
+            let lane = wire.Lane { protocol: .Eth, version, at: 16, count: 20 }
+            let question = wire.GetByHash { id: 5, first: 0, hashes: [g.heard[3].hash, other.hash] }
+            let answer = wire.Answer.decode(serve(lane, wire.GET_POOLED, question.encode(false))?.body, false, 2)?
+            assert wire.transaction_of(answer.items[1])? == plain
+            assert wire.transaction_of(answer.items[0])? == if version == 71 { g.all[3].clone() } else { wire.without_blobs(g.all[3])? }
+        }
+        assert !is_question(wire.Lane { protocol: .Eth, version: 71, at: 16, count: 20 }, wire.GET_CELLS)
+
+        // Single cells, from both halves. The second one is the first one again in this chain.
+        let some = wire.Columns { bits: [2, 0, 0, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 0, 0, 0, 0x80] }
+        let (a, b) = (g.heard[1].hash, g.heard[2].hash)
+        let out = cells_of([a, [5; 32], other.hash, b], some)?
+        assert out.hashes == [a, b]
+        for k in 0..2 {
+            let right: Vec<u8> = []
+            for blob in wire.blobs_of(g.all[k + 1])? {
+                for i in [1u64, 63, 0, 63] { right.push_bytes(blob[i * wire.CELL_SIZE..(i + 1) * wire.CELL_SIZE]) }
+            }
+            assert out.groups[k] == right
+        }
+
+        // Limits: as many transactions, as many bytes and as many second halves as one answer may have
+        let all: Vec<[u8; 32]> = []
+        for it in g.heard { all.push(it.hash) }
+        let one = wire.Columns { bits: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+        assert cells_of(all, one)?.hashes.len() == MOST_CELL_GROUPS
+        let size: u64 = 0
+        for it in cells_of(all, wire.BLOB_COLUMNS)?.groups { size += it.len() }
+        assert size >= MOST_ANSWER && size < MOST_ANSWER + 2 * wire.BLOB_SIZE
+        let last = wire.Columns { bits: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80] }
+        let made: u64 = 0
+        for it in cells_of(all, last)?.groups { made += it.len() / wire.CELL_SIZE }
+        assert made == MOST_SECOND_HALVES || made == MOST_SECOND_HALVES + 1
+        assert cells_of(all, wire.NO_COLUMNS)?.hashes.is_empty() && cells_of([], wire.ALL_COLUMNS)?.hashes.is_empty()
+    }
+}
+
+test "two nodes speak the highest version that both have" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        for version in [69u64, 70, 71, 72] {
+            let chain = some_chain(46, 6, 2)?
+            let last = chain.blocks[6].facts.hash
+            let shorter = first_part(chain, 1)?
+            let a = std.sync.Shared.new_mutex<Memory>(move chain)
+            defer std.sync.Shared.release_mutex(move a)
+            let b = std.sync.Shared.new_mutex<Memory>(move shorter)
+            defer std.sync.Shared.release_mutex(move b)
+            let p = new_pair(version)?
+            p.b.settings.most_eth = version
+            p.pass(a, b, 2)
+            let news = heard(mut p.a)
+            assert news[0] is .Connected { version: spoken, .. } && spoken == version
+            let seed = version
+            for i in 0..6 {
+                let transaction = some_transaction(mut seed, 3 - i % 2)
+                if i < 3 { put_in(mut p.a, a, transaction) } else { put_in(mut p.b, b, transaction) }
+            }
+            provide { Chain.Memory(b.share()) } { p.b.want_block(last) }
+            p.pass(a, b, 10)
+            assert pool_of(a).len() == 6 && pool_of(b).len() == 6
+            assert provide { Chain.Memory(b.share()) } { Chain.hash_at(6) } == .Some(last)
+        }
+    }
+}

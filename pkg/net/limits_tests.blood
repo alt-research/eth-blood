@@ -118,7 +118,7 @@ priv fn new_names(from: u64, count: u64) -> Vec<wire.Announced> {
     for i in from..from + count {
         let hash: [u8; 32] = [0xaa; 32]
         std.bytes.store_u64_be_slice(mut hash, 0, i)
-        all.push(wire.Announced { hash, kind: 2, size: 200 })
+        all.push(wire.Announced { hash, kind: 2, size: 200, short: 200 })
     }
     all
 }
@@ -129,7 +129,7 @@ test "what one node announces is wanted only up to 4096, and four nodes can have
         defer std.sync.Shared.release_mutex(move state)
         provide { Chain.Memory(state.share()) } {
             let (n, p) = ready_node(2)?
-            for k in 0..5u64 { p.link.send(16 + wire.ANNOUNCED, wire.encode_announced(new_names(4000 * k, 4000)))? }
+            for k in 0..5u64 { p.link.send(16 + wire.ANNOUNCED, wire.encode_announced(new_names(4000 * k, 4000), 71))? }
             n.feed(1, p.link.going)
             p.link.going = []
             // 256 of them were asked for after the first message.
@@ -138,7 +138,7 @@ test "what one node announces is wanted only up to 4096, and four nodes can have
             let all: Vec<Puppet> = []
             call_with_many(mut n, 11, 6, mut all)?
             for i in 0..all.len() {
-                all[i].link.send(16 + wire.ANNOUNCED, wire.encode_announced(new_names(1_000_000, 10)))?
+                all[i].link.send(16 + wire.ANNOUNCED, wire.encode_announced(new_names(1_000_000, 10), 71))?
                 all[i].swap(mut n)?
             }
             assert n.wants.len() == 4096 + 256 + 10
@@ -331,5 +331,32 @@ test "a body with 65,536 withdrawals" {
         let items: Vec<u8> = [0xc0, 0xc0]
         wire.push_list(mut items, inner)
         assert (try { roots_of_body(wire.as_list(items), 10)?.is_some() } catch { wire.Bad { .. } => false }) == is_right
+    }
+}
+
+/// Before version 70 nobody can cut the receipts of a block, so they come in one piece.
+test "receipts may be longer than other answers where they can't be cut" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(48, 2, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            for (version, is_for_receipts, end) in [
+                (69u64, true, "still there"), (69, false, "too long a message"), (70, true, "too long a message"), (72, true, "too long a message"),
+            ] {
+                let n = some_node(1, 1000)?
+                let p = call_node(mut n, 1, 2, 1000)?
+                p.start_with(mut n, version)?
+                let hashes: Vec<[u8; 32]> = [[7; 32]]
+                let some_headers = Question.Headers(wire.GetHeaders { id: 0, start: wire.Start.Number(1), limit: 1, skip: 0, is_reverse: false })
+                let question = if is_for_receipts { Question.Receipts { hashes: move hashes, first: 0 } } else { some_headers }
+                let .Some(id) = n.ask(1, move question) else { assert false }
+                let long: Vec<u8> = []
+                wire.push_string(mut long, Vec.filled(MOST_TAKEN + 1, 0u8))
+                let answer = wire.Answer { id, is_cut: false, items: [wire.as_list(long)] }
+                p.link.send(16 + if is_for_receipts { wire.RECEIPTS } else { wire.HEADERS }, answer.encode(version >= 70))?
+                n.feed(1, p.link.going)
+                assert ending(mut n) == end
+            }
+        }
     }
 }

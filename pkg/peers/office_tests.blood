@@ -128,7 +128,11 @@ priv layer Telling(t: std.sync.Shared<std.sync.Mutex<Tale>>): rpc.Chain {
     fn waits() -> Vec<rpc.Waits> {
         t.with_mutex { m =>
             let all: Vec<rpc.Waits> = []
-            for it in m.pool { all.push(rpc.Waits { hash: evm.keccak(it), kind: it[0], size: it.len() }) }
+            for it in m.pool {
+                let blobs = try { wire.blobs_of(it)?.len() } catch { wire.Bad { .. } => 0 }
+                let hash = try { word_of(wire.hash_of(it)?) } catch { wire.Bad { .. } => evm.keccak(it) }
+                all.push(rpc.Waits { hash, kind: it[0], size: it.len(), blobs })
+            }
             all
         }
     }
@@ -291,7 +295,7 @@ test "transactions from other nodes" {
         provide { Telling(tale), NoStates } {
             provide { Served(office) } {
                 let good: Vec<u8> = [2, 0xc3, 1, 2, 3]
-                let it = net.announce(good) ?? wire.Announced { kind: 0, size: 0, hash: [0; 32] }
+                let it = net.announce(good) ?? wire.Announced { kind: 0, size: 0, short: 0, hash: [0; 32] }
                 assert net.Chain.lacks(it) && net.Chain.offer(good) == .New && net.Chain.offer(good) == .Known
                 assert !net.Chain.lacks(it) && net.Chain.pending(9) == [it] && net.Chain.pooled(it.hash) == .Some(good)
                 assert net.Chain.offer([2, 0xc1, 5]) == .Bad && net.Chain.offer([2, 0xc2, 5, 5]) == .Refused
@@ -309,6 +313,28 @@ test "transactions from other nodes" {
                 assert choose(office, uint.U256.from_u64(99))? == "syncing" && !net.Chain.lacks(refused)
             }
             assert !first.is_zero()
+        }
+    }? }
+}
+
+test "the pool's transactions have both sizes, also if the client got them itself" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale), NoStates } {
+            let blobs: Vec<Vec<u8>> = [Vec.zeroed_u8(wire.BLOB_SIZE), Vec.zeroed_u8(wire.BLOB_SIZE), Vec.zeroed_u8(wire.BLOB_SIZE)]
+            let items: Vec<u8> = [0xc3, 1, 2, 3, 1]
+            wire.push_strings(mut items, blobs)
+            wire.push_strings(mut items, [Vec.filled(144, 5u8)])
+            wire.push_strings(mut items, [Vec.filled(3 * 128 * 48, 6u8)])
+            let whole: Vec<u8> = [3]
+            wire.push_list(mut whole, items)
+            tale.with_mutex { m => m.pool.push(whole.clone()) }
+            let block = tale_blocks(first, 1, 1, 1)
+            assert office.take_given(block[0].block)? is .Valid && choose(office, block[0].hash)? == "valid"
+            office.refresh()?
+            provide { Served(office) } {
+                let it = net.announce(whole) ?? fail rpc.Unavailable { why: "not a transaction" }
+                assert net.Chain.pending(9) == [it] && it.size == whole.len() && it.short < it.size - 3 * wire.BLOB_SIZE
+            }
         }
     }? }
 }

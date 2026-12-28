@@ -1,0 +1,196 @@
+/// Blobs in cells, since version 72 of `eth` (EIP-8070): transactions go around without their blobs, and whoever wants the blobs asks for
+/// cells of them.
+namespace wire
+
+pub const GET_CELLS: u64 = 20
+pub const CELLS: u64 = 21
+
+pub const CELL_SIZE: u64 = 2048
+/// The first half of these is the blob itself, and the other half follows from it.
+pub const CELLS_OF_A_BLOB: u64 = 128
+pub const BLOB_SIZE: u64 = CELL_SIZE * CELLS_OF_A_BLOB / 2
+/// How many blobs a transaction may have (EIP-7594)
+pub const MOST_BLOBS: u64 = 6
+
+/// Some of a blob's cells. Cell `i` is bit `i % 8` of byte `i / 8`, as all clients have it. The texts didn't say so yet on 28 December 2026:
+/// two pull requests that would add it, ethereum/EIPs#12054 and ethereum/devp2p#293, were open.
+@derive(Copy, Eq, Show)
+pub struct Columns { pub bits: [u8; 16] }
+
+pub const NO_COLUMNS: Columns = Columns { bits: [0; 16] }
+pub const ALL_COLUMNS: Columns = Columns { bits: [0xff; 16] }
+/// Those that are the blob itself
+pub const BLOB_COLUMNS: Columns = Columns { bits: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+pub fn Columns.has(c: Columns, i: u64) -> bool requires i < 128 { c.bits[i / 8] >> (i % 8).to_u8() & 1 == 1 }
+
+pub fn Columns.count(c: Columns) -> u64 {
+    let sum: u64 = 0
+    for i in 0..CELLS_OF_A_BLOB { if c.has(i) { sum += 1 } }
+    sum
+}
+
+/// Whether `other` has all of these too
+pub fn Columns.is_in(c: Columns, other: Columns) -> bool {
+    for i in 0..16 { if c.bits[i] & other.bits[i] != c.bits[i] { return false } }
+    true
+}
+
+priv fn read_columns(mut l: List) -> Columns fails { Bad } {
+    let bits: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut bits[..], l.exactly(16)?)
+    Columns { bits }
+}
+
+/// A question for the same cells of all blobs of some transactions
+pub struct GetCells { pub id: u64, pub hashes: Vec<[u8; 32]>, pub columns: Columns }
+
+pub fn GetCells.encode(g: GetCells) -> Vec<u8> {
+    let items: Vec<u8> = []
+    push_number(mut items, g.id)
+    push_hashes(mut items, g.hashes)
+    push_string(mut items, g.columns.bits)
+    as_list(items)
+}
+
+pub fn GetCells.decode(body: [u8]) -> GetCells fails { Bad } {
+    let l = List.open(body)?
+    let (id, hashes, columns) = (l.number()?, l.first_hashes(MOST_WANTED)?, read_columns(mut l)?)
+    l.close()?
+    GetCells { id, hashes: move hashes, columns }
+}
+
+/// The answer. `groups` has the cells of each transaction one after the other: first all of its first blob, then those of the next one.
+pub struct Cells { pub id: u64, pub hashes: Vec<[u8; 32]>, pub groups: Vec<Vec<u8>>, pub columns: Columns }
+
+pub fn Cells.encode(c: Cells) -> Vec<u8> {
+    let groups: Vec<u8> = []
+    for group in c.groups {
+        let cells: Vec<u8> = Vec.with_capacity(group.len() + group.len() / CELL_SIZE * 3)
+        for i in 0..group.len() / CELL_SIZE { push_string(mut cells, group[i * CELL_SIZE..(i + 1) * CELL_SIZE]) }
+        push_list(mut groups, cells)
+    }
+    let items: Vec<u8> = []
+    push_number(mut items, c.id)
+    push_hashes(mut items, c.hashes)
+    push_list(mut items, groups)
+    push_string(mut items, c.columns.bits)
+    as_list(items)
+}
+
+/// Reads an answer to a question for the cells of `most` transactions. Each group has whole blobs' worth of the cells that it names.
+pub fn Cells.decode(body: [u8], most: u64) -> Cells fails { Bad } {
+    let l = List.open(body)?
+    let (id, hashes) = (l.number()?, l.hashes(most)?)
+    let groups: Vec<Vec<u8>> = []
+    let all = l.list()?
+    while !all.is_done() {
+        if groups.len() == hashes.len() { fail Bad { why: "cells of a transaction without a name" } }
+        let group: Vec<u8> = []
+        let inner = all.list()?
+        while !inner.is_done() {
+            if group.len() == MOST_BLOBS * CELLS_OF_A_BLOB * CELL_SIZE { fail Bad { why: "too many cells" } }
+            group.push_bytes(inner.exactly(CELL_SIZE)?)
+        }
+        groups.push(move group)
+    }
+    if groups.len() != hashes.len() { fail Bad { why: "a transaction without cells" } }
+    let columns = read_columns(mut l)?
+    l.close()?
+    let size = columns.count() * CELL_SIZE
+    for it in groups { if if size == 0 { !it.is_empty() } else { it.len() % size != 0 } { fail Bad { why: "other cells than it says" } } }
+    Cells { id, hashes: move hashes, groups: move groups, columns }
+}
+
+/// The list in a transaction with blobs, before anything of it is read: the transaction itself, a version, blobs, commitments and proofs
+priv fn open_wrapped(transaction: [u8]) -> List fails { Bad } {
+    if transaction.is_empty() || transaction[0] != 3 { fail Bad { why: "not a transaction with blobs" } }
+    let l = List.open(transaction[1..])?
+    if !l.is_list_next() { fail Bad { why: "a transaction without its commitments" } }
+    l
+}
+
+priv fn wrap(items: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(items.len() + 10)
+    out.push(3)
+    push_list(mut out, items)
+    out
+}
+
+/// A transaction with an empty list in the place of its blobs
+pub fn without_blobs(transaction: [u8]) -> Vec<u8> fails { Bad } {
+    let l = open_wrapped(transaction)?
+    let items = std.slice.to_vec(l.raw()?)
+    items.push_bytes(l.raw()?)
+    let _ = l.list()?
+    items.push(0xc0)
+    items.push_bytes(l.rest())
+    wrap(items)
+}
+
+/// The same the other way round: puts blobs, one after the other, in the place of the empty list.
+pub fn with_blobs(transaction: [u8], blobs: [u8]) -> Vec<u8> fails { Bad } {
+    let l = open_wrapped(transaction)?
+    let items: Vec<u8> = Vec.with_capacity(transaction.len() + blobs.len() + 64)
+    items.push_bytes(l.raw()?)
+    items.push_bytes(l.raw()?)
+    if !l.list()?.is_done() { fail Bad { why: "a transaction that has its blobs" } }
+    let inner: Vec<u8> = Vec.with_capacity(blobs.len() + 32)
+    for i in 0..blobs.len() / BLOB_SIZE { push_string(mut inner, blobs[i * BLOB_SIZE..(i + 1) * BLOB_SIZE]) }
+    push_list(mut items, inner)
+    items.push_bytes(l.rest())
+    wrap(items)
+}
+
+/// The blobs of a transaction, or none if it came without them
+pub fn blobs_of(transaction: [u8]) -> Vec<Vec<u8>> fails { Bad } {
+    let l = open_wrapped(transaction)?
+    l.skip()?
+    l.skip()?
+    l.strings(MOST_BLOBS, BLOB_SIZE)?
+}
+
+/// Checks a transaction that came without its blobs, as far as that goes without them, and says how many it has: all commitments have to be
+/// those that it names, and for each there have to be proofs of all cells.
+pub fn count_missing_blobs(transaction: [u8]) -> u64 fails { Bad } {
+    let l = open_wrapped(transaction)?
+    let own = l.list()?
+    for _ in 0..10 { own.skip()? }
+    let names = own.hashes(MOST_BLOBS)?
+    if names.is_empty() { fail Bad { why: "no blobs in a transaction with blobs" } }
+    if l.number()? != 1 { fail Bad { why: "not the proofs of cells" } }
+    if !l.list()?.is_done() { fail Bad { why: "blobs that this version leaves out" } }
+    let commitments = l.list()?
+    for name in names {
+        let hash = std.crypto.sha256(commitments.exactly(48)?)
+        hash[0] = 1
+        if hash != name { fail Bad { why: "another commitment than the transaction names" } }
+    }
+    commitments.close()?
+    let proofs = l.list()?
+    for _ in 0..names.len() * CELLS_OF_A_BLOB { let _ = proofs.exactly(48)? }
+    proofs.close()?
+    l.close()?
+    names.len()
+}
+
+/// The length of a list with so many bytes in it
+priv fn list_size(len: u64) -> u64 { len + 1 + (if len < 56 { 0 } else { (71 - len.leading_zeros()) / 8 }) }
+
+/// How long a transaction is without its blobs. One that comes in no form with blobs is as long as it is.
+pub fn short_size(transaction: [u8]) -> u64 {
+    try {
+        let l = open_wrapped(transaction)?
+        let all = l.rest().len()
+        l.skip()?
+        l.skip()?
+        1 + list_size(all - l.raw()?.len() + 1)
+    } catch { Bad { .. } => transaction.len() }
+}
+
+/// The same for one whose bytes aren't at hand: it is so long with so many blobs.
+pub fn size_without_blobs(size: u64, blobs: u64) -> u64 {
+    if blobs == 0 { return size }
+    // The kind, and the head of the list, which has four bytes from 65,536 bytes on. One blob is twice as long.
+    1 + list_size(size - 5 - list_size(blobs * (BLOB_SIZE + 4)) + 1)
+}

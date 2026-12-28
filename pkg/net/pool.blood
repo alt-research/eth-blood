@@ -1,4 +1,6 @@
-/// How transactions get from node to node: by their hashes first. Each one is asked of one node at a time.
+/// How transactions get from node to node: by their hashes first. Each one is asked of one node at a time. From version 72 of `eth` on
+/// blobs don't come with their transactions, and this node asks for them after that. It always wants whole blobs, and from the
+/// same node, so that it is clear who gave wrong ones.
 namespace net
 
 /// What a node has said about a transaction
@@ -39,10 +41,14 @@ fn Node.offer(mut n: Node, i: u64, move all: Vec<Vec<u8>>, move heard: Vec<wire.
 
 fn Node.take_announced(mut n: Node, i: u64, body: Vec<u8>) needs { Chain } fails { wire.Bad } {
     let conn = n.peers[i].conn
-    let all = wire.decode_announced(body)?
+    let .Some(lane) = n.peers[i].lane(.Eth) else { return }
+    let (all, columns) = wire.decode_announced(body, lane.version)?
     n.peers[i].charge(HASH_COST * all.len())
+    let has_blobs = wire.BLOB_COLUMNS.is_in(columns)
     for it in all {
         n.peers[i].known.add(it.hash)
+        // A node that has only some cells of the blobs can't help this one.
+        if it.kind == 3 && !has_blobs { continue }
         let source = Source { conn, kind: it.kind, size: it.size }
         let id = Id { bytes: it.hash }
         if n.wants.contains(id) {
@@ -66,10 +72,11 @@ priv fn Node.change_want(mut n: Node, id: Id, change: (mut Want) -> ()) {
     n.wants.insert(id, move want)
 }
 
-/// Asks a node for the next transactions that this one wants from there.
+/// Asks a node for the next transactions that this one wants from there, or for the blobs of those that it got last.
 fn Node.ask_pooled(mut n: Node, i: u64) {
-    if n.peers[i].taken == n.peers[i].wants.len() || !n.can_ask(i) { return }
+    if n.peers[i].taken == n.peers[i].wants.len() && n.peers[i].halves.is_empty() || !n.can_ask(i) { return }
     if n.peers[i].asked.any({ it => it.purpose == .Pool }) || n.peers[i].offered >= MOST_OFFERED { return }
+    if !n.peers[i].halves.is_empty() { return n.ask_cells(i) }
     let (hashes, size): (Vec<[u8; 32]>, u64) = ([], 0)
     while n.peers[i].taken < n.peers[i].wants.len() && hashes.len() < ASKED_AT_ONCE && size < ASKED_SIZE {
         let hash = n.peers[i].wants[n.peers[i].taken]
@@ -86,6 +93,22 @@ fn Node.ask_pooled(mut n: Node, i: u64) {
     }
     if hashes.is_empty() { return }
     let _ = n.ask_peer(i, Question.Pooled(move hashes), .Pool)
+}
+
+priv fn Node.ask_cells(mut n: Node, i: u64) {
+    let (now, later): (Vec<Half>, Vec<Half>) = ([], [])
+    let blobs: u64 = 0
+    for it in move std.mem.take(mut n.peers[i].halves) {
+        let has_room = now.is_empty() || now.len() < CELLS_ASKED_AT_ONCE && blobs + it.blobs <= BLOBS_AT_ONCE
+        if later.is_empty() && has_room {
+            blobs += it.blobs
+            now.push(move it)
+        } else {
+            later.push(move it)
+        }
+    }
+    n.peers[i].halves = move later
+    let _ = n.ask_peer(i, Question.Cells(move now), .Pool)
 }
 
 /// The first source of a transaction doesn't have it, so the next one is asked.
@@ -113,8 +136,9 @@ fn Node.pass_on(mut n: Node, conn: u64, hash: [u8; 32]) {
 /// Transactions that this node has asked for. One that isn't what the other node has said counts as not given, and the node has to go.
 fn Node.take_pooled(mut n: Node, conn: u64, question: Question, move reply: Reply) {
     let .Pooled(hashes) = question else { return }
-    let .Pooled { all: got, heard: names } = move reply else { return }
+    let .Pooled { all: got, heard: names, lacking } = move reply else { return }
     let (all, heard): (Vec<Vec<u8>>, Vec<wire.Announced>) = ([], [])
+    let halves: Vec<Half> = []
     let (at, is_lie) = (0u64, false)
     for hash in hashes {
         if at == names.len() || names[at].hash != hash {
@@ -123,6 +147,7 @@ fn Node.take_pooled(mut n: Node, conn: u64, question: Question, move reply: Repl
         }
         let it = names[at]
         let bytes = std.mem.take(mut got[at])
+        let blobs = lacking[at]
         at += 1
         if n.wants.get_view(Id { bytes: hash }) is .Some(want) && want.sources[0].conn == conn {
             let said = want.sources[0]
@@ -132,17 +157,49 @@ fn Node.take_pooled(mut n: Node, conn: u64, question: Question, move reply: Repl
                 continue
             }
         }
+        if blobs > 0 {
+            halves.push(Half { hash, bytes: move bytes, blobs })
+            continue
+        }
         all.push(move bytes)
         heard.push(it)
     }
     let .Some(i) = n.find(conn) else {
         // It is gone, but they are here.
         if !all.is_empty() { n.jobs.push(Job { conn, work: Work.Offer { all: move all, heard: move heard } }) }
+        for it in halves { n.pass_on(conn, it.hash) }
         return
     }
+    // The last ones got all of their blobs before this node asked for these.
+    n.peers[i].halves = move halves
     if names.is_empty() { n.peers[i].trouble += 1 }
     n.offer(i, move all, move heard)
     if is_lie { n.end(i, .Breach, "transactions that aren't what it said", false) }
+}
+
+/// Transactions with the blobs that this node has asked for. Those that came none for are asked of others, but a node may stop when its
+/// answer gets long. So those after the last one that it gave are asked there again.
+fn Node.take_cells(mut n: Node, conn: u64, move question: Question, move reply: Reply) {
+    let .Cells(halves) = move question else { return }
+    let .Cells { all, heard } = move reply else { return }
+    let end: u64 = 0
+    for k in 0..halves.len() { if heard.any({ it => it.hash == halves[k].hash }) { end = k + 1 } }
+    let found = n.find(conn)
+    let again: Vec<Half> = []
+    let k: u64 = 0
+    for half in move halves {
+        k += 1
+        if heard.any({ it => it.hash == half.hash }) { continue }
+        if end > 0 && k > end && found.is_some() { again.push(move half) } else { n.pass_on(conn, half.hash) }
+    }
+    let .Some(i) = found else {
+        if !all.is_empty() { n.jobs.push(Job { conn, work: Work.Offer { all: move all, heard: move heard } }) }
+        return
+    }
+    if heard.is_empty() { n.peers[i].trouble += 1 }
+    for it in move std.mem.take(mut n.peers[i].halves) { again.push(move it) }
+    n.peers[i].halves = move again
+    n.offer(i, move all, move heard)
 }
 
 /// What the pool says about transactions
@@ -204,5 +261,5 @@ fn Node.tell_next(mut n: Node, i: u64) {
     n.peers[i].to_tell = std.slice.to_vec(n.peers[i].to_tell[count..])
     if now.is_empty() { return }
     for it in now { n.peers[i].known.add(it.hash) }
-    n.peers[i].send(lane, wire.ANNOUNCED, wire.encode_announced(now), n.now)
+    n.peers[i].send(lane, wire.ANNOUNCED, wire.encode_announced(now, lane.version), n.now)
 }
