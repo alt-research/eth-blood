@@ -78,7 +78,7 @@ def cuts(program, count, seed, dice, top):
         nonlocal number
         for disk, seen, now, _ in torn.replay(logs, first):
             for _ in range(moments[seen]):
-                how = dice.choice(("none", "all", "some", "pages", "sectors", "any", "any", "any"))
+                how = dice.choice(("none", "all", "some", "pages", "sectors", "names", "any", "any", "any"))
                 disk.write(top + "/cut%d" % number, dice, how)
                 yield one, number, how, max([step for when, step in done if when < now], default=0)
                 number += 1
