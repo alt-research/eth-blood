@@ -28,6 +28,8 @@ pub linear struct Node {
     priv front: std.sync.Shared<std.sync.Mutex<Front>>
     /// Reads the last states, as others do without the node
     priv states: std.sync.Shared<std.sync.Mutex<store.Database>>
+    /// Who has signed what came in lately
+    priv signers: std.sync.Shared<senders.Table>
     /// A write has failed, so nobody knows what is on the disk. The database has to be opened again.
     priv is_broken: bool
     /// What the last block needed that this client doesn't have, if that was the reason not to check it
@@ -108,7 +110,7 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
         Node {
             store: move s, index: move x, chain: chain.Chain.new(move rules, secret), options: move options,
             heads,
-            bad: [], front: move front, states: move states, is_broken: false,
+            bad: [], front: move front, states: move states, signers: std.sync.Shared.new(senders.Table.new(secret)), is_broken: false,
             unchecked: "", notes: move notes,
         }
     } catch {
@@ -123,7 +125,8 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
 }
 
 pub fn Node.close(move n: Node) needs { std.sys.Fs } {
-    let Node { store: s, index, front, states, .. } = move n
+    let Node { store: s, index, front, states, signers, .. } = move n
+    std.sync.Shared.release(move signers)
     store.let_go_of(move states)
     std.sync.Shared.release_mutex(move front)
     index.close_quiet()
@@ -219,10 +222,10 @@ pub fn Node.last_unchecked(n: Node) -> str { n.unchecked.clone() }
 /// wait for it.
 pub struct Arrived { priv hash: uint.U256, priv parent: uint.U256, priv ready: Result<chain.Ready, str> }
 
-pub fn read_arrived(block: [u8]) -> Arrived needs { std.tasks.Tasks } fails { evm.NotRlp } {
+pub fn read_arrived(block: [u8], signers: std.sync.Shared<senders.Table>) -> Arrived needs { std.tasks.Tasks } fails { evm.NotRlp } {
     let head: [u8] = rpc.header_bytes(block)?
     let parent = rpc.read_header(head)?.parent_hash
-    let ready: Result<chain.Ready, str> = try { .Ok(chain.read_with_tasks(std.slice.to_vec(block))?) } catch {
+    let ready: Result<chain.Ready, str> = try { .Ok(chain.read_with_signers(std.slice.to_vec(block), signers)?) } catch {
         evm.TooLong { } => .Err("the block is too long")
         evm.NotRlp { } => .Err("the block can't be read")
         evm.BadSignature { } => .Err("a transaction's signature is wrong")
@@ -332,6 +335,6 @@ fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, BlobCheck }
             try { put_back(n.states, n.front, heads.head.hash, old, prices)? } catch { rpc.Refused { .. } => {}, it => fail it }
             continue
         }
-        try { let _ = take_new(n.states, n.front, heads.head.hash, raw)? } catch { rpc.Refused { .. } => {}, it => fail it }
+        try { let _ = take_new(n.states, n.front, n.signers, heads.head.hash, raw)? } catch { rpc.Refused { .. } => {}, it => fail it }
     }
 }

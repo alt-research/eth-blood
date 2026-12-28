@@ -139,13 +139,17 @@ fn prices_after(network: rpc.Network, h: rpc.Header, hash: uint.U256) -> Prices 
 }
 
 /// Takes a transaction for the next blocks, if it could go into one after the block `head`.
-fn take_new(states: std.sync.Shared<std.sync.Mutex<store.Database>>, front: std.sync.Shared<std.sync.Mutex<Front>>, head: uint.U256, raw: [u8]) -> uint.U256
+fn take_new(
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, front: std.sync.Shared<std.sync.Mutex<Front>>, signers: std.sync.Shared<senders.Table>,
+    head: uint.U256, raw: [u8],
+) -> uint.U256
     needs { std.sys.Fs, BlobCheck } fails { rpc.Unavailable, rpc.Refused } {
     let network = std.sync.Shared.with_mutex(front) { mut f => f.network.clone() }
     try {
         store.state_at(states, head) { v =>
             let h = rpc.read_header(store.header_of(states, head)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
-            let new = read_new(raw, network, h.gas_limit)?
+            let found = senders.Found.new()
+            let new = read_new(raw, network, h.gas_limit, signers, mut found)?
             let record = store.account_in(states, v, new.sender)?
             let has = as_sender(record)
             if new.nonce < has.nonce { fail no("nonce too low: next nonce ${has.nonce}, tx nonce ${new.nonce}") }
@@ -161,11 +165,13 @@ fn take_new(states: std.sync.Shared<std.sync.Mutex<store.Database>>, front: std.
                 std.sync.Shared.with_mutex(front) { mut f => f.pool.look_at(new, has, prices)? }
                 if raw[0] == 4 {
                     if new.max_fee.lt(prices.gas) { fail no("max fee per gas less than block base fee: maxFeePerGas: ${new.max_fee}, baseFee: ${prices.gas}") }
-                    new.delegates = delegates_of(raw, network.chain_id)?
+                    new.delegates = delegates_of(raw, network.chain_id, signers, mut found)?
                 } else { check_proofs(new.blobs)? }
             }
             let hash = new.hash
             std.sync.Shared.with_mutex(front) { mut f => f.pool.add(new.clone(), has, prices)? }
+            // Only now, since anybody can send what the pool doesn't take.
+            std.sync.Shared.with(signers) { t => t.keep(found) }
             hash
         }?
     } catch {

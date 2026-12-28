@@ -1,0 +1,129 @@
+/// A table of signers that all tasks use at once. Nobody waits for it: who finds a place that is being written goes on as if nothing were
+/// there, and then finds the signer out itself. So a missing entry costs time, and never gives another answer.
+///
+/// The key is all that the answer depends on: the hash that was signed, and the whole signature. Two transactions with the same fields and
+/// different signatures have different entries. The place of a key depends on a secret, so nobody can aim at the place of another one.
+namespace senders
+
+/// How many signers there is room for, in pairs of places
+const PAIRS: u64 = 32_768
+
+/// A place has these words: a stamp, the hash, r, s, and the address with the parity in its highest bit.
+const WORDS: u64 = 16
+
+/// The stamp of a place that somebody is writing. An empty one has 0, and the others have even numbers, which grow with time.
+const BUSY: u64 = 1
+
+pub struct Table {
+    priv words: Vec<std.sync.Atomic<u64>>
+    priv key: std.crypto.SipKey
+    priv pairs: u64
+    priv written: std.sync.Atomic<u64>
+    /// How often nothing was there
+    priv missed: std.sync.Atomic<u64>
+}
+
+/// An empty table. `secret` has 32 random bytes that nobody else knows.
+pub fn Table.new(secret: [u8; 32]) -> Table { Table.with_pairs(secret, PAIRS) }
+
+/// The same with room for so many pairs. `new` is right for a client.
+pub fn Table.with_pairs(secret: [u8; 32], pairs: u64) -> Table {
+    let words: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(2 * pairs * WORDS)
+    for _ in 0..2 * pairs * WORDS { words.push(std.sync.Atomic.new(0u64)) }
+    // The client's other maps use the first half.
+    let own: [u8; 16] = [0; 16]
+    for i in 0..16 { own[i] = secret[16 + i] }
+    Table {
+        words: move words, key: std.crypto.SipKey.from_bytes(own), pairs, written: std.sync.Atomic.new(0u64),
+        missed: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// How often somebody had to find a signer out because nothing was there
+pub fn Table.missed(t: Table) -> u64 { t.missed.load(.Relaxed) }
+
+/// What is signed, and the signature
+@derive(Eq)
+struct Key { signed: uint.U256, is_odd: bool, r: uint.U256, s: uint.U256 }
+
+/// The words of an entry after its stamp
+priv fn Key.words(k: Key, who: uint.U256) -> [u64; 15] {
+    let (a, b, c, d) = (k.signed.limbs, k.r.limbs, k.s.limbs, who.limbs)
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2] | (if k.is_odd { 1u64 << 63 } else { 0 })]
+}
+
+/// The first of the key's two places
+fn Table.place(t: Table, k: Key) -> u64 {
+    let bytes: [u8; 96] = [0; 96]
+    let (a, b, c) = (k.signed.to_be_bytes(), k.r.to_be_bytes(), k.s.to_be_bytes())
+    for i in 0..32 {
+        bytes[i] = a[i]
+        bytes[32 + i] = b[i]
+        bytes[64 + i] = c[i]
+    }
+    t.key.hash13(bytes) % t.pairs * 2 * WORDS
+}
+
+/// The signer at this place, if the entry there has this key and nobody wrote it meanwhile
+priv fn Table.read(t: Table, at: u64, k: Key) -> Option<uint.U256> {
+    let stamp = t.words[at].load(.Acquire)
+    if stamp <= BUSY { return .None }
+    let want = k.words(uint.U256.ZERO)
+    // The first word differs almost always. All of them are read before the stamp is looked at again.
+    for i in 0..12 { if t.words[at + 1 + i].load(.Acquire) != want[i] { return .None } }
+    let (low, middle, high) = (t.words[at + 13].load(.Acquire), t.words[at + 14].load(.Acquire), t.words[at + 15].load(.Acquire))
+    if high >> 63 != want[14] >> 63 || t.words[at].load(.Acquire) != stamp { return .None }
+    .Some(uint.U256.from_limbs([low, middle, high << 1 >> 1, 0]))
+}
+
+fn Table.look(t: Table, k: Key) -> Option<uint.U256> {
+    let at = t.place(k)
+    if t.read(at, k) is .Some(who) { return .Some(who) }
+    t.read(at + WORDS, k)
+}
+
+/// Puts an entry into the older one of its two places. If somebody else is writing there, it is left out.
+fn Table.put(t: Table, k: Key, who: uint.U256) {
+    let at = t.place(k)
+    if t.read(at, k) is .Some(_) || t.read(at + WORDS, k) is .Some(_) { return }
+    let (first, second) = (t.words[at].load(.Relaxed), t.words[at + WORDS].load(.Relaxed))
+    let (at, old) = if second < first { (at + WORDS, second) } else { (at, first) }
+    if old == BUSY { return }
+    let (_, is_mine) = t.words[at].compare_exchange(old, BUSY, .AcqRel, .Relaxed)
+    if !is_mine { return }
+    let words = k.words(who)
+    // Whoever reads one of these new words sees afterwards that the stamp isn't the old one anymore.
+    for i in 0..15 { t.words[at + 1 + i].store(words[i], .Release) }
+    t.words[at].store(2 * (t.written.fetch_add(1, .Relaxed) + 1), .Release)
+}
+
+/// Who has signed a hash, as `evm.recover` says it. What isn't here is found out and kept.
+pub fn Table.recover(t: Table, signed: uint.U256, is_odd: bool, r: uint.U256, s: uint.U256) -> Option<uint.U256> {
+    let k = Key { signed, is_odd, r, s }
+    if t.look(k) is .Some(who) { return .Some(who) }
+    let _ = t.missed.fetch_add(1, .Relaxed)
+    let .Some(who) = evm.recover(signed, is_odd, r, s) else { return .None }
+    t.put(k, who)
+    .Some(who)
+}
+
+/// The signers of something that somebody has sent and nobody has judged yet. They come into the table only when it is taken. Otherwise
+/// anybody could fill the table with what nobody wants, and what the next block needs would be gone.
+pub struct Found { priv all: Vec<(Key, uint.U256)> }
+
+pub fn Found.new() -> Found { Found { all: [] } }
+
+/// Who has signed a hash, as `evm.recover` says it. What isn't in the table is found out, but not kept there.
+pub fn Found.recover(mut f: Found, t: Table, signed: uint.U256, is_odd: bool, r: uint.U256, s: uint.U256) -> Option<uint.U256> {
+    let k = Key { signed, is_odd, r, s }
+    for (own, who) in f.all { if own == k { return .Some(who) } }
+    let who = t.look(k) ?? {
+        let _ = t.missed.fetch_add(1, .Relaxed)
+        evm.recover(signed, is_odd, r, s) ?? return .None
+    }
+    f.all.push((k, who))
+    .Some(who)
+}
+
+/// Keeps what was found.
+pub fn Table.keep(t: Table, f: Found) { for (k, who) in f.all { t.put(k, who) } }

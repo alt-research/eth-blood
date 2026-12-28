@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [restart] [codes]
+    tools/drive.py ./ethblood [blocks] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [restart] [codes]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1.
@@ -11,6 +11,7 @@ import collections
 import copy
 import hashlib
 import hmac
+import importlib.util
 import http.client
 import json
 import os
@@ -768,7 +769,52 @@ def codes(client):
         client.kill()
 
 
-PARTS = {f.__name__: f for f in (blocks, blobs, crowd, abuse, fuzz, busy, steady, restart, codes)}
+def signers(client):
+    """Things that differ only in who has signed them. The client keeps signers, and with one of another signature somebody would pay for
+    what somebody else has sent."""
+    place = importlib.util.spec_from_file_location("random_chains", os.path.join(os.path.dirname(os.path.abspath(__file__)), "random-chains.py"))
+    chains = importlib.util.module_from_spec(place)
+    place.loader.exec_module(chains)
+    ask = client.public
+    address_of = lambda key: hexed(keccak(b"".join(x.to_bytes(32, "big") for x in times(key)))[12:])
+    head, at = client.first()
+    keys = (2, 3, 4)
+    for i, key in enumerate(keys):
+        ask("eth_sendRawTransaction", transaction(i, bytes.fromhex(address_of(key)[2:]), value=10**18))
+    built = [client.make(head, at + 12)]
+    hash_of = lambda i: built[i]["executionPayload"]["blockHash"]
+    sent = [ask("eth_sendRawTransaction", transaction(0, value=5, key=key)) for key in keys]
+    built.append(client.make(hash_of(0), at + 24))
+    seen = [ask("eth_getTransactionReceipt", hash)["from"] for hash in sent]
+    check("three transactions with the same fields", seen == [address_of(key) for key in keys], seen)
+    seen = [ask("eth_getTransactionCount", address_of(key), "latest") for key in keys] + [ask("eth_getBalance", TO, "latest")]
+    check("each of the three has paid once", seen == ["0x1", "0x1", "0x1", "0xf"], seen)
+    code = b"\xcc" * 20
+    ask("eth_sendRawTransaction", delegating(3, [[CHAIN, code, 1] + sign(key, keccak(b"\x05" + rlp([CHAIN, code, 1]))) for key in keys]))
+    built.append(client.make(hash_of(1), at + 36))
+    seen = [ask("eth_getCode", address_of(key), "latest") for key in (1, *keys)]
+    check("three authorizations with the same fields", seen == ["0x"] + [hexed(b"\xef\x01\0" + code)] * 3, seen)
+    # The same blocks for a client that has none of the signers, and then again
+    os.mkdir(client.folder + "/other")
+    other = Client(client.program, client.folder + "/other")
+    try:
+        for turn in range(2):
+            for one in built:
+                status = other.engine("engine_newPayloadV4", one["executionPayload"], one["hashes"], one["root"], one["executionRequests"])
+                check("a block for another client", status["status"] == "VALID", status)
+        # The same transaction with the signature of somebody who has nothing. All that the block says of it was right for another sender.
+        call = [dict(built[1]["executionPayload"]), [], built[1]["root"], []]
+        check("the hash of a payload", chains.hash_of(call) == hash_of(1))
+        call[0]["transactions"] = call[0]["transactions"][:2] + [transaction(0, value=5, key=9)]
+        call[0]["blockHash"] = chains.hash_of(call)
+        for which in (client, other):
+            status = which.engine("engine_newPayloadV4", *call)
+            check("a block with the signature of a stranger", (status["status"], status["validationError"]) == ("INVALID", "BadBlock.Transaction { why: Refusal.TooPoor }"), status)
+    finally:
+        other.kill()
+
+
+PARTS = {f.__name__: f for f in (blocks, signers, blobs, crowd, abuse, fuzz, busy, steady, restart, codes)}
 
 
 def main():

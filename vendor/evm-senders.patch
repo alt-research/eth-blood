@@ -1,0 +1,219 @@
+--- a/decode.blood
++++ b/decode.blood
+@@ -21,7 +21,9 @@
+     all
+ }
+ 
+-priv fn read_authorizations(bytes: [u8], list: Item) -> Vec<Authorization> fails { NotRlp } {
++priv fn read_authorizations(
++    bytes: [u8], list: Item, recovering: |uint.U256, bool, uint.U256, uint.U256| -> Option<uint.U256>,
++) -> Vec<Authorization> fails { NotRlp } {
+     let all: Vec<Authorization> = []
+     for item in read_items(bytes, list)? {
+         let parts = read_items(bytes, item)?
+@@ -29,9 +31,9 @@
+         let chain_id = read_number(bytes, parts[0])?
+         let address = read_address(bytes, parts[1])?
+         let nonce = read_u64(bytes, parts[2])?
+-        let signer = authority_of(
++        let signer = authority_by(
+             chain_id, address, nonce, read_number(bytes, parts[3])?, read_number(bytes, parts[4])?,
+-            read_number(bytes, parts[5])?,
++            read_number(bytes, parts[5])?, recovering,
+         )
+         all.push(Authorization { chain_id, address, nonce, signer })
+     }
+@@ -39,7 +41,12 @@
+ }
+ 
+ /// The transaction with these bytes: a list, or since EIP-2718 a type from 1 to 4 and a list
+-pub fn read_transaction(bytes: [u8]) -> Transaction fails { NotRlp, BadSignature } {
++pub fn read_transaction(bytes: [u8]) -> Transaction fails { NotRlp, BadSignature } { read_transaction_by(bytes, recover)? }
++
++/// The same with `recovering` as for `signer_by`, for the transaction's own signature and those of its authorizations
++pub fn read_transaction_by(
++    bytes: [u8], recovering: |uint.U256, bool, uint.U256, uint.U256| -> Option<uint.U256>,
++) -> Transaction fails { NotRlp, BadSignature } {
+     if bytes.is_empty() { fail NotRlp { } }
+     let kind: u64 = if bytes[0] >= 0xc0 { 0 } else { bytes[0].to_u64() }
+     if kind > 4 || kind == 0 && bytes[0] < 0xc0 { fail NotRlp { } }
+@@ -69,9 +76,9 @@
+         blobs = .Some(Blobs { max_fee: read_number(body, items[at + 7])?, hashes: read_words(body, items[at + 8])? })
+     }
+     let authorizations: Option<Vec<Authorization>> = .None
+-    if kind == 4 { authorizations = .Some(read_authorizations(body, items[at + 7])?) }
++    if kind == 4 { authorizations = .Some(read_authorizations(body, items[at + 7], recovering)?) }
+ 
+-    let .Some(signer) = signer_of(bytes)? else { fail BadSignature { } }
++    let .Some(signer) = signer_by(bytes, recovering)? else { fail BadSignature { } }
+     Transaction {
+         sender: signer.address, nonce, gas, to, value, input: move input, max_fee, max_tip, chain_id: signer.chain_id,
+         access_list: move access_list, blobs: move blobs, authorizations: move authorizations,
+--- a/signature.blood	2026-12-29 02:52:40
++++ b/signature.blood	2026-12-29 02:57:56
+@@ -18,7 +18,11 @@
+ }
+ 
+ /// Who signed an encoded transaction, or nothing if its signature doesn't count
+-pub fn signer_of(bytes: [u8]) -> Option<Signer> fails { NotRlp } {
++pub fn signer_of(bytes: [u8]) -> Option<Signer> fails { NotRlp } { signer_by(bytes, recover)? }
++
++/// The same where `recovering` finds the signer. It gives what `recover` gives for these four values, and may have kept that. Nobody asks it
++/// about a signature that doesn't count.
++pub fn signer_by(bytes: [u8], recovering: |uint.U256, bool, uint.U256, uint.U256| -> Option<uint.U256>) -> Option<Signer> fails { NotRlp } {
+     if bytes.is_empty() { fail NotRlp { } }
+     let is_typed = bytes[0] < 0x80
+     let body: [u8] = if is_typed { bytes[1..] } else { bytes[0..] }
+@@ -39,13 +43,13 @@
+         if is_below(ONE, v) { return .None }
+         let typed: Vec<u8> = [bytes[0]]
+         typed.append_copy(as_list(signed))
+-        let .Some(address) = recover(keccak(typed), v.bit(0), r, s) else { return .None }
++        let .Some(address) = recovering(keccak(typed), v.bit(0), r, s) else { return .None }
+         return .Some(Signer { address, chain_id: .Some(read_number(body, items[0])?) })
+     }
+     let first_protected = uint.U256.from_u64(35)
+     if is_below(v, first_protected) {
+         if v != uint.U256.from_u64(27) && v != uint.U256.from_u64(28) { return .None }
+-        let .Some(address) = recover(keccak(as_list(signed)), !v.bit(0), r, s) else { return .None }
++        let .Some(address) = recovering(keccak(as_list(signed)), !v.bit(0), r, s) else { return .None }
+         return .Some(Signer { address, chain_id: .None })
+     }
+     // EIP-155: the chain's number is in v, and was signed too.
+@@ -53,13 +57,19 @@
+     push_number(mut signed, chain_id)
+     signed.push(0x80)
+     signed.push(0x80)
+-    let .Some(address) = recover(keccak(as_list(signed)), !v.bit(0), r, s) else { return .None }
++    let .Some(address) = recovering(keccak(as_list(signed)), !v.bit(0), r, s) else { return .None }
+     .Some(Signer { address, chain_id: .Some(chain_id) })
+ }
+ 
+ /// Who authorized an account to run the code of `address` (EIP-7702), or nothing if the signature doesn't count
+ pub fn authority_of(
+     chain_id: uint.U256, address: uint.U256, nonce: u64, parity: uint.U256, r: uint.U256, s: uint.U256,
++) -> Option<uint.U256> { authority_by(chain_id, address, nonce, parity, r, s, recover) }
++
++/// The same with `recovering` as for `signer_by`
++pub fn authority_by(
++    chain_id: uint.U256, address: uint.U256, nonce: u64, parity: uint.U256, r: uint.U256, s: uint.U256,
++    recovering: |uint.U256, bool, uint.U256, uint.U256| -> Option<uint.U256>,
+ ) -> Option<uint.U256> {
+     if is_below(ONE, parity) || !is_in_range(r, s) { return .None }
+     let items: Vec<u8> = []
+@@ -68,5 +78,5 @@
+     push_number(mut items, uint.U256.from_u64(nonce))
+     let bytes: Vec<u8> = [0x05]
+     bytes.append_copy(as_list(items))
+-    recover(keccak(bytes), !parity.is_zero(), r, s)
++    recovering(keccak(bytes), !parity.is_zero(), r, s)
+ }
+--- a/signature_tests.blood	1970-01-01 07:30:00
++++ b/signature_tests.blood	2026-12-29 02:57:56
+@@ -0,0 +1,106 @@
++/// Tests of who is asked about a signature, and about which ones nobody is
++namespace evm
++
++/// A transaction: its fields, and then its signature by the public key 1, unless it says otherwise
++priv struct Sample { kind: u8, body: str, v: u64, r: str, s: str }
++
++/// The accounts of the keys 1, 2 and 3
++const FIRST: str = "0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf"
++const SECOND: str = "0000000000000000000000002b5ad5c4795c026514f8317c7a215e218dccd6cf"
++const THIRD: str = "0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
++
++/// One of each type, and at the end the one with two fees once more
++priv fn samples() -> Vec<Sample> {
++    [
++        // the oldest form, for any chain
++        Sample { kind: 0, body: "07843b9aca008252089411111111111111111111111111111111111111110580", v: 28, r: "1957905902823aa2d535f6adb8758ccd3607a91bb0883fddaeac477929378e3d", s: "4b35b868eb058f12dee0db896ba27f771667e722b0c4ccd8fcd5426c1a61b8b8" },
++        // EIP-155, chain 1
++        Sample { kind: 0, body: "07843b9aca008252089411111111111111111111111111111111111111110580", v: 37, r: "559bc649735b2949907aa408763d638e5d71bcf97029804981f6a8513c35cdb9", s: "7152fd4e931ad7e96334253df0db68b1bb3845ea27e118d515980355d60055e1" },
++        // with a list of what it reads
++        Sample { kind: 1, body: "0107843b9aca008275309411111111111111111111111111111111111111110581aaf838f7942222222222222222222222222222222222222222e1a00000000000000000000000000000000000000000000000000000000000000005", v: 1, r: "c75050b94f7fdeaaafb1e4bb618db534b74e43950df42540fc4de89ae21ccf52", s: "059bbcd9e9ccf1cc81bc8060e13276f443f1c7e4a77022d65ba4229c021f5ca5" },
++        // with two fees
++        Sample { kind: 2, body: "010701843b9aca008252089411111111111111111111111111111111111111110580c0", v: 0, r: "93bf3f0c1769715eea82d8058f95f0d50b188ab47e9d32bd643591c3e4535bc8", s: "674831ed619e9e0854bf8ddab48c882d2b08abf8c69b9c2dc6f56115373660cb" },
++        // with blobs
++        Sample { kind: 3, body: "010701843b9aca008252089411111111111111111111111111111111111111110580c003e1a00144444444444444444444444444444444444444444444444444444444444444", v: 0, r: "09c2ec18ecc03b0aabf4761a12a6d65e2e517d2d20b9af51f9a8fddb1674b27d", s: "53f1b15c0e6419023abff764f15620e22efb5949111498d0299534ba492a9f45" },
++        // with authorizations of keys 2 and 3
++        Sample { kind: 4, body: "010701843b9aca00830186a09411111111111111111111111111111111111111110580c0f8b8f85a019433333333333333333333333333333333333333330301a06ba67568afd132afe09f1db2ad36fe539b284355dedb94ae459887ef5af2f698a03826e463c02cc55b30081c03da69101947595d23ab7d698a8990b3b3ee7f466bf85a019433333333333333333333333333333333333333330301a0aff8d40057a0602592e6256d851bcbcef79a983bd6358434e7c6fc6fff42a5c2a016ef419077bf6496e138c4e5d84ea8e23c39157f9ef5137636f9ad4c83f316b2", v: 0, r: "45230dce609fdc7caf72f9c1818e6a3ffbca7d02d76d7806efa95f2915638c30", s: "565af5273bad459eefc67e9903be03184a3fa5f8bf32183060195e93d4599e6c" },
++        // same as two fees, by key 2
++        Sample { kind: 2, body: "010701843b9aca008252089411111111111111111111111111111111111111110580c0", v: 1, r: "67de8daf1e0aa081f9b9bc31fc5830226c233b4d20964ed98b49e2c9b96c418d", s: "2df86b520dcc43f5f66b72817a5fe7ba14cdd1d42cb0ef1110d73e1c23e1d76d" },
++    ]
++}
++
++priv fn Sample.with(it: Sample, v: uint.U256, r: uint.U256, s: uint.U256) -> Vec<u8> {
++    let items = unhex(it.body)
++    for x in [v, r, s] { push_number(mut items, x) }
++    let out: Vec<u8> = if it.kind == 0 { [] } else { [it.kind] }
++    out.append_copy(as_list(items))
++    out
++}
++
++priv fn Sample.bytes(it: Sample) -> Vec<u8> { it.with(uint.U256.from_u64(it.v), number_of(it.r), number_of(it.s)) }
++
++/// What the bytes are, for somebody who is asked about the signers: the sender and those of the authorizations, and how often that was.
++/// `always` is an answer to every question.
++priv fn asked_about(bytes: [u8], always: Option<uint.U256>) -> str {
++    let asked: u64 = 0
++    let names = try {
++        let tx = read_transaction_by(bytes) { signed, is_odd, r, s =>
++            asked += 1
++            if always is .Some(who) { .Some(who) } else { recover(signed, is_odd, r, s) }
++        }?
++        let names = "${tx.sender}"
++        if tx.authorizations is .Some(all) { for it in all { names.push(if it.signer is .Some(who) { " $who" } else { " nobody" }) } }
++        names
++    } catch {
++        NotRlp { } => "not a transaction"
++        BadSignature { } => "a bad signature"
++    }
++    "$names, asked $asked"
++}
++
++test "each signature is asked about once, and the answer is the signer" {
++    let all = samples()
++    let (first, second, third) = (number_of(FIRST), number_of(SECOND), number_of(THIRD))
++    let me = uint.U256.from_u64(77)
++    for i in 0..7 {
++        let bytes = all[i].bytes()
++        let sender = if i < 6 { first } else { second }
++        let others = if i == 5 { " $second $third" } else { "" }
++        let asked: u64 = if i == 5 { 3 } else { 1 }
++        assert asked_about(bytes, .None) == "$sender$others, asked $asked"
++        let same = if i == 5 { " $me $me" } else { "" }
++        assert asked_about(bytes, .Some(me)) == "$me$same, asked $asked"
++        assert (read_transaction(bytes)?).sender == sender
++    }
++}
++
++test "nobody is asked about a signature that doesn't count" {
++    let me = uint.U256.from_u64(77)
++    for it in samples() {
++        // The authorizations come first, and theirs are right.
++        let asked: u64 = if it.kind == 4 { 2 } else { 0 }
++        let want = "a bad signature, asked $asked"
++        let (v, r, s) = (uint.U256.from_u64(it.v), number_of(it.r), number_of(it.s))
++        let other: u64 = if it.kind != 0 { 1 - it.v } else if it.v == 28 { 27 } else { 38 }
++        // This gives the same signer, but EIP-2 forbids it.
++        assert asked_about(it.with(uint.U256.from_u64(other), r, ORDER.wrapping_sub(s)), .Some(me)) == want
++        for (x, y) in [(ZERO, s), (r, ZERO), (ORDER, s), (r, ORDER), (ZERO, ZERO), (uint.U256.MAX, s)] {
++            assert asked_about(it.with(v, x, y), .Some(me)) == want
++        }
++        let bad: [u64; 7] = if it.kind == 0 { [0, 1, 2, 26, 29, 30, 34] } else { [2, 3, 27, 28, 37, 38, 255] }
++        for x in bad { assert asked_about(it.with(uint.U256.from_u64(x), r, s), .Some(me)) == want }
++    }
++}
++
++test "nobody is asked about an authorization that doesn't count" {
++    let me = uint.U256.from_u64(77)
++    let asked: u64 = 0
++    let half = ORDER.shr(1)
++    let bad = [
++        (uint.U256.from_u64(2), ONE, ONE), (uint.U256.from_u64(27), ONE, ONE), (ONE, ZERO, ONE), (ONE, ONE, ZERO), (ONE, ORDER, ONE),
++        (ONE, ONE, ORDER.wrapping_sub(ONE)), (ZERO, ONE, half.wrapping_add(ONE)),
++    ]
++    for (parity, r, s) in bad { assert authority_by(ONE, me, 3, parity, r, s, { _, _, _, _ => asked += 1; .Some(me) }) is .None }
++    assert asked == 0
++    assert authority_by(ONE, me, 3, ONE, ONE, half, { _, _, _, _ => asked += 1; .Some(me) }) == .Some(me) && asked == 1
++}

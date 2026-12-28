@@ -3,7 +3,9 @@ namespace live
 
 /// Reads a transaction and finds out who sent it. What takes longer comes later, when it's clear that the sender could pay for it: the proofs
 /// of its blobs, and who has signed its authorizations.
-fn read_new(sent_bytes: [u8], network: rpc.Network, gas_limit: u64) -> Waiting fails { rpc.Refused } {
+fn read_new(
+    sent_bytes: [u8], network: rpc.Network, gas_limit: u64, signers: std.sync.Shared<senders.Table>, mut found: senders.Found,
+) -> Waiting fails { rpc.Refused } {
     if sent_bytes.is_empty() { fail no("typed transaction too short") }
     let blobs: Vec<Blob> = []
     let own: Vec<u8> = []
@@ -15,7 +17,10 @@ fn read_new(sent_bytes: [u8], network: rpc.Network, gas_limit: u64) -> Waiting f
     let raw: [u8] = if sent_bytes[0] == 3 { own[..] } else { sent_bytes }
     if raw.len() > MOST_BYTES { fail no("oversized data: transaction size ${raw.len()}, limit $MOST_BYTES") }
     if raw[0] > 4 && raw[0] < 0xc0 { fail no("transaction type not supported") }
-    let (sent, sender) = try { (rpc.read_sent(raw)?, rpc.sender_of(raw)?) } catch { evm.NotRlp { } => fail never("rlp: this isn't a transaction") }
+    let (sent, signer) = try {
+        (rpc.read_sent(raw)?, evm.signer_by(raw, { signed, is_odd, r, s => std.sync.Shared.with(signers, { t => found.recover(t, signed, is_odd, r, s) }) })?)
+    } catch { evm.NotRlp { } => fail never("rlp: this isn't a transaction") }
+    let sender = (signer ?? fail never("invalid sender")).address
     if sender.is_zero() { fail never("invalid sender") }
     let .Some(chain_id) = sent.chain_id else { fail no("only replay-protected (EIP-155) transactions allowed over RPC") }
     let own = uint.U256.from_u64(network.chain_id)
@@ -65,10 +70,13 @@ priv fn for_costs(sent: rpc.Sent, sender: uint.U256) -> evm.Transaction {
 }
 
 /// The accounts that get code by a transaction with authorizations, if they still have the nonces that these want, each once with its
-/// highest one. Each is a signature to
-/// check, and there can be 668.
-fn delegates_of(raw: [u8], chain_id: u64) -> Vec<Delegate> fails { rpc.Refused } {
-    let tx = try { evm.read_transaction(raw)? } catch {
+/// highest one. Each is a signature to check, and there can be 668.
+fn delegates_of(
+    raw: [u8], chain_id: u64, signers: std.sync.Shared<senders.Table>, mut found: senders.Found,
+) -> Vec<Delegate> fails { rpc.Refused } {
+    let tx = try {
+        evm.read_transaction_by(raw, { signed, is_odd, r, s => std.sync.Shared.with(signers, { t => found.recover(t, signed, is_odd, r, s) }) })?
+    } catch {
         evm.NotRlp { } => fail never("rlp: this isn't a transaction")
         evm.BadSignature { } => fail never("invalid sender")
     }

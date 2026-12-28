@@ -84,11 +84,14 @@ enum Import {
     Fault { why: str }
 }
 
-priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>) -> Import needs { std.sys.Fs, evm.Curves } {
+/// Reads the block with a table of signers, as the client does, and imports it.
+priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>, signers: senders.Table) -> Import needs { std.sys.Fs, evm.Curves } {
     let blobs = [chain.Blobs { from: it.from, schedule: it.schedule } for it in network.phases]
     // A new one each time, so that it knows only what is in the database
     let c = chain.Chain.new(chain.Network { chain_id: network.chain_id, blobs }, [7; 32])
-    try { .Valid(c.put(mut s, raw)?) } catch {
+    try {
+        .Valid(c.put_ready(mut s, chain.read_by(raw.clone(), { signed, is_odd, r, s => signers.recover(signed, is_odd, r, s) })?)?)
+    } catch {
         chain.Invalid { why } => .Refused(refused_block(why))
         evm.TooLong { } => .Refused(refused_size())
         evm.NotRlp { } => .Refused(refused_bytes())
@@ -119,10 +122,10 @@ priv fn with_other_root(block: Vec<u8>) -> Option<Vec<u8>> {
 /// all. This gives it such a block before each valid one, and says what is wrong if it isn't refused for that. If it is
 /// refused for something else, `other_reason` says so: that is wrong only if the block itself is taken afterwards.
 priv fn try_other_root(
-    network: Network, mut s: store.Store, block: Vec<u8>, head: evm.Header, mut other_reason: Option<str>,
+    network: Network, mut s: store.Store, block: Vec<u8>, signers: senders.Table, head: evm.Header, mut other_reason: Option<str>,
 ) -> Option<str> needs { std.sys.Fs, evm.Curves } {
     let other = with_other_root(block) ?? return .Some("a valid block can't be read")
-    let what: Option<str> = match import_block(network, mut s, other) {
+    let what: Option<str> = match import_block(network, mut s, other, signers) {
         .Valid(_) => .Some("is taken")
         .Refused(why) => {
             if !why.names.contains("BlockException.INVALID_STATE_ROOT") {
@@ -253,6 +256,8 @@ fn run_client(dir: str, it: std.json.Cursor, c: Case, mut notes: Vec<str>) -> Ve
     if root != c.first.state_root { return .Failed("the first state root is ${hex(root)}, not ${hex(c.first.state_root)}") }
     if begin_store(dir, codes, w, c.first_header) is .Some(what) { return .Failed(what) }
     let parent = c.first.clone()
+    // One table for all blocks. Most of them come twice, so the second time their signers are there.
+    let signers = senders.Table.with_pairs([5; 32], 64)
     let at: u64 = 0
     for step in c.steps {
         at += 1
@@ -265,8 +270,8 @@ fn run_client(dir: str, it: std.json.Cursor, c: Case, mut notes: Vec<str>) -> Ve
             if look(mut s, parent.hash, parent.state_root) is .Some(what) { return .Some(what) }
             let other_reason: Option<str> = .None
             if step.expected is .None
-                && try_other_root(c.network, mut s, step.block, parent, mut other_reason) is .Some(what) { return .Some(what) }
-            let out = import_block(c.network, mut s, step.block)
+                && try_other_root(c.network, mut s, step.block, signers, parent, mut other_reason) is .Some(what) { return .Some(what) }
+            let out = import_block(c.network, mut s, step.block, signers)
             let kept: Option<str> = if out is .Valid(header) {
                 if other_reason is .Some(_) { other_reason.clone() } else { look_at_block(mut s, step.block, header) }
             } else {

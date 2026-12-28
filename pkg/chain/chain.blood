@@ -135,11 +135,17 @@ pub fn read(move bytes: Vec<u8>) -> Ready fails { evm.TooLong, evm.NotRlp, evm.B
     Ready { block: evm.read_block(bytes)?, raw: split(bytes)?, bytes: move bytes }
 }
 
+/// The same with somebody who may know who has signed what, instead of `evm.recover`
+pub fn read_by(move bytes: Vec<u8>, recovering: |uint.U256, bool, uint.U256, uint.U256| -> Option<uint.U256>) -> Ready
+    fails { evm.TooLong, evm.NotRlp, evm.BadSignature } {
+    read_all(move bytes, { sent => [read_one(raw, recovering) for raw in sent] })?
+}
+
 priv enum One { Is { it: evm.Transaction }, NotRlp, BadSignature }
 
-priv fn read_one(raw: Vec<u8>) -> One {
+priv fn read_one(raw: Vec<u8>, recovering: |uint.U256, bool, uint.U256, uint.U256| -> Option<uint.U256>) -> One {
     try {
-        let it = evm.read_transaction(raw)?
+        let it = evm.read_transaction_by(raw, recovering)?
         One.Is { it: move it }
     } catch {
         evm.NotRlp { } => One.NotRlp
@@ -150,8 +156,22 @@ priv fn read_one(raw: Vec<u8>) -> One {
 /// The same on all cores
 pub fn read_with_tasks(move bytes: Vec<u8>) -> Ready
     needs { std.tasks.Tasks } fails { evm.TooLong, evm.NotRlp, evm.BadSignature } {
+    read_all(move bytes, { sent => std.tasks.par_map(sent, { raw => read_one(raw, evm.recover) }) })?
+}
+
+/// The same where nobody has to find out again who is in the table
+pub fn read_with_signers(move bytes: Vec<u8>, signers: std.sync.Shared<senders.Table>) -> Ready
+    needs { std.tasks.Tasks } fails { evm.TooLong, evm.NotRlp, evm.BadSignature } {
+    read_all(move bytes) { sent =>
+        std.tasks.par_map(sent) { raw =>
+            read_one(raw, { signed, is_odd, r, s => std.sync.Shared.with(signers, { t => t.recover(signed, is_odd, r, s) }) })
+        }
+    }?
+}
+
+priv fn read_all(move bytes: Vec<u8>, read: |Vec<Vec<u8>>| -> Vec<One>) -> Ready fails { evm.TooLong, evm.NotRlp, evm.BadSignature } {
     let block = evm.read_block_with(bytes) { sent =>
-        let found = std.tasks.par_map(sent, read_one)
+        let found = read(sent)
         let all: Vec<evm.Transaction> = []
         for i in 0..found.len() {
             match std.mem.replace(mut found[i], One.NotRlp) {

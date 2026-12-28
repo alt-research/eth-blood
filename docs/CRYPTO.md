@@ -98,6 +98,19 @@ No C library is needed. OpenSSL and AWS-LC have assembly for this curve and migh
 
 `pkg/inverse` divides modulo an odd number with the division steps of Bernstein and Yang, 62 at a time. That takes 1.9 µs. The power p - 2, which was here before, took six times as long.
 
+## Who has signed what
+
+To find out who has signed a transaction takes about 60 µs, more than all else about a plain transfer. The same one comes by up to three times: when somebody sends it, in a block that is made here, and in a block that is checked. `pkg/senders` keeps the answers, so that it is found out once.
+
+- **The key is all that the answer depends on**: the hash that was signed, and r, s and the parity. Two transactions with the same fields and different signatures have different entries, and so have authorizations (EIP-7702). The hash and all checks of the signature come before the table is asked, each time: the ranges of r and s, the lower half for s, the parity or v, and the chain.
+- **What the pool has refused isn't kept.** Otherwise anybody could fill the table for nothing, and what the next block needs would be gone. A signer comes into the table when the pool takes the transaction, or with a block that is checked.
+- **Nobody waits for the table.** It has 32,768 pairs of places, a new entry takes the older one of its two, and a secret decides which pair a key has. Who finds a place that is being written finds the signer out itself. So a missing entry costs time, and never gives another answer.
+- **The precompiled contract 1 doesn't know of it.** Others choose its inputs.
+
+The EVM's functions that read a transaction take a function for that, `recovering`. [`vendor/evm-senders.patch`](../vendor/evm-senders.patch) is all that this needs there.
+
+Others do it in different ways. In Geth a transaction remembers its sender, but a block from the consensus client has new ones, and threads find their senders in advance. Reth has a table like this one, by the hash of the transaction, since 2026. Nethermind recovers on threads while the block already runs. eth-rattle takes senders from its pool for the blocks that it makes, and finds those of a block that it checks anew, on all cores.
+
 ## Speed
 
 ### Sums and multiples on bn254, and P-256

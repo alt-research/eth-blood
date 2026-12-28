@@ -1,0 +1,149 @@
+/// Tests that a signer from the table is always the one that the signature gives
+namespace senders
+
+/// The same transaction twice, signed by the public keys 1 and 2
+const BODY: str = "010701843b9aca008252089411111111111111111111111111111111111111110580c0"
+const BY_FIRST: str = "80a093bf3f0c1769715eea82d8058f95f0d50b188ab47e9d32bd643591c3e4535bc8a0674831ed619e9e0854bf8ddab48c882d2b08abf8c69b9c2dc6f56115373660cb"
+const BY_SECOND: str = "01a067de8daf1e0aa081f9b9bc31fc5830226c233b4d20964ed98b49e2c9b96c418da02df86b520dcc43f5f66b72817a5fe7ba14cdd1d42cb0ef1110d73e1c23e1d76d"
+const FIRST: str = "7e5f4552091a69125d5dfcb7b8c2659029395bdf"
+const SECOND: str = "2b5ad5c4795c026514f8317c7a215e218dccd6cf"
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for i in 0..raw.len() / 2 { out.push((std.enc.hex_nibble(raw[2 * i]) ?? 0) << 4 | (std.enc.hex_nibble(raw[2 * i + 1]) ?? 0)) }
+    out
+}
+
+priv fn signed(signature: str) -> Vec<u8> {
+    let items = unhex(BODY)
+    items.append_copy(unhex(signature))
+    let out: Vec<u8> = [2]
+    out.append_copy(evm.as_list(items))
+    out
+}
+
+priv fn sender_by(t: Table, bytes: [u8]) -> str {
+    try { "${(evm.read_transaction_by(bytes, { h, odd, r, s => t.recover(h, odd, r, s) })?).sender}" } catch { evm.NotRlp { } | evm.BadSignature { } => "none" }
+}
+
+priv fn sender_unjudged(t: Table, mut f: Found, bytes: [u8]) -> str {
+    try { "${(evm.read_transaction_by(bytes, { h, odd, r, s => f.recover(t, h, odd, r, s) })?).sender}" } catch { evm.NotRlp { } | evm.BadSignature { } => "none" }
+}
+
+priv fn account(s: str) -> str { "${uint.U256.from_be_slice(unhex(s)) ?? uint.U256.ZERO}" }
+
+test "two transactions that differ only in the signature have different senders" {
+    let (first, second) = (signed(BY_FIRST), signed(BY_SECOND))
+    for turn in 0..2 {
+        let t = Table.new([7; 32])
+        let (a, b) = if turn == 0 { (first.clone(), second.clone()) } else { (second.clone(), first.clone()) }
+        let (is_a, is_b) = if turn == 0 { (account(FIRST), account(SECOND)) } else { (account(SECOND), account(FIRST)) }
+        assert sender_by(t, a) == is_a && t.missed() == 1
+        assert sender_by(t, b) == is_b && t.missed() == 2
+        // Both are there now.
+        for _ in 0..3 { assert sender_by(t, a) == is_a && sender_by(t, b) == is_b && t.missed() == 2 }
+        // The same before anybody has judged them
+        let f = Found.new()
+        let empty = Table.new([7; 32])
+        for _ in 0..3 { assert sender_unjudged(empty, mut f, a) == is_a && sender_unjudged(empty, mut f, b) == is_b }
+        assert empty.missed() == 2
+    }
+}
+
+@overflow(wrap)
+priv fn next(mut x: u64) -> u64 {
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+priv fn some_word(mut x: u64) -> uint.U256 { uint.U256.from_limbs([next(mut x), next(mut x), next(mut x), next(mut x)]) }
+
+priv fn flipped(x: uint.U256, bit: u64) -> uint.U256 {
+    let limbs = x.limbs
+    limbs[bit / 64] ^= 1 << bit % 64
+    uint.U256.from_limbs(limbs)
+}
+
+test "each of the four values counts" {
+    let seed: u64 = 0x5eed
+    // One table with room for all, and one in which they push each other out all the time
+    for pairs in [32_768u64, 1] {
+        let t = Table.with_pairs([9; 32], pairs)
+        for _ in 0..60 {
+            let (h, r, s) = (some_word(mut seed), some_word(mut seed), some_word(mut seed))
+            for _ in 0..2 {
+                for odd in [false, true] {
+                    // Each of these differs from the first one in one bit of one value.
+                    for (a, b, c) in [(h, r, s), (flipped(h, 0), r, s), (h, flipped(r, 0), s), (h, r, flipped(s, 0)), (flipped(h, 255), r, s), (h, r, flipped(s, 255))] {
+                        assert t.recover(a, odd, b, c) == evm.recover(a, odd, b, c)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "what nobody has taken pushes nothing out" {
+    let t = Table.with_pairs([3; 32], 4)
+    let (first, second) = (signed(BY_FIRST), signed(BY_SECOND))
+    assert sender_by(t, first) == account(FIRST)
+    let f = Found.new()
+    assert sender_unjudged(t, mut f, second) == account(SECOND) && t.missed() == 2
+    // It isn't in the table before somebody takes it.
+    assert sender_unjudged(t, mut (Found.new()), second) == account(SECOND) && t.missed() == 3
+    t.keep(f)
+    assert sender_by(t, second) == account(SECOND) && t.missed() == 3
+    // Many times more than there is room for, and nobody takes them
+    let seed: u64 = 77
+    for _ in 0..200 {
+        let own = Found.new()
+        let _ = own.recover(t, some_word(mut seed), true, some_word(mut seed), some_word(mut seed))
+    }
+    let before = t.missed()
+    assert before > 100
+    assert sender_by(t, first) == account(FIRST) && sender_by(t, second) == account(SECOND) && t.missed() == before
+}
+
+/// A key and its signer, where every word of both depends on the number
+priv fn made_up(i: u64) -> (Key, uint.U256) {
+    let x = uint.U256.from_limbs([i, i, i, i])
+    (Key { signed: x, is_odd: i % 2 == 1, r: x, s: x }, uint.U256.from_limbs([i, i, i, 0]))
+}
+
+test "the newer one of a pair stays" {
+    let t = Table.with_pairs([3; 32], 1)
+    for i in 3..100u64 {
+        let ((old, _), (last, a), (own, b)) = (made_up(i - 2), made_up(i - 1), made_up(i))
+        t.put(own, b)
+        assert t.look(own) == .Some(b) && t.look(old) is .None
+        assert i == 3 || t.look(last) == .Some(a)
+    }
+}
+
+test "tasks that write the same place at once never read a mixed entry" {
+    provide { std.tasks.PoolTasks } {
+        // There is room for two, and all tasks want one of eight all the time.
+        let t = Table.with_pairs([5; 32], 1)
+        let tasks: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let seen = std.tasks.par_map_dynamic(tasks, 1) { own =>
+            let (seed, hits, wrong) = (own * 0x9e37_79b9, 0u64, 0u64)
+            for _ in 0..300_000 {
+                let (k, who) = made_up(next(mut seed) % 8 + 1)
+                match t.look(k) {
+                    .Some(found) => { hits += 1; if found != who { wrong += 1 } }
+                    .None => t.put(k, who)
+                }
+            }
+            (hits, wrong)
+        }
+        let hits: u64 = 0
+        for (h, wrong) in seen {
+            hits += h
+            assert wrong == 0
+        }
+        assert hits > 1000
+    }
+}
