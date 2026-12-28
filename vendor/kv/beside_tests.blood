@@ -399,6 +399,52 @@ test "steps of a flush and of a merge in any order give what the model says" {
     proof.assert_ok()
 }
 
+test "a file that is added while a merge is under way stays out of its range" {
+    let cfg: Config = Config { l0_trigger: 2u32, auto_compact: false }
+    provide { std.sys.MemFs } {
+        let db: KvDb = KvDb.open_mapped("/gap", cfg)?
+        let done: std.Result<(), Error> = try {
+            let rows: Vec<ModelRow> = Vec.new<ModelRow>()
+            // One file each in the levels 4, 3 and 2, across all that comes later. So a new file would go to level 1, like the merge's.
+            for n: u64 in 0u64..3u64 { if bt_add(mut db, [(n, 17u64 - n)], 17u64 - 2u64 * n, n, mut rows)? { fail Error.Usage } }
+            for round: u64 in 0u64..2u64 {
+                for i: u64 in [3u64, 14u64] { db.put(ct_key(i).view_of(), ct_val(round, i, false).view_of())? }
+                bt_flush(mut db)?
+            }
+            // The merge will write one file from key 3 to key 14.
+            let .Some(j) = db.begin_merge()? else { fail Error.Usage }
+            let added: std.Result<bool, Error> = try bt_add(mut db, [(5u64, 7u64)], 1u64, 9u64, mut rows)
+            bt_change(mut db, MergeJob.run(move j))?
+            match added { .Ok(is_refused) => if is_refused { fail Error.Usage }, .Err(error) => fail error }
+        }
+        let closed: std.Result<(), Error> = try db.close()
+        assert done.is_ok() && closed.is_ok()
+        let again: KvDb = KvDb.open_mapped("/gap", cfg)?
+        let found: Vec<u64> = Vec.new<u64>()
+        for i: u64 in 0u64..BT_KEYS {
+            let got: std.Result<Option<Vec<u8>>, Error> = try again.get(ct_key(i).view_of())
+            if got is .Ok(.Some(_)) { found.push(i) }
+        }
+        again.close()?
+        assert found == [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 7u64, 14u64, 15u64, 16u64, 17u64]
+    }
+}
+
+test "no file is left across a range that was cleared" {
+    provide { std.sys.MemFs } {
+        let db: KvDb = KvDb.open_mapped("/cut", Config { auto_compact: false })?
+        let rows: Vec<ModelRow> = Vec.new<ModelRow>()
+        let done: std.Result<bool, Error> = try {
+            let is_refused: bool = bt_add(mut db, [(0u64, 17u64)], 1u64, 1u64, mut rows)?
+            bt_change(mut db, db.begin_clear([bt_range(5u64, 10u64)]).run())?
+            is_refused || bt_add(mut db, [(5u64, 10u64)], 1u64, 2u64, mut rows)?
+        }
+        let count: u64 = db.manifest.levels[NUM_LEVELS - 1u64].len()
+        db.close()?
+        assert done == .Ok(false) && count == 3u64
+    }
+}
+
 test "the power goes at any step of a flush and of a merge" {
     let proof: verify.Proof<()> = verify.check(name: "kv_beside_cuts", seed: 0xa54f_f53a_5f1d_36f1u64, trials: 1500u64, shrink_replays: 200u64) { mut t => bt_cut(mut t) }
     proof.assert_ok()
