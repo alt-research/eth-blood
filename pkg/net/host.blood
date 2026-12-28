@@ -1,0 +1,305 @@
+/// The sockets of a node: one thread that waits for all of them at once and moves the bytes. The work that takes longer is
+/// for other tasks, or for the same one in tests.
+namespace net
+
+priv const LISTENER: u64 = std.u64.MAX
+priv const PACKETS: u64 = std.u64.MAX - 1
+priv const WAKER: u64 = std.u64.MAX - 2
+/// How often things happen that need only the time
+priv const TICK: u64 = 100
+/// What one connection may bring before the others get their turn
+priv const READ_SIZE: u64 = 0x1_0000
+priv const READS_AT_ONCE: u64 = 4
+priv const ACCEPTED_AT_ONCE: u64 = 16
+priv const PACKETS_AT_ONCE: u64 = 64
+
+priv struct Sock { conn: u64, fd: i32, is_connecting: bool, watched: std.sys.Interest }
+
+pub struct Host {
+    pub node: Node
+    pub table: Table
+    /// Whether to look for other nodes. If not, the table does nothing.
+    priv is_finding: bool
+    priv poll: std.sys.Poller
+    /// Descriptors, or -1
+    priv listener: i32
+    priv packets: i32
+    priv socks: Vec<Sock>
+    priv last_conn: u64
+    priv events: Vec<std.sys.PollEvent>
+    priv buffer: std.bytes.Bytes
+    priv ticked: u64
+}
+
+/// Milliseconds from any moment on, and seconds since 1970
+priv fn read_clock() -> (u64, u64) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns;
+    (std.sys.Clock.now() / 1_000_000, if wall > 0 { wall.to_u64() / 1_000_000_000 } else { 0 })
+}
+
+/// What a node starts with
+pub struct Plan {
+    pub settings: Settings
+    /// Where other nodes can call
+    pub listen: std.sys.SocketAddr
+    /// Where they find this one, if that is another address
+    pub outside: Option<std.sys.IpAddr>
+    /// Whether to look for other nodes, at the same port, starting with these
+    pub is_finding: bool
+    pub first: Vec<wire.Neighbor>
+    /// Nodes to stay connected with
+    pub named: Vec<wire.Neighbor>
+}
+
+pub struct NoStart { pub why: str }
+
+pub fn Host.open(own: keys.Key, move plan: Plan) -> Host
+    needs { keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { NoStart }
+{
+    let (now, date) = read_clock()
+    let .Some(copy) = keys.Key.new(own.reveal()) else { fail NoStart { why: "not a key" } }
+    if !keys.Curve.is_safe() && !is_own_machine(plan.listen.ip()) {
+        fail NoStart { why: "without a curve that keeps secrets, a node can listen only on its own machine" }
+    }
+    let poll = try { std.sys.Poll.open()? } catch { _ => fail NoStart { why: "no queue for events" } }
+    let listener = try {
+        never_wait(std.sys.Net.listen(plan.listen, std.sys.ListenOptions {})?)?
+    } catch { _ => fail NoStart { why: "${plan.listen} can't be used" } }
+    let port = with_fd(listener) { fd => std.sys.Net.local_port(fd) ?? 0 }
+    let packets: i32 = -1
+    if plan.is_finding {
+        packets = try {
+            never_wait(std.sys.bind_udp(plan.listen.with_port(port))?)?
+        } catch { _ => fail NoStart { why: "port $port can't be used for discovery" } }
+    }
+    plan.settings.port = port
+    let at = wire.Endpoint { ip: plan.outside ?? plan.listen.ip(), udp: port, tcp: port }
+    let Plan { settings, listen: _, outside: _, is_finding, first, named } = plan
+    let reach = settings.reach
+    let .Some(node) = Node.new(move copy, move settings, now) else { fail NoStart { why: "no random numbers" } }
+    let .Some(table) = Table.new(own, move first, at, reach, now, date) else { fail NoStart { why: "no random numbers" } }
+    let h = Host {
+        node: move node, table: move table, is_finding, poll: move poll, listener, packets, socks: [], last_conn: 0,
+        events: [], buffer: std.bytes.Bytes.with_capacity(READ_SIZE), ticked: 0,
+    }
+    for it in named { h.node.add_contact(it.public, std.sys.SocketAddr.from_ip(it.at.ip, it.at.tcp), true) }
+    if !h.watch(listener, LISTENER, std.sys.Interest.of(.Readable)) { fail NoStart { why: "the port can't be watched" } }
+    if packets >= 0 && !h.watch(packets, PACKETS, std.sys.Interest.of(.Readable)) {
+        fail NoStart { why: "the port can't be watched" }
+    }
+    h
+}
+
+/// Makes a socket one that never waits, and gives its number.
+priv fn never_wait(move fd: std.os.Fd) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.os.into_raw(move fd)
+}
+
+/// The port where other nodes can call
+pub fn Host.port(h: Host) -> u16 { h.node.settings.port }
+
+/// Uses a descriptor and keeps it.
+priv fn with_fd<R>(raw: i32, use: (std.os.Fd) -> R) -> R {
+    let fd = std.os.from_raw(raw)
+    let out = use(fd)
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+priv fn Host.watch(mut h: Host, fd: i32, token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let name = std.sys.Token { raw: token }
+    try {
+        std.sys.Poll.register(mut h.poll, fd, name, interest)?
+        return true
+    } catch { std.sys.IoError { .. } => {} }
+    try {
+        std.sys.Poll.modify(mut h.poll, fd, name, interest)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn close_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits until something happens, at most so many milliseconds, and handles it.
+pub fn Host.step(mut h: Host, wait: u64)
+    needs { Chain, Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    h.events.clear()
+    try {
+        let _ = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(wait * 1_000_000))?
+    } catch { std.sys.IoError { .. } => h.events.clear() }
+    let (now, date) = read_clock()
+    if h.ticked + TICK <= now {
+        h.ticked = now
+        h.node.tick(now)
+        if h.is_finding { h.table.tick(now, date, Chain.status().fork, h.node.contact_count()) }
+    }
+    for i in 0..h.events.len() {
+        let e = h.events[i]
+        if e.token.raw == LISTENER { h.accept() } else if e.token.raw == PACKETS { h.take_packets() } else if e.token.raw != WAKER {
+            h.handle(e)
+        }
+    }
+    for it in std.mem.take(mut h.table.found) { h.node.add_contact(it.public, it.at, false) }
+    for it in std.mem.take(mut h.table.going) { h.send_packet(it) }
+    h.call()
+    h.flush()
+}
+
+priv fn Host.accept(mut h: Host) needs { Callers, keys.Curve, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    for _ in 0..ACCEPTED_AT_ONCE {
+        let got: Option<i32> = with_fd(h.listener) { fd =>
+            try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(fd)?)) } catch { std.sys.IoError { .. } => .None }
+        }
+        let .Some(raw) = got else { return }
+        let who = with_fd(raw) { fd => Callers.who(fd) }
+        h.last_conn += 1
+        // The other side's port says nothing.
+        let is_taken = who is .Some(ip) && h.node.open(h.last_conn, std.sys.SocketAddr.from_ip(ip, 0), .None)
+        if is_taken { h.keep(raw, false) } else { close_fd(raw) }
+    }
+}
+
+/// Starts to watch a new connection.
+priv fn Host.keep(mut h: Host, fd: i32, is_connecting: bool) needs { std.sys.Net, std.sys.Poll } {
+    let watched = std.sys.Interest.of(.Readable).with(.Writable)
+    if h.watch(fd, h.last_conn, watched) {
+        h.socks.push(Sock { conn: h.last_conn, fd, is_connecting, watched })
+        return
+    }
+    close_fd(fd)
+    h.node.lost(h.last_conn)
+}
+
+/// Calls nodes that the node wants to call.
+priv fn Host.call(mut h: Host) needs { keys.Curve, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    for it in h.node.calls() {
+        let raw = try {
+            match std.sys.Net.connect_start(it.at)? {
+                .Connected { fd } => std.os.into_raw(move fd),
+                .InProgress { fd } => std.os.into_raw(move fd),
+            }
+        } catch { std.sys.IoError { .. } => continue }
+        h.last_conn += 1
+        if h.node.open(h.last_conn, it.at, .Some(it)) { h.keep(raw, true) } else { close_fd(raw) }
+    }
+}
+
+priv fn Host.handle(mut h: Host, e: std.sys.PollEvent) needs { Chain, keys.Curve, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let .Some(i) = h.socks.find_index({ it => it.conn == e.token.raw }) else { return }
+    if h.socks[i].is_connecting {
+        let is_there = with_fd(h.socks[i].fd) { fd =>
+            try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        if !is_there { return h.drop(i) }
+        h.socks[i].is_connecting = false
+    }
+    if !e.readable && !e.hangup && !e.error { return }
+    let conn = h.socks[i].conn
+    for _ in 0..READS_AT_ONCE {
+        if !h.node.wants_bytes(conn) {
+            // The other side is gone, and what it has left there doesn't matter.
+            if e.hangup || e.error { h.drop(i) }
+            return
+        }
+        h.buffer.clear()
+        let got: Option<u64> = with_fd(h.socks[i].fd) { fd =>
+            try { .Some(std.sys.Net.recv_upto(fd, mut h.buffer, READ_SIZE)?) } catch { why =>
+                if why.kind is .WouldBlock { .None } else { .Some(0) }
+            }
+        }
+        let .Some(count) = got else { return }
+        if count == 0 { return h.drop(i) }
+        h.node.feed(conn, h.buffer.view_of())
+    }
+}
+
+/// Closes a connection.
+priv fn Host.drop(mut h: Host, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(it) = take_at(mut h.socks, i) else { return }
+    try { std.sys.Poll.deregister(mut h.poll, it.fd)? } catch { std.sys.IoError { .. } => {} }
+    close_fd(it.fd)
+    h.node.lost(it.conn)
+}
+
+/// Sends what the connections take, and closes those that are over.
+priv fn Host.flush(mut h: Host) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < h.socks.len() {
+        let Sock { conn, fd, is_connecting, watched } = h.socks[i]
+        let is_broken = false
+        while !is_connecting && !h.node.unsent(conn).is_empty() {
+            let count = with_fd(fd) { it =>
+                try { std.sys.Net.send_vectored2(it, h.node.unsent(conn), [])? } catch {
+                    why => {
+                        if !(why.kind is .WouldBlock) { is_broken = true }
+                        0
+                    },
+                }
+            }
+            if count == 0 { break }
+            h.node.sent(conn, count)
+        }
+        if is_broken || h.node.is_over(conn) {
+            h.drop(i)
+            continue
+        }
+        let want = std.sys.Interest.empty()
+        if h.node.wants_bytes(conn) { want = want.with(.Readable) }
+        if is_connecting || !h.node.unsent(conn).is_empty() { want = want.with(.Writable) }
+        if want != watched {
+            if !h.watch(fd, conn, want) {
+                h.drop(i)
+                continue
+            }
+            h.socks[i].watched = want
+        }
+        i += 1
+    }
+}
+
+priv fn Host.take_packets(mut h: Host) needs { Chain, keys.Curve, std.sys.Net } {
+    for _ in 0..PACKETS_AT_ONCE {
+        h.buffer.clear()
+        let got: Option<std.sys.SocketAddr> = with_fd(h.packets) { fd =>
+            try { .Some(std.sys.Net.recv_from(fd, mut h.buffer, wire.MOST_PACKET + 1)?.addr) } catch {
+                std.sys.IoError { .. } => .None
+            }
+        }
+        let .Some(from) = got else { return }
+        h.table.take(h.buffer.view_of(), from)
+    }
+}
+
+/// A packet can get lost on its way too, so nobody minds if it can't be sent.
+priv fn Host.send_packet(mut h: Host, it: Datagram) needs { std.sys.Net } {
+    if h.packets < 0 { return }
+    with_fd(h.packets) { fd =>
+        try { let _ = std.sys.Net.send_to(fd, it.to, it.bytes)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// Does all work in this task.
+pub fn Host.work(mut h: Host) needs { Chain, keys.Curve, std.sys.Random } {
+    while !h.node.jobs.is_empty() {
+        let .Some(job) = move take_at(mut h.node.jobs, 0) else { return }
+        h.node.finish(move job.run())
+    }
+}
+
+/// Says goodbye, waits a little until that is out, and closes everything.
+pub fn Host.close(mut h: Host) needs { Chain, Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    h.node.leave()
+    for _ in 0..10 { if !h.socks.is_empty() { h.step(20) } }
+    while !h.socks.is_empty() { h.drop(0) }
+    if h.listener >= 0 { close_fd(h.listener) }
+    if h.packets >= 0 { close_fd(h.packets) }
+    h.listener = -1
+    h.packets = -1
+    try { std.sys.Poll.close(mut h.poll)? } catch { std.sys.IoError { .. } => {} }
+}

@@ -1,0 +1,389 @@
+/// Finds other nodes, as discovery v4 has it: nodes are kept by the distance of their names to that of this one, and the
+/// nearest ones are asked for more. Like `Node` it is a machine without a socket or a clock.
+///
+/// Only a node that has answered a ping is really at its address. Until then it gets nothing that is longer than what it
+/// has sent, so nobody can use this node to flood somebody else.
+namespace net
+
+/// How many nodes are kept for each distance, and how many an answer has
+priv const MOST_IN_BUCKET: u64 = 16
+/// Nodes that are asked for more at once
+priv const SEARCHED_AT_ONCE: u64 = 3
+/// Nodes that haven't answered yet, and with how many of them one is still taken that has only called. Anyone can make up
+/// any number of those.
+priv const MOST_TRIED: u64 = 500
+priv const MOST_TRIED_CALLERS: u64 = 250
+priv const PINGED_AT_ONCE: u64 = 30
+/// Missing answers in a row until a node is forgotten
+priv const MOST_FAILURES: u64 = 3
+/// Nodes that others tell of have higher ports than this. At the lower ones are services that aren't meant.
+priv const LOWEST_PORT: u16 = 1024
+/// Packets from one address, and from all, that are looked at in one second. Each costs a signature.
+priv const MOST_FROM_ONE: u64 = 64
+priv const MOST_FROM_ALL: u64 = 2000
+/// Where this node is: how many networks have to say the same, and how many of the last votes count
+priv const LEAST_VOTES: u64 = 3
+priv const MOST_VOTES: u64 = 20
+
+/// How long a packet counts, in seconds
+priv const LIFETIME: u64 = 20
+// The other times are in milliseconds.
+priv const PONG_TIME: u64 = 1500
+/// For how long a node that has answered is known to be there
+priv const PROOF_TIME: u64 = 43_200_000
+/// How often each node has to answer
+priv const CHECK_TIME: u64 = 300_000
+/// How often nodes are asked for more, at first, and once there are enough
+priv const SEARCH_TIME: u64 = 500
+priv const CALM_SEARCH_TIME: u64 = 20_000
+priv const ENOUGH: u64 = 100
+/// How often this node looks for silent nodes, and at its own record
+priv const ROUND_TIME: u64 = 500
+priv const RECORD_TIME: u64 = 60_000
+
+/// A packet to send
+pub struct Datagram { pub to: std.sys.SocketAddr, pub bytes: Vec<u8> }
+
+/// A ping, or a question for a record, that waits for its answer
+@derive(Copy)
+priv struct Waiting { hash: [u8; 32], since: u64, ip: std.sys.IpAddr }
+
+priv struct Known {
+    public: [u8; 64]
+    id: [u8; 32]
+    at: wire.Endpoint
+    /// When it last answered a ping
+    answered: Option<u64>
+    ping: Option<Waiting>
+    failures: u64
+    ask: Option<Waiting>
+    /// The number of its record, once that is here
+    record: Option<u64>
+    /// When it was last asked for other nodes, and how many it may still name
+    searched: u64
+    left: u64
+}
+
+@derive(Copy)
+priv struct Vote { group: u64, ip: std.sys.IpAddr }
+
+pub struct Table {
+    priv own: keys.Key
+    priv id: [u8; 32]
+    priv reach: Reach
+    /// Where this node is, as far as it knows
+    priv at: wire.Endpoint
+    /// Whether the user has said so
+    priv is_told: bool
+    priv votes: Vec<Vote>
+    priv record: Vec<u8>
+    priv number: u64
+    priv fork: Option<wire.ForkId>
+    priv nodes: Vec<Known>
+    /// Where the search starts. These are tried again and again.
+    priv first: Vec<wire.Neighbor>
+    pub going: Vec<Datagram>
+    /// Nodes on the same chain
+    pub found: Vec<Call>
+    priv counts: std.SecureMap<Vec<u8>, u64>
+    priv count_all: u64
+    priv counted: u64
+    priv now: u64
+    /// The same moment in seconds since 1970
+    priv date: u64
+    priv checked: u64
+    priv searched: u64
+    priv recorded: u64
+}
+
+/// `at` is where other nodes find this one. Zeros as its address mean that they have to tell. `date` is in seconds since
+/// 1970.
+pub fn Table.new(
+    own: keys.Key,
+    move first: Vec<wire.Neighbor>,
+    at: wire.Endpoint,
+    reach: Reach,
+    now: u64,
+    date: u64,
+) -> Option<Table> needs { keys.Curve, std.sys.Random } {
+    let .Some(key) = keys.Key.new(own.reveal()) else { return .None }
+    let .Some(seed) = keys.draw() else { return .None }
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..16 { secret[i] = seed[i] }
+    .Some(Table {
+        id: wire.id_of(own.public), own: move key, reach: if keys.Curve.is_safe() { reach } else { .Machine }, at,
+        is_told: can_be_private(at.ip), votes: [], record: [],
+        // After a restart it has to be higher than before.
+        number: date, fork: .None, nodes: [], first: move first, going: [], found: [],
+        counts: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(secret)), count_all: 0, counted: now, now, date,
+        checked: 0, searched: 0, recorded: 0,
+    })
+}
+
+pub fn Table.count(t: Table) -> u64 { t.nodes.len() }
+
+/// This node's record, as a text for others
+pub fn Table.name(t: Table) -> str needs { keys.Curve } {
+    try { wire.Record.decode(t.record)?.text() } catch { wire.Bad { .. } => "" }
+}
+
+priv fn is_proved(it: Known, now: u64) -> bool { it.answered is .Some(time) && time + PROOF_TIME > now }
+
+/// How many bits at the start of two names are the same
+priv fn shared_bits(a: [u8; 32], b: [u8; 32]) -> u64 {
+    for i in 0..32 { if a[i] != b[i] { return 8 * i + (a[i] ^ b[i]).leading_zeros().to_u64() } }
+    256
+}
+
+priv fn distance(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let out = a
+    for i in 0..32 { out[i] = a[i] ^ b[i] }
+    out
+}
+
+/// Takes a node, if there is room for it and fewer than `most` haven't answered yet. Says where it is.
+priv fn Table.add(mut t: Table, it: wire.Neighbor, most: u64) -> Option<u64> {
+    let id = wire.id_of(it.public)
+    let same = shared_bits(id, t.id)
+    let (beside, tried, in_group) = (0u64, 0u64, 0u64)
+    let is_open = is_public(it.at.ip)
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].public == it.public { return .Some(i) }
+        if is_open && group_of(t.nodes[i].at.ip) == group_of(it.at.ip) { in_group += 1 }
+        if t.nodes[i].answered == .None { tried += 1 } else if shared_bits(t.nodes[i].id, t.id) == same { beside += 1 }
+    }
+    if id == t.id || it.at.udp == 0 || !t.reach.allows(it.at.ip, false) { return .None }
+    if in_group >= MOST_BESIDE || beside >= MOST_IN_BUCKET || tried >= most { return .None }
+    t.nodes.push(Known {
+        public: it.public, id, at: it.at, answered: .None, ping: .None, failures: 0, ask: .None, record: .None,
+        searched: 0, left: 0,
+    })
+    .Some(t.nodes.len() - 1)
+}
+
+/// Sends a packet, and gives its hash.
+priv fn Table.send(mut t: Table, packet: wire.Packet, to: wire.Endpoint) -> [u8; 32] needs { keys.Curve } {
+    let .Some(bytes) = packet.sign(t.own) else { return [0; 32] }
+    let hash = keys.take_32(bytes)
+    t.going.push(Datagram { to: std.sys.SocketAddr.from_ip(to.ip, to.udp), bytes: move bytes })
+    hash
+}
+
+priv fn Table.ping(mut t: Table, i: u64) needs { keys.Curve } {
+    let to = t.nodes[i].at
+    let hash = t.send(wire.Packet.Ping { to, from: t.at, until: t.date + LIFETIME, number: t.number }, to)
+    t.nodes[i].ping = .Some(Waiting { hash, since: t.now, ip: to.ip })
+}
+
+/// The nodes nearest to a name that have answered
+priv fn Table.nearest(t: Table, id: [u8; 32], most: u64) -> Vec<u64> {
+    let all: Vec<([u8; 32], u64)> = []
+    for i in 0..t.nodes.len() { if is_proved(t.nodes[i], t.now) { all.push((distance(t.nodes[i].id, id), i)) } }
+    all.sort_by { a, b => std.slice.cmp(a.0, b.0) }
+    let out: Vec<u64> = []
+    for it in all { if out.len() < most { out.push(it.1) } }
+    out
+}
+
+/// Moves the time on. `fork` is this node's fork identifier now, and `count` how many nodes it could call.
+pub fn Table.tick(mut t: Table, now: u64, date: u64, fork: wire.ForkId, count: u64) needs { keys.Curve, std.sys.Random } {
+    t.now = std.num.max(now, t.now)
+    t.date = date
+    if t.recorded == 0 || t.recorded + RECORD_TIME < t.now {
+        t.recorded = t.now
+        t.renew(fork)
+    }
+    if t.checked == 0 || t.checked + ROUND_TIME <= t.now {
+        t.checked = t.now
+        t.check()
+    }
+    let pause = if count < ENOUGH { SEARCH_TIME } else { CALM_SEARCH_TIME }
+    if t.searched + pause <= t.now {
+        t.searched = t.now
+        t.search()
+    }
+}
+
+/// Makes this node's record again, if something in it has changed.
+priv fn Table.renew(mut t: Table, fork: wire.ForkId) needs { keys.Curve } {
+    if t.fork == .Some(fork) && !t.record.is_empty() { return }
+    t.fork = .Some(fork)
+    t.number += 1
+    let .Some(record) = wire.Record.sign(t.own, t.number, t.at, .Some(fork)) else { return }
+    t.record = record.encode()
+}
+
+/// Pings new nodes and those that were silent for long, and forgets those that don't answer.
+priv fn Table.check(mut t: Table) needs { keys.Curve } {
+    for k in 0..t.first.len() { let _ = t.add(t.first[k], MOST_TRIED) }
+    let (i, pinged) = (0u64, 0u64)
+    while i < t.nodes.len() {
+        if t.nodes[i].ping is .Some(ping) {
+            if ping.since + PONG_TIME > t.now {
+                i += 1
+                continue
+            }
+            t.nodes[i].ping = .None
+            t.nodes[i].failures += 1
+            if t.nodes[i].failures >= MOST_FAILURES {
+                let _ = take_at(mut t.nodes, i)
+                continue
+            }
+        }
+        let is_due = match t.nodes[i].answered { .Some(time) => time + CHECK_TIME < t.now, .None => true }
+        if is_due && pinged < PINGED_AT_ONCE {
+            pinged += 1
+            t.ping(i)
+        }
+        i += 1
+    }
+}
+
+/// Asks some nodes for those near a random name. Now and then it is this node's own, so that others get to know it.
+priv fn Table.search(mut t: Table) needs { keys.Curve, std.sys.Random } {
+    let (.Some(a), .Some(b)) = (keys.draw(), keys.draw()) else { return }
+    let target = t.own.public
+    if a[0] >= 64 {
+        for i in 0..32 {
+            target[i] = a[i]
+            target[32 + i] = b[i]
+        }
+    }
+    for i in t.nearest(wire.id_of(target), SEARCHED_AT_ONCE) {
+        let to = t.nodes[i].at
+        let _ = t.send(wire.Packet.FindNode { target, until: t.date + LIFETIME }, to)
+        t.nodes[i].searched = t.now
+        t.nodes[i].left = MOST_IN_BUCKET
+    }
+}
+
+/// Whether to look at one more packet from an address. Each costs a signature.
+priv fn Table.has_time_for(mut t: Table, ip: std.sys.IpAddr) -> bool {
+    if t.counted + 1000 <= t.now {
+        t.counted = t.now
+        t.count_all = 0
+        t.counts.clear()
+    }
+    let name = wire.address_bytes(ip)
+    let count = t.counts.get_cloned(name) ?? 0
+    if t.count_all >= MOST_FROM_ALL || count >= MOST_FROM_ONE { return false }
+    t.count_all += 1
+    t.counts.insert(move name, count + 1)
+    true
+}
+
+/// Takes a packet.
+pub fn Table.take(mut t: Table, bytes: [u8], from: std.sys.SocketAddr) needs { Chain, keys.Curve } {
+    let ip = from.ip()
+    let is_first = t.first.any { it => it.at.ip == ip }
+    if from.port() == 0 || !t.reach.allows(ip, is_first) || !t.has_time_for(ip) { return }
+    let got: Option<wire.Received> = try { .Some(wire.Received.decode(bytes)?) } catch { wire.Bad { .. } => .None }
+    let .Some(it) = got else { return }
+    let until = match it.packet {
+        .Ping { until, .. } => until, .Pong { until, .. } => until, .FindNode { until, .. } => until,
+        .Neighbors { until, .. } => until, .AskRecord { until } => until, .GiveRecord { .. } => std.u64.MAX,
+    }
+    if until < t.date || it.public == t.own.public { return }
+    let at = wire.Endpoint { ip, udp: from.port(), tcp: 0 }
+    let public = it.public
+    let found = t.nodes.find_index { one => one.public == public }
+    let is_here = found is .Some(i) && is_proved(t.nodes[i], t.now) && t.nodes[i].at.ip == ip
+    match it.packet {
+        .Ping { from: said, .. } => t.take_ping(it.public, it.hash, wire.Endpoint { ip, udp: from.port(), tcp: said.tcp }),
+        .Pong { to, ping, number, .. } => { if found is .Some(i) { t.take_pong(i, at, to, ping, number) } },
+        .FindNode { target, .. } => { if is_here { t.name_nodes(target, at) } },
+        .Neighbors { nodes, .. } => { if found is .Some(i) { if is_here { t.take_nodes(i, nodes) } } },
+        .AskRecord { .. } => {
+            if is_here { let _ = t.send(wire.Packet.GiveRecord { ask: it.hash, record: t.record.clone() }, at) }
+        },
+        .GiveRecord { ask, record } => { if found is .Some(i) { t.take_record(i, ask, record) } },
+    }
+}
+
+priv fn Table.take_ping(mut t: Table, public: [u8; 64], hash: [u8; 32], at: wire.Endpoint) needs { keys.Curve } {
+    let _ = t.send(wire.Packet.Pong { to: at, ping: hash, until: t.date + LIFETIME, number: t.number }, at)
+    // One that is known somewhere else stays there for as long as it answers. Others may have sent its packet again.
+    let is_known = t.nodes.any { it => it.public == public && is_proved(it, t.now) }
+    if is_known { return }
+    let .Some(i) = t.add(wire.Neighbor { at, public }, MOST_TRIED_CALLERS) else { return }
+    if t.nodes[i].ping is .None { t.ping(i) }
+}
+
+/// Whoever got the ping could send the answer in the name of any other address, which would then get what this node sends.
+/// So it has to come from where the ping went.
+priv fn Table.take_pong(mut t: Table, i: u64, at: wire.Endpoint, seen: wire.Endpoint, ping: [u8; 32], number: u64)
+    needs { keys.Curve }
+{
+    let .Some(sent) = t.nodes[i].ping else { return }
+    if sent.hash != ping || sent.ip != at.ip { return }
+    t.nodes[i].ping = .None
+    t.nodes[i].failures = 0
+    t.nodes[i].answered = .Some(t.now)
+    t.nodes[i].at.ip = at.ip
+    t.nodes[i].at.udp = at.udp
+    t.vote(at.ip, seen)
+    // A node without a number has no record, and one with a higher number has a new one.
+    let is_new = match t.nodes[i].record { .Some(known) => number > known, .None => number > 0 }
+    if !is_new { return }
+    let hash = t.send(wire.Packet.AskRecord { until: t.date + LIFETIME }, t.nodes[i].at)
+    t.nodes[i].ask = .Some(Waiting { hash, since: t.now, ip: at.ip })
+}
+
+/// What enough others see is where this node is, unless the user has said it. Each network has one vote, the last one. If
+/// they see another port, something on the way changes it for each of them, and new nodes couldn't reach this one there.
+priv fn Table.vote(mut t: Table, from: std.sys.IpAddr, seen: wire.Endpoint) {
+    if t.is_told || seen.udp != t.at.udp || !is_public(seen.ip) || !is_public(from) { return }
+    let group = group_of(from)
+    t.votes.retain { it => it.group != group }
+    if t.votes.len() >= MOST_VOTES { let _ = take_at(mut t.votes, 0) }
+    t.votes.push(Vote { group, ip: seen.ip })
+    let same: u64 = 0
+    for it in t.votes { if it.ip == seen.ip { same += 1 } }
+    if same < LEAST_VOTES || 2 * same <= t.votes.len() || t.at.ip == seen.ip { return }
+    t.at.ip = seen.ip
+    // The record is made again at the next tick.
+    t.record = []
+    t.recorded = 0
+}
+
+priv fn Table.name_nodes(mut t: Table, target: [u8; 64], to: wire.Endpoint) needs { keys.Curve } {
+    let nodes: Vec<wire.Neighbor> = []
+    for i in t.nearest(wire.id_of(target), MOST_IN_BUCKET) {
+        // An address of somebody's own network is of use only there.
+        if !is_plausible(t.nodes[i].at.ip, to.ip) { continue }
+        nodes.push(wire.Neighbor { at: t.nodes[i].at, public: t.nodes[i].public })
+        if nodes.len() == wire.MOST_NEIGHBORS {
+            let _ = t.send(wire.Packet.Neighbors { nodes: move nodes, until: t.date + LIFETIME }, to)
+            nodes = []
+        }
+    }
+    if !nodes.is_empty() { let _ = t.send(wire.Packet.Neighbors { nodes: move nodes, until: t.date + LIFETIME }, to) }
+}
+
+/// Nodes that another one names. They come in several packets, but not in any number of them.
+priv fn Table.take_nodes(mut t: Table, i: u64, nodes: Vec<wire.Neighbor>) {
+    if t.nodes[i].searched + 2 * PONG_TIME < t.now { return }
+    let from = t.nodes[i].at.ip
+    let count = std.num.min(nodes.len(), t.nodes[i].left)
+    t.nodes[i].left -= count
+    for k in 0..count {
+        if !is_plausible(nodes[k].at.ip, from) || nodes[k].at.udp <= LOWEST_PORT { continue }
+        let _ = t.add(nodes[k], MOST_TRIED)
+    }
+}
+
+/// A node's record says which chain it is on.
+priv fn Table.take_record(mut t: Table, i: u64, ask: [u8; 32], bytes: Vec<u8>) needs { Chain, keys.Curve } {
+    let .Some(sent) = t.nodes[i].ask else { return }
+    if sent.hash != ask { return }
+    t.nodes[i].ask = .None
+    let read: Option<wire.Record> = try { .Some(wire.Record.decode(bytes)?) } catch { wire.Bad { .. } => .None }
+    let .Some(record) = read else { return }
+    if record.public != t.nodes[i].public { return }
+    t.nodes[i].record = .Some(record.number)
+    let (.Some(fork), .Some(at)) = (record.fork(), record.endpoint()) else { return }
+    if at.tcp == 0 || !Chain.accepts(fork) { return }
+    // The address is the one that has answered, whatever the record says.
+    let ip = t.nodes[i].at.ip
+    t.found.push(Call { at: std.sys.SocketAddr.from_ip(ip, at.tcp), public: record.public, is_named: false })
+}

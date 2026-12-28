@@ -1,0 +1,111 @@
+/// Nodes with sockets: on a simulated network that cuts, delays and loses things, and on this machine's own
+namespace net
+
+priv fn some_plan(port: u16, is_finding: bool, move first: Vec<wire.Neighbor>, move named: Vec<wire.Neighbor>) -> Plan {
+    let settings = Settings.new(.Machine)
+    settings.name = "test"
+    Plan {
+        settings: move settings, listen: std.sys.SocketAddr.localhost(port), outside: .None, is_finding, first: move first,
+        named: move named,
+    }
+}
+
+priv fn neighbor(h: Host) -> wire.Neighbor {
+    let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    wire.Neighbor { at: wire.Endpoint { ip, udp: h.port(), tcp: h.port() }, public: h.node.public() }
+}
+
+priv fn some_key(secret: u8) -> keys.Key needs { keys.Curve } fails { std.NotFound } {
+    keys.Key.new([secret; 32]).get()?
+}
+
+/// One round of a node, with its work
+priv fn go(mut h: Host, state: std.sync.Shared<std.sync.Mutex<Memory>>, wait: u64)
+    needs { Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    provide { Chain.Memory(state.share()) } {
+        h.step(wait)
+        h.work()
+    }
+}
+
+priv fn height(state: std.sync.Shared<std.sync.Mutex<Memory>>) -> u64 { state.with_mutex { m => m.blocks.len() - 1 } }
+
+/// Two nodes: the second one calls the first, fetches its chain and all its transactions. Says after how many rounds.
+priv fn catch_up(
+    a: std.sync.Shared<std.sync.Mutex<Memory>>,
+    b: std.sync.Shared<std.sync.Mutex<Memory>>,
+    last: [u8; 32],
+    count: u64,
+    rounds: u64,
+) -> u64
+    needs { Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { NoStart, std.NotFound }
+{
+    let first = Host.open(some_key(1)?, some_plan(0, false, [], []))?
+    let second = Host.open(some_key(2)?, some_plan(0, false, [], [neighbor(first)]))?
+    provide { Chain.Memory(b.share()) } { second.node.want_block(last) }
+    let done: u64 = 0
+    for round in 1..rounds + 1 {
+        go(mut first, a, 5)
+        go(mut second, b, 5)
+        if height(b) == count && pool_of(b).len() == pool_of(a).len() {
+            done = round
+            break
+        }
+    }
+    provide { Chain.Memory(a.share()) } { first.close() }
+    provide { Chain.Memory(b.share()) } { second.close() }
+    done
+}
+
+/// Chains for that: one with blocks and transactions, and one with only the first block
+priv fn two_chains(seed: u64, count: u64) -> (Memory, Memory) fails { wire.Bad } {
+    let chain = some_chain(seed, count, 3)?
+    let short = first_part(chain, 0)?
+    let s = seed
+    for i in 0..60 {
+        let bytes = some_transaction(mut s, i % 5)
+        if announce(bytes) is .Some(it) { chain.pool.push(Pooled { it, bytes: move bytes }) }
+    }
+    (move chain, move short)
+}
+
+test "two nodes on a simulated network, whole and broken" {
+    provide {
+        testcurve.Slow, Callers.Machine, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(),
+        std.sim.NetEnv, std.sim.SimRandom,
+    } {
+        for seed in 1..9 {
+            std.sim.Env.seed(seed)
+            let faults = std.sim.NetFaults {}
+            if seed > 1 {
+                faults = std.sim.NetFaults {
+                    short_io: true, eagain_one_in: 5, base_delay_ns: 2_000_000, max_jitter_ns: 8_000_000,
+                    reset_one_in: if seed > 5 { 2000 } else { 0 },
+                }
+            }
+            std.sim.Env.set_net_faults(faults)
+            let (chain, short) = two_chains(seed, 200)?
+            let last = chain.blocks[200].facts.hash
+            let a = std.sync.Shared.new_mutex<Memory>(move chain)
+            defer std.sync.Shared.release_mutex(move a)
+            let b = std.sync.Shared.new_mutex<Memory>(move short)
+            defer std.sync.Shared.release_mutex(move b)
+            assert catch_up(a, b, last, 200, 40_000)? > 0
+        }
+    }
+}
+
+test "two nodes on this machine's own network" {
+    provide {
+        testcurve.Slow, Callers.Machine, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live,
+    } {
+        let (chain, short) = two_chains(50, 1200)?
+        let last = chain.blocks[1200].facts.hash
+        let a = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move a)
+        let b = std.sync.Shared.new_mutex<Memory>(move short)
+        defer std.sync.Shared.release_mutex(move b)
+        assert catch_up(a, b, last, 1200, 4000)? > 0
+    }
+}
