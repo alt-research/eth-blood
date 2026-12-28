@@ -127,8 +127,8 @@ All 147 blocks at hand, from 26,687,119 on, are `matches` and none is `passed`. 
 | What | Compared | Different |
 |---|---:|---:|
 | Random blocks through the import (`client`), seeds 11 to 13 | 352,880 blocks: 77,543 valid for both, 275,337 refused by both | 0 |
-| Changed official tests on the EVM (`evm`), seeds 11 and 12 | 200,000: 196,569 with the same result, 3,431 refused by both | 0 |
-| The same through the import (`client`), seeds 911 and 912 | 40,000: 39,285 with the same result, 715 refused by both | 0 |
+| Changed official tests on the EVM (`evm`), seeds 11 to 13 | 300,000: 294,891 with the same result, 5,109 refused by both | 0 |
+| The same through the import (`client`), seeds 911 to 913 | 60,000: 58,975 with the same result, 1,025 refused by both | 0 |
 
 An earlier version of the second one found that `ethtest` gave state tests no hashes of older blocks. It also made accounts without code, nonce and balance, which EIP-161 has done away with. The two clients treat those differently. It doesn't make them any more.
 
@@ -175,8 +175,11 @@ On 28 December 2026, with hive at 28abc34d and tests@v21.0.3:
 | `eels/consume-engine`, the tests of Osaka's EIPs | 1,464 | 0 | 0 |
 | `eels/consume-enginex`, all tests for Osaka, BPO1 and BPO2, with clients that go on from test to test | 17,911 | 0 | 0 |
 | `eels/consume-reorg` for Osaka | 83 | 0 | 0 |
+| `eels/consume-sync` for Osaka, where one client gets the blocks from another | 0 | 9 | 0 |
 | `ethereum/engine` | 0 | 0 | 378: they begin with older forks |
 | `ethereum/rpc-compat` | 0 | 0 | all: it wants a chain with older forks from a file |
+
+All 9 of `consume-sync` fail at the same point: the client lacks the method `admin_addPeer`, with which the simulator connects the two.
 
 The simulators don't know the names of this client's errors. So they only look whether a block is refused, and not why. `ethtest` compares the reasons.
 

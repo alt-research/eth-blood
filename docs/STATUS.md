@@ -96,14 +96,14 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 | State tests, tests of blocks, tests with payloads of the Engine API | Works, on the EVM alone and through the import and the database. Osaka, BPO1 and BPO2 of tests@v21.0.3: 50,476 passed, 0 failed, 0 skipped, in each of the three ways (`evm`, `client`, `disk`) |
 | The same through the Engine API (`apps/enginetest`) | The 83 with choices of the head and the 1,329 with payloads for the rules of Osaka: all passed |
 | Blocks of the main network with witnesses | 147 of 147 come out as their headers say. None counts as valid. What is missing for that: the EVM has to tell what it has read from what it has only looked for, since a witness lacks the latter |
-| Random blocks, against eth-rattle | 352,880 random blocks and 240,000 changed official tests: both clients say the same of each |
+| Random blocks, against eth-rattle | 352,880 random blocks and 360,000 changed official tests: both clients say the same of each |
 | Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed |
-| Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
+| Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 0 of 9, since `admin_addPeer` is missing. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
 | Most of this before a push | `tools/check.sh`, about a minute and a half |
 
 ### Next
 
-1. The rest of hive: `eels/consume-rlp` needs an import from a file, `eels/consume-sync` and `devp2p` need the network
+1. The rest of hive: `eels/consume-sync` needs `admin_addPeer`, `eels/consume-rlp` an import from a file, and `devp2p` a chain that begins with Osaka
 2. Longer chains of random blocks, with reorganizations
 
 ### Not tested
