@@ -1,6 +1,6 @@
 # Other nodes
 
-How eth-blood finds other nodes and what it exchanges with them: devp2p with RLPx, discovery v4, `eth/69` to `eth/71` and `snap/1`.
+How eth-blood finds other nodes and what it exchanges with them: devp2p with RLPx, discovery v4 and v5, `eth/69` to `eth/71` and `snap/1`.
 
 `apps/ethblood` uses it: [in the client](#in-the-client) says how, and with which options. `apps/peer` is a node with its chain in memory, to try all of it against other clients.
 
@@ -12,6 +12,7 @@ How eth-blood finds other nodes and what it exchanges with them: devp2p with RLP
 | `pkg/wire` | Everything that has a form on the wire: handshake, frames, Hello, node records, packets of discovery, fork identifiers, messages of `eth` and `snap`. It does no input or output |
 | `pkg/net` | The node: whom it calls, what it answers and asks, all limits, the sockets and the tasks |
 | `pkg/peers` | The client's own chain among other nodes: what they get, what is fetched, and who goes first |
+| `pkg/seek` | Discovery v5 beside v4, with `vendor/discv5` |
 | `pkg/snap` | The sync by snapshots: a whole state out of parts from other nodes. It does no input or output but through `snap.Stock` |
 | `apps/peer` | The node to try things with |
 
@@ -44,7 +45,16 @@ provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, secp256k1.Native, curv
 - **RLPx** with the handshake of EIP-8, and with version 5 of the basic protocol, so with Snappy. An older handshake without EIP-8 is refused.
 - **`eth/69`, `eth/70` and `eth/71`**, the highest that both know. Status, headers, bodies, receipts (from 70 on also in parts), announced and asked transactions with their blobs, and the range of blocks. From 69 on, blocks aren't announced any more. `eth/71` can ask for access lists. This node has none and says so. Geth offers 72 too, and this node doesn't.
 - **`snap/1`**, all four questions, both ways. Each answer is checked against the root of the state with its proofs.
-- **Discovery v4** with node records (EIP-778, EIP-868). The records have the fork identifier (EIP-2124), so that nobody calls a node of another chain. Discovery v5 is left out.
+- **Discovery v4** with node records (EIP-778, EIP-868). The records have the fork identifier (EIP-2124), so that nobody calls a node of another chain.
+- **Discovery v5.1**, at the same port and with the same record.
+
+### Two ways to find nodes at one port
+
+The protocol of discovery v5 is `vendor/discv5`, a copy of `pkg/discv5` of our consensus client at the commit in `vendor/discv5.commit`. `tools/discv5.sh check CLONE` compares the two. Nothing is changed in it.
+
+`net.Table`, which speaks v4, stays the one that makes this node's record and decides where this node is. A packet that begins with the hash of its rest is one of v4, and all others go to v5, as in Geth. Each new record of `net.Table` goes to v5 with the same number and the same entries, and the signature comes out the same too, so nobody ever sees two records with one number.
+
+Most nodes of the network that v5 finds belong to consensus clients. `pkg/seek` looks only at records with an entry `eth`. A record may have any address in it, so it asks each such node at its address whether it is there. Only then the node is called, and only if its fork identifier fits. The address at which it sees this node counts as a vote, together with those from v4.
 
 Blocks are fetched from the wanted one back, by hash. So nobody can make this node keep headers that don't lead to a block that its user has asked for. Bodies follow from the oldest block on, from several nodes at once.
 
@@ -54,7 +64,7 @@ Transactions are only announced, never sent unasked. This node asks one of those
 
 ```sh
 ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex \
-    --listen 0.0.0.0:30303 --public 203.0.113.5 --peers enode://..,enode://.. --bootnodes enode://.. --discovery on
+    --listen 0.0.0.0:30303 --public 203.0.113.5 --peers enode://..,enode://.. --bootnodes enode://..,enr:.. --discovery on
 ```
 
 | Option | What it does | Without it |
@@ -62,8 +72,8 @@ ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex \
 | `--listen ADDRESS:PORT` | Where other nodes can call | 127.0.0.1, at any free port: nobody outside this machine |
 | `--public ADDRESS` | The address that others hear, if it isn't the one of `--listen` | The one of `--listen` |
 | `--peers NODES` | Nodes to stay connected with | None |
-| `--bootnodes NODES` | Looks for nodes, beginning with these | None |
-| `--discovery on` | Looks for nodes, beginning with those that it knows from before | It looks for none |
+| `--bootnodes NODES` | Looks for nodes, beginning with these, which can be records as well. Discovery v5 can begin only with records | None |
+| `--discovery on`, `v4` or `v5` | Looks for nodes with both protocols or with one, beginning with those that it knows from before | It looks for none |
 | `--sync snap` or `--sync blocks` | How a new folder gets to the head: with the state from others, or by running all blocks from the first one on | `snap` if the network begins before Osaka, which this client can't run, and `blocks` otherwise |
 | `--admin on` | `admin_addPeer` names more nodes to stay connected with | It is refused, since everybody who reaches the port could let the client call any address |
 
@@ -161,7 +171,8 @@ All numbers are in [`limits.blood`](../pkg/net/limits.blood), each with its reas
 | Transactions that this node wants | 16,384, and 4,096 of one node |
 | Transactions that can't be right | The third one ends the connection. Whoever sends mostly refused ones has to pause |
 | Headers on the way to a wanted block | 100,000, and 64 MiB of bodies that wait |
-| Packets of discovery | 64 a second from one address, 2,000 from all |
+| Packets of discovery v4 | 64 a second from one address, 2,000 from all |
+| Packets of discovery v5 | 100 at once from one address, and 50 a second after that |
 
 More rules that aren't numbers. Most are from faults that audits of eth-rattle have found:
 
@@ -247,6 +258,15 @@ In memory, `pkg/snap` has the same with small states and hostile nodes: ranges t
 
 The two always agree on `eth/71`. So `eth/69` and `eth/70` are tested only between two of our nodes.
 
+### Finding each other
+
+`tools/discovery.sh` starts Geth 1.17.12 and this client in a container without a network. Each knows only the record of the first one, and in the end all have to be connected with all. With v4 alone, v5 alone and both, and with Geth as the first one, as others, or as both, that is 12 ways, all of which passed on 28 December 2026. It took 0.5 to 9.6 seconds after the last one had started.
+
+What came of it:
+
+- Two nodes that call each other at the same moment could each end the connection that the other one kept, and then waited for 30 seconds. In random orders of what they say, that happens in 3 of 59 cases. Now one calls again within 5 seconds.
+- In a network of fewer than 16 nodes, `vendor/discv5` doesn't notice that a node has a new record: every answer puts off the next check, and with so few nodes there are answers all the time. `pkg/seek` asks each execution client every ten minutes, which brings the new record.
+
 ### go-ethereum's own tests
 
 `tools/devp2p.sh` runs go-ethereum's test program for devp2p against a client, in containers without a network, on a chain of 600 blocks that begins with Osaka. The same tests ran against eth-rattle 0.3.0 and Geth 1.17.12, on 28 December 2026.
@@ -254,6 +274,7 @@ The two always agree on `eth/71`. So `eth/69` and `eth/70` are tested only betwe
 | Tests | This client | eth-rattle 0.3.0 | Geth 1.17.12 |
 |---|---|---|---|
 | Discovery v4 (15) | 15 passed | Not possible: it has no discovery | 15 passed |
+| Discovery v5 (10) | 10 passed | Not possible | 10 passed |
 | `eth` (26) | 23 passed, 3 not possible | 23 passed, 3 not possible | 26 passed |
 | `snap/1` (5) | 3 passed, 2 not possible | 3 passed, 2 not possible | 3 passed, 2 not possible |
 
@@ -279,6 +300,6 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 
 ## Where the ideas are from
 
-The [specifications of devp2p](https://github.com/ethereum/devp2p), the EIPs named above, go-ethereum, and eth-rattle's own network code. No code was copied, except for the binding of libsecp256k1.
+The [specifications of devp2p](https://github.com/ethereum/devp2p), the EIPs named above, go-ethereum, and eth-rattle's own network code. No code was copied, except for the binding of libsecp256k1 and discovery v5, which are from our consensus client.
 
 For the sync by snapshots: go-ethereum has the pivot 64 blocks behind the head, the 16 shares of all accounts, pieces for large contracts, healing from the root down, and questions that fit how fast a node answers. Leaves first and the tries from them afterwards is how Reth and eth-rattle do it. Nethermind showed how to keep several nodes busy, and what to do with those that have nothing. That a node is there only if all below it is right, and the last look at everything, are from this client's own design.
