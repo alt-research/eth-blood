@@ -6,7 +6,14 @@
 ///   h                            hash and number of the head, the safe and the finalized block, or zeros
 namespace live
 
-pub linear struct Index { priv db: kv.KvDb, priv tip: Option<uint.U256>, priv heads: Option<rpc.Heads> }
+pub linear struct Index {
+    priv db: kv.KvDb
+    priv dir: str
+    priv tip: Option<uint.U256>
+    priv heads: Option<rpc.Heads>
+    /// What was wrong with it when it was opened, or nothing
+    priv note: str
+}
 
 /// How many blocks go into the index at once
 const BLOCKS_AT_ONCE: u64 = 256
@@ -39,27 +46,46 @@ priv fn read_heads(bytes: [u8]) -> Option<rpc.Heads> {
     .Some(rpc.Heads { head, safe: all[1], finalized: all[2] })
 }
 
+/// A file with this name beside the index says that a fault was found in it while the client ran.
+priv fn mark_of(dir: str) -> str { "$dir-damaged" }
+
 /// Opens the index, or begins a new one if it has a fault.
 priv fn open_index(dir: str, tables: Option<kv.Config>) -> Index needs { std.sys.Fs } fails { kv.Error } {
     // Nobody does the housekeeping of this one, so it has to do that by itself.
     let config = if tables is .Some(it) { kv.Config { auto_compact: true, ..it } } else { kv.Config { durability: .Ordered } }
-    let db = try { kv.KvDb.open_with(dir, config)? } catch {
-        kv.Error.Corrupt => {
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => fail kv.Error.Io }
-            kv.KvDb.open_with(dir, config)?
+    if !(std.sys.Fs.exists(mark_of(dir)) ?? true) {
+        try { return read_index(kv.KvDb.open_with(dir, config)?, dir)? } catch {
+            kv.Error.Corrupt => {}
+            it => fail it
         }
-        it => fail it
     }
+    try {
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        if std.sys.Fs.exists(mark_of(dir))? { std.sys.Fs.remove(mark_of(dir))? }
+    } catch { std.sys.IoError { .. } => fail kv.Error.Io }
+    let x = read_index(kv.KvDb.open_with(dir, config)?, dir)?
+    x.note = "the index was damaged and is made anew. The last choice of the head, the safe and the finalized block is lost with it"
+    x
+}
+
+priv fn read_index(move db: kv.KvDb, dir: str) -> Index needs { std.sys.Fs } fails { kv.Error } {
     let bytes = try { db.get([0x6d])? } catch { it => { db.close_quiet(); fail it } }
     let chosen = try { db.get([0x68])? } catch { it => { db.close_quiet(); fail it } }
     let tip: Option<uint.U256> = if bytes is .Some(it) && it.len() == 32 { .Some(evm.load_word(it, 0)) } else { .None }
-    Index { db: move db, tip, heads: if chosen is .Some(it) { read_heads(it) } else { .None } }
+    let cut_off = db.stats().wal_torn_bytes
+    Index {
+        db: move db, dir: dir.clone(), tip, heads: if chosen is .Some(it) { read_heads(it) } else { .None },
+        note: if cut_off > 0 { "the index has lost $cut_off bytes at its end, perhaps the last choice of the head, the safe and the finalized block" } else { "" },
+    }
 }
 
 fn Index.close_quiet(move x: Index) needs { std.sys.Fs } {
     let Index { db, .. } = move x
     db.close_quiet()
 }
+
+/// Leaves a mark, so that the next start makes a new index. Everything in it but the last choice comes from the blocks.
+fn Index.is_damaged(x: Index) needs { std.sys.Fs } { try { std.sys.Fs.write(mark_of(x.dir), [])? } catch { std.sys.IoError { .. } => {} } }
 
 fn Index.find(mut x: Index, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { kv.Error } {
     let .Some(bytes) = x.db.get(key_of(transaction))? else { return .None }
@@ -155,4 +181,45 @@ fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8
     }
     x.tip = .Some(head)
     lost
+}
+
+priv fn fill(mut x: Index, heads: rpc.Heads) needs { std.sys.Fs } fails { kv.Error } {
+    assert x.heads is .None && x.tip is .None
+    x.db.put([0x6d], heads.head.hash.to_be_bytes())?
+    x.db.put([0x68], write_heads(heads))?
+}
+
+test "a damaged index is made anew, and says so" {
+    provide { std.sys.MemFs } {
+        let heads = rpc.Heads { head: rpc.Place { hash: uint.U256.from_u64(7), number: 3 }, safe: .None, finalized: .None }
+        {
+            let x = open_index("/index", .None)?
+            defer x.close_quiet()
+            assert x.note.is_empty()
+            fill(mut x, heads)?
+        }
+        {
+            let x = open_index("/index", .None)?
+            defer x.close_quiet()
+            assert x.note.is_empty() && x.heads == .Some(heads) && x.tip == .Some(heads.head.hash)
+            // A fault that shows only later
+            x.is_damaged()
+        }
+        {
+            let x = open_index("/index", .None)?
+            defer x.close_quiet()
+            assert !x.note.is_empty()
+            fill(mut x, heads)?
+        }
+        std.sys.Fs.write("/index/CURRENT", std.bytes.of_str("nonsense"))?
+        {
+            let x = open_index("/index", .None)?
+            defer x.close_quiet()
+            assert !x.note.is_empty()
+            fill(mut x, heads)?
+        }
+        let x = open_index("/index", .None)?
+        defer x.close_quiet()
+        assert x.note.is_empty() && x.heads == .Some(heads)
+    }
 }

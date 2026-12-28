@@ -32,6 +32,8 @@ pub linear struct Node {
     priv is_broken: bool
     /// What the last block needed that this client doesn't have, if that was the reason not to check it
     priv unchecked: str
+    /// What was damaged or lost when the folder was opened. Somebody has to read this.
+    pub notes: Vec<str>
 }
 
 priv fn names_of(missing: u64) -> str {
@@ -57,7 +59,7 @@ priv fn rules_of(network: rpc.Network) -> chain.Network {
 }
 
 /// What was chosen before the client stopped, as far as the store has it. Otherwise the head is the block that ran last.
-priv fn kept_heads(x: Index, mut s: store.Store) -> rpc.Heads
+priv fn kept_heads(x: Index, mut s: store.Store, mut notes: Vec<str>) -> rpc.Heads
     needs { std.sys.Fs } fails { kv.Error, store.Broken, store.OtherRoot } {
     let at = s.head()
     let out = rpc.Heads { head: rpc.Place { hash: at.hash, number: at.number }, safe: .None, finalized: .None }
@@ -67,9 +69,11 @@ priv fn kept_heads(x: Index, mut s: store.Store) -> rpc.Heads
         out.head = kept.head
         // Blocks after the head may have run too. States are found from the head on, so the store goes back to it.
         chain.go_to(mut s, kept.head.hash)?
+    } else { notes.push("the head, block ${kept.head.number}, is lost. The client goes on from block ${at.number}") }
+    if kept.safe is .Some(it) { if s.hash_at(it.number)? == .Some(it.hash) { out.safe = .Some(it) } else { notes.push("the safe block, ${it.number}, is lost") } }
+    if kept.finalized is .Some(it) {
+        if s.hash_at(it.number)? == .Some(it.hash) { out.finalized = .Some(it) } else { notes.push("the finalized block, ${it.number}, is lost") }
     }
-    if kept.safe is .Some(it) && s.hash_at(it.number)? == .Some(it.hash) { out.safe = .Some(it) }
-    if kept.finalized is .Some(it) && s.hash_at(it.number)? == .Some(it.hash) { out.finalized = .Some(it) }
     out
 }
 
@@ -79,6 +83,12 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
         std.sys.Fs.make_dir_all(dir)?
         let s = store.Store.open("$dir/state", if options.tables is .Some(it) { it } else { store.settings() })?
         let x = try { open_index("$dir/index", options.tables)? } catch { it => { s.close_quiet(); fail it } }
+        let notes: Vec<str> = []
+        if s.put_aside > 0 { notes.push("the state had a hole of a block at its end, and ${s.put_aside} bytes were put aside. The last block may be lost") }
+        if s.cut_off > 0 { notes.push("the state has lost ${s.cut_off} bytes at its end, perhaps the last block") }
+        if !x.note.is_empty() { notes.push(x.note.clone()) } else if x.tip is .None && !s.is_new() && s.head().number > first.number {
+            notes.push("the index was lost and is made anew. The last choice of the head, the safe and the finalized block is lost with it")
+        }
         let heads = try {
             if s.is_new() {
                 s.put(state.first_changes(first.world, first.codes), store.Next {
@@ -87,7 +97,7 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
                 })?
             }
             if s.hash_at(first.number)? != .Some(evm.keccak(first.header)) { fail rpc.Unavailable { why: "this folder belongs to another network" } }
-            let kept = kept_heads(x, mut s)?
+            let kept = kept_heads(x, mut s, mut notes)?
             let _ = x.go_to(mut s, kept)?
             s.remember(options.states)
             s.hold(kept.head.hash)
@@ -101,7 +111,7 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
             store: move s, index: move x, chain: chain.Chain.new(move rules, secret), options: move options,
             heads,
             bad: [], front: move front, states: move states, is_broken: false,
-            unchecked: "",
+            unchecked: "", notes: move notes,
         }
     } catch {
         std.sys.IoError { .. } => fail rpc.Unavailable { why: "the folder can't be made" }
@@ -128,6 +138,12 @@ fn cannot(move why: str) -> rpc.Unavailable { rpc.Unavailable { why } }
 fn Node.failed(mut n: Node, what: str) -> rpc.Unavailable {
     n.is_broken = true
     cannot("the database has a fault: $what. The client has to start again")
+}
+
+/// The index has a fault. If it is damaged, the next start makes a new one.
+fn Node.index_failed(mut n: Node, why: kv.Error) -> rpc.Unavailable needs { std.sys.Fs } {
+    if why == .Corrupt { n.index.is_damaged() }
+    n.failed("the index of transactions, $why")
 }
 
 /// The block with this number among those that lead to the one whose state is in the store
@@ -202,7 +218,7 @@ fn Node.receipts(mut n: Node, hash: uint.U256) -> Option<Vec<Vec<u8>>> needs { s
 }
 
 fn Node.find(mut n: Node, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { rpc.Unavailable } {
-    n.index.find(transaction) ?? fail n.failed("no index of transactions")
+    try { n.index.find(transaction)? } catch { it => fail n.index_failed(it) }
 }
 
 fn Node.remember_bad(mut n: Node, hash: uint.U256, latest_valid: Option<uint.U256>) {
@@ -292,7 +308,10 @@ fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, BlobCheck }
             n.store.hold(heads.head.hash)
         }
     }
-    let lost = n.index.go_to(mut n.store, heads) ?? fail n.failed("the index of transactions can't be written")
+    let lost = try { n.index.go_to(mut n.store, heads)? } catch {
+        store.Broken { .. } => fail n.failed("the index of transactions lacks a block")
+        it => fail n.index_failed(it)
+    }
     if !is_new { return }
     let nonces = n.nonces_in_state()?
     std.sync.Shared.with_mutex(n.front) { mut f => f.pool.forget_old(nonces) }

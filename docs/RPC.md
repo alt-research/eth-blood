@@ -62,6 +62,12 @@ A block that wasn't checked can't become the head either: `forkchoiceUpdated` an
 
 The head, the safe and the finalized block are written down with each `forkchoiceUpdated`, and are there again after a restart, also after a kill. A block that was run but never chosen isn't the head then.
 
+If the folder was damaged or has lost something, the client says so on stderr when it starts, with one line for each: a hole in the last block of the state
+(what is behind it goes into a file), bytes that a log has lost at its end, a head, safe or finalized block that isn't there anymore, and an index that
+was damaged. The index holds nothing but what the blocks say and the last choice, so the client makes a new one from the blocks. If a fault shows in the index only while the
+client runs, it leaves the file `index-damaged` beside it, and the next start makes a new one. A damaged state isn't repaired: the client doesn't start, or
+it answers with errors. `tools/random-chains.py play ... --damage 40` changes the files 40 times for each chain and looks at that.
+
 A block to be built is only noted at `forkchoiceUpdated`, and built at the first `getPayload`, so it has all transactions that came until then. A second `getPayload` gives the same block. The last 16 orders are kept.
 
 ## Transactions that wait
