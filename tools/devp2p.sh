@@ -9,10 +9,13 @@
 #
 # TEST is discv4, discv5, eth or snap. The test program comes from hive's image for its simulator devp2p, or from the image in DEVP2P_IMAGE.
 #
+# The test program calls a test passed that it skips, because the client doesn't speak a version of a protocol, and only its log says so.
+# This prints such a test as SKIPPED, and counts it apart. It ends with 1 if a test fails.
+#
 # Two tests of snap compare with fixed values of go-ethereum's own chain, which begins with older forks. They fail with every client on this
 # one. What counts there is that the answers are the same as Geth's.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,15p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,18p' "$0"; exit 2; }
 work=$(mkdir -p "$1" && cd "$1" && pwd); kind=$2; from=$3
 me="$(id -u):$(id -g)"; base=ubuntu:24.04; tests=${DEVP2P_IMAGE:-hive/simulators/devp2p:latest}
 
@@ -48,7 +51,7 @@ geth)
     once --gcmode archive --syncmode full import /work/chain/chain.rlp
     start "$from" --datadir "$run/data" --gcmode archive --syncmode full --nat extip:127.0.0.1 --port 30303 --bootnodes "" \
         "$([ $finds = off ] && echo --nodiscover || echo --discovery.v5)" --authrpc.jwtsecret "$run/jwt" ;;
-*) sed -n '2,15p' "$0"; exit 2 ;;
+*) sed -n '2,18p' "$0"; exit 2 ;;
 esac
 node=
 for _ in $(seq 120); do
@@ -58,7 +61,18 @@ for _ in $(seq 120); do
 done
 [ -n "$node" ] || { echo "the client hasn't said its name, see $own/client.log"; exit 1; }
 sleep 1
-devp2p() { docker run --rm --network "container:$name" -v "$work/chain:/chain:ro" --entrypoint ./devp2p "$tests" "$@" ${pattern:+--run "$pattern"}; }
+devp2p() {
+    { docker run --rm --network "container:$name" -v "$work/chain:/chain:ro" --entrypoint ./devp2p "$tests" "$@" ${pattern:+--run "$pattern"} 2>&1 || true; } |
+        tee "$own/tests.log" | awk '
+            /^-- RUN / { skipped = 0 }
+            /skipping: / { skipped = 1 }
+            /^-- OK / && skipped { sub(/^-- OK/, "-- SKIPPED"); print; skip++; next }
+            /^-- OK / { pass++ }
+            /^-- FAIL / { fail++ }
+            /^[0-9]+\/[0-9]+ tests passed/ { next }
+            { print }
+            END { printf "%d passed, %d failed, %d skipped\n", pass, fail, skip; exit (fail > 0 || pass + skip == 0) }'
+}
 if [ "$test" = discv4 ]; then
     devp2p discv4 test --remote "$node" --listen1 127.0.0.1 --listen2 127.0.0.2
 elif [ "$test" = discv5 ]; then

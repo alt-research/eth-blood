@@ -195,7 +195,7 @@ def fetch(town, source, chain):
     new = town.node("--peers", source.name())
     check("a peer", wait(lambda: new.public("net_peerCount") == "0x1", 10) is not None, tail(new))
     peers = new.public("admin_peers")
-    check("admin_peers", len(peers) == 1 and "eth/71" in peers[0]["caps"] and not peers[0]["network"]["inbound"], peers)
+    check("admin_peers", len(peers) == 1 and "eth/72" in peers[0]["caps"] and not peers[0]["network"]["inbound"], peers)
     check("eth_syncing before", new.public("eth_syncing") is False)
     said = new.give(head), new.point(hash_of(head))
     check("SYNCING while blocks are missing", said == ("SYNCING", "SYNCING"), said)
