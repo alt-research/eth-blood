@@ -1,13 +1,21 @@
 /// `ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N]
 /// [--import FILE,FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,NODE,..]
-/// [--bootnodes NODE,NODE,..] [--discovery on] [--admin on]
+/// [--bootnodes NODE,NODE,..] [--discovery on] [--admin on] [--sync snap|blocks]
+/// [--examine on]
 /// [--test-tables BYTES]`
 ///
 /// `--import` runs the blocks of files first, which are RLP there, one after the other.
 ///
-/// The last six are for other nodes. Without them, the client listens for those at 127.0.0.1, at any free port, and calls
+/// `--sync` says how a new folder gets to the head: with `snap` it takes the state from other nodes, and with `blocks` it runs all blocks
+/// from the first one on. That works only in networks that begin with Osaka or later, so it is what happens there without this setting,
+/// and `snap` is what happens in others.
+///
+/// The six before that are for other nodes. Without them, the client listens for those at 127.0.0.1, at any free port, and calls
 /// nobody. With `--admin on`, everybody who reaches the port for requests can let it call more nodes. `--address` is where
 /// both ports for requests are, 127.0.0.1 without it.
+///
+/// With `--examine on`, the client only reads all of the state in the folder, makes its tries anew, says whether they are right, and
+/// ends.
 ///
 /// `--test-tables` is for tests that stop the client again and again: the database keeps only so many bytes in memory before it
 /// writes them out, and the two trusted setups, which take seconds, are loaded only once something needs them.
@@ -33,6 +41,9 @@ struct Settings {
     is_finding: bool = false
     /// Whether `admin_addPeer` works
     is_open: bool = false
+    /// `snap`, `blocks`, or nothing
+    sync: str = ""
+    is_examining: bool = false
     /// How large the database's tables are in a test, and 0 otherwise
     test_tables: u64 = 0
 }
@@ -40,7 +51,7 @@ struct Settings {
 /// The client can't start.
 struct NoStart { why: str }
 
-const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on] [--admin on] [--test-tables BYTES]"
+const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on] [--admin on] [--sync snap|blocks] [--examine on] [--test-tables BYTES]"
 
 priv fn number_of(name: str, text: str, most: u64) -> u64 fails { NoStart } {
     let n = std.num.parse_u64(text) ?? fail NoStart { why: "$name isn't a number: $text" }
@@ -103,6 +114,11 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
             }
             "--discovery" => s.is_finding = switch_of(name, value)?
             "--admin" => s.is_open = switch_of(name, value)?
+            "--sync" => {
+                if value != "snap" && value != "blocks" { fail NoStart { why: "$name has to be snap or blocks" } }
+                s.sync = "$value"
+            }
+            "--examine" => s.is_examining = switch_of(name, value)?
             "--test-tables" => s.test_tables = number_of(name, value, 0x1000_0000)?
             _ => fail NoStart { why: "unknown setting $name\n$USAGE" }
         }
@@ -145,15 +161,33 @@ priv fn answer(s: Settings, key: [u8; 32], office: peers.Office)
     }
 }
 
+/// Gets the state from other nodes if there is none. When this returns, or if it does nothing, blocks are fetched and run.
+priv fn fill(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, has: live.Has, office: peers.Office)
+    needs { rpc.Chain, live.BlobCheck, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { peers.NoStart } {
+    if has == .All || has == .First && !office.scout() { return }
+    let filler = try { live.begin_fill(shared)? } catch { rpc.Unavailable { why } => fail peers.NoStart { why } }
+    defer filler.close_quiet()
+    provide { snap.Stock.Table(filler), OwnGround(shared) } { office.gather()? }
+}
+
 /// Runs everything until something fails. Says what.
-priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16])
+priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<std.sync.Mutex<live.Node>>, is_early: bool)
     needs {
         rpc.Chain, peers.States, net.Callers, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
-        std.tasks.Tasks,
+        std.tasks.Tasks, live.BlobCheck,
     } fails { NoStart } {
+    let (has, oldest) = std.sync.Shared.with_mutex(shared) { mut n => (n.has_state(), n.oldest()) }
+    if has == .Parts && s.sync == "blocks" { fail NoStart { why: "${s.folder} has parts of a state from other nodes, which only --sync snap can go on with" } }
+    let wants_state = s.has_others && (s.sync == "snap" || s.sync.is_empty() && is_early)
+    if has == .First && !wants_state {
+        if is_early { fail NoStart { why: "${s.genesis}: this network begins before Osaka, so this client needs the state from other nodes. It has to know some, and --sync can't be blocks" } }
+        has = .All
+    }
     let plan = peers.Plan {
         folder: s.folder.clone(), listen: s.listen, outside: s.outside, named: s.peers.clone(), first: s.bootnodes.clone(),
-        is_finding: s.is_finding, is_open: s.is_open, client: rpc.CLIENT,
+        is_finding: s.is_finding, is_open: s.is_open,
+        // The first block after a sync has no receipts.
+        is_bare: has != .All, oldest: if oldest > 0 { oldest + 1 } else { 0 }, client: rpc.CLIENT,
     }
     let office = peers.Office.open(seed) ?? fail NoStart { why: "the chain can't be read" }
     defer peers.Office.close(move office)
@@ -162,7 +196,7 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16])
     let box = std.sync.Shared.new_mutex<Option<net.Host>>(.Some(move host))
     defer std.sync.Shared.release_mutex(move box)
     let failed = try {
-        let _ = all { answer(s, key, office)?, office.run(plan, box, WORKERS)?, office.follow() }
+        let _ = all { answer(s, key, office)?, office.run(plan, box, WORKERS)?, office.follow(), fill(shared, has, office)? }
         ""
     } catch {
         std.sys.IoError { path, kind } => "a port can't be used: $path $kind"
@@ -185,9 +219,11 @@ priv fn start(args: Vec<str>)
     let secret: [u8; 32] = [0; 32]
     for i in 0..32 { secret[i] = random[i] }
     let text = std.sys.Fs.read(s.genesis) ?? fail NoStart { why: "${s.genesis} can't be read" }
-    let (network, first) = try { live.read_genesis(text, secret)? } catch {
+    let (network, first) = try { live.read_any_genesis(text, secret)? } catch {
         live.BadGenesis { why } => fail NoStart { why: "${s.genesis}: $why" }
     }
+    let first_time = (rpc.read_header(first.header) ?? fail NoStart { why: "${s.genesis}: its header can't be read" }).timestamp
+    let is_early = network.osaka > first_time
     let options = live.Options {
         network: move network, secret, gas_limit: s.gas_limit, extra: std.bytes.of_str("eth-blood"),
         // The protocol wants the states of 128 blocks. They cost time and space, so only somebody who has others keeps so many.
@@ -198,6 +234,15 @@ priv fn start(args: Vec<str>)
         rpc.Unavailable { why } => fail NoStart { why: "${s.folder}: $why" }
     }
     for it in node.notes { std.sys.Stdio.eprintln("ethblood: $it") }
+    if s.is_examining {
+        defer node.close()
+        let has = node.has_state()
+        if has == .Parts { fail NoStart { why: "the state in ${s.folder} isn't whole yet" } }
+        let fault = node.examine() ?? fail NoStart { why: "the state in ${s.folder} can't be read" }
+        if fault is .Some(it) { fail NoStart { why: "the state in ${s.folder} is wrong: $it" } }
+        std.sys.Stdio.eprintln("all of the state in ${s.folder} is right")
+        return
+    }
     std.sys.Stdio.eprintln("${rpc.CLIENT}: engine on port ${s.engine_port}, everyone else on port ${s.port}")
     let (shared, front, states) = node.share()
     let seed: [u8; 16] = [0; 16]
@@ -205,7 +250,7 @@ priv fn start(args: Vec<str>)
     let failed = provide { live.NodeChain(shared, front, states), OwnStates(shared) } {
         try {
             import_files(s.blocks)?
-            let _ = all { run(s, key, seed)?, live.keep_house(shared, front, states) }
+            let _ = all { run(s, key, seed, shared, is_early)?, live.keep_house(shared, front, states) }
             ""
         } catch { NoStart { why } => why }
     }
