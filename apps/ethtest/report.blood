@@ -1,0 +1,203 @@
+/// Starts the workers, reads what they say, and adds it up
+namespace ethtest
+
+/// What came of a test
+@derive(Copy)
+enum Mark { Passed, Failed, Skipped }
+
+struct Found {
+    file: str
+    kind: str
+    name: str
+    mark: Mark
+    why: str
+    notes: Vec<str>
+}
+
+/// How far a worker has got with its files
+@derive(Copy)
+struct Progress {
+    /// The place of the file that it is at, and how many of its tests have been begun
+    file: u64 = 0
+    tests: u64 = 0
+    /// How many tests it has been through since it started
+    done: u64 = 0
+    is_open: bool = false
+    is_through: bool = false
+}
+
+/// Reads what a worker has said, and adds it to `found`.
+priv fn read_lines(text: str, files: Vec<str>, from: u64, skip: u64, mut found: Vec<Found>) -> Progress {
+    let p = Progress { file: from, tests: skip }
+    let is_first = true
+    let notes: Vec<str> = []
+    let kind = ""
+    let name = ""
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let rest: view str = line[1..]
+        match line.byte(0) {
+            FILE => {
+                if !is_first {
+                    p.file += 1
+                    p.tests = 0
+                }
+                is_first = false
+            }
+            TEST => {
+                let space = rest.find(" ") ?? 0
+                kind = rest[..space].clone()
+                name = rest[space + 1..].clone()
+                p.tests += 1
+                p.is_open = true
+                notes.clear()
+            }
+            NOTE => notes.push(rest.to_owned())
+            END => { p.is_through = true }
+            c => {
+                let mark = if c == PASSED { Mark.Passed } else if c == FAILED { Mark.Failed } else { Mark.Skipped }
+                p.is_open = false
+                p.done += 1
+                found.push(Found {
+                    file: files[p.file].clone(), kind: kind.clone(), name: name.clone(), mark, why: rest.to_owned(),
+                    notes: std.mem.replace(mut notes, []),
+                })
+            }
+        }
+    }
+    if p.is_open {
+        found.push(Found { file: files[p.file].clone(), kind, name, mark: .Failed, why: "", notes: move notes })
+    }
+    p
+}
+
+/// The first lines of what a program said when it died
+priv fn last_words(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        if !out.is_empty() { out.push(" / ") }
+        out.push(line.trim())
+        if out.len() > 400 { break }
+    }
+    out
+}
+
+/// Runs the tests of some files in a program of its own. If that dies or doesn't end, the test that it was at has failed,
+/// and another one goes on after it.
+fn run_part(program: str, o: Options, place: str, files: Vec<str>, mut found: Vec<Found>)
+    needs { std.sys.Fs, std.sys.Process } {
+    let at: u64 = 0
+    let skip: u64 = 0
+    while at < files.len() {
+        let out = "$place.txt"
+        let cmd = std.sys.command(program)
+        cmd.args = ["--worker", o.through.clone(), place.clone(), "$skip", o.only.clone()]
+        for i in at..files.len() { cmd.args.push(files[i].clone()) }
+        cmd.stdout = .File { path: out.clone() }
+        cmd.timeout_ns = o.seconds * 1_000_000_000
+        let is_late = false
+        let says = ""
+        try {
+            let output = std.sys.Process.run_status(cmd)?
+            is_late = output.timed_out
+            says = "${output.status}: ${last_words(output.stderr)}"
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { is_late = true } else { says = "it can't be started: $kind" }
+            }
+        }
+        let text = try { std.sys.Fs.read_text(out)? } catch { _ => "" }
+        let p = read_lines(text, files, at, skip, mut found)
+        if p.is_through { return }
+        if p.is_open {
+            let last = found.len() - 1
+            if is_late && p.done > 0 {
+                // Perhaps the tests before took all the time. This one gets another chance as the first one.
+                found.truncate(last)
+                at = p.file
+                skip = p.tests - 1
+                continue
+            }
+            found[last].why = if is_late { "it isn't through after ${o.seconds} seconds" } else { "the client died, $says" }
+            at = p.file
+            skip = p.tests
+            continue
+        }
+        // It died between two tests, so nobody knows what the rest of the file would have given.
+        found.push(Found {
+            file: files[p.file].clone(), kind: "file", name: files[p.file].clone(), mark: .Failed,
+            why: if is_late { "reading it takes too long" } else { "the program died outside of a test, $says" }, notes: [],
+        })
+        at = p.file + 1
+        skip = 0
+    }
+}
+
+/// How many tests of a kind have passed, failed and been skipped
+@derive(Copy)
+struct Count { passed: u64 = 0, failed: u64 = 0, skipped: u64 = 0 }
+
+priv fn right(text: str, width: u64) -> str {
+    let out = ""
+    for _ in text.len()..std.num.max(width, text.len()) { out.push(" ") }
+    out.push(text)
+    out
+}
+
+priv fn row(name: str, c: Count) -> str {
+    "${right(name, 12)}${right("${c.passed}", 10)}${right("${c.failed}", 10)}${right("${c.skipped}", 10)}\n"
+}
+
+fn report(o: Options, move found: Vec<Found>, seconds: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    // The sort keeps the order of what is equal, and so the order of the tests in a file.
+    found.sort_by { a, b => a.file.cmp(b.file) }
+    let counts: Map<str, Count> = Map.new()
+    let reasons: Map<str, u64> = Map.new()
+    let sum = Count { }
+    let lines = std.bytes.Bytes.new()
+    for it in found {
+        let count = counts.get_cloned(it.kind) ?? Count { }
+        let word = "passed"
+        match it.mark {
+            .Passed => {
+                count.passed += 1
+                sum.passed += 1
+            }
+            .Failed => {
+                count.failed += 1
+                sum.failed += 1
+                word = "failed"
+            }
+            .Skipped => {
+                count.skipped += 1
+                sum.skipped += 1
+                word = "skipped"
+                let reason = "${it.kind}: ${it.why}"
+                let many = reasons.get_cloned(reason) ?? 0
+                reasons.insert(move reason, many + 1)
+            }
+        }
+        counts.insert(it.kind.clone(), count)
+        if !o.results.is_empty() { lines.push_str("$word\t${it.file}\t${it.name}\t${it.why}\n") }
+        if !(it.mark is .Failed) && o.only.is_empty() { continue }
+        std.sys.Stdio.write_out("$word: ${it.name}\n  in ${it.file}\n")?
+        for note in it.notes { std.sys.Stdio.write_out("  $note\n")? }
+        if !it.why.is_empty() { std.sys.Stdio.write_out("  ${it.why}\n")? }
+    }
+    if !o.results.is_empty() { std.sys.Fs.write(o.results, std.bytes.Bytes.into_vec(move lines))? }
+
+    std.sys.Stdio.write_out("${right("", 12)}    passed    failed   skipped\n")?
+    let kinds = counts.keys()
+    kinds.sort()
+    for kind in kinds { std.sys.Stdio.write_out(row(kind, counts.get_cloned(kind) ?? Count { }))? }
+    std.sys.Stdio.write_out(row("all", sum))?
+    if !reasons.is_empty() { std.sys.Stdio.write_out("\nnot checked:\n")? }
+    let all = reasons.entries()
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    for (reason, many) in all { std.sys.Stdio.write_out("${right("$many", 8)}  $reason\n")? }
+    std.sys.Stdio.write_out("\n$seconds seconds\n")?
+    if sum.failed > 0 { return 1 }
+    if sum.passed == 0 { 2 } else { 0 }
+}

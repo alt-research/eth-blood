@@ -1,0 +1,151 @@
+/// Runs Ethereum's official tests of the execution layer, and says what passes, what fails and what isn't checked.
+namespace ethtest
+
+const USAGE: str = """
+    usage: ethtest [OPTIONS] PATH...
+    Runs the state tests, blockchain tests and engine tests in the files and folders PATH.
+
+      --only TEXT      only tests with TEXT in their names, and all that is known of them
+      --threads N      so many at once, 16 at most (default: 16)
+      --results FILE   writes a line for each test: what came of it, its file, its name and why
+      --dir FOLDER     where to put what is only needed meanwhile (default: $$TMPDIR or /tmp)
+      --seconds N      how long one test may take (default: 300)
+
+    It ends with 0 if no test failed, with 1 if one did, and with 2 if nothing was checked.
+    """
+
+struct Options {
+    through: str = "evm"
+    only: str = ""
+    threads: u64 = 16
+    results: str = ""
+    dir: str = ""
+    seconds: u64 = 300
+    paths: Vec<str> = []
+}
+
+/// The arguments aren't right.
+@derive(Eq, Show)
+struct Usage { what: str }
+
+priv fn count_of(name: str, text: str) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(text) ?? fail Usage { what: "$name needs a number, not $text" }
+    if n == 0 { fail Usage { what: "$name can't be 0" } }
+    n
+}
+
+priv fn read_options(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options { }
+    let at: u64 = 0
+    while at < args.len() {
+        let name = args[at].clone()
+        at += 1
+        if !name.starts_with("--") {
+            o.paths.push(move name)
+            continue
+        }
+        let .Some(value) = args.get_cloned(at) else { fail Usage { what: "$name needs something after it" } }
+        at += 1
+        match name {
+            "--only" => { o.only = move value }
+            "--threads" => { o.threads = count_of(name, value)? }
+            "--results" => { o.results = move value }
+            "--dir" => { o.dir = move value }
+            "--seconds" => { o.seconds = count_of(name, value)? }
+            _ => fail Usage { what: "there is no $name" }
+        }
+    }
+    if o.threads > 16 { fail Usage { what: "at most 16 threads" } }
+    if o.paths.is_empty() { fail Usage { what: "no files" } }
+    o
+}
+
+/// A file with tests, and how large it is
+struct Source { path: str, size: u64 }
+
+priv fn find_files(path: str, mut found: Vec<Source>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let it = std.sys.Fs.stat(path)?
+    if it.kind != .Dir {
+        found.push(Source { path: path.clone(), size: it.len })
+        return
+    }
+    for entry in std.sys.Fs.list(path)? {
+        // The release has an index in a folder that begins with a dot.
+        if entry.name.starts_with(".") { continue }
+        if entry.kind == .Dir || entry.name.ends_with(".json") { find_files("$path/${entry.name}", mut found)? }
+    }
+}
+
+/// A worker gets files until they have this many bytes together.
+const PART: u64 = 0x100_0000
+
+/// Puts the files into parts for the workers, the largest first, so that no large one is left for the end.
+priv fn into_parts(mut files: Vec<Source>) -> Vec<Vec<str>> {
+    files.sort_by { a, b => b.size.cmp(a.size) }
+    let parts: Vec<Vec<str>> = []
+    let size = PART
+    for file in files {
+        if size >= PART || parts[parts.len() - 1].len() >= 100 {
+            parts.push([])
+            size = 0
+        }
+        let last = parts.len() - 1
+        parts[last].push(file.path.clone())
+        size += file.size
+    }
+    parts
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try {
+            if args.len() > 5 && args[0] == "--worker" {
+                let skip = std.num.parse_u64(args[3]) ?? 0
+                work(Work {
+                    through: args[1].clone(), dir: args[2].clone(), skip, only: args[4].clone(), files: args.slice(5, args.len()),
+                })?
+                return 0
+            }
+            run_all(read_options(args)?)?
+        } catch {
+            Usage { what } => {
+                std.sys.Stdio.eprintln("ethtest: $what\n$USAGE")
+                2
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("ethtest: $path: $kind")
+                2
+            }
+        }
+    }
+}
+
+priv fn run_all(o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let files: Vec<Source> = []
+    for path in o.paths { find_files(path, mut files)? }
+    let parts = into_parts(mut files)
+    let base = if o.dir.is_empty() { std.sys.Env.var("TMPDIR") ?? "/tmp" } else { o.dir.clone() }
+    let dir = "$base/ethtest-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(dir)?
+    let program = std.sys.Process.self_path()?
+    let next = Atomic.new(0u64)
+    let threads = std.num.min(o.threads, parts.len())
+    let all = std.tasks.run_workers(threads) { k =>
+        let mine: Vec<Found> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= parts.len() { break }
+            run_part(program, o, "$dir/$k", parts[i], mut mine)
+        }
+        mine
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let found: Vec<Found> = []
+    for mine in move all { found.append_move(move mine) }
+    let seconds = (std.sys.Clock.now() - start) / 1_000_000_000
+    report(o, move found, seconds)?
+}

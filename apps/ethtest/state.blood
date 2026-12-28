@@ -1,0 +1,91 @@
+/// Tests of states: one transaction on a state, in a block that is only described
+namespace ethtest
+
+priv fn load_env(it: std.json.Cursor, network: Network) -> evm.Env fails { std.json.Bad, BadTest } {
+    let env = it.field("env")?
+    let schedule = network.phases[0].schedule
+    evm.Env {
+        chain_id: network.chain_id,
+        coinbase: word_at(env, "currentCoinbase")?,
+        gas_limit: number_at(env, "currentGasLimit")?,
+        number: number_at(env, "currentNumber")?,
+        timestamp: number_at(env, "currentTimestamp")?,
+        random: word_at(env, "currentRandom")?,
+        base_fee: word_at(env, "currentBaseFee")?,
+        blob_base_fee: evm.blob_price(schedule, number_at(env, "currentExcessBlobGas")?) ?? uint.U256.MAX,
+        blob_limit: schedule.most,
+        block_hashes: [],
+        blobs: [],
+    }
+}
+
+/// Whether a transaction's bytes and its fields in the test say the same. Gives a field that differs.
+priv fn other_field(tx: evm.Transaction, c: std.json.Cursor, indexes: std.json.Cursor) -> Option<str>
+    fails { std.json.Bad, BadTest } {
+    if tx.sender != word_at(c, "sender")? { return .Some("sender") }
+    if tx.nonce != number_at(c, "nonce")? { return .Some("nonce") }
+    if tx.gas != number(c.field("gasLimit")?.index(indexes.field("gas")?.as_u64()?)?)? { return .Some("gas limit") }
+    if tx.value != word(c.field("value")?.index(indexes.field("value")?.as_u64()?)?)? { return .Some("value") }
+    let input = bytes(c.field("data")?.index(indexes.field("data")?.as_u64()?)?)?
+    if !std.slice.eq(tx.input, input) { return .Some("data") }
+    // For a creation, some tests have "" here.
+    let target = c.field("to")?
+    let to = if target.as_str_raw()?.is_empty() { [] } else { bytes(target)? }
+    let is_same = if tx.to is .Some(address) { std.slice.eq(evm.address_bytes(address), to) } else { to.is_empty() }
+    if !is_same { return .Some("receiver") }
+    .None
+}
+
+/// Runs a test. `want` is what has to come of it.
+fn run_state(it: std.json.Cursor, want: std.json.Cursor, network: Network, mut notes: Vec<str>) -> Verdict
+    fails { std.json.Bad, BadTest } {
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let w = load_world(it.field("pre")?, mut codes)?
+    let env = load_env(it, network)?
+    let raw = bytes_at(want, "txbytes")?
+    let m = evm.Machine.new()
+    let refused: Option<Refused> = .None
+    let receipt: Option<evm.Receipt> = .None
+    let read: Option<evm.Transaction> = try { .Some(evm.read_transaction(raw)?) } catch {
+        evm.NotRlp { } => {
+            refused = .Some(refused_bytes())
+            .None
+        }
+        evm.BadSignature { } => {
+            refused = .Some(refused_signature())
+            .None
+        }
+    }
+    let expected = want.opt_str("expectException")?
+    if read is .Some(tx) {
+        // A transaction to refuse may have a wrong signature on purpose, and so another sender.
+        if expected is .None && other_field(tx, it.field("transaction")?, want.field("indexes")?)? is .Some(what) {
+            return .Failed("the transaction's bytes have another $what than the test says")
+        }
+        try { receipt = .Some(m.transact(mut codes, mut env, evm.Used { }, mut w, tx)?) } catch {
+            why => { refused = .Some(refused_transaction(why)) }
+        }
+    }
+    if receipt is .Some(r) {
+        notes.push("the transaction ran, success: ${r.is_ok}, gas ${r.gas_used}, logs: ${w.logs.len()}")
+    } else if refused is .Some(why) {
+        notes.push("the transaction is refused: ${why.says}")
+    }
+    if m.missing != 0 { return .Skipped(missing_name(m.missing)) }
+    if compare(expected, refused) is .Some(what) { return .Failed("transaction: $what") }
+
+    let root = evm.state_root(codes, w)
+    let is_same = root == word_at(want, "hash")?
+    if !is_same && want.opt_field("state")? is .Some(post) { compare_state(post, codes, w, mut notes)? }
+    if receipt is .Some(r) && want.opt_field("receipt")? is .Some(other) {
+        let gas = number_at(other, "cumulativeGasUsed")?
+        if r.gas_used != gas { return .Failed("the transaction uses ${r.gas_used} gas, not $gas") }
+        if other.opt_field("status")? is .Some(status) && status.as_bool()? != r.is_ok {
+            return .Failed("the transaction's success is ${r.is_ok}, and has to be ${!r.is_ok}")
+        }
+    }
+    let logs = evm.keccak(evm.encode_logs(w.logs))
+    if logs != word_at(want, "logs")? { return .Failed("the hash of the logs is ${hex(logs)}, not ${hex(word_at(want, "logs")?)}") }
+    if !is_same { return .Failed("the state root is ${hex(root)}, not ${hex(word_at(want, "hash")?)}") }
+    .Passed
+}

@@ -1,0 +1,113 @@
+/// Numbers and bytes as the tests have them, in JSON
+namespace ethtest
+
+/// The test isn't as tests have to be, so it says nothing about the client. That counts as a failure.
+@derive(Eq, Show)
+pub struct BadTest { pub what: str }
+
+priv fn digit(c: u8) -> u8 fails { BadTest } {
+    match c {
+        n if n >= '0' && n <= '9' => n - '0'
+        n if n >= 'a' && n <= 'f' => n - 'a' + 10
+        n if n >= 'A' && n <= 'F' => n - 'A' + 10
+        _ => fail BadTest { what: "a digit that isn't hexadecimal" }
+    }
+}
+
+/// The digits after "0x"
+priv fn digits(raw: [u8]) -> [u8] fails { BadTest } {
+    if raw.len() < 2 || raw[0] != '0' || raw[1] != 'x' { fail BadTest { what: "a number without 0x" } }
+    raw[2..]
+}
+
+fn word_of(raw: [u8]) -> uint.U256 fails { BadTest } {
+    let list = digits(raw)?
+    if list.len() > 64 { fail BadTest { what: "a number of more than 256 bits" } }
+    let limbs: [u64; 4] = [0; 4]
+    for i in 0..list.len() {
+        let at = list.len() - 1 - i
+        limbs[i / 16] |= digit(list[at])?.to_u64() << (4 * (i % 16))
+    }
+    uint.U256.from_limbs(limbs)
+}
+
+/// The number in a string such as "0x1f"
+fn word(c: std.json.Cursor) -> uint.U256 fails { std.json.Bad, BadTest } { word_of(c.as_str_raw()?)? }
+
+fn number(c: std.json.Cursor) -> u64 fails { std.json.Bad, BadTest } {
+    let x = word(c)?
+    x.to_u64_checked() ?? fail BadTest { what: "a number of more than 64 bits" }
+}
+
+fn bytes(c: std.json.Cursor) -> Vec<u8> fails { std.json.Bad, BadTest } {
+    let list = digits(c.as_str_raw()?)?
+    if list.len() % 2 != 0 { fail BadTest { what: "half a byte" } }
+    let out: Vec<u8> = Vec.with_capacity(list.len() / 2)
+    for i in 0..list.len() / 2 { out.push(digit(list[2 * i])? << 4 | digit(list[2 * i + 1])?) }
+    out
+}
+
+fn word_at(c: std.json.Cursor, key: str) -> uint.U256 fails { std.json.Bad, BadTest } { word(c.field(key)?)? }
+
+fn number_at(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad, BadTest } { number(c.field(key)?)? }
+
+fn bytes_at(c: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, BadTest } { bytes(c.field(key)?)? }
+
+/// A number that some tests write as a number and some as a string, in base 10
+fn decimal(c: std.json.Cursor) -> i64 fails { std.json.Bad, BadTest } {
+    if c.kind()? is .Str {
+        let text = c.as_str()?
+        return std.num.parse_i64(text) ?? fail BadTest { what: "a number that isn't one: $text" }
+    }
+    c.as_i64()?
+}
+
+/// A hash or an address in the usual form
+fn hex(x: uint.U256) -> str {
+    let all = x.to_hex_bytes_lower()
+    let from: u64 = if x.bit_len() <= 160 && x.bit_len() > 64 { 24 } else { 0 }
+    let out = "0x"
+    out.push(std.text.from_utf8_slice(all[from..]) ?? "?")
+    out
+}
+
+/// A number in the usual form, without zeros in front
+fn short_hex(x: uint.U256) -> str {
+    let all = x.to_hex_bytes_lower()
+    let from: u64 = 0
+    while from < 63 && all[from] == '0' { from += 1 }
+    let out = "0x"
+    out.push(std.text.from_utf8_slice(all[from..]) ?? "?")
+    out
+}
+
+/// The state that a test begins or ends with. Code goes behind the others in `codes`.
+fn load_world(accounts: std.json.Cursor, mut codes: Vec<evm.Code>) -> evm.World fails { std.json.Bad, BadTest } {
+    let w = evm.World.new(std.crypto.SipKey.from_bytes([0x5a; 16]))
+    let all = accounts
+    while all.next_field()? is .Some(field) {
+        let at = w.find(word_of(field.key_raw)?)
+        w.accounts[at].nonce = number_at(field.value, "nonce")?
+        w.accounts[at].balance = word_at(field.value, "balance")?
+        let code = bytes_at(field.value, "code")?
+        if !code.is_empty() {
+            w.accounts[at].code = codes.len()
+            codes.push(evm.Code.new(move code))
+        }
+        let slots = field.value.field("storage")?
+        while slots.next_field()? is .Some(slot) { w.give_slot(at, word_of(slot.key_raw)?, word(slot.value)?) }
+    }
+    w
+}
+
+test "numbers and bytes" {
+    let c = std.json.Cursor.new(b"[\"0x1f\", \"0x\", \"0x0102\", \"0x123\", \"12\", \"0xg0\", \"-32602\", 7]")
+    assert word(c.index(0)?)?.low_u64() == 0x1f && word(c.index(1)?)?.is_zero()
+    let two = bytes(c.index(2)?)?
+    assert two.len() == 2 && two[0] == 1 && two[1] == 2 && bytes(c.index(1)?)?.is_empty()
+    for i in 3..6 { assert try { let _ = bytes(c.index(i)?)?; false } catch { BadTest { .. } => true, _ => ? } }
+    assert decimal(c.index(6)?)? == -32602 && decimal(c.index(7)?)? == 7
+    let long = std.json.Cursor.new(b"\"0x100000000000000000000000000000000\"")
+    assert word(long)?.limbs[2] == 1 && try { let _ = number(long)?; false } catch { BadTest { .. } => true, _ => ? }
+    assert short_hex(uint.U256.from_u64(0x1f)) == "0x1f" && short_hex(uint.U256.ZERO) == "0x0"
+}

@@ -1,0 +1,120 @@
+/// Runs tests on the EVM alone, with the whole state in memory
+namespace ethtest
+
+/// The name of the first precompiled contract that was called but isn't there
+fn missing_name(missing: u64) -> str {
+    let number: u64 = missing.trailing_zeros()
+    let what = match number {
+        8 => "pairing of bn254"
+        10 => "KZG point evaluation"
+        n if n >= 11 && n <= 17 => "BLS12-381"
+        _ => "not known"
+    }
+    "contract $number is missing ($what)"
+}
+
+/// What came of a block
+enum Outcome {
+    Valid { header: evm.Header }
+    Refused { why: Refused }
+}
+
+priv fn run_block(
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, network: Network, hashes: Vec<uint.U256>,
+    parent: evm.Header, raw: Vec<u8>,
+) -> Outcome {
+    let block = try { evm.read_block(raw)? } catch {
+        evm.TooLong { } => return .Refused(refused_size())
+        evm.NotRlp { } => return .Refused(refused_bytes())
+        evm.BadSignature { } => return .Refused(refused_signature())
+    }
+    let schedule = network.schedule_at(block.header.timestamp)
+    let chain = evm.Chain { chain_id: network.chain_id, schedule, hashes: hashes.clone() }
+    try { m.apply_block(mut codes, mut w, chain, parent, block)? } catch { why => return .Refused(refused_block(why)) }
+    .Valid(block.header.clone())
+}
+
+fn note_outcome(mut notes: Vec<str>, at: u64, outcome: Outcome) {
+    match outcome {
+        .Valid(h) => notes.push(
+            "block $at: valid, number ${h.number}, gas ${h.gas_used}, state root ${hex(h.state_root)}, hash ${hex(h.hash)}",
+        )
+        .Refused(why) => notes.push("block $at: refused: ${why.says}")
+    }
+}
+
+/// Runs a test of blocks. `it` is all of it, and `c` is what was read from it.
+fn run_bare(it: std.json.Cursor, c: Case, mut notes: Vec<str>) -> Verdict fails { std.json.Bad, BadTest } {
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let w = load_world(it.field("pre")?, mut codes)?
+    let root = evm.state_root(codes, w)
+    if root != c.first.state_root { return .Failed("the first state root is ${hex(root)}, not ${hex(c.first.state_root)}") }
+    let parent = c.first.clone()
+    let hashes: Vec<uint.U256> = [parent.hash]
+    let m = evm.Machine.new()
+    let at: u64 = 0
+    for step in c.steps {
+        at += 1
+        let is_done = false
+        let problem = check_call(step, mut is_done)
+        if problem is .Some(what) { return .Failed("block $at: $what") }
+        if is_done { continue }
+        // What a bad block leaves is thrown away, so it runs on a copy.
+        let outcome = if step.expected is .Some(_) {
+            let copy = w.clone()
+            run_block(mut m, mut codes, mut copy, c.network, hashes, parent, step.block)
+        } else {
+            run_block(mut m, mut codes, mut w, c.network, hashes, parent, step.block)
+        }
+        note_outcome(mut notes, at, outcome)
+        if m.missing != 0 { return .Skipped(missing_name(m.missing)) }
+        let refused: Option<Refused> = if outcome is .Refused(why) { .Some(why.clone()) } else { .None }
+        if compare(step.expected, refused) is .Some(what) {
+            // Only here has the block been run to its end.
+            if step.expected is .None && refused is .Some(why) && why.names.contains("BlockException.INVALID_STATE_ROOT")
+                && it.opt_field("postState")? is .Some(post) { compare_state(post, codes, w, mut notes)? }
+            return .Failed("block $at: $what")
+        }
+        if outcome is .Valid(header) {
+            let next: Vec<uint.U256> = [header.hash]
+            next.append_copy(hashes)
+            next.truncate(256)
+            hashes = move next
+            parent = header.clone()
+        }
+    }
+    if parent.hash != c.last { return .Failed("the last block is ${hex(parent.hash)}, not ${hex(c.last)}") }
+    .Passed
+}
+
+/// Notes where a state isn't what the test wants. It says more than another root does.
+fn compare_state(
+    post: std.json.Cursor, codes: Vec<evm.Code>, w: evm.World, mut notes: Vec<str>,
+) fails { std.json.Bad, BadTest } {
+    let own_codes: Vec<evm.Code> = [evm.Code.empty()]
+    let wanted = load_world(post, mut own_codes)?
+    let mine = w.clone()
+    for i in 0..wanted.accounts.len() {
+        let want = wanted.accounts[i]
+        let name = hex(want.address)
+        let at = mine.find(want.address)
+        let has = mine.accounts[at]
+        if has.balance != want.balance { notes.push("$name has ${has.balance} wei, not ${want.balance}") }
+        if has.nonce != want.nonce { notes.push("$name has the nonce ${has.nonce}, not ${want.nonce}") }
+        if codes[has.code].hash != own_codes[want.code].hash { notes.push("$name has other code") }
+        for (key, value) in wanted.filled_slots(i) {
+            let slot = mine.find_slot(at, key)
+            let found = mine.slots[slot].value
+            if found != value { notes.push("$name has ${short_hex(found)} at ${short_hex(key)}, not ${short_hex(value)}") }
+        }
+        for (key, value) in mine.filled_slots(at) {
+            let slot = wanted.find_slot(i, key)
+            if wanted.slots[slot].value.is_zero() { notes.push("$name has ${short_hex(value)} at ${short_hex(key)}, not 0") }
+        }
+    }
+    let known = wanted.accounts.len()
+    for i in 0..mine.accounts.len() {
+        if mine.is_empty(i) { continue }
+        if wanted.find(mine.accounts[i].address) >= known { notes.push("${hex(mine.accounts[i].address)} has to be gone") }
+    }
+}

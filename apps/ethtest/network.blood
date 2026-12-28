@@ -1,0 +1,80 @@
+/// The networks of the tests: which rules count, and from when on
+namespace ethtest
+
+/// From this time on, blocks may have this many blobs. Nothing else has changed since Osaka.
+@derive(Copy, Eq)
+struct Phase { from: u64, schedule: evm.Schedule }
+
+struct Network { chain_id: u64, phases: Vec<Phase> }
+
+fn Network.schedule_at(n: Network, timestamp: u64) -> evm.Schedule {
+    let found = n.phases[0].schedule
+    for phase in n.phases { if timestamp >= phase.from { found = phase.schedule } }
+    found
+}
+
+priv fn schedule_of(fork: str) -> Option<evm.Schedule> {
+    match fork {
+        "Osaka" => .Some(evm.OSAKA)
+        "BPO1" => .Some(evm.BPO1)
+        "BPO2" => .Some(evm.BPO2)
+        _ => .None
+    }
+}
+
+/// The time in a name such as "15k"
+priv fn time_of(text: str) -> Option<u64> {
+    if text.ends_with("k") { return .Some((std.num.parse_u64(text[..text.len() - 1]) ?? return .None) * 1000) }
+    .Some(std.num.parse_u64(text) ?? return .None)
+}
+
+/// The phases of a network such as "Osaka" or "BPO1ToBPO2AtTime15k", or nothing if the EVM lacks one of its forks
+fn phases_of(name: str) -> Option<Vec<Phase>> {
+    let first = name.clone()
+    let later: Option<Phase> = .None
+    let split = name.split("AtTime")
+    if split.len() == 2 {
+        let forks = split[0].split("To")
+        if forks.len() != 2 { return .None }
+        first = forks[0].clone()
+        let .Some(schedule) = schedule_of(forks[1]) else { return .None }
+        let .Some(from) = time_of(split[1]) else { return .None }
+        later = .Some(Phase { from, schedule })
+    }
+    let .Some(schedule) = schedule_of(first) else { return .None }
+    let phases: Vec<Phase> = [Phase { from: 0, schedule }]
+    if later is .Some(phase) { phases.push(phase) }
+    .Some(move phases)
+}
+
+/// The network of a test. If the test has numbers of blobs of its own, they have to be those that the EVM has.
+fn load_network(it: std.json.Cursor, phases: Vec<Phase>) -> Network fails { std.json.Bad, BadTest } {
+    let chain_id: u64 = 1
+    if it.opt_field("config")? is .Some(config) {
+        if config.opt_field("chainid")? is .Some(id) { chain_id = number(id)? }
+        if config.opt_field("blobSchedule")? is .Some(list) {
+            let all = list
+            while all.next_field()? is .Some(field) {
+                let .Some(known) = schedule_of(field.key_str()?) else { continue }
+                let given = evm.Schedule {
+                    target: number_at(field.value, "target")?, most: number_at(field.value, "max")?,
+                    fraction: number_at(field.value, "baseFeeUpdateFraction")?,
+                }
+                if given != known { fail BadTest { what: "another blob schedule for ${field.key_str()?}" } }
+            }
+        }
+    }
+    Network { chain_id, phases: phases.clone() }
+}
+
+test "networks" {
+    let one = phases_of("Osaka")
+    assert one is .Some(p) && p.len() == 1 && p[0].schedule == evm.OSAKA
+    let two = phases_of("BPO1ToBPO2AtTime15k") ?? []
+    assert two.len() == 2 && two[0].schedule == evm.BPO1 && two[1] == Phase { from: 15000, schedule: evm.BPO2 }
+    let n = Network { chain_id: 1, phases: move two }
+    assert n.schedule_at(14999) == evm.BPO1 && n.schedule_at(15000) == evm.BPO2
+    for name in ["Prague", "PragueToOsakaAtTime15k", "BPO2ToAmsterdamAtTime15k", "Amsterdam", "", "OsakaToBPO1"] {
+        assert phases_of(name) is .None
+    }
+}

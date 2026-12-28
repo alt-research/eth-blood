@@ -1,0 +1,207 @@
+/// Tests of whole blocks. Those that have a block as bytes and those that have it as a payload of the Engine API become
+/// the same here: a first state, and blocks to put on it one after the other.
+namespace ethtest
+
+pub enum Verdict {
+    Passed
+    Failed { why: str }
+    Skipped { why: str }
+}
+
+/// A block of a test, and what has to come of it
+struct Step {
+    block: Vec<u8>
+    /// The names of what is wrong with it, or nothing if it is valid
+    expected: Option<str>
+    /// What is wrong with the payload that it comes from, if that shows without running anything
+    refused: Option<Refused>
+    /// The test wants the call itself to fail with this code.
+    code: Option<i64>
+    /// The call has parameters that the Engine API doesn't allow.
+    is_bad_call: bool
+}
+
+/// A whole test
+struct Case {
+    network: Network
+    /// The first block's header, and all of its bytes
+    first: evm.Header
+    first_header: Vec<u8>
+    steps: Vec<Step>
+    /// The hash of the last valid block
+    last: uint.U256
+}
+
+priv fn push_field(mut out: Vec<u8>, c: std.json.Cursor, key: str) fails { std.json.Bad, BadTest } {
+    evm.push_bytes(mut out, bytes_at(c, key)?)
+}
+
+priv fn push_number_field(mut out: Vec<u8>, c: std.json.Cursor, key: str) fails { std.json.Bad, BadTest } {
+    evm.push_number(mut out, word_at(c, key)?)
+}
+
+/// The bytes of a header from the names that the tests give to its fields
+priv fn header_bytes(c: std.json.Cursor) -> Vec<u8> fails { std.json.Bad, BadTest } {
+    let out: Vec<u8> = []
+    for key in ["parentHash", "uncleHash", "coinbase", "stateRoot", "transactionsTrie", "receiptTrie", "bloom"] {
+        push_field(mut out, c, key)?
+    }
+    for key in ["difficulty", "number", "gasLimit", "gasUsed", "timestamp"] { push_number_field(mut out, c, key)? }
+    for key in ["extraData", "mixHash", "nonce"] { push_field(mut out, c, key)? }
+    push_number_field(mut out, c, "baseFeePerGas")?
+    push_field(mut out, c, "withdrawalsRoot")?
+    for key in ["blobGasUsed", "excessBlobGas"] { push_number_field(mut out, c, key)? }
+    for key in ["parentBeaconBlockRoot", "requestsHash"] { push_field(mut out, c, key)? }
+    evm.as_list(out)
+}
+
+/// The versioned hashes of a transaction's blobs
+priv fn blob_hashes(raw: [u8]) -> Vec<uint.U256> fails { evm.NotRlp } {
+    if raw.is_empty() || raw[0] != 3 { return [] }
+    let body = raw[1..]
+    let items = evm.read_list(body)?
+    if items.len() != 14 { fail evm.NotRlp { } }
+    [evm.read_exactly(body, item, 32)? for item in evm.read_items(body, items[10])?]
+}
+
+/// The block of a payload: its fields and transactions, with the header that they come to
+priv fn read_payload(entry: std.json.Cursor) -> Step fails { std.json.Bad, BadTest } {
+    let params = entry.field("params")?
+    let payload = params.index(0)?
+
+    let refused: Option<Refused> = .None
+    let hashes: Vec<uint.U256> = []
+    let sent: Vec<Vec<u8>> = []
+    let transactions: Vec<u8> = []
+    let list = payload.field("transactions")?
+    while list.next_elem()? is .Some(item) {
+        let raw = bytes(item)?
+        try { hashes.append_move(blob_hashes(raw)?) } catch { evm.NotRlp { } => { refused = .Some(refused_bytes()) } }
+        // In a block, a transaction with a type is a string, and one without is a list.
+        if !raw.is_empty() && raw[0] >= 0xc0 { transactions.append_copy(raw) } else { evm.push_bytes(mut transactions, raw) }
+        sent.push(move raw)
+    }
+    let returned: Vec<Vec<u8>> = []
+    let withdrawals: Vec<u8> = []
+    let back = payload.field("withdrawals")?
+    while back.next_elem()? is .Some(item) {
+        let fields: Vec<u8> = []
+        push_number_field(mut fields, item, "index")?
+        push_number_field(mut fields, item, "validatorIndex")?
+        push_field(mut fields, item, "address")?
+        push_number_field(mut fields, item, "amount")?
+        let one = evm.as_list(fields)
+        withdrawals.append_copy(one)
+        returned.push(move one)
+    }
+
+    // The requests come in the order of their types, and one without content may not be there (EIP-7685).
+    let is_bad_call = false
+    let last_kind: Option<u8> = .None
+    let digests: Vec<u8> = []
+    let requests = params.index(3)?
+    while requests.next_elem()? is .Some(item) {
+        let raw = bytes(item)?
+        if raw.len() < 2 || last_kind is .Some(kind) && raw[0] <= kind { is_bad_call = true }
+        if !raw.is_empty() { last_kind = .Some(raw[0]) }
+        digests.append_copy(std.slice.to_vec(std.crypto.sha256(raw)))
+    }
+
+    let out: Vec<u8> = []
+    push_field(mut out, payload, "parentHash")?
+    evm.push_bytes(mut out, evm.keccak([0xc0]).to_be_bytes())
+    push_field(mut out, payload, "feeRecipient")?
+    push_field(mut out, payload, "stateRoot")?
+    evm.push_word(mut out, evm.ordered_root(sent))
+    push_field(mut out, payload, "receiptsRoot")?
+    push_field(mut out, payload, "logsBloom")?
+    evm.push_number(mut out, uint.U256.ZERO)
+    for key in ["blockNumber", "gasLimit", "gasUsed", "timestamp"] { push_number_field(mut out, payload, key)? }
+    push_field(mut out, payload, "extraData")?
+    push_field(mut out, payload, "prevRandao")?
+    evm.push_bytes(mut out, Vec.zeroed_u8(8))
+    push_number_field(mut out, payload, "baseFeePerGas")?
+    evm.push_word(mut out, evm.ordered_root(returned))
+    for key in ["blobGasUsed", "excessBlobGas"] { push_number_field(mut out, payload, key)? }
+    evm.push_bytes(mut out, bytes(params.index(2)?)?)
+    evm.push_bytes(mut out, std.crypto.sha256(digests))
+    let header = evm.as_list(out)
+
+    // A transaction that can't be read comes before all else, since nobody knows its blobs.
+    if refused is .Some(_) {
+    } else if evm.keccak(header) != word_at(payload, "blockHash")? {
+        refused = .Some(Refused { says: "BlockHash", names: ["BlockException.INVALID_BLOCK_HASH"] })
+    } else {
+        let wanted = params.index(1)?
+        let given: Vec<uint.U256> = []
+        while wanted.next_elem()? is .Some(item) { given.push(word(item)?) }
+        if given != hashes {
+            refused = .Some(Refused { says: "VersionedHashes", names: ["BlockException.INVALID_VERSIONED_HASHES"] })
+        }
+    }
+    let block = move header
+    block.append_copy(evm.as_list(transactions))
+    block.push(0xc0)
+    block.append_copy(evm.as_list(withdrawals))
+    Step {
+        block: evm.as_list(block), expected: entry.opt_str("validationError")?, refused: move refused,
+        code: if entry.opt_field("errorCode")? is .Some(code) { .Some(decimal(code)?) } else { .None }, is_bad_call,
+    }
+}
+
+/// Reads a test that has blocks or payloads.
+fn load_case(it: std.json.Cursor, move network: Network) -> Case fails { std.json.Bad, BadTest } {
+    let steps: Vec<Step> = []
+    if it.opt_field("blocks")? is .Some(list) {
+        let blocks = list
+        while blocks.next_elem()? is .Some(block) {
+            steps.push(Step {
+                block: bytes_at(block, "rlp")?, expected: block.opt_str("expectException")?, refused: .None, code: .None,
+                is_bad_call: false,
+            })
+        }
+    } else {
+        let payloads = it.field("engineNewPayloads")?
+        while payloads.next_elem()? is .Some(entry) { steps.push(read_payload(entry)?) }
+        // The tests of syncing end with a payload that makes a client ask for those before. Here they are known by then.
+        if it.opt_field("syncPayload")? is .Some(entry) { steps.push(read_payload(entry)?) }
+    }
+    let fields = it.field("genesisBlockHeader")?
+    let first_header = header_bytes(fields)?
+    if it.opt_field("genesisRLP")? is .Some(raw) {
+        let block = bytes(raw)?
+        let parts = evm.read_list(block) ?? fail BadTest { what: "the first block isn't one" }
+        if parts.is_empty() { fail BadTest { what: "the first block is empty" } }
+        if !std.slice.eq(block[parts[0].start..parts[0].to], first_header) {
+            fail BadTest { what: "the first block's bytes and its fields differ" }
+        }
+    }
+    let at: u64 = 0
+    let first = try { evm.read_header(first_header, evm.read_item(first_header, mut at, first_header.len())?)? } catch {
+        evm.NotRlp { } => fail BadTest { what: "the first header isn't one" }
+    }
+    if first.hash != word_at(fields, "hash")? { fail BadTest { what: "the first header has another hash" } }
+    Case { network: move network, first: move first, first_header: move first_header, steps: move steps, last: last_of(it)? }
+}
+
+/// The last valid block. The payload that ends a test of syncing comes after the one that the test calls the last.
+priv fn last_of(it: std.json.Cursor) -> uint.U256 fails { std.json.Bad, BadTest } {
+    if it.opt_field("syncPayload")? is .Some(entry) {
+        return word_at(entry.field("params")?.index(0)?, "blockHash")?
+    }
+    word_at(it, "lastblockhash")?
+}
+
+/// What is wrong with a step whose call didn't get as far as running the block, or nothing if that is right. `is_done`
+/// says whether the step ends there.
+fn check_call(step: Step, mut is_done: bool) -> Option<str> {
+    is_done = true
+    if step.code is .Some(code) {
+        if code != -32602 { return .Some("an error $code, which this runner doesn't know") }
+        return if step.is_bad_call { .None } else { .Some("the call is taken, but it has to fail with $code") }
+    }
+    if step.is_bad_call { return .Some("the call fails with -32602, but it is right") }
+    if step.refused is .Some(_) { return compare(step.expected, step.refused) }
+    is_done = false
+    .None
+}

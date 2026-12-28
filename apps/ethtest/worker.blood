@@ -1,0 +1,131 @@
+/// Runs the tests of some files, and says one after the other what comes of them, in lines that the program above reads.
+/// If the client dies, or never ends, the lines before say in which test.
+namespace ethtest
+
+/// What a worker is to do
+struct Work {
+    through: str
+    /// A folder for whatever the client writes
+    dir: str
+    /// How many tests of the first file to pass over
+    skip: u64
+    /// Only tests with this in their names, or all
+    only: str
+    files: Vec<str>
+}
+
+/// A line begins with one of these.
+const FILE: u8 = '@'
+const TEST: u8 = '>'
+const NOTE: u8 = ':'
+const PASSED: u8 = '+'
+const FAILED: u8 = '-'
+const SKIPPED: u8 = '~'
+const END: u8 = '.'
+
+priv fn say(kind: u8, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.with_capacity(text.len() + 2)
+    line.push_byte(kind)
+    for c in std.bytes.of_str(text) { line.push_byte(if c == '\n' { ' ' } else { c }) }
+    line.push_byte('\n')
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Says that a test begins, unless it is one to pass over. `kind` says what sort of test it is.
+priv fn begin(w: Work, mut at: u64, kind: str, name: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    at += 1
+    if at <= w.skip { return false }
+    say(TEST, "$kind $name")?
+    true
+}
+
+/// Says what has come of it.
+priv fn end(verdict: Verdict, notes: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for note in notes { say(NOTE, note)? }
+    match verdict {
+        .Passed => say(PASSED, "")?
+        .Failed(why) => say(FAILED, why)?
+        .Skipped(why) => say(SKIPPED, why)?
+    }
+}
+
+const NO_JSON: str = "something is missing in the test's JSON"
+
+priv fn judge_state(it: std.json.Cursor, want: std.json.Cursor, fork: str, mut notes: Vec<str>) -> Verdict {
+    let .Some(phases) = phases_of(fork) else { return .Skipped("fork $fork") }
+    try { run_state(it, want, load_network(it, phases)?, mut notes)? } catch {
+        std.json.Bad { .. } => Verdict.Failed(NO_JSON)
+        BadTest { what } => Verdict.Failed("the test can't be right: $what")
+    }
+}
+
+priv fn judge_blocks(it: std.json.Cursor, mut notes: Vec<str>) -> Verdict {
+    try {
+        let fork = it.field("network")?.as_str()?
+        let .Some(phases) = phases_of(fork) else { return .Skipped("fork $fork") }
+        run_bare(it, load_case(it, load_network(it, phases)?)?, mut notes)?
+    } catch {
+        std.json.Bad { .. } => Verdict.Failed(NO_JSON)
+        BadTest { what } => Verdict.Failed("the test can't be right: $what")
+    }
+}
+
+/// What sort of test this is
+priv fn kind_of(it: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(it.kind()? is .Object) || it.opt_field("preHash")? is .Some(_) { return "other" }
+    if it.opt_field("transaction")? is .Some(_) { return if it.opt_field("post")? is .Some(_) { "state" } else { "other" } }
+    if it.opt_field("engineNewPayloads")? is .Some(_) {
+        return if it.opt_field("syncPayload")? is .Some(_) { "sync" } else { "engine" }
+    }
+    if it.opt_field("blocks")? is .Some(blocks) && blocks.kind()? is .Array { "blockchain" } else { "other" }
+}
+
+priv fn run_file(w: Work, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let text = std.sys.Fs.read(path)?
+    let tests = std.json.Cursor.new(text)
+    let at: u64 = 0
+    while tests.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if !w.only.is_empty() && !name.contains(w.only) { continue }
+        let it = field.value
+        let kind = kind_of(it)?
+        if kind == "state" {
+            // One for each fork and each transaction
+            let forks = it.field("post")?
+            while forks.next_field()? is .Some(fork) {
+                let fork_name = fork.key_str()?
+                let entries = fork.value
+                let i: u64 = 0
+                while entries.next_elem()? is .Some(want) {
+                    let is_new = begin(w, mut at, kind, if i == 0 { name.clone() } else { "$name $fork_name $i" })?
+                    i += 1
+                    if !is_new { continue }
+                    let notes: Vec<str> = []
+                    let verdict = judge_state(it, want, fork_name, mut notes)
+                    end(verdict, notes)?
+                }
+            }
+            continue
+        }
+        if !begin(w, mut at, kind, name)? { continue }
+        let notes: Vec<str> = []
+        let verdict = if kind == "other" { Verdict.Skipped("a kind that this runner doesn't know") } else { judge_blocks(it, mut notes) }
+        end(verdict, notes)?
+    }
+}
+
+/// The program that `ethtest` starts for each part of the tests
+fn work(move w: Work) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for file in w.files {
+        say(FILE, file)?
+        try { run_file(w, file)? } catch {
+            std.json.Bad { .. } => {
+                say(TEST, "file $file")?
+                say(FAILED, "the file isn't JSON as it has to be")?
+            }
+            _ => ?
+        }
+        w.skip = 0
+    }
+    say(END, "")?
+}
