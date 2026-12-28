@@ -2,9 +2,10 @@
 """Lets ethblood fetch the blocks from before its first state, while new ones come, and compares all of them with Geth's.
 
     tools/old_blocks.py FOLDER ETHBLOOD FROM KILLS PACE [CLIENT] [LIAR]     FROM is geth, other, both or liars, and CLIENT is eth-rattle's
+    tools/old_blocks.py FOLDER long COUNT                                   puts blocks as long as those of the main network onto the chain
 
 `tools/snap_sync.sh FOLDER old ..` starts Geth and this in containers without a network, with the chain of `tools/snap_sync.py`. Once the
-state is here, the client is killed KILLS times at random moments. From then on there is a new block each PACE seconds, and how long the client
+state is here, the client is killed or stopped KILLS times at random moments. From then on there is a new block each PACE seconds, and how long the client
 takes for each is measured, both while old blocks come and afterwards.
 
 In the end each block from the first one on has to be the same as Geth's: its payload body by number and by hash, and for some also the
@@ -17,6 +18,7 @@ LIAR is an ethblood that changes a byte in each second answer with bodies or rec
 from an earlier run (in FOLDER/liar), and Geth is there too.
 """
 import json
+import multiprocessing
 import os
 import random
 import shutil
@@ -35,6 +37,33 @@ from net_sync import Node, Other, tail, wait
 IN_FILE = 64
 
 
+# Puts all that it's called with into a log.
+LOGGER = bytes.fromhex("365f5f37365fa000")
+
+
+def long_one(job):
+    """A transaction with 60 KB, half of them zeros"""
+    nonce, to = job
+    data = b"".join(random.Random(nonce * 1000 + i).randbytes(32) + bytes(32) for i in range(60 * 16))
+    return snap_sync.transaction(nonce, to, data, 16_000_000)
+
+
+def make_long(folder, count):
+    """Each block has two of them, so its body and its receipts have 120 KB each."""
+    chain = snap_sync.Chain(snap_sync.Geth(folder), folder)
+    place = snap_sync.contract(chain.nonce)
+    chain.send(b"", snap_sync.deploy(LOGGER), 1_000_000)
+    chain.block(seconds=0.2)
+    begun, first = time.time(), chain.nonce
+    with multiprocessing.Pool(6) as pool:
+        for i, one in enumerate(pool.imap(long_one, [(first + i, place) for i in range(2 * count)], 8)):
+            chain.geth.public("eth_sendRawTransaction", one)
+            if i % 2:
+                _, used = chain.block(seconds=0.05)
+                assert used > 2 * 60_000 * 8, "the logs aren't there: %d" % used
+    print("%d blocks more, up to %d, in %d s" % (count, chain.number, time.time() - begun))
+
+
 def hashes(geth, numbers):
     return [geth.public("eth_getBlockByNumber", hex(n), False)["hash"] for n in numbers]
 
@@ -48,7 +77,7 @@ class Digger:
         self.window = window
         self.node = Node(program, folder, "--peers", ",".join(names), "--sync", "snap", *options)
         self.kills, self.killed, self.dice = kills, 0, random.Random(folder)
-        self.seen, self.statuses, self.waits, self.next_kill, self.whole, self.done_after = [], [], {True: [], False: []}, None, None, 0
+        self.seen, self.statuses, self.waits, self.next_kill, self.whole, self.done_after, self.dug = [], [], {True: [], False: []}, None, None, 0, 0.0
 
     def earliest(self):
         """The oldest block that the client says it has. That has to be true right then."""
@@ -73,13 +102,18 @@ class Digger:
         before = self.is_done()
         self.earliest()
         if not before and self.is_done():
-            self.done_after = len(self.seen)
+            self.done_after, self.dug = len(self.seen), time.time()
         is_done = self.is_done()
         self.waits[is_done].append(took)
         if self.next_kill is None:
             self.next_kill = self.later()
         if not is_done and self.killed < self.kills and time.time() > self.next_kill:
-            self.node.kill()
+            # Every second time it's asked to stop, and has to do that within 20 seconds.
+            if self.killed % 2:
+                self.node.process.terminate()
+                self.node.process.wait(20)
+            else:
+                self.node.kill()
             self.killed += 1
             self.node.start()
             self.next_kill = self.later()
@@ -90,7 +124,7 @@ class Digger:
         return wanted if self.whole else max(wanted, 0.5)
 
     def later(self):
-        return time.time() + self.dice.choice([0.1, 1, 3]) * self.dice.uniform(0.3, 1.5)
+        return time.time() + self.dice.choice([0.1, 1, 2]) * self.dice.uniform(0.3, 1.5)
 
     def wanted(self):
         """The oldest block that has to be here"""
@@ -176,7 +210,7 @@ def run(folder, program, source, kills, pace, client=None, liar=None):
             extra += one.is_done()
             time.sleep(max(0.0, one.pace(pace) - (time.time() - loop)))
         what = "%s, %d kills" % (source, one.killed)
-        took = "state after %.1f s, old blocks after %.1f s" % ((one.whole or 0) - begun, time.time() - begun)
+        took = "state after %.1f s, old blocks %.1f s later" % ((one.whole or 0) - begun, one.dug - (one.whole or 0))
         check("%s: all old blocks are here (%s)" % (what, took), one.is_done(), (one.seen, tail(one.node)))
         shown = one.seen if len(one.seen) < 12 else "%s, ... %s" % (one.seen[:6], one.seen[-5:])
         check("%s: earliest went down until all was here, %s" % (what, shown), one.is_steady(), (one.done_after, one.seen))
@@ -219,6 +253,9 @@ def run(folder, program, source, kills, pace, client=None, liar=None):
 
 if __name__ == "__main__":
     folder = os.path.abspath(sys.argv[1])
+    if sys.argv[2] == "long":
+        make_long(folder, int(sys.argv[3]))
+        sys.exit()
     run(folder, sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5]), *sys.argv[6:8])
     print(json.dumps({"failed": drive.failed}))
     sys.exit(1 if drive.failed else 0)
