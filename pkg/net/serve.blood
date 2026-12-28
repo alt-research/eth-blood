@@ -1,0 +1,228 @@
+/// Answers to what other nodes ask. Each looks at a limited number of things and stops at a limited size.
+namespace net
+
+/// Answers stop after about this many bytes.
+priv const MOST_ANSWER: u64 = 0x20_0000
+/// No answer gets longer than this, not even with one thing in it.
+priv const MOST_SENT: u64 = 0xa0_0000
+priv const MOST_HEADERS: u64 = 1024
+/// How many ways one question for nodes may cost
+priv const MOST_WAYS: u64 = 1024
+
+/// A message of a protocol, by its number there
+pub struct Message { pub id: u64, pub body: Vec<u8> }
+
+/// Whether this is a question that wants an answer
+pub fn is_question(lane: wire.Lane, id: u64) -> bool {
+    match lane.protocol {
+        .Eth => id == wire.GET_HEADERS || id == wire.GET_BODIES || id == wire.GET_POOLED || id == wire.GET_RECEIPTS
+            || lane.version >= 71 && id == wire.GET_ACCESS_LISTS,
+        .Snap => id < 8 && id % 2 == 0,
+    }
+}
+
+/// The answer to a question
+pub fn serve(lane: wire.Lane, id: u64, body: [u8]) -> Message needs { Chain } fails { wire.Bad } {
+    let answer = match lane.protocol {
+        .Eth => {
+            if id == wire.GET_HEADERS {
+                headers(wire.GetHeaders.decode(body)?).encode(false)
+            } else if id == wire.GET_RECEIPTS {
+                receipts(wire.GetByHash.decode(body, lane.version >= 70)?, lane.version >= 70)?.encode(lane.version >= 70)
+            } else {
+                by_hash(id, wire.GetByHash.decode(body, false)?).encode(false)
+            }
+        },
+        .Snap => {
+            if id == wire.GET_ACCOUNTS {
+                accounts(wire.GetAccounts.decode(body)?)?.encode()
+            } else if id == wire.GET_SLOTS {
+                slots(wire.GetSlots.decode(body)?).encode()
+            } else if id == wire.GET_CODES {
+                codes(wire.GetCodes.decode(body)?).encode()
+            } else {
+                nodes(wire.GetNodes.decode(body)?)?.encode()
+            }
+        },
+    }
+    Message { id: id + 1, body: move answer }
+}
+
+priv fn headers(g: wire.GetHeaders) -> wire.Answer needs { Chain } {
+    let items: Vec<Vec<u8>> = []
+    let size: u64 = 0
+    let hash: Option<[u8; 32]> = match g.start {
+        .Number(n) => Chain.hash_at(n),
+        .Hash(hash) => .Some(hash),
+    }
+    let most = std.num.min(g.limit, MOST_HEADERS)
+    while items.len() < most && size < MOST_ANSWER {
+        let .Some(at) = hash else { break }
+        let .Some(header) = Chain.header(at) else { break }
+        let facts = try { read_facts(header)? } catch { wire.Bad { .. } => break }
+        size += header.len()
+        items.push(move header)
+        hash = .None
+        if g.is_reverse && g.skip == 0 {
+            // Parents are found for blocks beside the chain too.
+            if facts.number > 0 { hash = .Some(facts.parent) }
+        } else if Chain.hash_at(facts.number) == .Some(at) && g.skip < 0x1_0000_0000 {
+            let distance = g.skip + 1
+            if !g.is_reverse {
+                hash = Chain.hash_at(facts.number + distance)
+            } else if facts.number >= distance {
+                hash = Chain.hash_at(facts.number - distance)
+            }
+        }
+    }
+    wire.Answer { id: g.id, is_cut: false, items: move items }
+}
+
+/// Bodies, transactions or access lists
+priv fn by_hash(id: u64, g: wire.GetByHash) -> wire.Answer needs { Chain } {
+    let items: Vec<Vec<u8>> = []
+    let size: u64 = 0
+    for hash in g.hashes {
+        if size >= MOST_ANSWER { break }
+        let item: Option<Vec<u8>> = if id == wire.GET_BODIES {
+            Chain.body(hash)
+        } else if id == wire.GET_POOLED {
+            as_item(Chain.pooled(hash))
+        } else {
+            // This node has no access lists, and an empty string says so.
+            .Some([0x80])
+        }
+        let .Some(bytes) = item else { continue }
+        if size + bytes.len() > MOST_SENT { break }
+        size += bytes.len()
+        items.push(move bytes)
+    }
+    wire.Answer { id: g.id, is_cut: false, items: move items }
+}
+
+priv fn as_item(transaction: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let .Some(bytes) = transaction else { return .None }
+    if bytes.is_empty() { return .None }
+    let out: Vec<u8> = []
+    wire.push_transaction(mut out, bytes)
+    .Some(out)
+}
+
+/// From version 70 on, the receipts of one block may come in parts. Before that, a list that is too long can't be sent.
+priv fn receipts(g: wire.GetByHash, can_cut: bool) -> wire.Answer needs { Chain } fails { wire.Bad } {
+    let items: Vec<Vec<u8>> = []
+    let size: u64 = 0
+    let is_cut = false
+    for i in 0..g.hashes.len() {
+        if size >= MOST_ANSWER || is_cut { break }
+        let .Some(all) = Chain.receipts(g.hashes[i]) else { break }
+        let first = if i == 0 { g.first } else { 0 }
+        if first > all.len() { fail wire.Bad { why: "receipts after the last one" } }
+        let inner: Vec<u8> = []
+        for k in first..all.len() {
+            if size + inner.len() + all[k].len() > MOST_SENT {
+                is_cut = true
+                break
+            }
+            inner.push_bytes(all[k])
+        }
+        if is_cut && (!can_cut || inner.is_empty()) {
+            is_cut = false
+            break
+        }
+        size += inner.len()
+        items.push(wire.as_list(inner))
+    }
+    wire.Answer { id: g.id, is_cut, items: move items }
+}
+
+priv fn accounts(g: wire.GetAccounts) -> wire.Accounts needs { Chain } fails { wire.Bad } {
+    let out = wire.Accounts { id: g.id, leaves: [], proof: [] }
+    let .Some(row) = Chain.row(g.root, .None, g.from, g.to, std.num.min(g.size, MOST_ANSWER)) else { return out }
+    out.proof = Chain.way(g.root, .None, g.from)
+    let count = row.leaves.len()
+    if count > 0 { add_way(mut out.proof, Chain.way(g.root, .None, row.leaves[count - 1].key)) }
+    for leaf in row.leaves { out.leaves.push(wire.Leaf { key: leaf.key, value: shorten(leaf.value)? }) }
+    out
+}
+
+/// The nodes of a second way that the first one doesn't have
+priv fn add_way(mut proof: Vec<Vec<u8>>, way: Vec<Vec<u8>>) {
+    let known = proof.len()
+    for i in 0..way.len() { if i >= known || proof[i] != way[i] { proof.push(way[i].clone()) } }
+}
+
+/// All slots of each account, until they get too many. Only the last account may be there in part, and then it comes with a
+/// proof. The bounds are for the first account.
+priv fn slots(g: wire.GetSlots) -> wire.Slots needs { Chain } {
+    let out = wire.Slots { id: g.id, accounts: [], proof: [] }
+    let most = std.num.min(g.size, MOST_ANSWER)
+    let size: u64 = 0
+    for i in 0..g.accounts.len() {
+        if size >= most { break }
+        let account = g.accounts[i]
+        let (from, to): ([u8; 32], [u8; 32]) = if i == 0 { (g.from, g.to) } else { ([0; 32], [0xff; 32]) }
+        let .Some(row) = Chain.row(g.root, .Some(account), from, to, most - size) else { break }
+        let count = row.leaves.len()
+        for leaf in row.leaves { size += 40 + leaf.value.len() }
+        // An account without slots costs work as well, though it adds next to nothing to the answer.
+        size += 100
+        let is_part = from != [0; 32] || row.is_cut || to != [0xff; 32]
+        if is_part {
+            out.proof = Chain.way(g.root, .Some(account), from)
+            if count > 0 { add_way(mut out.proof, Chain.way(g.root, .Some(account), row.leaves[count - 1].key)) }
+        }
+        out.accounts.push(row.leaves)
+        if is_part { break }
+    }
+    out
+}
+
+priv fn codes(g: wire.GetCodes) -> wire.Parts needs { Chain } {
+    let parts: Vec<Vec<u8>> = []
+    let most = std.num.min(g.size, MOST_ANSWER)
+    let size: u64 = 0
+    for hash in g.hashes {
+        if size >= most && size > 0 { break }
+        let .Some(code) = Chain.code(hash) else { continue }
+        if size + code.len() > MOST_SENT { break }
+        size += code.len() + 1
+        parts.push(move code)
+    }
+    wire.Parts { id: g.id, parts: move parts }
+}
+
+/// The nodes at the ends of ways. A way is in the form of a trie's extension, or a whole key.
+priv fn nodes(g: wire.GetNodes) -> wire.Parts needs { Chain } fails { wire.Bad } {
+    let parts: Vec<Vec<u8>> = []
+    let most = std.num.min(g.size, MOST_ANSWER)
+    let (size, count) = (0u64, 0u64)
+    for ways in g.paths {
+        let account: Option<[u8; 32]> = .None
+        if ways.len() > 1 {
+            if ways[0].len() != 32 { fail wire.Bad { why: "slots without a whole key of an account" } }
+            account = .Some(keys.take_32(ways[0]))
+        }
+        for i in 0..ways.len() {
+            if i == 0 && ways.len() > 1 { continue }
+            count += 1
+            if size >= most && size > 0 || count > MOST_WAYS { return wire.Parts { id: g.id, parts: move parts } }
+            let found = Chain.node(g.root, account, steps_of(ways[i])?)
+            // A missing one is an empty string, so that the others keep their places.
+            let node = found ?? []
+            size += node.len() + 1
+            parts.push(move node)
+        }
+    }
+    wire.Parts { id: g.id, parts: move parts }
+}
+
+/// The steps of a way in its short form, or of a whole key
+priv fn steps_of(way: [u8]) -> Vec<u8> fails { wire.Bad } {
+    if way.len() == 32 { return evm.nibbles(way) }
+    if way.is_empty() { return [] }
+    if way.len() > 32 || way[0] >> 4 > 1 { fail wire.Bad { why: "a wrong way" } }
+    let all = evm.nibbles(way)
+    let from: u64 = if way[0] >> 4 == 1 { 1 } else { 2 }
+    std.slice.to_vec(all[from..])
+}

@@ -1,0 +1,289 @@
+/// Parts of tries: the nodes over leaves in a row, and whether such leaves are everything that a trie has between two keys.
+/// Keys are hashes, so all of them have 64 steps.
+namespace net
+
+/// The step at `place` of a key's way
+priv fn step(key: [u8; 32], place: u64) -> u8 {
+    let byte = key[place / 2]
+    if place % 2 == 0 { byte >> 4 } else { byte & 15 }
+}
+
+/// A way of steps with a mark of whether a leaf follows, two steps to a byte
+priv fn compact(key: [u8; 32], from: u64, to: u64, is_leaf: bool) -> Vec<u8> {
+    let mark: u8 = if is_leaf { 2 } else { 0 }
+    let out: Vec<u8> = []
+    let at = from
+    if (to - from) % 2 == 1 {
+        out.push((mark + 1) << 4 | step(key, at))
+        at += 1
+    } else {
+        out.push(mark << 4)
+    }
+    while at < to {
+        out.push(step(key, at) << 4 | step(key, at + 1))
+        at += 2
+    }
+    out
+}
+
+/// How a node names another one: by its hash, or by itself if it is short
+priv fn push_name(mut out: Vec<u8>, node: Vec<u8>) {
+    if node.len() < 32 { out.append_copy(node) } else { wire.push_string(mut out, std.crypto.keccak256(node)) }
+}
+
+/// The first place from `depth` on where two keys part
+priv fn parting(a: [u8; 32], b: [u8; 32], depth: u64) -> u64 {
+    let at = depth
+    while at < 64 && step(a, at) == step(b, at) { at += 1 }
+    at
+}
+
+/// Where the leaves end that have this step at `depth`
+priv fn end_of(leaves: [wire.Leaf], from: u64, to: u64, depth: u64, wanted: u8) -> u64 {
+    let end = from
+    while end < to && step(leaves[end].key, depth) == wanted { end += 1 }
+    end
+}
+
+/// The node over the leaves from `from` up to `to`, whose keys rise and share the first `depth` steps
+priv fn node_over(leaves: [wire.Leaf], from: u64, to: u64, depth: u64) -> Vec<u8> requires from < to {
+    let items: Vec<u8> = []
+    let first = leaves[from].key
+    if to - from == 1 {
+        wire.push_string(mut items, compact(first, depth, 64, true))
+        wire.push_string(mut items, leaves[from].value)
+        return wire.as_list(items)
+    }
+    let shared = parting(first, leaves[to - 1].key, depth)
+    if shared > depth {
+        wire.push_string(mut items, compact(first, depth, shared, false))
+        push_name(mut items, node_over(leaves, from, to, shared))
+        return wire.as_list(items)
+    }
+    let at = from
+    for wanted in 0..16 {
+        let end = end_of(leaves, at, to, depth, wanted.to_u8())
+        if end == at { items.push(0x80) } else { push_name(mut items, node_over(leaves, at, end, depth + 1)) }
+        at = end
+    }
+    items.push(0x80)
+    wire.as_list(items)
+}
+
+/// The root of a trie without anything
+pub const EMPTY_ROOT: [u8; 32] = std.crypto.keccak256([0x80])
+
+/// The root of the trie with these leaves, whose keys rise
+pub fn root_of(leaves: [wire.Leaf]) -> [u8; 32] {
+    if leaves.is_empty() { EMPTY_ROOT } else { std.crypto.keccak256(node_over(leaves, 0, leaves.len(), 0)) }
+}
+
+/// The nodes on the way to a key, as far as there are any. Short ones are inside of others, so they aren't listed.
+pub fn way_to(leaves: [wire.Leaf], key: [u8; 32]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let (from, to, depth) = (0u64, leaves.len(), 0u64)
+    while from < to {
+        let node = node_over(leaves, from, to, depth)
+        if depth == 0 || node.len() >= 32 { out.push(move node) }
+        if to - from == 1 { break }
+        let shared = parting(leaves[from].key, leaves[to - 1].key, depth)
+        if parting(leaves[from].key, key, depth) < shared { break }
+        if shared > depth {
+            // This was a node for the common steps alone. The one with the branches comes next.
+            depth = shared
+            continue
+        }
+        for wanted in 0..step(key, shared) { from = end_of(leaves, from, to, shared, wanted) }
+        to = end_of(leaves, from, to, shared, step(key, shared))
+        depth = shared + 1
+    }
+    out
+}
+
+/// The node at the end of a way of steps, if there is one with a hash of its own
+pub fn node_at(leaves: [wire.Leaf], way: [u8]) -> Option<Vec<u8>> {
+    if way.len() > 64 { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..way.len() { key[i / 2] = key[i / 2] | (if i % 2 == 0 { way[i] << 4 } else { way[i] }) }
+    let (from, to, depth) = (0u64, leaves.len(), 0u64)
+    while from < to {
+        if depth == way.len() {
+            let node = node_over(leaves, from, to, depth)
+            return if depth == 0 || node.len() >= 32 { .Some(node) } else { .None }
+        }
+        if to - from == 1 { return .None }
+        let shared = parting(leaves[from].key, leaves[to - 1].key, depth)
+        if parting(leaves[from].key, key, depth) < shared || way.len() < shared { return .None }
+        if way.len() == shared {
+            depth = shared
+            continue
+        }
+        for wanted in 0..step(key, shared) { from = end_of(leaves, from, to, shared, wanted) }
+        to = end_of(leaves, from, to, shared, step(key, shared))
+        depth = shared + 1
+    }
+    .None
+}
+
+/// What a node says about the one below it
+priv enum Name { Nothing, Hash([u8; 32]), Whole(Vec<u8>) }
+
+priv struct Check {
+    from: [u8; 32]
+    last: [u8; 32]
+    leaves: [wire.Leaf]
+    proof: Vec<Vec<u8>>
+    hashes: Vec<[u8; 32]>
+    /// How many leaves have been found in the trie
+    at: u64
+    has_more: bool
+}
+
+/// Fails unless a trie with this root has exactly these leaves from the key `from` up to the last of them. Without a proof
+/// they have to be the whole trie. Without leaves, nothing may come from `from` on. Answers whether more leaves follow.
+///
+/// Each part of the trie that lies between the two keys is made anew from the leaves, and has to have the hash that the
+/// proof names there. What lies outside stays unknown.
+pub fn verify_range(root: [u8; 32], from: [u8; 32], leaves: [wire.Leaf], proof: Vec<Vec<u8>>) -> bool fails { wire.Bad } {
+    if proof.is_empty() {
+        if root_of(leaves) != root { fail wire.Bad { why: "leaves with another root" } }
+        return false
+    }
+    for i in 1..leaves.len() {
+        if !is_before(leaves[i - 1].key, leaves[i].key) { fail wire.Bad { why: "keys that don't rise" } }
+    }
+    let count = leaves.len()
+    if count > 0 && is_before(leaves[0].key, from) { fail wire.Bad { why: "leaves before the first key" } }
+    let c = Check {
+        from, last: if count > 0 { leaves[count - 1].key } else { [0xff; 32] }, leaves, proof: proof.clone(),
+        hashes: proof.map { it => std.crypto.keccak256(it) }, at: 0, has_more: false,
+    }
+    c.visit(.Hash(root), [0; 32], 0)?
+    if c.at != count { fail wire.Bad { why: "leaves that the trie doesn't have" } }
+    c.has_more
+}
+
+pub fn is_before(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// The key with another step at `place`
+priv fn with_step(key: [u8; 32], place: u64, it: u8) -> [u8; 32] {
+    let out = key
+    let byte = key[place / 2]
+    out[place / 2] = if place % 2 == 0 { it << 4 | byte & 15 } else { byte & 0xf0 | it }
+    out
+}
+
+/// The part of the trie below the first `depth` steps of `low`, whose other steps are 0
+priv fn Check.visit(mut c: Check, name: Name, low: [u8; 32], depth: u64) fails { wire.Bad } {
+    if name is .Nothing { return }
+    let high = low
+    for i in depth..64 { high = with_step(high, i, 15) }
+    if is_before(high, c.from) { return }
+    if is_before(c.last, low) {
+        c.has_more = true
+        return
+    }
+    if !is_before(low, c.from) && !is_before(c.last, high) {
+        let end = c.at
+        while end < c.leaves.len() && parting(c.leaves[end].key, low, 0) >= depth { end += 1 }
+        if end == c.at { fail wire.Bad { why: "leaves are missing" } }
+        let node = node_over(c.leaves, c.at, end, depth)
+        let is_same = match name {
+            .Hash(hash) => (node.len() >= 32 || depth == 0) && std.crypto.keccak256(node) == hash,
+            .Whole(bytes) => bytes == node,
+            .Nothing => false,
+        }
+        if !is_same { fail wire.Bad { why: "leaves with another hash" } }
+        c.at = end
+        return
+    }
+    let bytes = match name {
+        .Hash(hash) => {
+            let .Some(i) = c.hashes.find_index { it => it == hash } else { fail wire.Bad { why: "a proof with a gap" } }
+            c.proof[i].clone()
+        },
+        .Whole(bytes) => bytes.clone(),
+        .Nothing => [],
+    }
+    c.visit_node(bytes, low, depth)?
+}
+
+/// A node on the edge: its parts are inside, outside, or on the edge again.
+priv fn Check.visit_node(mut c: Check, bytes: [u8], low: [u8; 32], depth: u64) fails { wire.Bad } {
+    let l = wire.List.open(bytes)?
+    if l.count(17)? == 17 {
+        if depth == 64 { fail wire.Bad { why: "too deep a trie" } }
+        for i in 0..16 { c.visit(name_in(l.raw()?), with_step(low, depth, i.to_u8()), depth + 1)? }
+        if l.raw()?.len() != 1 { fail wire.Bad { why: "a value on the way" } }
+        return
+    }
+    if l.count(17)? != 2 { fail wire.Bad { why: "a wrong node" } }
+    let way = std.slice.to_vec(l.string(33)?)
+    if way.is_empty() || way[0] >> 4 > 3 || way[0] & 0x10 == 0 && way[0] & 15 != 0 { fail wire.Bad { why: "a wrong way" } }
+    let is_odd = way[0] & 0x10 != 0
+    let steps = 2 * (way.len() - 1) + if is_odd { 1 } else { 0 }
+    let is_leaf = way[0] & 0x20 != 0
+    if depth + steps > 64 || is_leaf && depth + steps < 64 || !is_leaf && steps == 0 { fail wire.Bad { why: "a wrong way" } }
+    let key = low
+    for i in 0..steps {
+        let at = if is_odd { i + 1 } else { i + 2 }
+        key = with_step(key, depth + i, if at % 2 == 0 { way[at / 2] >> 4 } else { way[at / 2] & 15 })
+    }
+    if !is_leaf {
+        c.visit(name_in(l.raw()?), key, depth + steps)?
+        return
+    }
+    if is_before(key, c.from) { return }
+    if is_before(c.last, key) {
+        c.has_more = true
+        return
+    }
+    let value = std.slice.to_vec(l.string(wire.MOST_NODE)?)
+    if c.at == c.leaves.len() || c.leaves[c.at].key != key || c.leaves[c.at].value != value {
+        fail wire.Bad { why: "a leaf is missing" }
+    }
+    c.at += 1
+}
+
+priv fn name_in(item: [u8]) -> Name fails { wire.Bad } {
+    if item.len() == 1 && item[0] == 0x80 { return .Nothing }
+    if item.len() == 33 && item[0] == 0xa0 { return .Hash(keys.take_32(item[1..])) }
+    if item[0] < 0xc0 || item.len() >= 32 { fail wire.Bad { why: "a wrong name of a node" } }
+    .Whole(std.slice.to_vec(item))
+}
+
+/// An account in the short form of `snap`, which leaves out the root and the code hash of an account without them
+pub fn shorten(account: [u8]) -> Vec<u8> fails { wire.Bad } {
+    let l = wire.List.open(account)?
+    let items = std.slice.to_vec(l.raw()?)
+    items.push_bytes(l.raw()?)
+    for empty in [EMPTY_ROOT, std.crypto.keccak256([])] {
+        let hash = l.hash()?
+        if hash == empty { items.push(0x80) } else { wire.push_string(mut items, hash) }
+    }
+    l.close()?
+    wire.as_list(items)
+}
+
+/// An account as the trie has it, from the short form
+pub fn lengthen(account: [u8]) -> Vec<u8> fails { wire.Bad } {
+    let l = wire.List.open(account)?
+    let items = std.slice.to_vec(l.raw()?)
+    items.push_bytes(l.raw()?)
+    for empty in [EMPTY_ROOT, std.crypto.keccak256([])] {
+        let bytes = std.slice.to_vec(l.string(32)?)
+        if bytes.is_empty() {
+            wire.push_string(mut items, empty)
+        } else {
+            if bytes.len() != 32 || keys.take_32(bytes) == empty { fail wire.Bad { why: "a wrong account" } }
+            wire.push_string(mut items, bytes)
+        }
+    }
+    l.close()?
+    wire.as_list(items)
+}

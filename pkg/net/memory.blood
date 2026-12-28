@@ -1,0 +1,172 @@
+/// A chain in memory: for tests, and as an example of what `net.Chain` means. It believes every block whose parts fit.
+namespace net
+
+pub struct MemoryBlock { pub facts: Facts, pub header: Vec<u8>, pub body: Vec<u8>, pub receipts: Vec<Vec<u8>> }
+
+/// The slots of an account, under the hash of its address
+pub struct MemorySlots { pub account: [u8; 32], pub leaves: Vec<wire.Leaf> }
+
+/// A state in the order of its keys. Each account has to name the root of its slots.
+pub struct MemoryState { pub root: [u8; 32], pub accounts: Vec<wire.Leaf>, pub slots: Vec<MemorySlots>, pub codes: Vec<Vec<u8>> }
+
+pub struct Memory {
+    pub network: u64
+    pub forks: wire.Forks
+    /// By number, from the first block on
+    pub blocks: Vec<MemoryBlock>
+    pub states: Vec<MemoryState>
+    pub pool: Vec<Vec<u8>>
+    /// Transactions with this byte at the end can't be right, for tests.
+    pub bad_ending: Option<u8>
+}
+
+pub fn MemoryBlock.new(header: Vec<u8>, body: Vec<u8>, receipts: Vec<Vec<u8>>) -> MemoryBlock fails { wire.Bad } {
+    MemoryBlock { facts: read_facts(header)?, header: header.clone(), body: body.clone(), receipts: receipts.clone() }
+}
+
+/// A chain with only its first block. `network` is also its fork identifier's.
+pub fn Memory.new(network: u64, move first: MemoryBlock) -> Memory {
+    Memory {
+        network, forks: wire.Forks.new(first.facts.hash, 0, [], []), blocks: [move first], states: [], pool: [],
+        bad_ending: .None,
+    }
+}
+
+priv fn Memory.find(m: Memory, hash: [u8; 32]) -> Option<u64> { m.blocks.find_index { it => it.facts.hash == hash } }
+
+priv fn Memory.leaves(m: Memory, root: [u8; 32], account: Option<[u8; 32]>) -> Option<Vec<wire.Leaf>> {
+    let .Some(i) = m.states.find_index { it => it.root == root } else { return .None }
+    let .Some(key) = account else { return .Some(copy_leaves(m.states[i].accounts)) }
+    if !m.states[i].accounts.any({ it => it.key == key }) { return .None }
+    let .Some(k) = m.states[i].slots.find_index { it => it.account == key } else { return .Some([]) }
+    .Some(copy_leaves(m.states[i].slots[k].leaves))
+}
+
+pub fn copy_leaves(leaves: Vec<wire.Leaf>) -> Vec<wire.Leaf> {
+    let out: Vec<wire.Leaf> = []
+    for it in leaves { out.push(wire.Leaf { key: it.key, value: it.value.clone() }) }
+    out
+}
+
+pub layer Chain.Memory(move state: std.sync.Shared<std.sync.Mutex<Memory>>): Chain {
+    fn status() -> wire.Status {
+        state.with_mutex { m =>
+            let last = m.blocks[m.blocks.len() - 1].facts
+            wire.Status {
+                network: m.network, first_block: m.blocks[0].facts.hash, fork: m.forks.id(last.number, 0),
+                range: wire.Range { earliest: 0, latest: last.number, hash: last.hash },
+            }
+        }
+    }
+
+    fn accepts(fork: wire.ForkId) -> bool {
+        state.with_mutex { m => m.forks.accepts(m.blocks.len() - 1, 0, fork) }
+    }
+
+    fn hash_at(number: u64) -> Option<[u8; 32]> {
+        state.with_mutex { m => if number < m.blocks.len() { .Some(m.blocks[number].facts.hash) } else { .None } }
+    }
+
+    fn header(hash: [u8; 32]) -> Option<Vec<u8>> {
+        state.with_mutex { m =>
+            let .Some(i) = m.find(hash) else { return .None }
+            .Some(m.blocks[i].header.clone())
+        }
+    }
+
+    fn body(hash: [u8; 32]) -> Option<Vec<u8>> {
+        state.with_mutex { m =>
+            let .Some(i) = m.find(hash) else { return .None }
+            .Some(m.blocks[i].body.clone())
+        }
+    }
+
+    fn receipts(hash: [u8; 32]) -> Option<Vec<Vec<u8>>> {
+        state.with_mutex { m =>
+            let .Some(i) = m.find(hash) else { return .None }
+            .Some(m.blocks[i].receipts.clone())
+        }
+    }
+
+    fn add_block(block: Vec<u8>) -> Added {
+        state.with_mutex { m =>
+            try {
+                let l = wire.List.open(block)?
+                let header = std.slice.to_vec(l.raw()?)
+                let body = wire.as_list(l.rest())
+                let it = MemoryBlock.new(header, body, [])?
+                if m.find(it.facts.hash) is .Some(_) { return .Fine }
+                if m.blocks[m.blocks.len() - 1].facts.hash != it.facts.parent { return .NotChecked }
+                if !is_body_of(it.facts, it.body) { return .Bad }
+                m.blocks.push(move it)
+                Added.Fine
+            } catch { wire.Bad { .. } => Added.Bad }
+        }
+    }
+
+    fn lacks(it: wire.Announced) -> bool {
+        state.with_mutex { m => !m.pool.any({ one => is_named(one, it.hash) }) }
+    }
+
+    fn pooled(hash: [u8; 32]) -> Option<Vec<u8>> {
+        state.with_mutex { m =>
+            let .Some(i) = m.pool.find_index { one => is_named(one, hash) } else { return .None }
+            .Some(m.pool[i].clone())
+        }
+    }
+
+    fn offer(transaction: Vec<u8>) -> Offered {
+        state.with_mutex { m =>
+            if m.bad_ending is .Some(end) { if transaction[transaction.len() - 1] == end { return .Bad } }
+            if m.pool.contains(transaction) { return .Known }
+            m.pool.push(transaction.clone())
+            Offered.New
+        }
+    }
+
+    fn row(root: [u8; 32], account: Option<[u8; 32]>, from: [u8; 32], to: [u8; 32], most: u64) -> Option<Row> {
+        state.with_mutex { m =>
+            let .Some(leaves) = m.leaves(root, account) else { return .None }
+            let row = Row { leaves: [], is_cut: false }
+            let size: u64 = 0
+            for it in leaves {
+                if is_before(it.key, from) { continue }
+                if size > most {
+                    row.is_cut = true
+                    break
+                }
+                size += 32 + it.value.len()
+                row.leaves.push(wire.Leaf { key: it.key, value: it.value.clone() })
+                if !is_before(it.key, to) { break }
+            }
+            .Some(row)
+        }
+    }
+
+    fn way(root: [u8; 32], account: Option<[u8; 32]>, key: [u8; 32]) -> Vec<Vec<u8>> {
+        state.with_mutex { m =>
+            let .Some(leaves) = m.leaves(root, account) else { return [] }
+            way_to(leaves, key)
+        }
+    }
+
+    fn node(root: [u8; 32], account: Option<[u8; 32]>, way: [u8]) -> Option<Vec<u8>> {
+        state.with_mutex { m =>
+            let .Some(leaves) = m.leaves(root, account) else { return .None }
+            node_at(leaves, way)
+        }
+    }
+
+    fn code(hash: [u8; 32]) -> Option<Vec<u8>> {
+        state.with_mutex { m =>
+            for it in m.states {
+                for code in it.codes { if std.crypto.keccak256(code) == hash { return .Some(code.clone()) } }
+            }
+            .None
+        }
+    }
+}
+
+priv fn is_named(transaction: [u8], hash: [u8; 32]) -> bool {
+    try { wire.hash_of(transaction)? == hash } catch { wire.Bad { .. } => false }
+}

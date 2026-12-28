@@ -1,0 +1,151 @@
+/// Parts of random tries against the roots of the EVM's own code, and parts that somebody has changed
+namespace net
+
+/// A small generator of numbers (splitmix64), so that each seed gives the same test
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+/// Leaves with rising keys, of which some share long ways. Short values make nodes that are inside of others.
+priv fn random_leaves(mut seed: u64, count: u64) -> Vec<wire.Leaf> {
+    let out: Vec<wire.Leaf> = []
+    let key: [u8; 32] = [0; 32]
+    for _ in 0..count {
+        let keep = if next(mut seed) % 3 == 0 { next(mut seed) % 32 } else { 0 }
+        for i in keep..32 { key[i] = (next(mut seed) & 0xff).to_u8() }
+        let value: Vec<u8> = []
+        for _ in 0..1 + next(mut seed) % (if next(mut seed) % 2 == 0 { 3 } else { 60 }) { value.push((next(mut seed) & 0xff).to_u8()) }
+        out.push(wire.Leaf { key, value: move value })
+    }
+    out.sort_by { a, b => std.slice.cmp(a.key, b.key) }
+    out.dedup_by { a, b => a.key == b.key }
+    out
+}
+
+test "roots are those of the EVM's tries" {
+    let seed: u64 = 1
+    for count in [0u64, 1, 2, 3, 10, 100] {
+        let leaves = random_leaves(mut seed, count)
+        let entries: Vec<evm.Entry> = []
+        for leaf in leaves { entries.push(evm.Entry { path: evm.nibbles(leaf.key), value: leaf.value.clone() }) }
+        assert root_of(leaves) == evm.trie_root(mut entries).to_be_bytes()
+    }
+}
+
+/// The leaves from one place to another
+priv fn part(leaves: Vec<wire.Leaf>, from: u64, to: u64) -> Vec<wire.Leaf> {
+    let out: Vec<wire.Leaf> = []
+    for i in from..to { out.push(wire.Leaf { key: leaves[i].key, value: leaves[i].value.clone() }) }
+    out
+}
+
+priv fn is_wrong(root: [u8; 32], from: [u8; 32], leaves: Vec<wire.Leaf>, proof: Vec<Vec<u8>>) -> bool {
+    try {
+        let _ = verify_range(root, from, leaves, proof)?
+        false
+    } catch { wire.Bad { .. } => true }
+}
+
+test "parts of tries with their proofs, whole and changed" {
+    let seed: u64 = 2
+    for round in 0..150 {
+        let leaves = random_leaves(mut seed, 1 + next(mut seed) % 40)
+        let root = root_of(leaves)
+        let first = next(mut seed) % leaves.len()
+        let end = first + next(mut seed) % (leaves.len() - first + 1)
+        // The part begins at a leaf, or somewhere between it and the one before.
+        let from = leaves[first].key
+        if round % 3 == 0 { from = if first == 0 { [0; 32] } else { after(leaves[first - 1].key) } }
+        let proof = way_to(leaves, from)
+        if end > first { proof.append_move(way_to(leaves, leaves[end - 1].key)) }
+        let it = part(leaves, first, end)
+        if end == first {
+            // Without leaves, there has to be nothing from there on.
+            assert is_wrong(root, from, it, proof)
+            continue
+        }
+        assert verify_range(root, from, it, proof)? == (end < leaves.len())
+
+        let gone = next(mut seed) % it.len()
+        let less = part(it, 0, gone)
+        less.append_move(part(it, gone + 1, it.len()))
+        // Without its last leaf a part still is one, but the proof no longer ends where it does.
+        if gone + 1 < it.len() { assert is_wrong(root, from, less, proof) }
+        let changed = part(it, 0, it.len())
+        changed[gone].value.push(1)
+        assert is_wrong(root, from, changed, proof)
+        let moved = part(it, 0, it.len())
+        moved[gone].key[31] = moved[gone].key[31] ^ 1
+        assert is_wrong(root, from, moved, proof)
+        let more = part(it, 0, it.len())
+        more.push(wire.Leaf { key: after(it[it.len() - 1].key), value: [1] })
+        assert is_wrong(root, from, more, proof)
+        let broken = proof.clone()
+        let at = next(mut seed) % broken.len()
+        let inside = next(mut seed) % broken[at].len()
+        broken[at][inside] = broken[at][inside] ^ 1
+        assert is_wrong(root, from, it, broken) || proof[at] == proof[if at == 0 { proof.len() - 1 } else { 0 }] || is_twice(proof, at)
+        assert is_wrong(root, from, it, [])  == (it.len() < leaves.len())
+    }
+}
+
+/// Whether a proof has the same node a second time, as both ways do near the root
+priv fn is_twice(proof: Vec<Vec<u8>>, at: u64) -> bool { proof.count { it => it == proof[at] } > 1 }
+
+/// The next key
+priv fn after(key: [u8; 32]) -> [u8; 32] {
+    let out = key
+    for i in 0..32 {
+        if out[31 - i] == 0xff {
+            out[31 - i] = 0
+        } else {
+            out[31 - i] += 1
+            return out
+        }
+    }
+    out
+}
+
+test "nothing after the last leaf" {
+    let seed: u64 = 3
+    for _ in 0..30 {
+        let leaves = random_leaves(mut seed, 1 + next(mut seed) % 20)
+        let from = after(leaves[leaves.len() - 1].key)
+        assert !verify_range(root_of(leaves), from, [], way_to(leaves, from))?
+    }
+    assert !verify_range(EMPTY_ROOT, [0; 32], [], [])?
+}
+
+test "nodes by their ways" {
+    let seed: u64 = 4
+    let leaves = random_leaves(mut seed, 60)
+    let top = node_at(leaves, []).get()?
+    assert std.crypto.keccak256(top) == root_of(leaves)
+    for leaf in leaves {
+        // Each node on the way to a leaf is found by its own way, too.
+        let found: u64 = 0
+        for depth in 0..65 {
+            let way = evm.nibbles(leaf.key)
+            way.truncate(depth)
+            if node_at(leaves, way) is .Some(node) {
+                assert way_to(leaves, leaf.key).contains(node)
+                found += 1
+            }
+        }
+        assert found == way_to(leaves, leaf.key).len()
+    }
+}
+
+test "accounts in short form" {
+    let items: Vec<u8> = [5, 0x82, 1, 2]
+    wire.push_string(mut items, EMPTY_ROOT)
+    wire.push_string(mut items, std.crypto.keccak256([]))
+    let account = wire.as_list(items)
+    assert shorten(account)? == [0xc6, 5, 0x82, 1, 2, 0x80, 0x80]
+    assert lengthen(shorten(account)?)? == account
+}

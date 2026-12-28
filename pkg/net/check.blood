@@ -1,0 +1,125 @@
+/// Whether what other nodes answer belongs to the headers that this node trusts
+namespace net
+
+/// What a header says about the rest of its block
+@derive(Copy)
+pub struct Facts {
+    pub hash: [u8; 32]
+    pub parent: [u8; 32]
+    pub number: u64
+    pub state: [u8; 32]
+    pub ommers: [u8; 32]
+    pub transactions: [u8; 32]
+    pub receipts: [u8; 32]
+    /// All blocks since Shanghai have it.
+    pub withdrawals: Option<[u8; 32]>
+}
+
+/// Longer than any header
+pub const MOST_HEADER: u64 = 2048
+
+pub fn read_facts(header: [u8]) -> Facts fails { wire.Bad } {
+    if header.len() > MOST_HEADER { fail wire.Bad { why: "too long a header" } }
+    let l = wire.List.open(header)?
+    let count = l.count(32)?
+    if count < 15 { fail wire.Bad { why: "too short a header" } }
+    let (parent, ommers) = (l.hash()?, l.hash()?)
+    let _ = l.exactly(20)?
+    let (state, transactions, receipts) = (l.hash()?, l.hash()?, l.hash()?)
+    let _ = l.exactly(256)?
+    l.skip()?
+    let number = l.number()?
+    for _ in 9..16 { if !l.is_done() { l.skip()? } }
+    let withdrawals: Option<[u8; 32]> = if l.is_done() { .None } else { .Some(l.hash()?) }
+    Facts { hash: std.crypto.keccak256(header), parent, number, state, ommers, transactions, receipts, withdrawals }
+}
+
+/// Fails unless the headers are a chain, each the parent of the one before, from the block `from` on.
+pub fn read_ancestors(headers: Vec<Vec<u8>>, from: [u8; 32]) -> Vec<Facts> fails { wire.Bad } {
+    let out: Vec<Facts> = []
+    let wanted = from
+    for header in headers {
+        let facts = read_facts(header)?
+        if facts.hash != wanted { fail wire.Bad { why: "a header that nobody asked for" } }
+        let count = out.len()
+        if count > 0 && facts.number + 1 != out[count - 1].number { fail wire.Bad { why: "numbers with a gap" } }
+        wanted = facts.parent
+        out.push(facts)
+    }
+    out
+}
+
+priv fn ordered_root(items: Vec<Vec<u8>>) -> [u8; 32] { evm.ordered_root(items).to_be_bytes() }
+
+/// Whether this is the body of the block with this header
+pub fn is_body_of(facts: Facts, body: [u8]) -> bool {
+    try {
+        let l = wire.List.open(body)?
+        let transactions: Vec<Vec<u8>> = []
+        let inner = l.list()?
+        while !inner.is_done() { transactions.push(wire.transaction_of(inner.raw()?)?) }
+        if ordered_root(transactions) != facts.transactions { return false }
+        if std.crypto.keccak256(l.raw()?) != facts.ommers { return false }
+        if facts.withdrawals is .Some(root) {
+            if ordered_root(l.raws(wire.MOST_LISTED)?) != root { return false }
+        }
+        l.close()?
+        true
+    } catch { wire.Bad { .. } => false }
+}
+
+/// The block as one list, from its header and its body
+pub fn join_block(header: [u8], body: [u8]) -> Vec<u8> fails { wire.Bad } {
+    let l = wire.List.open(body)?
+    let items = std.slice.to_vec(header)
+    items.push_bytes(l.rest())
+    wire.as_list(items)
+}
+
+/// Adds the three bits of a log's address or topic.
+priv fn add_to_bloom(mut bloom: [u8; 256], bytes: [u8]) {
+    let hash = std.crypto.keccak256(bytes)
+    for i in 0..3 {
+        let bit = (hash[2 * i].to_u64() << 8 | hash[2 * i + 1].to_u64()) & 2047
+        bloom[255 - bit / 8] = bloom[255 - bit / 8] | 1 << (bit % 8).to_u8()
+    }
+}
+
+/// A receipt as the block's trie has it. Since version 69 of `eth`, nodes send none of the bloom filters.
+pub fn full_receipt(receipt: [u8]) -> Vec<u8> fails { wire.Bad } {
+    let l = wire.List.open(receipt)?
+    let kind = l.number()?
+    if kind > 0x7f { fail wire.Bad { why: "a wrong kind of receipt" } }
+    let status = std.slice.to_vec(l.raw()?)
+    let gas = std.slice.to_vec(l.raw()?)
+    let logs = std.slice.to_vec(l.raw()?)
+    l.close()?
+    let bloom: [u8; 256] = [0; 256]
+    let rest = wire.List.open(logs)?
+    while !rest.is_done() {
+        let log = rest.list()?
+        add_to_bloom(mut bloom, log.exactly(20)?)
+        for topic in log.hashes(4)? { add_to_bloom(mut bloom, topic) }
+        let _ = log.string(wire.MOST_MESSAGE)?
+        log.close()?
+    }
+    let items = move status
+    items.append_copy(gas)
+    wire.push_string(mut items, bloom)
+    items.append_copy(logs)
+    let list = wire.as_list(items)
+    if kind == 0 { return list }
+    let out: Vec<u8> = [kind.to_u8()]
+    out.append_copy(list)
+    out
+}
+
+/// Whether these are all receipts of the block with this header. `receipts` is one list of an answer.
+pub fn are_receipts_of(facts: Facts, receipts: [u8]) -> bool {
+    try {
+        let l = wire.List.open(receipts)?
+        let all: Vec<Vec<u8>> = []
+        while !l.is_done() { all.push(full_receipt(l.raw()?)?) }
+        ordered_root(all) == facts.receipts
+    } catch { wire.Bad { .. } => false }
+}
