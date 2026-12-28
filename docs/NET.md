@@ -161,6 +161,11 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 ## What the client still needs
 
 1. **A driver for the sync by snapshots**: which ranges to ask, and how to repair the tries when the state changes meanwhile. `apps/peer/tour.blood` shows the questions, but holds everything in memory. Until then a new client runs all blocks from the first one on, and a chain that doesn't begin with Osaka can't be followed at all.
+   The plan for the store's side, agreed on but not written:
+   - While a state is being filled, a mark of its own is on the disk, and it stays there after a kill. With that mark no block runs on the state, and neither the RPC nor answers to other nodes read from it.
+   - Checked ranges go in with how far each one has come, in one batch. Then the tries are made from the leaves and corrected from above. A node is deleted before anything below it changes, and written only when all below it is there.
+   - One last batch takes the mark away, after a look through the whole state, table by table.
+   - Tests: kills at random moments, a wrong range, a range with a gap, and the right range for another root.
 2. **Access lists** for `eth/71`, once Amsterdam is there, and `eth/72`, in which blobs go around in cells.
 
 ## Tests
