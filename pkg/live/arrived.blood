@@ -1,0 +1,85 @@
+/// New transactions, as far as they can be judged without a state
+namespace live
+
+/// Reads a transaction and finds out who sent it. What takes longer comes later, when it's clear that the sender could pay for it: the proofs
+/// of its blobs, and who has signed its authorizations.
+fn read_new(sent_bytes: [u8], network: rpc.Network, gas_limit: u64) -> Waiting fails { rpc.Refused } {
+    if sent_bytes.is_empty() { fail no("typed transaction too short") }
+    let blobs: Vec<Blob> = []
+    let own: Vec<u8> = []
+    if sent_bytes[0] == 3 {
+        let (transaction, all) = take_apart(sent_bytes)?
+        own = move transaction
+        blobs = move all
+    }
+    let raw: [u8] = if sent_bytes[0] == 3 { own[..] } else { sent_bytes }
+    if raw.len() > MOST_BYTES { fail no("oversized data: transaction size ${raw.len()}, limit $MOST_BYTES") }
+    if raw[0] > 4 && raw[0] < 0xc0 { fail no("transaction type not supported") }
+    let sent = try { rpc.read_sent(raw)? } catch { evm.NotRlp { } => fail never("rlp: this isn't a transaction") }
+    let .Some(sender) = sent.sender else { fail never("invalid sender") }
+    let .Some(chain_id) = sent.chain_id else { fail no("only replay-protected (EIP-155) transactions allowed over RPC") }
+    let own = uint.U256.from_u64(network.chain_id)
+    if chain_id != own { fail never("invalid chain id for signer: have $chain_id want $own") }
+    let tip = sent.max_tip ?? sent.max_fee
+    if sent.max_fee.lt(tip) {
+        fail no("max priority fee per gas higher than max fee per gas: maxPriorityFeePerGas: $tip, maxFeePerGas: ${sent.max_fee}")
+    }
+    if sent.gas > rpc.TRANSACTION_GAS { fail no("transaction gas limit too high (cap: ${rpc.TRANSACTION_GAS}, tx: ${sent.gas})") }
+    if sent.gas > gas_limit { fail no("exceeds block gas limit") }
+    if sent.to is .None && sent.input.len() > 49152 { fail no("max initcode size exceeded: code size ${sent.input.len()}, limit 49152") }
+    if sent.nonce == std.u64.MAX { fail no("nonce has max value") }
+    if sent.authorizations is .Some(list) {
+        if list.is_empty() { fail no("set code tx must have at least one authorization tuple") }
+        if sent.to is .None { fail no("a transaction with authorizations can't create a contract") }
+    }
+    let (base, floor) = evm.base_costs(for_costs(sent, sender))
+    if sent.gas < base { fail never("intrinsic gas too low: gas ${sent.gas}, minimum needed $base") }
+    if sent.gas < floor { fail no("insufficient gas for floor data gas cost: gas ${sent.gas}, minimum needed $floor") }
+    let max_blob_fee = sent.max_blob_fee ?? uint.U256.ZERO
+    if raw[0] == 3 {
+        if sent.to is .None { fail no("a transaction with blobs can't create a contract") }
+        if max_blob_fee.is_zero() { fail no("max fee per blob gas has to be at least 1") }
+        check_names(blobs, sent.blobs)?
+    }
+    let blob_gas = uint.U256.from_u64(blobs.len() * BLOB_BYTES)
+    let cost = sent.max_fee.saturating_mul(uint.U256.from_u64(sent.gas)).saturating_add(sent.value).saturating_add(max_blob_fee.saturating_mul(blob_gas))
+    Waiting {
+        hash: sent.hash, sender, nonce: sent.nonce, max_fee: sent.max_fee, max_tip: tip, raw: std.slice.to_vec(raw),
+        max_blob_fee, blobs: move blobs, size: sent_bytes.len(), cost,
+    }
+}
+
+/// The transaction with what its costs before the first step depend on. Nobody has looked at the signatures of its authorizations.
+priv fn for_costs(sent: rpc.Sent, sender: uint.U256) -> evm.Transaction {
+    let authorizations: Option<Vec<evm.Authorization>> = .None
+    if sent.authorizations is .Some(list) {
+        let all: Vec<evm.Authorization> = []
+        for it in list { all.push(evm.Authorization { chain_id: it.chain_id, address: it.address, nonce: it.nonce, signer: .None }) }
+        authorizations = .Some(move all)
+    }
+    evm.Transaction {
+        sender, nonce: sent.nonce, gas: sent.gas, to: sent.to, value: sent.value, input: sent.input.clone(), max_fee: sent.max_fee,
+        max_tip: sent.max_tip ?? sent.max_fee, chain_id: sent.chain_id, access_list: if sent.access_list is .Some(it) { it.clone() } else { [] },
+        blobs: .None, authorizations: move authorizations,
+    }
+}
+
+/// The accounts that get code by a transaction with authorizations, if they still have the nonces that these want, each once with its
+/// highest one. Each is a signature to
+/// check, and there can be 668.
+fn delegates_of(raw: [u8], chain_id: u64) -> Vec<Delegate> fails { rpc.Refused } {
+    let tx = try { evm.read_transaction(raw)? } catch {
+        evm.NotRlp { } => fail never("rlp: this isn't a transaction")
+        evm.BadSignature { } => fail never("invalid sender")
+    }
+    let all: Vec<Delegate> = []
+    let .Some(list) = tx.authorizations else { return all }
+    for it in list {
+        let .Some(account) = it.signer else { continue }
+        if !it.chain_id.is_zero() && it.chain_id != uint.U256.from_u64(chain_id) { continue }
+        let known: Option<u64> = .None
+        for i in 0..all.len() { if all[i].account == account { known = .Some(i) } }
+        if known is .Some(i) { all[i].nonce = std.num.max(all[i].nonce, it.nonce) } else { all.push(Delegate { account, nonce: it.nonce }) }
+    }
+    all
+}

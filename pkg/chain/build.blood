@@ -93,18 +93,22 @@ priv fn next_gas_limit(parent: u64, goal: u64) -> u64 {
     if goal > parent { std.num.min(goal, parent + room - 1) } else { std.num.max(goal, parent - room + 1) }
 }
 
-/// Runs a block with as many of these transactions as may go into it and have room. `taken` gets their places.
+/// A transaction that went into the block, by its place in the list, with what it offered for a unit of gas
+priv struct Taken { place: u64, max_fee: uint.U256, max_tip: uint.U256 }
+
+/// Runs a block with as many of these transactions as may go into it and have room. `taken` gets those that did.
 priv fn fill_block(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, header: evm.Header,
-    withdrawals: Vec<evm.Withdrawal>, transactions: Vec<Vec<u8>>, known: Vec<Option<evm.Transaction>>, room: u64,
-    mut taken: Vec<u64>, read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+    withdrawals: Vec<evm.Withdrawal>, transactions: Vec<Vec<u8>>, room: u64, mut taken: Vec<Taken>, read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
 ) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
     let run = Run.begin(mut m, mut codes, mut w, rules, header, read)?
     let bytes: u64 = 0
-    for i in 0..known.len() {
+    for i in 0..transactions.len() {
+        // There can be many more than have room, and to find out who sent one takes long.
+        if run.is_full() { break }
         let size = size_in_block(transactions[i])
         if bytes + size > room { continue }
-        let .Some(tx) = known[i] else { continue }
+        let tx = try { evm.read_transaction(transactions[i])? } catch { _ => continue }
         let .Ok(done) = run.try_one(mut m, mut codes, mut w, tx, read)? else { continue }
         // Nobody could check a block with a transaction that calls a contract that the EVM lacks.
         if m.missing != 0 {
@@ -112,7 +116,7 @@ priv fn fill_block(
             continue
         }
         run.take(mut w, tx, kind_of(transactions[i]), move done)
-        taken.push(i)
+        taken.push(Taken { place: i, max_fee: tx.max_fee, max_tip: tx.max_tip })
         bytes += size
     }
     run.end(mut m, mut codes, mut w, withdrawals, read)?
@@ -142,18 +146,12 @@ pub fn Chain.build(
         beacon_root: attributes.beacon_root, requests_hash: uint.U256.ZERO, hash: uint.U256.ZERO,
     }
 
-    let read: Vec<Option<evm.Transaction>> = []
-    for raw in transactions {
-        let tx: Option<evm.Transaction> = try { .Some(evm.read_transaction(raw)?) } catch { _ => .None }
-        read.push(move tx)
-    }
-
     let room = room_for_transactions(header, attributes.withdrawals)
     let w = c.new_world()
     let codes: Vec<evm.Code> = [evm.Code.empty()]
-    let taken: Vec<u64> = []
+    let taken: Vec<Taken> = []
     let out = try {
-        fill_block(mut c.machine, mut codes, mut w, rules, header, attributes.withdrawals, transactions, read, room, mut taken) {
+        fill_block(mut c.machine, mut codes, mut w, rules, header, attributes.withdrawals, transactions, room, mut taken) {
             mut v, mut own, want => s.give(mut v, mut own, want)?
         }?
     } catch {
@@ -168,16 +166,13 @@ pub fn Chain.build(
     let fees = uint.U256.ZERO
     let earlier: u64 = 0
     for i in 0..transactions.len() {
-        if !taken.contains(i) { left_out.push(i); continue }
+        if sent.len() >= taken.len() || taken[sent.len()].place != i { left_out.push(i); continue }
         let raw = transactions[i].clone()
         if kind_of(raw) == 0 { items.append_copy(raw) } else { evm.push_bytes(mut items, raw) }
         // What the receipts have used up to here, less what they had before
         let used = gas_of(out.receipts[sent.len()])
-        if read[i] is .Some(tx) {
-            let room = tx.max_fee.wrapping_sub(base_fee)
-            let tip = if tx.max_tip.cmp(room) == .Less { tx.max_tip } else { room }
-            fees = fees.wrapping_add(tip.wrapping_mul(uint.U256.from_u64(used - earlier)))
-        }
+        let tip = taken[sent.len()].max_fee.wrapping_sub(base_fee).min(taken[sent.len()].max_tip)
+        fees = fees.wrapping_add(tip.wrapping_mul(uint.U256.from_u64(used - earlier)))
         earlier = used
         sent.push(move raw)
     }

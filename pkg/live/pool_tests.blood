@@ -1,0 +1,346 @@
+/// Tests of the pool: which transactions it gives to a block, and which it keeps when there isn't room for all
+namespace live
+
+priv fn word(n: u64) -> uint.U256 { uint.U256.from_u64(n) }
+
+/// Costs nothing to run after, for tests that aren't about prices
+priv const FREE: Prices = Prices { gas: uint.U256.ZERO, blob_gas: uint.U256.ZERO }
+
+priv fn a_pool() -> Pool { Pool.new([7; 32]) }
+
+/// An account that never sent anything and can pay for everything
+priv fn rich() -> Sender { Sender { balance: uint.U256.MAX } }
+
+priv fn a_waiting(hash: u64, sender: u64, nonce: u64, fee: u64) -> Waiting {
+    Waiting {
+        hash: word(hash), sender: word(sender), nonce, max_fee: word(fee), max_tip: word(fee), raw: [hash.to_u8()],
+        max_blob_fee: uint.U256.ZERO, blobs: [], cost: word(21000 * fee),
+    }
+}
+
+/// One with blobs that nobody has checked
+priv fn with_blobs(hash: u64, sender: u64, nonce: u64, fee: u64, count: u64) -> Waiting {
+    let w = a_waiting(hash, sender, nonce, fee)
+    w.max_blob_fee = word(fee)
+    for i in 0..count { w.blobs.push(Blob { blob: [], commitment: [hash.to_u8(), i.to_u8()], proofs: [] }) }
+    w
+}
+
+/// Why it can't come in, or nothing if it is in now
+priv fn why_not(mut p: Pool, move new: Waiting) -> str { why_not_from(mut p, move new, rich()) }
+
+priv fn why_not_from(mut p: Pool, move new: Waiting, has: Sender) -> str {
+    try { p.add(move new, has, FREE)?; "" } catch { rpc.Refused { why, .. } => why.clone() }
+}
+
+/// What all accounts here have if each has used `usual` nonces, but the account 8 `of_8`
+priv fn after(p: Pool, usual: u64, of_8: u64) -> std.SecureMap<Key, Sender> {
+    let all: std.SecureMap<Key, Sender> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([1; 16]))
+    for it in p.senders() { all.insert(Key { word: it }, Sender { nonce: if it.low_u64() == 8 { of_8 } else { usual }, balance: uint.U256.MAX }) }
+    all
+}
+
+/// Whether the pool's lists and sums are what its transactions say
+priv fn is_whole(p: Pool) -> bool {
+    let (count, slots, blobs, delegates) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..p.accounts.len() {
+        let a = p.accounts[i]
+        if a.rows.is_empty() || p.place(a.address) != .Some(i) || a.last != a.rows[a.rows.len() - 1].rank || a.blobs != blobs_in(a.rows) { return false }
+        for k in 0..a.rows.len() {
+            let it = a.rows[k]
+            if it.sender != a.address || !p.has(it.hash) || p.get(it.hash) != .Some(it.raw.clone()) { return false }
+            if k > 0 && (it.nonce <= a.rows[k - 1].nonce || a.rows[k - 1].rank.cmp(it.rank) is .Less) { return false }
+            count += 1
+            slots += it.slots()
+            blobs += it.blobs.len()
+            for one in it.delegates { if !p.is_delegated(one.account, one.nonce) { return false } }
+            delegates += it.delegates.len()
+        }
+    }
+    let kept: u64 = 0
+    for it in p.delegates.values_view() { kept += it.len() }
+    count == p.len() && slots == p.slots && blobs == p.blobs && p.places.len() == p.accounts.len() && delegates == kept
+        && slots <= MOST_WAITING && blobs <= MOST_BLOBS
+}
+
+test "the pool gives an account's transactions in order, and the dearest first" {
+    let p = a_pool()
+    p.add(a_waiting(1, 7, 1, 90), rich(), FREE)?
+    p.add(a_waiting(2, 7, 0, 10), rich(), FREE)?
+    p.add(a_waiting(3, 8, 5, 50), rich(), FREE)?
+    p.add(a_waiting(4, 8, 7, 99), rich(), FREE)?
+    p.add(a_waiting(5, 9, 0, 4), rich(), FREE)?
+    assert p.next_nonce(word(7), 0) == 2 && p.next_nonce(word(8), 5) == 6
+    assert p.next_nonce(word(6), 3) == 3
+    let prices = Prices { gas: word(5), blob_gas: uint.U256.ZERO }
+    let best = p.best(prices, after(p, 0, 5))
+    assert best.len() == 3 && best[0][0] == 3 && best[1][0] == 2 && best[2][0] == 1
+    p.renew(after(p, 1, 6), prices)
+    assert p.len() == 2 && p.get(word(1)) is .Some(_) && p.get(word(4)) is .Some(_) && is_whole(p)
+}
+
+test "of two that pay the same, the older one goes first" {
+    let p = a_pool()
+    for i in 0..20 { p.add(a_waiting(i + 1, 100 - i, 0, 50), rich(), FREE)? }
+    let best = p.best(FREE, after(p, 0, 0))
+    assert best.len() == 20
+    for i in 0..20 { assert best[i][0] == i.to_u8() + 1 }
+}
+
+test "a transaction takes another one's place if it pays a tenth more" {
+    let p = a_pool()
+    p.add(a_waiting(1, 7, 1, 100), rich(), FREE)?
+    assert why_not(mut p, a_waiting(1, 7, 1, 100)) == "already known"
+    assert why_not(mut p, a_waiting(2, 7, 1, 109)) == "replacement transaction underpriced"
+    assert why_not(mut p, a_waiting(2, 7, 1, 110)) == "" && p.len() == 1 && p.get(word(1)) is .None && is_whole(p)
+}
+
+test "one account may fill a pool with room, and has 64 places once others need it" {
+    let p = a_pool()
+    // Alone, it may have as many as it likes, up to where it gets narrow.
+    for i in 0..MANY_WAITING - 10 { p.add(a_waiting(i, 7, i, 100), rich(), FREE)? }
+    for i in 0..10 { p.add(a_waiting(10_000 + i, 8, i, 100), rich(), FREE)? }
+    assert p.len() == MANY_WAITING
+    assert why_not(mut p, a_waiting(20_000, 7, MANY_WAITING - 10, 100)) == "too many transactions of this account wait already"
+    // It can still pay more for one that waits, and that takes no room.
+    assert why_not(mut p, a_waiting(20_001, 7, 5, 200)) == "" && p.len() == MANY_WAITING
+    // Others have their 64, however many the first one has.
+    for i in 10..MOST_OF_ONE { p.add(a_waiting(10_000 + i, 8, i, 100), rich(), FREE)? }
+    assert why_not(mut p, a_waiting(20_002, 8, MOST_OF_ONE, 100)) == "too many transactions of this account wait already"
+    let (sender, hash) = (100u64, 500 * MOST_OF_ONE)
+    while p.len() < MOST_WAITING {
+        p.add(a_waiting(hash, sender + hash / MOST_OF_ONE, hash % MOST_OF_ONE, 100), rich(), FREE)?
+        hash += 1
+    }
+    // The pool is full, but not of what others can't do without: the first one's last ones go, one for each that comes, until it has 64 as well.
+    let left = MANY_WAITING - 10 - MOST_OF_ONE
+    for i in 0..left {
+        assert why_not(mut p, a_waiting(40_000 + i, 1000 + i / MOST_OF_ONE, i % MOST_OF_ONE, 1)) == "" && p.len() == MOST_WAITING
+        assert p.next_nonce(word(7), 0) == MANY_WAITING - 11 - i
+    }
+    assert why_not(mut p, a_waiting(50_000, 9, 0, 1)) == "txpool is full" && is_whole(p)
+    // As soon as there is room again, the first one may go on.
+    p.renew(after(p, MOST_OF_ONE, 0), FREE)
+    assert p.len() < MANY_WAITING && why_not_from(mut p, a_waiting(50_001, 7, 64 + 64, 100), Sender { nonce: 64, balance: uint.U256.MAX }) == ""
+}
+
+test "one that a block could have always beats those with a gap before them" {
+    let p = a_pool()
+    // What once filled the pool: 128 transactions each of 32 accounts, all behind a nonce that never comes, for a price that nobody has to pay
+    for i in 0..MOST_WAITING { assert why_not(mut p, a_waiting(i, 1 + i / 128, 1 + i % 128, 1_000_000)) == "" || p.slots >= MANY_WAITING }
+    let hash: u64 = 10_000
+    while p.len() < MOST_WAITING {
+        p.add(a_waiting(hash, 50 + hash / 32, 1 + hash % 32, 1_000_000), rich(), FREE)?
+        hash += 1
+    }
+    assert p.best(FREE, after(p, 0, 0)).is_empty()
+    // Others come in, however little they pay, and each takes one place. The rest has room beside them.
+    for i in 0..200 { assert why_not(mut p, a_waiting(20_000 + i, 5000 + i, 0, 1)) == "" }
+    assert p.len() == MOST_WAITING && p.best(FREE, after(p, 0, 0)).len() == 200 && is_whole(p)
+    // One more with a gap can only push out others with a gap that pay less.
+    assert why_not(mut p, a_waiting(30_000, 7000, 1, 1_000_000)) == "txpool is full"
+    assert why_not(mut p, a_waiting(30_001, 7000, 1, 1_000_001)) == "" && p.best(FREE, after(p, 0, 0)).len() == 200
+}
+
+test "what fills a gap comes in, even if the same account has all the room" {
+    let p = a_pool()
+    for i in 0..MANY_WAITING { p.add(a_waiting(i, 7, i + 1, 100), rich(), FREE)? }
+    for i in 0..MOST_WAITING - MANY_WAITING { p.add(a_waiting(10_000 + i, 100 + i / MOST_OF_ONE, i % MOST_OF_ONE, 100), rich(), FREE)? }
+    assert why_not(mut p, a_waiting(20_000, 7, 0, 100)) == "" && p.len() == MOST_WAITING && is_whole(p)
+    assert p.next_nonce(word(7), 0) == MANY_WAITING && p.get(word(MANY_WAITING - 1)) is .None
+}
+
+test "in a full pool the one that pays more wins, and the one that pays least goes" {
+    let p = a_pool()
+    for i in 0..MOST_WAITING { p.add(a_waiting(i, 1000 + i, 0, 100 + i), rich(), FREE)? }
+    assert why_not(mut p, a_waiting(5000, 1, 0, 100)) == "txpool is full" && p.has(word(0))
+    assert why_not(mut p, a_waiting(5001, 1, 0, 101)) == "" && !p.has(word(0)) && p.len() == MOST_WAITING
+    assert why_not(mut p, a_waiting(5002, 2, 0, 1_000_000)) == "" && p.has(word(5001)) != p.has(word(1)) && p.len() == MOST_WAITING && is_whole(p)
+    // With a higher base fee, those that the next block can't have go first, whatever tip they promise.
+    p.renew(after(p, 0, 0), Prices { gas: word(4000), blob_gas: uint.U256.ZERO })
+    let dear = a_waiting(5003, 3, 0, 4001)
+    dear.max_tip = word(1)
+    assert why_not(mut p, move dear) == "" && p.has(word(5003)) && p.len() == MOST_WAITING && is_whole(p)
+    let cheap = a_waiting(5004, 4, 0, 99)
+    assert why_not(mut p, move cheap) == "txpool is full"
+}
+
+test "a long transaction takes several places" {
+    let p = a_pool()
+    let hash: u64 = 0
+    while p.slots < MOST_WAITING {
+        let one = a_waiting(hash, hash + 1, 0, 100)
+        one.raw = Vec.filled(MOST_BYTES, 1)
+        p.add(move one, rich(), FREE)?
+        hash += 1
+    }
+    // 1024 of 128 KB each, so all together have 128 MB.
+    assert p.len() == 1024 && is_whole(p)
+    let short = a_waiting(5000, 5000, 0, 101)
+    assert why_not(mut p, move short) == "" && p.len() == 1024
+    // Three places are left, so another long one needs one more.
+    let long = a_waiting(5001, 5001, 0, 102)
+    long.raw = Vec.filled(MOST_BYTES, 1)
+    assert why_not(mut p, move long) == "" && p.len() == 1024 && is_whole(p)
+    // Nobody has to go for one that finds no room even then.
+    let before = p.len()
+    let poor = a_waiting(5002, 5002, 0, 100)
+    poor.raw = Vec.filled(MOST_BYTES, 1)
+    assert why_not(mut p, move poor) == "txpool is full" && p.len() == before
+}
+
+test "an account can promise only what it has, over all that wait" {
+    let p = a_pool()
+    // Enough for three of them
+    let has = Sender { balance: word(3 * 21000 * 100 + 5) }
+    for i in 0..3 { p.add(a_waiting(i, 7, i, 100), has, FREE)? }
+    let why = why_not_from(mut p, a_waiting(3, 7, 3, 100), has)
+    assert why == "insufficient funds for gas * price + value: balance 6300005, queued cost 6300000, tx cost 2100000"
+    // What takes a place counts instead of the old one, not beside it.
+    assert why_not_from(mut p, a_waiting(4, 7, 2, 110), has).len() > 0
+    let has = Sender { balance: word(3 * 21000 * 100 + 21000 * 10) }
+    p.renew(states_with(p, has), FREE)
+    assert why_not_from(mut p, a_waiting(5, 7, 2, 110), has) == "" && p.len() == 3 && is_whole(p)
+    // After a loss of money, those that can't be paid anymore are the first to go.
+    p.renew(states_with(p, Sender { balance: word(2 * 21000 * 100) }), FREE)
+    for i in 0..MOST_WAITING - 3 { p.add(a_waiting(100 + i, 100 + i, 0, 1), rich(), FREE)? }
+    assert why_not(mut p, a_waiting(9000, 9000, 0, 1)) == "" && !p.has(word(5)) && p.has(word(1)) && is_whole(p)
+}
+
+/// The same for all accounts
+priv fn states_with(p: Pool, has: Sender) -> std.SecureMap<Key, Sender> {
+    let all: std.SecureMap<Key, Sender> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([1; 16]))
+    for it in p.senders() { all.insert(Key { word: it }, has) }
+    all
+}
+
+test "an account whose code could take its money has one transaction here" {
+    let p = a_pool()
+    let has = Sender { nonce: 4, balance: uint.U256.MAX, has_code: true }
+    assert why_not_from(mut p, a_waiting(1, 7, 5, 100), has) == "gapped-nonce tx from delegated accounts"
+    assert why_not_from(mut p, a_waiting(1, 7, 4, 100), has) == ""
+    assert why_not_from(mut p, a_waiting(2, 7, 5, 100), has) == "gapped-nonce tx from delegated accounts"
+    assert why_not_from(mut p, a_waiting(2, 7, 4, 110), has) == "" && p.len() == 1
+
+    // The same as soon as a transaction waits that gives it code, but only if its nonce can still be right then.
+    let gives = a_waiting(10, 20, 0, 100)
+    gives.delegates = [Delegate { account: word(8), nonce: 3 }, Delegate { account: word(9), nonce: 1 }]
+    assert why_not(mut p, move gives) == "" && is_whole(p)
+    let used = Sender { nonce: 2, balance: uint.U256.MAX }
+    assert why_not_from(mut p, a_waiting(11, 8, 2, 100), used) == ""
+    assert why_not_from(mut p, a_waiting(12, 8, 3, 100), used) == "gapped-nonce tx from delegated accounts"
+    assert why_not_from(mut p, a_waiting(13, 9, 2, 100), used) == "" && why_not_from(mut p, a_waiting(14, 9, 3, 100), used) == ""
+    // And nobody gives code to an account with several.
+    let late = a_waiting(15, 21, 0, 100)
+    late.delegates = [Delegate { account: word(9), nonce: 4 }]
+    assert why_not(mut p, late.clone()) == "authority already reserved"
+    late.delegates = [Delegate { account: word(9), nonce: 1 }]
+    assert why_not(mut p, move late) == "" && is_whole(p)
+    // Once the transaction is gone, so is that rule.
+    p.renew(states_with(p, Sender { nonce: 1, balance: uint.U256.MAX }), FREE)
+    assert !p.is_delegated(word(8), 0) && is_whole(p)
+    assert why_not(mut p, a_waiting(16, 8, 3, 100)) == ""
+}
+
+test "a transaction with blobs is passed on as it came" {
+    let blobs: Vec<Blob> = []
+    for i in 0..2 {
+        let one = Blob { blob: Vec.filled(BLOB_BYTES, i.to_u8()), commitment: Vec.filled(48, 5), proofs: [] }
+        for k in 0..PROOFS_OF_A_BLOB { one.proofs.push(Vec.filled(48, k.to_u8())) }
+        blobs.push(move one)
+    }
+    let w = a_waiting(1, 7, 0, 90)
+    w.raw = [3, 0xc2, 1, 2]
+    w.blobs = move blobs
+    let sent = w.whole()
+    let (raw, again) = take_apart(sent)?
+    assert raw == w.raw && again.len() == 2 && again[1].blob == w.blobs[1].blob && again[1].proofs == w.blobs[1].proofs
+    w.size = sent.len()
+    let p = a_pool()
+    p.add(move w, rich(), FREE)?
+    assert p.waits() == [rpc.Waits { hash: word(1), kind: 3, size: sent.len() }]
+    assert p.whole(word(1)) == .Some(sent)
+}
+
+test "transactions with blobs" {
+    let p = a_pool()
+    p.add(with_blobs(1, 7, 0, 100, 6), rich(), FREE)?
+    // A transaction without blobs doesn't push it out for a tenth more, and neither does another one with blobs.
+    p.add(a_waiting(2, 7, 1, 150), rich(), FREE)?
+    assert why_not(mut p, a_waiting(3, 7, 0, 199)) == "replacement transaction underpriced"
+    // Another one needs twice the price for its place.
+    assert why_not(mut p, with_blobs(3, 7, 0, 199, 1)) == "replacement transaction underpriced"
+    p.add(with_blobs(4, 7, 0, 200, 1), rich(), FREE)?
+    assert p.len() == 2 && p.blobs_of(word(4)).len() == 1 && p.blobs_of(word(1)).is_empty() && is_whole(p)
+    // It pays too little for a unit of blob gas, so the next one of that account can't go into the block either.
+    assert p.best(Prices { gas: word(5), blob_gas: word(201) }, after(p, 0, 0)).is_empty()
+    assert p.best(Prices { gas: word(5), blob_gas: word(150) }, after(p, 0, 0)).len() == 2
+
+    // After its block, and back again when that block doesn't count anymore
+    let hash = versioned_hash([4, 0])
+    p.renew(after(p, 1, 0), FREE)
+    assert p.len() == 1 && p.find_blob(hash) is .Some(_) && is_whole(p)
+    p.renew(after(p, 0, 0), FREE)
+    let back = p.take_used(word(4)) ?? fail std.NotFound { }
+    p.add(move back, rich(), FREE)?
+    assert p.len() == 2 && p.take_used(word(4)) is .None && is_whole(p)
+}
+
+test "better blobs find room, and nobody keeps it all" {
+    let p = a_pool()
+    let hash: u64 = 1000
+    // One account may have all the room while nobody else wants it.
+    for i in 0..21 { p.add(with_blobs(i, 7, i, 100, 6), rich(), FREE)? }
+    p.add(with_blobs(21, 8, 0, 100, 2), rich(), FREE)?
+    assert p.blobs == 128
+    // Another one that pays less than that account comes in all the same, for as long as the account has more than 32 blobs.
+    for i in 0..16 { assert why_not(mut p, with_blobs(30 + i, 30 + i, 0, 50, 6)) == "" }
+    assert p.next_nonce(word(7), 0) == 5 && p.has(word(21)) && is_whole(p)
+    assert why_not(mut p, with_blobs(60, 60, 0, 50, 6)) == "txpool is full"
+    // Then the price decides, and only those with blobs have to go for blobs.
+    p.add(a_waiting(70, 70, 0, 1), rich(), FREE)?
+    assert why_not(mut p, with_blobs(61, 61, 0, 51, 6)) == "" && p.has(word(70)) && p.len() == 5 + 1 + 16 + 1 && is_whole(p)
+    // One without blobs behind them doesn't protect them. It goes too, since it can't be in a block without them.
+    p.add(a_waiting(71, 8, 1, 1000), rich(), FREE)?
+    for i in 0..15 { assert why_not(mut p, with_blobs(80 + i, 80 + i, 0, 99, 6)) == "" }
+    assert p.has(word(21)) && p.has(word(71))
+    while p.has(word(21)) {
+        hash += 1
+        assert why_not(mut p, with_blobs(hash, hash, 0, hash - 900, 6)) == ""
+    }
+    assert !p.has(word(71)) && is_whole(p)
+    // One with a gap pushes nobody out who has none.
+    assert why_not(mut p, with_blobs(62, 62, 1, 1000, 6)) == "txpool is full"
+}
+
+test "whatever comes and goes, the pool's lists are right" {
+    // A generator that always gives the same numbers
+    let seed: u64 = 1
+    let p = a_pool()
+    let (hash, refused): (u64, u64) = (0, 0)
+    for round in 0..30 {
+        for _ in 0..400 {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            hash += 1
+            let sender = 1 + seed % 300
+            let new = if sender % 7 == 0 && seed >> 60 < 12 { with_blobs(hash, sender, (seed >> 20) % 12, 1 + (seed >> 30) % 1000, 1 + (seed >> 50) % 6) } else {
+                a_waiting(hash, sender, (seed >> 20) % 90, 1 + (seed >> 30) % 1000)
+            }
+            if new.blobs.is_empty() && (seed >> 41) % 8 == 0 { new.raw = Vec.filled((seed >> 44) % MOST_BYTES + 1, 1) }
+            if (seed >> 12) % 16 == 0 { new.delegates = [Delegate { account: word(1 + (seed >> 5) % 300), nonce: (seed >> 24) % 90 }] }
+            let has = Sender { balance: word(21000 * ((seed >> 8) % 40_000)), has_code: sender % 11 == 0 }
+            if why_not_from(mut p, move new, has) != "" { refused += 1 }
+        }
+        assert is_whole(p)
+        if round % 3 == 2 {
+            p.renew(after(p, round, 0), Prices { gas: word(round * 20), blob_gas: word(round * 10) })
+            assert is_whole(p)
+            let before = p.len()
+            let picked = p.best(Prices { gas: word(round * 20), blob_gas: word(round * 10) }, after(p, round, 0))
+            assert picked.len() <= before
+        }
+    }
+    assert p.len() > 100 && refused > 100
+}

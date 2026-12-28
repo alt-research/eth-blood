@@ -84,6 +84,22 @@ fn prove_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U2
     }
 }
 
+/// What the pool has to know of an account
+fn as_sender(record: Option<state.Record>) -> Sender {
+    let .Some(it) = record else { return Sender { balance: uint.U256.ZERO } }
+    Sender { nonce: it.nonce, balance: it.balance, has_code: it.code != state.NO_CODE }
+}
+
+/// What the block after this one wants. If nobody can say it, nothing is too cheap for it.
+fn prices_after(network: rpc.Network, h: rpc.Header, hash: uint.U256) -> Prices {
+    let before = h.for_evm(hash)
+    let none = Prices { gas: uint.U256.ZERO, blob_gas: uint.U256.ZERO }
+    let gas = evm.next_base_fee(before) ?? return none
+    let schedule = network.schedule_at(h.timestamp) ?? return Prices { gas, blob_gas: uint.U256.ZERO }
+    let excess = evm.next_excess(schedule, before) ?? return Prices { gas, blob_gas: uint.U256.ZERO }
+    Prices { gas, blob_gas: evm.blob_price(schedule, excess) ?? uint.U256.ZERO }
+}
+
 /// Takes a transaction for the next blocks, if it could go into one after the block `head`.
 fn take_new(states: std.sync.Shared<std.sync.Mutex<store.Database>>, front: std.sync.Shared<std.sync.Mutex<Front>>, head: uint.U256, raw: [u8]) -> uint.U256
     needs { std.sys.Fs, BlobCheck } fails { rpc.Unavailable, rpc.Refused } {
@@ -91,25 +107,44 @@ fn take_new(states: std.sync.Shared<std.sync.Mutex<store.Database>>, front: std.
     try {
         store.state_at(states, head) { v =>
             let h = rpc.read_header(store.header_of(states, head)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
-            // Signatures and the proofs of blobs take long.
-            let (new, tx) = read_new(raw, network, h.gas_limit)?
-            let record = store.account_in(states, v, tx.sender)?
-            let nonce = if record is .Some(it) { it.nonce } else { 0 }
-            let balance = if record is .Some(it) { it.balance } else { uint.U256.ZERO }
-            if tx.nonce < nonce { fail rpc.Refused { why: "nonce too low: next nonce $nonce, tx nonce ${tx.nonce}" } }
-            if tx.nonce == std.u64.MAX { fail rpc.Refused { why: "nonce has max value" } }
-            let blob_gas = uint.U256.from_u64(new.blobs.len() * BLOB_BYTES)
-            let cost = tx.max_fee.saturating_mul(uint.U256.from_u64(tx.gas)).saturating_add(tx.value).saturating_add(
-                new.max_blob_fee.saturating_mul(blob_gas))
-            if balance.lt(cost) {
-                fail rpc.Refused { why: "insufficient funds for gas * price + value: balance $balance, tx cost $cost, overshot ${cost.wrapping_sub(balance)}" }
+            let new = read_new(raw, network, h.gas_limit)?
+            let record = store.account_in(states, v, new.sender)?
+            let has = as_sender(record)
+            if new.nonce < has.nonce { fail no("nonce too low: next nonce ${has.nonce}, tx nonce ${new.nonce}") }
+            if has.balance.lt(new.cost) {
+                fail no("insufficient funds for gas * price + value: balance ${has.balance}, tx cost ${new.cost}, overshot ${new.cost.wrapping_sub(has.balance)}")
             }
-            if record is .Some(it) && it.code != state.NO_CODE && evm.Code.new(store.code_of(states, it.code)?).delegate() is .None {
-                fail rpc.Refused { why: "sender not an eoa: address ${rpc.address(tx.sender)}" }
+            if has.has_code && record is .Some(it) && evm.Code.new(store.code_of(states, it.code)?).delegate() is .None {
+                fail no("sender not an eoa: address ${rpc.address(new.sender)}")
+            }
+            let prices = prices_after(network, h, head)
+            if !new.blobs.is_empty() || raw[0] == 4 {
+                // The proofs of blobs and the signatures of authorizations take long, so only one that could come in is worth it.
+                std.sync.Shared.with_mutex(front) { mut f => f.pool.look_at(new, has, prices)? }
+                if raw[0] == 4 {
+                    if new.max_fee.lt(prices.gas) { fail no("max fee per gas less than block base fee: maxFeePerGas: ${new.max_fee}, baseFee: ${prices.gas}") }
+                    new.delegates = delegates_of(raw, network.chain_id)?
+                } else { check_proofs(new.blobs)? }
             }
             let hash = new.hash
-            std.sync.Shared.with_mutex(front) { mut f => f.pool.add(new.clone())? }
+            std.sync.Shared.with_mutex(front) { mut f => f.pool.add(new.clone(), has, prices)? }
             hash
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+        it => fail it
+    }
+}
+
+/// Puts a transaction back into the pool that has been there before.
+fn put_back(
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, front: std.sync.Shared<std.sync.Mutex<Front>>, head: uint.U256, old: Waiting, prices: Prices,
+) needs { std.sys.Fs } fails { rpc.Unavailable, rpc.Refused } {
+    try {
+        store.state_at(states, head) { v =>
+            let has = as_sender(store.account_in(states, v, old.sender)?)
+            std.sync.Shared.with_mutex(front) { mut f => f.pool.add(old.clone(), has, prices)? }
         }?
     } catch {
         store.NoState { } => fail no_state()

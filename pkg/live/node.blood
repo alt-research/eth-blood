@@ -295,12 +295,30 @@ fn Node.import(mut n: Node, move block: Arrived) -> rpc.Imported needs { std.sys
 }
 
 
-/// The nonces of all accounts that have transactions waiting, in the state that is in the store
-fn Node.nonces_in_state(mut n: Node) -> std.Map<uint.U256, u64> needs { std.sys.Fs } fails { rpc.Unavailable } {
-    let all: std.Map<uint.U256, u64> = std.Map.new()
+priv fn Node.empty_senders(n: Node) -> std.SecureMap<Key, Sender> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(first_half(n.options.secret)))
+}
+
+/// All accounts that have transactions waiting, in the state that is in the store
+fn Node.senders_in_state(mut n: Node) -> std.SecureMap<Key, Sender> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let all = n.empty_senders()
     let senders = std.sync.Shared.with_mutex(n.front) { mut f => f.pool.senders() }
-    for address in senders {
-        let _ = all.put(address, if n.own_account(address)? is .Some(it) { it.nonce } else { 0 })
+    for address in senders { all.insert(Key { word: address }, as_sender(n.own_account(address)?)) }
+    all
+}
+
+/// The same after the head. The store can be at a later block.
+priv fn Node.senders_at_head(mut n: Node) -> std.SecureMap<Key, Sender> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let all = n.empty_senders()
+    let senders = std.sync.Shared.with_mutex(n.front) { mut f => f.pool.senders() }
+    if senders.is_empty() { return all }
+    try {
+        store.state_at(n.states, n.heads.head.hash) { v =>
+            for address in senders { all.insert(Key { word: address }, as_sender(store.account_in(n.states, v, address)?)) }
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail n.failed("no account, but $what")
     }
     all
 }
@@ -325,13 +343,16 @@ fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, BlobCheck }
         it => fail n.index_failed(it)
     }
     if !is_new { return }
-    let nonces = n.nonces_in_state()?
-    std.sync.Shared.with_mutex(n.front) { mut f => f.pool.forget_old(nonces) }
+    let header = any_header(mut n.store, heads.head.hash) ?? fail n.failed("no header of the head")
+    let prices = prices_after(n.options.network, header, heads.head.hash)
+    let senders = n.senders_at_head()?
+    std.sync.Shared.with_mutex(n.front) { mut f => f.pool.renew(senders, prices) }
     // What was in a block that doesn't count anymore waits for the next one.
     for raw in lost {
         if raw[0] == 3 {
             let hash = evm.keccak(raw)
-            let _ = std.sync.Shared.with_mutex(n.front) { mut f => f.pool.take_back(hash) }
+            let old = std.sync.Shared.with_mutex(n.front) { mut f => f.pool.take_used(hash) } ?? continue
+            try { put_back(n.states, n.front, heads.head.hash, old, prices)? } catch { rpc.Refused { .. } => {}, it => fail it }
             continue
         }
         try { let _ = take_new(n.states, n.front, heads.head.hash, raw)? } catch { rpc.Refused { .. } => {}, it => fail it }
