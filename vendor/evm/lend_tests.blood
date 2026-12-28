@@ -1,0 +1,239 @@
+/// Tests of calls that read their input in the memory of their caller. Nothing may come out differently than with a copy, and
+/// the caller has to get its memory back, however the call ends.
+namespace evm
+
+/// 3200 bytes that differ from place to place, which HOME gets as its input and copies to its memory
+const FILLED: u64 = 3200
+
+priv fn pattern() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..FILLED { out.push((i * 7 + i / 256 * 13 + 1 & 255).to_u8()) }
+    out
+}
+
+/// PUSH3
+priv fn push3(x: u64) -> str { "62${hexed([(x >> 16 & 255).to_u8(), (x >> 8 & 255).to_u8(), (x & 255).to_u8()])}" }
+
+/// Copies its input to its memory, and gives that back.
+const ECHO: str = "365f5f37365ff3"
+/// The same, but gives up, or breaks a rule
+const ECHO_REVERT: str = "365f5f37365ffd"
+const ECHO_FAULT: str = "365f5f37fe"
+/// The words at 0, at 10 bytes before the end of the input and at its end, then its size, then 64 bytes from 10 bytes before the
+/// end on, all of it `rounds` times
+priv fn reading(rounds: u64) -> str {
+    let reads = "5f355f52600a3603356020523635604052366060526040600a3603608037"
+    "60${hexed([rounds.to_u8()])}5b${reads}60019003806002575060c05ff3"
+}
+
+/// HOME: takes `FILLED` bytes, makes the call, and gives back its memory, whether the call was fine, the size of the return
+/// data and of the memory, and the return data.
+priv fn calling(op: str, to: uint.U256, value: Option<u64>, at: u64, size: u64, out_at: u64, out_size: u64) -> str {
+    let sent = if value is .Some(x) { push3(x) } else { "" }
+    let call = "${push3(out_size)}${push3(out_at)}${push3(size)}${push3(at)}$sent${push_address(to)}5a$op"
+    "365f5f37${call}59610cc052610c80523d610ca0523d5f610ce03e3d610ce0015ff3"
+}
+
+/// What HOME has to say after such a call that gives `output`
+priv fn wanted(is_ok: bool, output: [u8], out_at: u64, out_size: u64) -> Vec<u8> {
+    let out = pattern()
+    let many = if output.len() < out_size { output.len() } else { out_size }
+    for i in 0..many { out[out_at + i] = output[i] }
+    for x in [if is_ok { 1u64 } else { 0 }, output.len(), FILLED] { out.append_copy(std.slice.to_vec(small(x).to_be_bytes())) }
+    out.append_copy(std.slice.to_vec(output))
+    out
+}
+
+priv fn accounts(home: str, other: str) -> Vec<Held> {
+    let all = held(home, 9)
+    for i in 0..all.len() { if all[i].address == CONTRACT { all[i].code = unhex(other) } }
+    all
+}
+
+priv fn world_of(way: Way, mut codes: Vec<Code>, all: Vec<Held>) -> World {
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    let w = if way == .Whole { World.whole(key) } else { World.new(key) }
+    if way == .Asked { return w }
+    for it in all {
+        give(mut w, mut codes, all, .Account { address: it.address })
+        if !it.code.is_empty() { give(mut w, mut codes, all, .Code { address: it.address, hash: ZERO }) }
+        for (k, _) in it.slots { give(mut w, mut codes, all, .Slot { address: it.address, key: k }) }
+    }
+    w
+}
+
+/// Somebody without ether calls HOME.
+priv fn message_home(gas: u64) -> Message { Message { caller: PERSON, to: .Some(HOME), value: ZERO, input: [], gas } }
+
+priv fn output_of(way: Way, home: str, other: str) -> Option<Vec<u8>> {
+    let all = accounts(home, other)
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(way, mut codes, all)
+    let m = Machine.new()
+    let ending = provide { NoCurves } {
+        m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(10_000_000) }) { v, c, want =>
+            give(mut v, mut c, all, want)
+        } ?? failed()
+    }
+    if ending.is_ok { .Some(ending.output.clone()) } else { .None }
+}
+
+priv struct Broken { }
+
+/// Where the input lies, and where the output goes: apart from each other, over each other in both ways, and right at the end
+const REGIONS: [(u64, u64, u64, u64); 8] = [
+    (100, 2000, 2200, 900), (100, 2000, 150, 1500), (150, 2000, 100, 2500), (100, 2000, 100, 2000), (1200, 2000, 0, 3200),
+    (7, 1024, 20, 1000), (7, 1025, 20, 1000), (100, 2000, 0, 0),
+]
+
+test "a call reads its input, and its caller gets its memory back" {
+    let all = pattern()
+    for (at, size, out_at, out_size) in REGIONS {
+        let input = all.view_range(at, at + size)
+        for way in [Way.Whole, Way.Asked] {
+            for (op, value) in [("f1", Option.Some(0u64)), ("f1", .Some(1)), ("f2", .Some(0)), ("f4", .None), ("fa", .None)] {
+                for (to, other, is_ok, output) in [
+                    (CONTRACT, ECHO, true, std.slice.to_vec(input)), (CONTRACT, ECHO_REVERT, false, std.slice.to_vec(input)),
+                    (CONTRACT, ECHO_FAULT, false, []), (TO_CONTRACT, ECHO, true, std.slice.to_vec(input)), (PLAIN, "", true, []),
+                    (NOT_THERE, "", true, []), (TO_BUILTIN, "", true, []),
+                    // Identity, one that wants 213 bytes, and one that nobody can answer for
+                    (BUILTIN, "", true, std.slice.to_vec(input)), (small(9), "", false, []), (small(11), "", false, []),
+                ] {
+                    let home = calling(op, to, value, at, size, out_at, out_size)
+                    assert output_of(way, home, other) == .Some(wanted(is_ok, output, out_at, out_size))
+                }
+            }
+            // More ether than there is
+            for op in ["f1", "f2"] {
+                for to in [CONTRACT, BUILTIN] {
+                    let home = calling(op, to, .Some(1000), at, size, out_at, out_size)
+                    assert output_of(way, home, ECHO) == .Some(wanted(false, [], out_at, out_size))
+                }
+            }
+        }
+    }
+}
+
+/// `size` bytes from `at` on, with zeros behind the end
+priv fn cut(bytes: [u8], at: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in at..at + size { out.push(if i < bytes.len() { bytes[i] } else { 0 }) }
+    out
+}
+
+test "a call sees nothing behind its input" {
+    let all = pattern()
+    for (at, size) in [(100u64, 1000u64), (100, 2000), (0, 3200), (1200, 2000)] {
+        let input = all.view_range(at, at + size)
+        let output = cut(input, 0, 32)
+        for from in [size - 10, size] { output.append_copy(cut(input, from, 32)) }
+        output.append_copy(std.slice.to_vec(small(size).to_be_bytes()))
+        output.append_copy(cut(input, size - 10, 64))
+        // Byte by byte, and in a frame that runs for so long that it gets blocks
+        for rounds in [1u64, 250] {
+            let home = calling("fa", CONTRACT, .None, at, size, 0, 0)
+            assert output_of(.Whole, home, reading(rounds)) == .Some(wanted(true, output, 0, 0))
+        }
+    }
+}
+
+test "a call passes its own input on" {
+    // CONTRACT copies its input and lends its memory to PLAIN's code, ECHO, which gives it back over the place where it lies.
+    let all = pattern()
+    let inner = "${push3(1500)}${push3(3)}${push3(1100)}${push3(40)}${push_address(TO_NOBODY)}5afa50"
+    let code = "365f5f37${inner}365ff3"
+    let home = calling("fa", CONTRACT, .None, 100, 2000, 50, 3000)
+    let all_held = accounts(home, code)
+    for i in 0..all_held.len() { if all_held[i].address == TO_NOBODY { all_held[i].code = unhex(ECHO) } }
+    let output = std.slice.to_vec(all.view_range(100, 2100))
+    for i in 0u64..1100 { output[3 + i] = all[140 + i] }
+    for way in [Way.Whole, Way.Asked] {
+        let codes: Vec<Code> = [Code.empty()]
+        let w = world_of(way, mut codes, all_held)
+        let m = Machine.new()
+        let ending = provide { NoCurves } {
+            m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(10_000_000) }) { v, c, want =>
+                give(mut v, mut c, all_held, want)
+            } ?? failed()
+        }
+        assert ending.is_ok && ending.output == wanted(true, output, 50, 3000)
+    }
+}
+
+test "1024 calls that each lend their memory, and one too many" {
+    // HOME calls itself with all that it got. The last one can't, and gives back its memory. The others pass on what they get.
+    let home = "365f5f375f5f365f5f305af1601257365ff35b3d5f5f3e3d5ff3"
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(.Whole, mut codes, held(home, 9))
+    let m = Machine.new()
+    let ending = provide { NoCurves } {
+        m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(1 << 62) }, nobody) ?? failed()
+    }
+    assert ending.is_ok && ending.output == pattern() && m.stacks.len() == 1025
+}
+
+test "a reader that fails in a call that has the memory of its caller" {
+    // CONTRACT reads a slot before it gives back its input.
+    let home = calling("f1", CONTRACT, .Some(0), 100, 2000, 150, 1500)
+    let all = accounts(home, "60015450$ECHO")
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let m = Machine.new()
+    let what = try {
+        let _ = provide { NoCurves } {
+            m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(10_000_000) }) { v, c, want =>
+                if want is .Slot { .. } { fail Broken { } }
+                give(mut v, mut c, all, want)
+            }?
+        }
+        "ran"
+    } catch { Broken { } => "broken", NotGiven { .. } => "not given" }
+    assert what == "broken"
+    // Nothing was copied: the call has the memory itself, and its caller has none meanwhile.
+    assert m.frames.len() == 2 && m.frames[0].memory.is_empty() && m.frames[1].is_lent && m.frames[1].input.len() == FILLED
+    w.undo_transaction()
+    let ending = provide { NoCurves } {
+        m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(10_000_000) }) { v, c, want =>
+            give(mut v, mut c, all, want)
+        } ?? failed()
+    }
+    assert ending.is_ok && ending.output == wanted(true, pattern().view_range(100, 2100), 150, 1500)
+}
+
+test "with any gas, a call with a large input does the same whether it has to read or not" {
+    let home = calling("f1", TO_CONTRACT, .Some(1), 100, 2000, 150, 1500)
+    let waits: [u64; 256] = [0; 256]
+    let runs: u64 = 0
+    let what = differs_from(held(home, 9), .Some(HOME), 0, pattern(), [1000, 12_000, 14_600, 17_200], mut runs, mut waits)
+    assert what == .None && waits[0xf1] > 0
+}
+
+/// Says to stop after it was asked so many times.
+priv layer Stopping(asked: std.sync.Shared<std.sync.Atomic<u64>>, most: u64): Curves {
+    fn run(_number: u64, _input: [u8]) -> Answer { .Unknown }
+    fn is_stopped() -> bool { std.sync.Shared.with(asked) { it => it.fetch_add(1, .Relaxed) >= most } }
+}
+
+test "a run that is stopped anywhere, also where memory is lent, comes to its end" {
+    // Three rounds that each pass 2000 bytes to CONTRACT, which passes them on to nobody, and to a precompiled contract
+    let inner = "${push3(1500)}${push3(3)}${push3(1100)}${push3(40)}${push_address(NOT_THERE)}5afa50"
+    let round = "${push3(0)}${push3(0)}${push3(2000)}${push3(100)}${push_address(CONTRACT)}5afa50"
+    let other = "${push3(0)}${push3(0)}${push3(2000)}${push3(100)}${push_address(BUILTIN)}5afa50"
+    let all = accounts("365f5f3760035b$round${other}6001900380600657", "365f5f37$inner")
+    let asked = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    defer std.sync.Shared.release(move asked)
+    let most: u64 = 0
+    loop {
+        std.sync.Shared.with(asked) { it => it.store(0, .Relaxed) }
+        let codes: Vec<Code> = [Code.empty()]
+        let w = world_of(.Whole, mut codes, all)
+        w.let_stop()
+        let m = Machine.new()
+        let ending = provide { Stopping(asked, most) } {
+            m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(1_000_000) }, nobody) ?? failed()
+        }
+        assert m.frames.is_empty()
+        if !w.was_stopped() { assert ending.is_ok && most == 12; return }
+        most += 1
+    }
+}

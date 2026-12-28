@@ -49,6 +49,14 @@ test "watching changes nothing: calls and what they read" {
     }
 }
 
+test "watching changes nothing: a call that has the memory of its caller" {
+    for to in [CONTRACT, TO_CONTRACT, BUILTIN, NOT_THERE] {
+        // Takes 4 kB of memory with something in it, passes 2,304 bytes on, and reads what is there afterwards.
+        let code = "5f19610fe0526107006101006109006102005f${push_address(to)}5af1610fe0515f5261010051602052606060405ff3"
+        assert watching_changes(code, 9000) == .None
+    }
+}
+
 test "watching changes nothing: jumps, copies of the own code, logs, slots and an end by itself" {
     // A loop of three rounds that copies the code, writes a log and a slot each time
     assert watching_changes("60035b600190038060105f5f395f5f601060205fa18080558060025700", 70_000) == .None
@@ -89,6 +97,49 @@ test "a call inside, its log, and the places that both name" {
     assert t.accounts.get_cloned(CONTRACT) == .Some(true)
     let .Some(slots) = t.slots.get_view(CONTRACT) else { assert false; return }
     assert slots.keys() == [ONE]
+}
+
+/// What is written down when HOME has 3,200 bytes in its memory and calls `to` with some of them
+priv fn seen_with(op: str, to: uint.U256, other: str, at: u64, size: u64) -> Trace {
+    let all = accounts(calling(op, to, if op == "f1" || op == "f2" { .Some(0u64) } else { .None }, at, size, 0, 3200), other)
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let m = Machine.new()
+    m.trace = .Some(Trace.new(Look { calls: true }))
+    let _ = provide { NoCurves } {
+        m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(10_000_000) }) { v, c, want =>
+            give(mut v, mut c, all, want)
+        } ?? failed()
+    }
+    std.mem.take(mut m.trace) ?? Trace.new(Look { })
+}
+
+test "a call has just its input, also where its caller has more in its memory" {
+    let all = pattern()
+    for (at, size) in [(0u64, 0u64), (0, 32), (7, 1024), (7, 1025), (100, 2000), (0, 3200)] {
+        let input = std.slice.to_vec(all.view_range(at, at + size))
+        for op in ["f1", "f2", "f4", "fa"] {
+            for (to, is_ok) in [(CONTRACT, true), (PLAIN, true), (NOT_THERE, true), (BUILTIN, true), (small(9), false)] {
+                let t = seen_with(op, to, ECHO, at, size)
+                assert t.fault is .None && t.calls.len() == 2
+                assert t.calls[1].input == input && t.calls[1].to == to && t.calls[1].fault is .None == is_ok
+                assert t.calls[1].output.is_empty() == (!is_ok || to == PLAIN || to == NOT_THERE || size == 0)
+            }
+            // It passes all of its own input on, which lies in the memory of the first one.
+            let t = seen_with(op, CONTRACT, "365f5f375f5f365f${push_address(PLAIN)}5afa00", at, size)
+            assert t.calls.len() == 3 && t.calls[1].input == input && t.calls[2].input == input && t.calls[2].parent == 1
+        }
+    }
+}
+
+test "what a precompiled contract says about its input isn't about the rest of the memory" {
+    // 7 pairs for the pairing on bn254, whose numbers are too large, and then one byte more
+    for (to, at, size, about) in [
+        (small(8), 100u64, 1344u64, About.Prime), (small(8), 100, 1345, .Length), (small(8), 0, 192, .Prime), (small(9), 100, 212, .Length),
+        (small(9), 100, 1213, .Length),
+    ] {
+        assert seen_with("fa", to, "", at, size).calls[1].fault == .Some(Fault.Builtin { number: to.limbs[0], about })
+    }
 }
 
 /// Why the message came to nothing
