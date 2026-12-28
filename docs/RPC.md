@@ -1,7 +1,7 @@
 # Engine API and JSON-RPC
 
 ```sh
-blood build ethblood.main -o ethblood
+blood build ethblood.main --lto full -o ethblood
 ./ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex
 ```
 
