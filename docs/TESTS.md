@@ -292,7 +292,7 @@ tools/torn-store.py logs ETHBLOOD COUNT [SEED]
 tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
 ```
 
-`cuts` has strace write down every call of a client that changes a file: its first start, 64 blocks, a kill, stops and more starts, with small tables, so that the database saves and merges its files all the time. That is about 10,000 calls, 180 of them in the first start. Then it picks a call, and makes the folder as a disk could have it if the power went away right there: what was synced is there, and of all else any part, by pages of 4 KiB or sectors of 512 bytes. Of the changes of names in a folder that weren't synced any number of the last ones may be missing. Every fourth cut is in the first start, and another fourth right before or after a call that makes, renames or removes a file. After it, a client has to start, know the right state, go on with six blocks, and look at everything with `--examine on`. A block has to be there if a sync of the log that began after its choice as the head had ended before the cut. The tool sees that in the calls and doesn't ask the client. Others may be missing, but never more than 16 ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)). A sixth of the cuts leaves out one write in the middle of what wasn't synced and keeps all after it (`hole`), and then the client also has to say that something is lost. Another sixth (`names`) lets any of the changes of names be missing, not only the last ones. ext4 isn't that bad, but nothing promises it. Most disks sync faster than blocks come here, so nearly nothing would be waiting: strace holds each sync of the log back by 0, 0.1, 0.7 and 3 seconds, one of these for each start, and every fourth cut is where blocks wait. Before that, the tool checks itself: all calls, one after the other, have to give the folder that the real client left.
+`cuts` has strace write down every call of a client that changes a file: its first start, 64 blocks, a kill, stops and more starts, with small tables, so that the database saves and merges its files all the time. That is about 10,000 calls, 180 of them in the first start. Then it picks a call, and makes the folder as a disk could have it if the power went away right there: what was synced is there, and of all else any part, by pages of 4 KiB or sectors of 512 bytes. Of the changes of names in a folder that weren't synced any number of the last ones may be missing. Every fourth cut is in the first start, and another fourth right before or after a call that makes, renames or removes a file. After it, a client has to start, know the right state, go on with six blocks, and look at everything with `--examine on`. A block has to be there if a sync of the log that began after its choice as the head had ended before the cut. The tool sees that in the calls and doesn't ask the client. Others may be missing, but never more than 16 ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)), and at no call of all may more than 16 wait for a sync. A sixth of the cuts leaves out one write in the middle of what wasn't synced and keeps all after it (`hole`), and then the client also has to say that something is lost. Another sixth (`names`) lets any of the changes of names be missing, not only the last ones. ext4 isn't that bad, but nothing promises it. Most disks sync faster than blocks come here, so nearly nothing would be waiting: strace holds each sync of the log back by 0, 0.1, 0.7 and 3 seconds, one of these for each start, and every fourth cut is where blocks wait. The start with 3 seconds gets 28 blocks and no table that becomes a file, so that a client without a limit has more than 16 waiting. Before that, the tool checks itself: all calls, one after the other, have to give the folder that the real client left.
 
 `logs` cuts the end off one of the database's logs, at any byte that was synced, too. A power cut can't do that. The client may start with an older head if it says so, or refuse.
 
@@ -314,20 +314,25 @@ One block was gone 136 times, 2 to 4 were 43 times, and 5 to 16 were 90 times. "
 
 With blocks that also run ahead on several cores, 900 more with seeds 41 to 43 were right too, 203 of them without the last blocks. Before all that, 6,000 cuts of clients that synced each block before its answer lost nothing at all.
 
-Can the tool fail? Nine clients with one fault each, with 200 or 300 cuts:
+**Can the tool fail?** Eleven clients with one fault each:
 
-| Fault | Wrong |
-|---|---:|
-| A sync is counted and never made | 34 |
-| More is noted as synced than was | 19 |
-| A gap in the log isn't mentioned | 15 |
-| The older log isn't synced before the newer one begins | 6 |
-| No folder is ever synced | 73 with `names`, 0 without |
-| Up to 40 blocks wait for their sync, or any number | 0, but tests of `pkg/store` fail |
-| New files don't sync their folder, but the next list of files does | 0 |
-| A sector that is missing in a batch of zeros isn't noticed | 0, but a test of `pkg/store` fails |
+| Fault | Cuts | Wrong | Blocks that waited |
+|---|---:|---:|---:|
+| Never syncs the log and believes it has | 600 | 99 | 30 |
+| Never syncs the log and has no limit for how many blocks wait | 600 | 16 | 30 |
+| Has no limit | 120 | 11 | 28 |
+| Lets 40 blocks wait | 120 | 8 | 28 |
+| Counts syncs that it doesn't make, beside the answers only | 300 | 34 | |
+| Notes more as synced than was | 300 | 19 | |
+| Doesn't mention a gap in the log | 300 | 15 | |
+| Doesn't sync the older log before the newer one begins | 300 | 6 | |
+| Never syncs a folder | 200 | 73 with `names`, 0 without | |
+| New files don't sync their folder, but the next list of files does | 400 | 0 | |
+| Doesn't notice a sector that is missing in a batch of zeros | 600 | 0, but a test of `pkg/store` fails | |
 
-The right client had 400 cuts with `names`, and none was wrong. That came later than the 1,200 above.
+"Blocks that waited" is the most at any call. The right client has 16 there, and each number above that is wrong by itself, whether a cut comes at that call or not. At first the tool had only the cuts for that. Then a client without a limit passed 300 of them: each start had only 16 blocks, so no more could wait.
+
+The right client had 4,000 cuts with seeds 701 to 704 later that day, 673 of them with `names`, and none was wrong. In 850 the last blocks were gone: one in 331, 2 to 4 in 174, and 5 to 16 in 345. 900 cut logs and 300 mixed folders were right too. With the longer start, 1,000 more cuts, 300 logs and 100 mixed folders were right.
 
 400 cut or missing logs gave no wrong answer. 170 were refused, 116 came back with an older head and said so, 30 did without a word, since the cut was exactly between two batches, and 84 had lost nothing.
 

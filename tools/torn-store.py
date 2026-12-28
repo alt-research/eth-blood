@@ -16,7 +16,8 @@ client leaves out the sync of a folder.
 
 A client answers before a block is synced, so a cut may cost the last blocks. After each cut the client has to start, know the right
 state, and go on with the next blocks. No block may be gone that was the head when a sync of the log began which ended before the cut:
-the calls say so, not the client. At most 16 blocks may be gone (MOST_LOST). And if a write in the middle was missing and blocks are
+the calls say so, not the client. At most 16 blocks may be gone (MOST_LOST), and at no call may
+more than that wait for a sync, whether a cut comes there or not. And if a write in the middle was missing and blocks are
 gone, the client has to say that something is lost. The other ways can leave a log that ends between two batches, which nobody can see, so
 there the lines only count how often it said so. The blocks are small: that no more than 64 MB wait is a test of pkg/store.
 
@@ -35,6 +36,7 @@ THREADS says how many clients run at once (8). The end is 1 if anything was wron
 import collections
 import concurrent.futures
 import http.client
+import itertools
 import os
 import random
 import re
@@ -412,11 +414,14 @@ def watched(program, dice, top):
     os.mkdir(top + "/first")
     client.program, client.folder, client.genesis, client.calls = program, top + "/first", GENESIS, top + "/calls0"
     delays = dice.sample(DELAYS, len(DELAYS))
+    # Each start gets twelve blocks, and the one with the slowest disk gets 28, so that more would wait there than may.
+    ends = list(itertools.accumulate(28 if it == max(DELAYS) else 12 for it in delays))[:-1]
 
     def start():
-        # A table that becomes a file has the log synced before. So there are few of them where many blocks shall wait.
-        client.delay = delays.pop()
-        client.tables = 20_000 if client.delay < 200_000 else 1_000_000
+        # A table that becomes a file has the log synced before. So there are few of them where many blocks shall wait, and none with
+        # the slowest disk.
+        client.delay = delays.pop(0)
+        client.tables = 20_000 if client.delay < 200_000 else 1_000_000 if client.delay < max(DELAYS) else 16_000_000
         client.start()
 
     start()
@@ -424,8 +429,8 @@ def watched(program, dice, top):
 
     def after(i):
         # Three times it ends and starts again, once in an orderly way.
-        if i % 16 == 15 and i < 60:
-            client.stop(signal.SIGTERM if i == 31 else signal.SIGKILL)
+        if i + 1 in ends:
+            client.stop(signal.SIGTERM if i + 1 == ends[1] else signal.SIGKILL)
             client.calls = top + "/calls%d" % len(logs)
             logs.append(client.calls)
             start()
@@ -514,11 +519,13 @@ class Safe:
 def cuts(program, count, dice, top):
     chain, logs, ready = watched(program, dice, top)
     first = top + "/first"
-    safe, calls, risky = Safe(chain), [], []
+    safe, calls, risky, most = Safe(chain), [], [], 0
     for disk, seen, now, names in replay(logs, first):
         calls.append((now, names))
-        if safe.look(disk, now) < chosen_before(chain, now):
+        waiting = chosen_before(chain, now) - safe.look(disk, now)
+        if waiting > 0:
             risky.append(seen)
+            most = max(most, waiting)
     # The first start makes all files in a few calls, so every fourth cut is there. Names change rarely, and that is where a fault of
     # their order would be, so another fourth is right before or after such a call. A third one is where blocks wait for their sync.
     total, early = len(calls), sum(1 for now, _ in calls if now < ready)
@@ -571,7 +578,9 @@ def cuts(program, count, dice, top):
             shutil.rmtree(top + "/cut%d" % number)
 
     in_turns(jobs(), finish)
+    wrong += most > MOST_LOST
     print("%d calls, %d of them in the first start and %d while blocks waited, %d blocks, %d cuts" % (total, early, len(risky), len(chain.blocks), number))
+    print("at most %d blocks waited for a sync" % most + (", which is WRONG" if most > MOST_LOST else ""))
     print("cuts with " + ", ".join("%s: %d" % it for it in sorted(two.items())))
     print("blocks that were gone: " + ", ".join("%s: %d" % it for it in sorted(gone.items())))
     return tell(counts, wrong)
