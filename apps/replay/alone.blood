@@ -1,0 +1,82 @@
+/// `replay --alone FILE...` checks each block from its witness, without a database, and says how long the parts took.
+/// `--only-read` stops when the files are read, to show what that costs.
+namespace replay
+
+/// Microseconds
+struct Parts { hashes: Vec<u64>, senders: Vec<u64>, rest: Vec<u64>, all: Vec<u64>, gas: u64, early: chain.Early, ended: u64 }
+
+priv fn mean_and_middle(all: Vec<u64>) -> str {
+    let sorted = all.clone()
+    sorted.sort()
+    let sum: u64 = 0
+    for it in sorted { sum += it }
+    "mean ${sum / sorted.len()}, half under ${sorted[sorted.len() / 2]}"
+}
+
+priv fn check(mut c: chain.Chain, move it: Case, mut parts: Parts) -> evm.Header
+    needs { std.sys.Clock, std.tasks.Tasks, evm.Curves }
+    fails { chain.Invalid, chain.NotChecked, chain.NotInWitness, evm.TooLong, evm.NotRlp, evm.BadSignature } {
+    let start = std.sys.Clock.now()
+    let w = it.witness()
+    let hashed = std.sys.Clock.now()
+    let ready = chain.read_with_tasks(std.mem.take(mut it.block))?
+    let known = std.sys.Clock.now()
+    let hashes: Vec<uint.U256> = []
+    for h in it.headers { hashes.push(h.hash) }
+    let done = c.check_ready(move ready, it.headers[0], hashes, w)?
+    let end = std.sys.Clock.now()
+    parts.hashes.push((hashed - start) / 1000)
+    parts.senders.push((known - hashed) / 1000)
+    parts.rest.push((end - known) / 1000)
+    parts.all.push((end - start) / 1000)
+    parts.gas += done.gas_used
+    parts.early.taken += c.early.taken
+    parts.early.again += c.early.again
+    parts.early.late += c.early.late
+    parts.early.burnt += c.early.burnt
+    if c.early.is_off { parts.ended += 1 }
+    done
+}
+
+/// How many tasks help the one that runs the block
+fn helpers() -> u64 needs { std.tasks.Tasks } { std.num.min(std.tasks.Tasks.width() - 1, 12) }
+
+fn each_alone(paths: Vec<str>, only_read: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, evm.Curves } {
+    let c = chain.Chain.new(chain.mainnet(), [7; 32])
+    c.helpers = helpers()
+    let parts = Parts { hashes: [], senders: [], rest: [], all: [], gas: 0, early: chain.Early { }, ended: 0 }
+    let wrong: u64 = 0
+    for path in paths {
+        let it = try { read_case(path)? } catch { _ => { std.sys.Stdio.eprintln("$path: can't be read"); return 2 } }
+        if only_read { continue }
+        let problem = try { let _ = check(mut c, move it, mut parts)?; continue } catch {
+            chain.Invalid { why } => "invalid: $why"
+            chain.NotInWitness { hash } => "not checked: the witness lacks $hash"
+            chain.NotChecked.Contracts { missing } => "not checked: contracts $missing"
+            chain.NotChecked.Fork => "not checked: another fork"
+            chain.NotChecked.Parent | chain.NotChecked.State { .. } => "not checked"
+            evm.TooLong { } => "invalid: too long"
+            evm.NotRlp { } => "invalid: not RLP"
+            evm.BadSignature { } => "invalid: a bad signature"
+        }
+        std.sys.Stdio.eprintln("$path: $problem")
+        wrong += 1
+    }
+    let n = parts.all.len()
+    if n > 0 {
+        let sum: u64 = 0
+        for it in parts.all { sum += it }
+        let lines: Vec<str> = [
+            "$n blocks valid, $wrong not. Microseconds for each: ${mean_and_middle(parts.all)}. ${parts.gas / (sum + 1)} million gas a second",
+            "  hashes of the witness: ${mean_and_middle(parts.hashes)}",
+            "  decoding and senders: ${mean_and_middle(parts.senders)}",
+            "  running and roots: ${mean_and_middle(parts.rest)}",
+            "  transactions that ran ahead: ${parts.early.taken} taken, ${parts.early.again} ran again, ${parts.early.late} came too late",
+            "  gas that ran ahead: ${parts.early.burnt / (parts.gas / 100 + 1)} percent of the blocks' gas. It ended early in ${parts.ended} blocks",
+            "",
+        ]
+        try { std.sys.Stdio.write_out(std.text.join(lines, "\n"))? } catch { _ => {} }
+    }
+    if wrong > 0 { 1 } else { 0 }
+}

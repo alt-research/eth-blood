@@ -76,6 +76,22 @@ priv fn find(mut t: Trie, s: Shelf, key: uint.U256) -> Option<Vec<u8>> fails { B
     }
 }
 
+/// The same without a trie, straight from the bytes of the nodes
+priv fn look(root: uint.U256, s: Shelf, key: uint.U256) -> Option<Vec<u8>> fails { BadNode } {
+    if root == EMPTY_ROOT { return .None }
+    let depth: u64 = 0
+    let hash = root
+    loop {
+        let bytes = s.nodes.get_cloned(shelf_key(Place.new(key, depth))) ?? fail BadNode { }
+        if evm.keccak(bytes) != hash { fail BadNode { } }
+        match step(bytes, key, depth)? {
+            .Next { hash: next_hash, depth: next_depth } => { hash = next_hash; depth = next_depth }
+            .Found { from, to } => return .Some(std.slice.to_vec(bytes[from..to]))
+            .Nothing => return .None
+        }
+    }
+}
+
 /// The root of all entries at once, by the code of `evm`
 priv fn whole_root(all: Map<uint.U256, Vec<u8>>) -> uint.U256 {
     let entries: Vec<evm.Entry> = []
@@ -139,6 +155,13 @@ priv fn run_random(first: u64, rounds: u64, spread: u64) -> Option<str> fails { 
             let got = find(mut t, shelf, key)?
             if (got ?? []) != (want ?? []) { return .Some("round $round: another value") }
         }
+        for key in all.keys_view() {
+            if look(root, shelf, key)? != all.get_cloned(key) { return .Some("round $round: another value in the bytes") }
+        }
+        for _ in 0..8 {
+            let key = random_key(mut seed, spread)
+            if look(root, shelf, key)? != all.get_cloned(key) { return .Some("round $round: a value in the bytes, or none") }
+        }
         if next(mut seed) % 3 == 0 { t = Trie.new(root) }
     }
     .None
@@ -194,4 +217,78 @@ test "a walk comes to every node and every leaf" {
     assert leaves == all.len() && is_same_shelf(found, shelf)
     // Without its root nobody knows anything of it.
     assert walk(whole_root(all)) { _ => .None }?.is_empty() && walk(EMPTY_ROOT) { _ => .None }?.is_empty()
+}
+
+test "a look at bytes that aren't a node ends" (first: u64) {
+    let seed = first
+    let all: Map<uint.U256, Vec<u8>> = Map.new()
+    for i in 0..60 { let _ = all.insert(random_key(mut seed, 1 + i % 4), random_value(mut seed)) }
+    let nodes = whole_shelf(all)?.nodes
+    let tried: u64 = 0
+    for key in nodes.keys_view() {
+        for _ in 0..30 {
+            let bytes = nodes.get_cloned(key) ?? []
+            for _ in 0..1 + next(mut seed) % 3 { bytes[next(mut seed) % bytes.len()] = (next(mut seed) % 256).to_u8() }
+            bytes.truncate(if next(mut seed) % 4 == 0 { next(mut seed) % (bytes.len() + 1) } else { bytes.len() })
+            try { let _ = step(bytes, random_key(mut seed, 16), next(mut seed) % 65)? } catch { BadNode { } => { } }
+            tried += 1
+        }
+    }
+    assert tried > 300
+}
+
+/// Does the same to a trie and to one in parts. Says how often the root was a branch before and after.
+priv fn run_parts(first: u64, rounds: u64, spread: u64, mut many: u64) -> Option<str> fails { BadNode } {
+    let seed = first
+    let shelf = Shelf { nodes: Map.new() }
+    let known: Vec<uint.U256> = []
+    let root = EMPTY_ROOT
+    for round in 0..rounds {
+        let old: view Shelf = shelf
+        let t = Trie.new(root)
+        let changes: Vec<(uint.U256, Vec<u8>)> = []
+        for _ in 0..1 + next(mut seed) % 20 {
+            let is_known = !known.is_empty() && next(mut seed) % 2 == 0
+            let key = if is_known { known[next(mut seed) % known.len()] } else { random_key(mut seed, spread) }
+            let is_there = false
+            for it in changes { if it.0 == key { is_there = true } }
+            if is_there { continue }
+            changes.push((key, if next(mut seed) % 2 == 0 { [] } else { random_value(mut seed) }))
+            if !is_known { known.push(key) }
+        }
+        let parts = Parts.new(root) { what => old.nodes.get_cloned(shelf_key(what.place)) }
+        for (key, value) in changes {
+            if value.is_empty() { let _ = take(mut t, old, key)? } else { put(mut t, old, key, value)? }
+        }
+        let written: Vec<Written> = []
+        if parts is .Some(_) {
+            let .Some(own) = move parts else { return .None }
+            for (key, value) in changes {
+                let i = part_of(key)
+                if value.is_empty() { let _ = take(mut own.all[i], old, key)? } else { put(mut own.all[i], old, key, value)? }
+            }
+            for i in 0..16 { let _ = own.all[i].seal() }
+            if own.join() is .Some((other, all)) {
+                many += 1
+                if other != t.seal() { return .Some("round $round: another root") }
+                written = move all
+            }
+        }
+        root = t.seal()
+        let next_shelf = Shelf { nodes: shelf.nodes.clone() }
+        next_shelf.store(t.take_written())
+        if !written.is_empty() {
+            shelf.store(move written)
+            if !is_same_shelf(shelf, next_shelf) { return .Some("round $round: other nodes in the database") }
+        }
+        shelf = move next_shelf
+    }
+    .None
+}
+
+test "a trie in parts" (seed: u64) {
+    let many: u64 = 0
+    for i in 0..10 { assert (run_parts(seed * 1000 + i, 30, 3, mut many)? ?? "") == "" }
+    for i in 0..4 { assert (run_parts(seed * 1000 + 100 + i, 60, 16, mut many)? ?? "") == "" }
+    assert many > 100
 }

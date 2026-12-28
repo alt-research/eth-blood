@@ -48,17 +48,22 @@ priv fn call_system(
     ending
 }
 
+/// What the EVM knows of a block, or nothing if its price of blobs is too high for a word
+pub fn env_of(rules: evm.Chain, header: evm.Header) -> Option<evm.Env> {
+    let .Some(price) = evm.blob_price(rules.schedule, header.excess_blob_gas) else { return .None }
+    .Some(evm.Env {
+        chain_id: rules.chain_id, coinbase: header.coinbase, gas_limit: header.gas_limit, number: header.number,
+        timestamp: header.timestamp, random: header.random, base_fee: header.base_fee, blob_base_fee: price,
+        blob_limit: rules.schedule.most, block_hashes: rules.hashes.clone(), blobs: [],
+    })
+}
+
 /// Starts a block with this header, of which only what is known before the block runs counts.
 pub fn Run.begin(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, header: evm.Header,
     read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
 ) -> Run needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
-    let .Some(price) = evm.blob_price(rules.schedule, header.excess_blob_gas) else { fail Invalid { why: .ExcessBlobGas } }
-    let env = evm.Env {
-        chain_id: rules.chain_id, coinbase: header.coinbase, gas_limit: header.gas_limit, number: header.number,
-        timestamp: header.timestamp, random: header.random, base_fee: header.base_fee, blob_base_fee: price,
-        blob_limit: rules.schedule.most, block_hashes: rules.hashes.clone(), blobs: [],
-    }
+    let .Some(env) = env_of(rules, header) else { fail Invalid { why: .ExcessBlobGas } }
     // Two contracts learn of the blocks before (EIP-4788, EIP-2935).
     let _ = call_system(mut m, mut codes, mut w, mut env, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()), read)?
     let _ = call_system(mut m, mut codes, mut w, mut env, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()), read)?
@@ -94,6 +99,28 @@ pub fn leave(mut w: evm.World) {
 pub fn Run.take(mut r: Run, mut w: evm.World, tx: evm.Transaction, kind: u8, move done: Done) {
     w.next_transaction()
     let Done { receipt, logs } = move done
+    r.add(tx, kind, receipt, move logs)
+}
+
+/// Takes what a transaction has left that ran by itself on the state before the block, if it would do the same now. If not,
+/// this gives false, and the transaction has to run again.
+pub fn Run.take_early(
+    mut r: Run, mut codes: Vec<evm.Code>, mut w: evm.World, tx: evm.Transaction, kind: u8, mut left: evm.Left,
+) -> bool {
+    if !r.has_room(tx) || !w.agrees(codes, left) { return false }
+    w.take(mut codes, mut left)
+    r.add(tx, kind, left.receipt, std.mem.take(mut left.logs))
+    true
+}
+
+/// Whether a block that already has other transactions has room for this one. `Run.try_one` finds that out itself.
+fn Run.has_room(r: Run, tx: evm.Transaction) -> bool {
+    let blobs = if tx.blobs is .Some(it) { it.hashes.len() } else { 0 }
+    r.used.gas + tx.gas <= r.env.gas_limit && r.used.blob_gas + BLOB_GAS * blobs <= BLOB_GAS * r.env.blob_limit
+}
+
+/// Writes down what a transaction came to.
+fn Run.add(mut r: Run, tx: evm.Transaction, kind: u8, receipt: evm.Receipt, move logs: Vec<evm.Log>) {
     r.put(kind, receipt.is_ok, receipt.gas_used, if tx.blobs is .Some(blobs) { blobs.hashes.len() } else { 0 }, move logs)
 }
 
@@ -170,16 +197,35 @@ priv fn no_unknown(m: evm.Machine) fails { NotChecked } {
 }
 
 /// Runs a whole block, whose header has been compared with its parent's, and compares everything with the header but the
-/// root of the state.
-priv fn run_block(
+/// root of the state. `early` gives what a transaction has left that ran ahead by itself, if somebody has run it, and how
+/// long that took, and `taken` is told if the block takes it. `ran`
+/// is told what the block itself has done, before its transactions (0) and with those that it had to run (one more than
+/// their number), and how much gas they took. If they had run ahead, it also gets what they left then.
+fn run_block(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, block: evm.Block, raw: Raw,
-    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+    mut count: Early, early: |u64| -> Option<(evm.Left, u64)>, taken: |evm.Left, u64| -> (),
+    ran: |u64, u64, evm.World, Vec<evm.Code>, Option<evm.Left>| -> (), read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
 ) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
     let header: view evm.Header = block.header
     let run = Run.begin(mut m, mut codes, mut w, rules, header, read)?
+    ran(0, 0, w, codes, .None)
     for i in 0..block.transactions.len() {
+        let tx: view evm.Transaction = block.transactions[i]
+        let old: Option<evm.Left> = .None
+        if early(i) is .Some((left, took)) {
+            if run.take_early(mut codes, mut w, tx, kind_of(raw.transactions[i]), mut left) {
+                taken(left, took)
+                count.taken += 1
+                continue
+            }
+            count.again += 1
+            old = .Some(move left)
+        } else {
+            count.late += 1
+        }
         let done = run.try_one(mut m, mut codes, mut w, block.transactions[i], read)?
         no_unknown(m)?
+        ran(i + 1, if done is .Ok(it) { it.receipt.gas_used } else { 0 }, w, codes, old)
         match move done {
             .Ok(it) => run.take(mut w, block.transactions[i], kind_of(raw.transactions[i]), move it)
             .Err(why) => fail Invalid { why: .Transaction { why } }

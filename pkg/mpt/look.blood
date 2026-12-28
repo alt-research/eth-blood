@@ -1,0 +1,81 @@
+/// Looks for one key in the bytes of nodes, and keeps nothing. So several tasks can look at the same time, and it takes less
+/// than `Trie`, which reads all of a node. It also checks less: only what is on the way to the key.
+namespace mpt
+
+/// Where a look at a node leads
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// To the node with this hash, below the first `depth` half-bytes of the key
+    Next { hash: uint.U256, depth: u64 }
+    /// To the value, which is this part of the node's bytes
+    Found { from: u64, to: u64 }
+    /// The trie doesn't have the key.
+    Nothing
+}
+
+/// Goes through one node on the way to `key`. The way begins at the root with `depth` 0.
+pub fn step(bytes: [u8], key: uint.U256, depth: u64) -> Step fails { BadNode } {
+    let at: u64 = 0
+    let all = item_at(bytes, mut at, bytes.len())?
+    if at != bytes.len() { fail BadNode { } }
+    step_in(bytes, all, key, depth)?
+}
+
+priv fn item_at(bytes: [u8], mut at: u64, end: u64) -> evm.Item fails { BadNode } {
+    try { evm.read_item(bytes, mut at, end)? } catch { evm.NotRlp { } => fail BadNode { } }
+}
+
+priv fn step_in(bytes: [u8], node: evm.Item, key: uint.U256, depth: u64) -> Step fails { BadNode } {
+    if !node.is_list { fail BadNode { } }
+    let at = node.from
+    let first = item_at(bytes, mut at, node.to)?
+    let second = item_at(bytes, mut at, node.to)?
+    if at != node.to {
+        if depth >= KEY_LEN { fail BadNode { } }
+        let index = nibble(key, depth)
+        if index == 0 { return follow(bytes, first, key, depth + 1)? }
+        let found = second
+        for _ in 1..index {
+            // Nearly all are hashes or nothing.
+            if at < node.to && bytes[at] == 0x80 {
+                found = evm.Item { is_list: false, start: at, from: at + 1, to: at + 1 }
+                at += 1
+            } else {
+                found = item_at(bytes, mut at, node.to)?
+            }
+        }
+        if !found.is_list && found.from == found.to { return .Nothing }
+        return follow(bytes, found, key, depth + 1)?
+    }
+
+    // The way: a mark, and then the half-bytes
+    if first.is_list || first.from == first.to || bytes[first.from] >= 0x40 { fail BadNode { } }
+    let mark = bytes[first.from]
+    let is_leaf = mark & 0x20 != 0
+    let end = depth
+    let is_same = true
+    if mark & 0x10 != 0 {
+        if end >= KEY_LEN { fail BadNode { } }
+        is_same = nibble(key, end) == (mark & 15).to_u64()
+        end += 1
+    }
+    if end + 2 * (first.to - first.from - 1) > KEY_LEN { fail BadNode { } }
+    for i in first.from + 1..first.to {
+        is_same = is_same && nibble(key, end) == (bytes[i] >> 4).to_u64() && nibble(key, end + 1) == (bytes[i] & 15).to_u64()
+        end += 2
+    }
+    if is_leaf {
+        if end != KEY_LEN || second.is_list || second.from == second.to { fail BadNode { } }
+        return if is_same { .Found { from: second.from, to: second.to } } else { .Nothing }
+    }
+    if end == depth || end == KEY_LEN { fail BadNode { } }
+    if is_same { follow(bytes, second, key, end)? } else { .Nothing }
+}
+
+/// Goes on with what a node names: another node by its hash, or one that is inside of it.
+priv fn follow(bytes: [u8], item: evm.Item, key: uint.U256, depth: u64) -> Step fails { BadNode } {
+    if item.is_list { return step_in(bytes, item, key, depth)? }
+    if item.from == item.to { return .Nothing }
+    if item.to - item.from != 32 { fail BadNode { } }
+    .Next { hash: evm.load_word(bytes, item.from), depth }
+}
