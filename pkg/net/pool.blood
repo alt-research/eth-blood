@@ -100,49 +100,58 @@ fn Node.pass_on(mut n: Node, conn: u64, hash: [u8; 32]) {
     if !left.is_empty() { n.wants.insert(id, Want { sources: move left }) }
 }
 
-/// Transactions that this node has asked for
+/// Transactions that this node has asked for. One that isn't what the other node has said counts as not given, and the node has to go.
 fn Node.take_pooled(mut n: Node, conn: u64, question: Question, move reply: Reply) {
     let .Pooled(hashes) = question else { return }
-    let .Pooled { all, heard } = move reply else { return }
-    let at: u64 = 0
-    let (wrong, is_lie) = (0u64, false)
+    let .Pooled { all: got, heard: names } = move reply else { return }
+    let (all, heard): (Vec<Vec<u8>>, Vec<wire.Announced>) = ([], [])
+    let (at, is_lie) = (0u64, false)
     for hash in hashes {
-        if at == heard.len() || heard[at].hash != hash {
+        if at == names.len() || names[at].hash != hash {
             n.pass_on(conn, hash)
             continue
         }
-        if n.wants.get_view(Id { bytes: hash }) is .Some(want) {
+        let it = names[at]
+        let bytes = std.mem.take(mut got[at])
+        at += 1
+        if n.wants.get_view(Id { bytes: hash }) is .Some(want) && want.sources[0].conn == conn {
             let said = want.sources[0]
-            if said.conn == conn {
-                if said.kind != heard[at].kind { is_lie = true }
-                let (a, b) = (said.size, heard[at].size)
-                if a > b + WRONG_SIZE || b > a + WRONG_SIZE { wrong += 1 }
+            if said.kind != it.kind || said.size > it.size + WRONG_SIZE || it.size > said.size + WRONG_SIZE {
+                is_lie = true
+                n.pass_on(conn, hash)
+                continue
             }
         }
-        at += 1
+        all.push(move bytes)
+        heard.push(it)
     }
     let .Some(i) = n.find(conn) else {
         // It is gone, but they are here.
-        n.jobs.push(Job { conn, work: Work.Offer { all: move all, heard: move heard } })
+        if !all.is_empty() { n.jobs.push(Job { conn, work: Work.Offer { all: move all, heard: move heard } }) }
         return
     }
-    if heard.is_empty() { n.peers[i].trouble += 1 }
-    n.peers[i].wrong += wrong
+    if names.is_empty() { n.peers[i].trouble += 1 }
     n.offer(i, move all, move heard)
-    if is_lie || n.peers[i].wrong > MOST_WRONG { n.end(i, .Breach, "transactions that aren't what it said", false) }
+    if is_lie { n.end(i, .Breach, "transactions that aren't what it said", false) }
 }
 
 /// What the pool says about transactions
 fn Node.take_verdicts(mut n: Node, conn: u64, heard: Vec<wire.Announced>, verdicts: Vec<Offered>) {
-    let (refused, bad) = (0u64, 0u64)
+    let (refused, bad, has_wrong_blobs) = (0u64, 0u64, false)
     let new: Vec<wire.Announced> = []
     for k in 0..heard.len() {
+        if verdicts[k] == .WrongBlobs {
+            has_wrong_blobs = true
+            n.pass_on(conn, heard[k].hash)
+            continue
+        }
         let _ = n.wants.remove(Id { bytes: heard[k].hash })
         match verdicts[k] {
             .New => new.push(heard[k]),
             .Known => {},
             .Refused => refused += 1,
             .Bad => bad += 1,
+            .WrongBlobs => {},
         }
     }
     n.tell(new)
@@ -151,6 +160,7 @@ fn Node.take_verdicts(mut n: Node, conn: u64, heard: Vec<wire.Announced>, verdic
     n.peers[i].bad += bad
     n.peers[i].judged += heard.len()
     n.peers[i].refused += refused + bad
+    if has_wrong_blobs { return n.end(i, .Breach, "blobs that don't fit their transaction", false) }
     if n.peers[i].bad >= MOST_BAD { return n.end(i, .Breach, "transactions that can't be right", false) }
     if n.peers[i].judged >= JUDGED_AT_ONCE {
         if n.peers[i].refused * 4 > n.peers[i].judged { n.peers[i].paused_until = n.now + PAUSE }

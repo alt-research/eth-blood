@@ -315,10 +315,10 @@ test "transactions that aren't what somebody said" {
         defer std.sync.Shared.release_mutex(move state)
         provide { Chain.Memory(state.share()) } {
             let seed: u64 = 9
-            // Another kind, and then a wrong size nine times
-            for (kind, more, count) in [(1u8, 0u64, 1u64), (2, 100, 9)] {
+            // Another kind, a wrong size, and one that is nearly right
+            for (kind, more) in [(1u8, 0u64), (2, WRONG_SIZE + 1), (2, WRONG_SIZE)] {
                 let (n, p) = ready_node(2)?
-                for round in 0..count {
+                {
                     let transaction = some_transaction(mut seed, 2)
                     let it = announce(transaction).get()?
                     it.kind = kind
@@ -332,10 +332,9 @@ test "transactions that aren't what somebody said" {
                     let items: Vec<u8> = []
                     wire.push_transaction(mut items, transaction)
                     p.link.send(16 + wire.POOLED, wire.Answer { id: g.id, is_cut: false, items: [move items] }.encode(false))?
-                    assert ending(mut n) == "still there" || round == count
                     p.swap(mut n)?
                 }
-                assert ending(mut n) == "transactions that aren't what it said"
+                assert ending(mut n) == if more == WRONG_SIZE { "still there" } else { "transactions that aren't what it said" }
             }
 
             // One that never gives what it has said. Another one is asked then.
@@ -368,6 +367,51 @@ test "transactions that aren't what somebody said" {
             }
             p.wait(mut n, 1000)?
             assert ending(mut n) == "too many questions without an answer"
+        }
+    }
+}
+
+test "somebody else has what one node gave wrongly" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        // The first node gives another size than it has said, or wrong blobs. The second one is asked at once then, and may stay.
+        for has_wrong_blobs in [false, true] {
+            let memory = some_chain(38, 2, 1)?
+            if has_wrong_blobs { memory.verdict = .Some(.WrongBlobs) }
+            let state = std.sync.Shared.new_mutex<Memory>(move memory)
+            defer std.sync.Shared.release_mutex(move state)
+            provide { Chain.Memory(state.share()) } {
+                let seed: u64 = 11
+                let (n, p) = ready_node(2)?
+                let q = call_node(mut n, 2, 3, 1000)?
+                q.start(mut n)?
+                let _ = heard(mut n)
+                let transaction = some_transaction(mut seed, 2)
+                let it = announce(transaction).get()?
+                let said = it
+                if !has_wrong_blobs { said.size += 100 }
+                p.link.send(16 + wire.ANNOUNCED, wire.encode_announced([said]))?
+                p.swap(mut n)?
+                q.link.send(16 + wire.ANNOUNCED, wire.encode_announced([it]))?
+                q.swap(mut n)?
+                assert q.count(16 + wire.GET_POOLED) == 0
+                let g = wire.GetByHash.decode(p.got[p.got.len() - 1].1, false)?
+                let items: Vec<u8> = []
+                wire.push_transaction(mut items, transaction)
+                p.link.send(16 + wire.POOLED, wire.Answer { id: g.id, is_cut: false, items: [items.clone()] }.encode(false))?
+                p.swap(mut n)?
+                assert ending(mut n) == if has_wrong_blobs { "blobs that don't fit their transaction" } else { "transactions that aren't what it said" }
+                assert state.with_mutex { m => m.pool.is_empty() }
+
+                state.with_mutex { m => m.verdict = .None }
+                q.now = p.now
+                q.wait(mut n, 100)?
+                assert q.count(16 + wire.GET_POOLED) == 1
+                let g = wire.GetByHash.decode(q.got[q.got.len() - 1].1, false)?
+                assert g.hashes == [it.hash]
+                q.link.send(16 + wire.POOLED, wire.Answer { id: g.id, is_cut: false, items: [move items] }.encode(false))?
+                q.wait(mut n, 100)?
+                assert state.with_mutex { m => m.pool.len() } == 1 && n.wants.len() == 0 && n.ready().len() == 1
+            }
         }
     }
 }

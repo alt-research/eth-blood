@@ -3,6 +3,8 @@ namespace net
 
 /// Answers stop after about this many bytes.
 priv const MOST_ANSWER: u64 = 0x20_0000
+/// The hash of the empty code
+priv const NO_CODE: [u8; 32] = std.crypto.keccak256([])
 /// No answer gets longer than this, not even with one thing in it.
 priv const MOST_SENT: u64 = 0xa0_0000
 priv const MOST_HEADERS: u64 = 1024
@@ -136,22 +138,43 @@ priv fn receipts(g: wire.GetByHash, can_cut: bool) -> wire.Answer needs { Chain 
     wire.Answer { id: g.id, is_cut, items: move items }
 }
 
+/// The accounts go out in their short form, and the size that the other node wants to have is meant for that. The chain has the long form
+/// and counts its bytes, so this asks it again for the rest until there is enough.
 priv fn accounts(g: wire.GetAccounts) -> wire.Accounts needs { Chain } fails { wire.Bad } {
     let out = wire.Accounts { id: g.id, leaves: [], proof: [] }
-    let .Some(row) = Chain.row(g.root, .None, g.from, g.to, std.num.min(g.size, MOST_ANSWER)) else { return out }
-    let proof = proof_of(g.root, .None, g.from, row) ?? return out
+    let most = std.num.min(g.size, MOST_ANSWER)
+    let (from, size) = (g.from, 0u64)
+    loop {
+        let row = Chain.row(g.root, .None, from, g.to, most - size) ?? return out
+        for leaf in row.leaves {
+            let value = shorten(leaf.value)?
+            size += 32 + value.len()
+            out.leaves.push(wire.Leaf { key: leaf.key, value: move value })
+        }
+        if out.leaves.is_empty() || !row.is_cut || size > most { break }
+        from = key_after(out.leaves[out.leaves.len() - 1].key) ?? break
+    }
+    let proof = proof_of(g.root, .None, g.from, out.leaves) ?? return wire.Accounts { id: g.id, leaves: [], proof: [] }
     out.proof = move proof
-    for leaf in row.leaves { out.leaves.push(wire.Leaf { key: leaf.key, value: shorten(leaf.value)? }) }
     out
+}
+
+/// The key after this one, or nothing after the last one
+priv fn key_after(key: [u8; 32]) -> Option<[u8; 32]> {
+    let out = key
+    for i in 0..32 {
+        out[31 - i] = if out[31 - i] == 0xff { 0 } else { out[31 - i] + 1 }
+        if out[31 - i] != 0 { return .Some(out) }
+    }
+    .None
 }
 
 /// The nodes on the ways to both ends of a row. Nothing if the state has gone meanwhile, since leaves without a proof would say that
 /// there are no others.
-priv fn proof_of(root: [u8; 32], account: Option<[u8; 32]>, from: [u8; 32], row: Row) -> Option<Vec<Vec<u8>>> needs { Chain } {
+priv fn proof_of(root: [u8; 32], account: Option<[u8; 32]>, from: [u8; 32], leaves: Vec<wire.Leaf>) -> Option<Vec<Vec<u8>>> needs { Chain } {
     let proof = Chain.way(root, account, from)
-    let count = row.leaves.len()
-    if count == 0 { return .Some(move proof) }
-    let last = Chain.way(root, account, row.leaves[count - 1].key)
+    if leaves.is_empty() { return .Some(move proof) }
+    let last = Chain.way(root, account, leaves[leaves.len() - 1].key)
     if proof.is_empty() || last.is_empty() { return .None }
     add_way(mut proof, last)
     .Some(move proof)
@@ -179,7 +202,7 @@ priv fn slots(g: wire.GetSlots) -> wire.Slots needs { Chain } {
         size += 100
         let is_part = from != [0; 32] || row.is_cut || to != [0xff; 32]
         if is_part {
-            let proof = proof_of(g.root, .Some(account), from, row) ?? break
+            let proof = proof_of(g.root, .Some(account), from, row.leaves) ?? break
             out.proof = move proof
         }
         out.accounts.push(row.leaves)
@@ -194,7 +217,9 @@ priv fn codes(g: wire.GetCodes) -> wire.Parts needs { Chain } {
     let size: u64 = 0
     for hash in g.hashes {
         if size >= most && size > 0 { break }
-        let .Some(code) = Chain.code(hash) else { continue }
+        // No chain keeps the empty code, and everybody has it.
+        let found: Option<Vec<u8>> = if hash == NO_CODE { .Some([]) } else { Chain.code(hash) }
+        let .Some(code) = move found else { continue }
         if size + code.len() > MOST_SENT { break }
         size += code.len() + 1
         parts.push(move code)
