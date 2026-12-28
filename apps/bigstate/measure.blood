@@ -167,6 +167,52 @@ fn import(dir: str, w: World, config: kv.Config, blocks: Vec<Vec<u8>>, every: u6
     fault.is_empty()
 }
 
+/// How long the parts of a flush or a merge took, in microseconds. What needs the lock of the database in the client is apart.
+struct Parts { all: u64, locked: u64, longest: u64, run: u64, commit: u64 }
+
+priv fn Parts.add_locked(mut p: Parts, start: u64) needs { std.sys.Clock } {
+    let time = (std.sys.Clock.now() - start) / 1000
+    p.locked += time
+    p.longest = std.num.max(p.longest, time)
+}
+
+/// Does what is due: at first a flush, later one merge. None if there is nothing to do.
+priv fn one_step(mut db: kv.KvDb, is_flush: bool) -> Option<Parts> needs { std.sys.Fs, std.sys.Clock } fails { kv.Error } {
+    let p = Parts { all: 0, locked: 0, longest: 0, run: 0, commit: 0 }
+    let begin = std.sys.Clock.now()
+    let c = if is_flush {
+        let .Some(log) = db.begin_flush()? else { return .None }
+        p.add_locked(begin)
+        log.make()
+        let start = std.sys.Clock.now()
+        let job = db.put_aside(move log)?
+        p.add_locked(start)
+        let start = std.sys.Clock.now()
+        let c = kv.FlushJob.run(move job)
+        p.run = (std.sys.Clock.now() - start) / 1000
+        c
+    } else {
+        let .Some(job) = db.begin_merge()? else { return .None }
+        p.add_locked(begin)
+        let start = std.sys.Clock.now()
+        let c = kv.MergeJob.run(move job)
+        p.run = (std.sys.Clock.now() - start) / 1000
+        c
+    }
+    let start = std.sys.Clock.now()
+    db.stage(mut c)
+    p.add_locked(start)
+    let start = std.sys.Clock.now()
+    c.commit()
+    p.commit = (std.sys.Clock.now() - start) / 1000
+    let start = std.sys.Clock.now()
+    db.install(mut c)
+    p.add_locked(start)
+    c.finish()?
+    p.all = (std.sys.Clock.now() - begin) / 1000
+    .Some(p)
+}
+
 /// Looks at each step of the housekeeping. After every `every` blocks it closes the store and does the steps in the database itself:
 /// how long each one takes, and how much it reads and writes.
 fn steps(dir: str, w: World, config: kv.Config, blocks: Vec<Vec<u8>>, every: u64) -> bool
@@ -196,13 +242,7 @@ fn steps(dir: str, w: World, config: kv.Config, blocks: Vec<Vec<u8>>, every: u64
             loop {
                 let before = files("$dir/state")?
                 let old = db.stats()
-                let start = std.sys.Clock.now()
-                let is_more = if is_first { db.flush()?; true } else { db.compact_step()? }
-                let time = (std.sys.Clock.now() - start) / 1000
-                if !is_more { break }
-                let again = std.sys.Clock.now()
-                db.remap_tables()?
-                let remap = (std.sys.Clock.now() - again) / 1000
+                let .Some(p) = one_step(mut db, is_first)? else { if is_first { is_first = false; continue }; break }
                 let after = files("$dir/state")?
                 let gone: u64 = 0
                 let come: u64 = 0
@@ -218,7 +258,7 @@ fn steps(dir: str, w: World, config: kv.Config, blocks: Vec<Vec<u8>>, every: u64
                     while from < 4 && new.level_bytes[from] >= old.level_bytes[from] { from += 1 }
                     "step from level $from"
                 }
-                say("  $what: ${ms(time)} ms and ${ms(remap)} to map it, $gone files with ${read / 1_000_000} MB in, $come with ${written / 1_000_000} MB out. Levels (MB/files):$levels")
+                say("  $what: ${ms(p.all)} ms, ${ms(p.locked)} with the lock, at most ${ms(p.longest)} at once, ${ms(p.run)} for the files, ${ms(p.commit)} for the list, $gone files with ${read / 1_000_000} MB in, $come with ${written / 1_000_000} MB out. Levels (MB/files):$levels")
                 is_first = false
             }
         } catch { e => { db.close_quiet(); fail e } }

@@ -18,21 +18,22 @@ priv fn is_of_amsterdam(network: rpc.Network, block: [u8]) -> bool {
     network.fork_at(header.timestamp) == .Amsterdam
 }
 
-/// Does the database's housekeeping a moment after the head has moved, when the consensus client has its answer and the next block is
-/// some seconds away. It ends when the tasks around it are cancelled.
+/// Writes the tables in memory to files, when they are full enough: rather soon if the head hasn't moved for a moment, since then the
+/// consensus client has its answer and the next block is some seconds away. Nobody waits for this. It ends when the tasks around it are
+/// cancelled.
 pub fn keep_house(
     shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>,
 ) needs { std.sys.Fs, std.sys.Clock } {
+    store.set_keeper(states, true)
+    defer store.set_keeper(states, false)
     let before = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
-    let is_due = false
+    let quiet: u64 = 0
     while !std.tasks.scope_cancelled() {
-        std.sys.Clock.sleep(std.time.millis(200))
+        std.sys.Clock.sleep(std.time.millis(50))
         let now = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
-        if now != before { before = now; is_due = true; continue }
-        if !is_due { continue }
-        is_due = false
-        // A fault here is remembered by the node, and everybody who asks for something hears of it.
-        try { store.rest(states)? } catch { store.Broken { .. } => { let _ = std.sync.Shared.with_mutex(shared) { mut n => n.failed("the state can't be written") } } }
+        quiet = if now == before { quiet + 1 } else { 0 }
+        before = now
+        try { store.rest_tables(states, quiet >= 4)? } catch { store.Broken { .. } => cant_write(shared) }
     }
 }
 
@@ -41,6 +42,20 @@ priv fn signers_of(shared: std.sync.Shared<std.sync.Mutex<Node>>) -> std.sync.Sh
 }
 
 priv fn let_go_of(move signers: std.sync.Shared<senders.Table>) { std.sync.Shared.release(move signers) }
+
+/// Merges files when there are too many, beside `keep_house` and as long as it.
+pub fn keep_files(shared: std.sync.Shared<std.sync.Mutex<Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>) needs { std.sys.Fs, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let is_done = try { !store.rest_merges(states)? } catch { store.Broken { .. } => { cant_write(shared); true } }
+        if is_done { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+}
+
+/// The node remembers a fault of the housekeeping, and everybody who asks for something hears of it.
+priv fn cant_write(shared: std.sync.Shared<std.sync.Mutex<Node>>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = std.sync.Shared.with_mutex(shared) { mut n => n.failed("the state can't be written") }
+    std.sys.Clock.sleep(std.time.millis(1000))
+}
 
 pub layer NodeChain(
     shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>,

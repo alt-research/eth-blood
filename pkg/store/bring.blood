@@ -1,0 +1,84 @@
+/// Whole files for the database, for whoever has a lot of rows in order: a state that comes from other nodes. They need no log, no table
+/// in memory and no merging. Beside them, ranges of keys that go at once, and ranges that many tasks can read at the same time.
+///
+/// All of this works beside the node's reads and batches, and none of it holds the lock of the database for long.
+namespace store
+
+/// Begins a file. It takes rows with `add`, each key after the one before, and says with `size` how large it is by now. Then `finish`
+/// brings it to the disk, or `leave` throws it away. Several can be under way, each in its own task. What isn't in the database when the
+/// program ends goes away at the next start.
+fn new_file(states: std.sync.Shared<std.sync.Mutex<Database>>) -> kv.FileMaker needs { std.sys.Fs } fails { kv.Error } {
+    let place = std.sync.Shared.with_mutex(states) { mut i => i.db.new_place()? }
+    kv.FileMaker.new(place)?
+}
+
+/// Puts files into the database: all of them, or none if this fails or says false. When it returns they are on the disk, and so is all
+/// that was written before. False if they can't be taken, since there is already something between the first and the last key of one of
+/// them, or since two of them overlap. Something deleted counts too, so clear the range first.
+fn add_files(states: std.sync.Shared<std.sync.Mutex<Database>>, move files: Vec<kv.NewFile>) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
+    defer Work.release(move work)
+    let (c, is_refused) = std.sync.Shared.with_mutex(work.list) { mut _n =>
+        let job = std.sync.Shared.with_mutex(states) { mut i => i.db.begin_add(move files) }
+        let (c, is_refused) = kv.AddJob.run(move job)
+        bring_in(states, mut c)
+        (c, is_refused)
+    }
+    c.finish()?
+    !is_refused
+}
+
+/// Removes all that is in these ranges, their first and last keys included. Files that lie in one go as a whole, and only those at its
+/// ends are written again. When it returns, that is on the disk. Merges wait meanwhile.
+fn clear_ranges(states: std.sync.Shared<std.sync.Mutex<Database>>, ranges: Vec<kv.KeyRange>) needs { std.sys.Fs } fails { kv.Error } {
+    let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
+    defer Work.release(move work)
+    std.sync.Shared.with_mutex(work.merges) { mut _n =>
+        loop {
+            let done = std.sync.Shared.with_mutex(work.list) { mut _n =>
+                let begun = std.sync.Shared.with_mutex(states) { mut i =>
+                    let is_in_memory = false
+                    for r in ranges { is_in_memory = is_in_memory || i.db.is_in_memory(r)? }
+                    if is_in_memory { Option<kv.ClearJob>.None } else { Option.Some { value: i.db.begin_clear(ranges.clone()) } }
+                }
+                let .Some(job) = begun else { return Option<kv.Change>.None }
+                let c = kv.ClearJob.run(move job)
+                bring_in(states, mut c)
+                Option.Some { value: move c }
+            }
+            if move done is .Some(c) { return c.finish()? }
+            write_table(states)?
+        }
+    }
+}
+
+/// The rows of a range that are here now, `from` included and `to` not, one after the other for `each` until it says false. The answer
+/// is the key to go on with, or none if there are no more. It may stop earlier than `each` says, so go on until there is no key.
+pub fn rows(states: std.sync.Shared<std.sync.Mutex<Database>>, from: [u8], to: [u8], each: |[u8], [u8]| -> bool) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { kv.Error } {
+    if std.sync.Shared.with_mutex(states, { mut i => i.db.rows(from, to)? }) is .Some(r) { return r.each(each)? }
+    // Some files aren't mapped, so this holds the lock.
+    let next: Option<Vec<u8>> = .None
+    std.sync.Shared.with_mutex(states) { mut i =>
+        let _ = i.db.scan_each_while(.Some(from), .Some(to)) { key, value =>
+            let goes_on = each(key, value)
+            if !goes_on {
+                let after = std.slice.to_vec(key)
+                after.push(0)
+                next = .Some(move after)
+            }
+            goes_on
+        }?
+    }
+    next
+}
+
+fn Disk.new_file(d: Disk) -> kv.FileMaker needs { std.sys.Fs } fails { kv.Error } { new_file(d.inside)? }
+
+fn Disk.add_files(d: Disk, move files: Vec<kv.NewFile>) -> bool needs { std.sys.Fs } fails { kv.Error } { add_files(d.inside, move files)? }
+
+fn Disk.clear_ranges(d: Disk, ranges: Vec<kv.KeyRange>) needs { std.sys.Fs } fails { kv.Error } { clear_ranges(d.inside, ranges)? }
+
+fn Disk.rows(d: Disk, from: [u8], to: [u8], each: |[u8], [u8]| -> bool) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    rows(d.inside, from, to, each)?
+}

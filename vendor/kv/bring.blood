@@ -1,0 +1,303 @@
+/// Files that somebody else writes, with rows in order, and the database takes as they are. And ranges that it lets go of at once.
+///
+/// Both are changes of the list of files, like a merge, and they go through the same steps: [[KvDb.begin_add]] or [[KvDb.begin_clear]] with
+/// the lock, `run` without it, and then the [[Change]]. But from the beginning to `install` nobody else may change the list. And for as
+/// long as ranges are being cleared, no merge may be under way.
+///
+/// The rows of such a file count as older than everything else. So a snapshot from before sees them too.
+namespace kv
+
+/// What a new file needs of the database
+pub struct FilePlace { priv dir: str, priv opts: Config, priv id: u32 }
+
+/// A file that is being written. Several may be at the same time, each by its own task.
+pub linear struct FileMaker { priv dir: str, priv id: u32, priv sink: SstSink, priv last: std.bytes.Bytes }
+
+/// A file that is whole and on the disk, but not yet in the database. If it never gets there, opening the database removes it.
+pub linear struct NewFile { priv dir: str, priv meta: SstFileMeta, priv table: OpenTable }
+
+/// New files on their way into the list
+pub linear struct AddJob { priv c: Change, priv files: Vec<NewFile>, priv set: Option<std.sync.Shared<Files>>, priv verify: VerifyMode, priv is_refused: bool }
+
+/// Ranges on their way out
+pub linear struct ClearJob {
+    priv c: Change,
+    priv opts: Config,
+    priv ranges: Vec<KeyRange>,
+    /// Files that a range ends in, as far as their first and last keys tell
+    priv cuts: Vec<SstFileMeta>,
+    priv set: Option<std.sync.Shared<Files>>,
+    priv ids: IdRange,
+}
+
+/// All keys from the first to the last one, both included
+pub struct KeyRange { pub first: Vec<u8>, pub last: Vec<u8> }
+
+priv fn is_less(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is std.Ordering.Less }
+
+priv fn KeyRange.has(r: KeyRange, key: [u8]) -> bool { !is_less(key, r.first.view_of()) && !is_less(r.last.view_of(), key) }
+
+/// A number for a new file. This needs the lock of the database, and everything until [[KvDb.begin_add]] doesn't.
+pub fn KvDb.new_place(mut db: KvDb) -> FilePlace fails { Error } { FilePlace { dir: db.dir.clone(), opts: db.opts, id: db.manifest.alloc_id()? } }
+
+pub fn FileMaker.new(p: FilePlace) -> FileMaker needs { std.sys.Fs } fails { Error } {
+    let f: FileMaker = FileMaker { dir: p.dir.clone(), id: p.id, sink: SstSink.new(), last: std.bytes.Bytes.new() }
+    // Such files are large and stay as they are for long, so they are like those of the lower levels.
+    let begun: std.Result<(), Error> = try SstSink.open(
+        mut f.sink, p.dir, p.id, sst_opts_for_level(p.opts, 3u8), p.opts.target_file_bytes, p.opts.target_file_bytes / 64u64, SST_STREAM_BOUND,
+    )
+    if begun is .Err(error) { f.leave(); fail error }
+    f
+}
+
+/// Adds a row. Each key has to come after the one before. Fails with `Error.Usage` if it doesn't, or if the value is so long that the
+/// database would keep it apart.
+pub fn FileMaker.add(mut f: FileMaker, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
+    if key.len == 0u64 || key.len > MAX_KEY_LEN || value.len >= 1024u64 { fail Error.Usage }
+    if f.sink.entries() > 0u64 && !is_less(f.last.view_of(), key) { fail Error.Usage }
+    f.sink.add(key, 0u64, ValueKind.Put, value)?
+    assign_bytes(mut f.last, key)
+}
+
+/// About how many bytes the file has by now
+pub fn FileMaker.size(f: FileMaker) -> u64 { f.sink.estimated_file_bytes() }
+
+/// Writes the rest. The file is on the disk then. None if it has no rows.
+pub fn FileMaker.finish(move f: FileMaker) -> Option<NewFile> needs { std.sys.Fs } fails { Error } {
+    let FileMaker { dir, id, sink, .. } = move f
+    let made: std.Result<Option<(SstFileMeta, OpenTable)>, Error> = try sink.install_if_entries(dir, id, 0u8)
+    sink.close()
+    match move made {
+        .Ok(.Some((meta, table))) => Option.Some { value: NewFile { dir, meta, table } }
+        .Ok(.None) => Option<NewFile>.None
+        .Err(error) => fail error
+    }
+}
+
+pub fn FileMaker.leave(move f: FileMaker) needs { std.sys.Fs } {
+    let FileMaker { sink, .. } = move f
+    sink.close()
+}
+
+/// Removes a file that isn't wanted after all.
+pub fn NewFile.leave(move f: NewFile) needs { std.sys.Fs } {
+    let NewFile { dir, table, .. } = move f
+    close_and_remove_table(dir, move table)
+}
+
+/// Sees to it that everything that was written before is on the disk, so that no later change gets there without it.
+priv fn KvDb.sync_before(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
+    if db.wal.is_poisoned() { fail Error.Poisoned }
+    if db.wal.is_ahead() { db.wal.sync_stable()? }
+    db.sure_seq = db.manifest.next_seq - 1u64
+}
+
+/// Whether a table in memory has any version of a key in this range, also a deletion
+priv fn mem_has_between(t: MemTable, r: KeyRange) -> bool fails { Error } {
+    if t.is_empty() { return false }
+    let it: MemIter = MemIter.new()
+    it.seek(t, r.first.view_of())?
+    it.valid() && r.has(t.iter_key(it))
+}
+
+/// Whether something in memory lies in this range. It has to go to a file before the range can be cleared.
+pub fn KvDb.is_in_memory(db: KvDb, r: KeyRange) -> bool fails { Error } {
+    if mem_has_between(db.mem, r)? { return true }
+    let .Some(m) = db.aside else { return false }
+    match std.sync.Shared.with(m, { t => try mem_has_between(t, r) }) {
+        .Ok(found) => found
+        .Err(error) => fail error
+    }
+}
+
+/// Whether a file has any version of a key in this range. Its first and last keys may be on both sides of it.
+priv fn LookTable.has_between(t: LookTable, r: KeyRange) -> bool needs { std.sys.Fs } fails { Error } {
+    let it: TableIter = TableIter.new_raw()
+    let sought: std.Result<(), Error> = std.sync.Mutex.with(t.map) { mut m => try table_iter_seek_parts(mut it, m, t.meta, r.first.view_of()) }
+    if sought is .Err(error) { fail error }
+    it.valid() && r.has(it.key_view())
+}
+
+/// The same for any of the files
+fn Files.has_between(f: Files, r: KeyRange) -> bool needs { std.sys.Fs } fails { Error } {
+    for i: u64 in 0u64..f.rows.len() {
+        let row: FileRow = f.rows[i]
+        if f.begins_after(row, r.last.view_of(), key_prefix_be(r.last.view_of())) || f.ends_before(row, r.first.view_of(), key_prefix_be(r.first.view_of())) { continue }
+        if f.has_at(row.slot.to_u64(), r)? { return true }
+    }
+    false
+}
+
+fn Files.file_has(f: Files, id: u32, r: KeyRange) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(slot) = f.table_slots.get_cloned(id) else { fail Error.Corrupt }
+    f.has_at(slot, r)?
+}
+
+priv fn Files.has_at(f: Files, slot: u64, r: KeyRange) -> bool needs { std.sys.Fs } fails { Error } {
+    match std.sync.Shared.with(f.tables[slot], { t => try t.has_between(r) }) {
+        .Ok(found) => found
+        .Err(error) => fail error
+    }
+}
+
+// ---- adding files
+
+/// Begins to add files, all of them or none. They are refused if the database has anything between the first and the last key of one, or
+/// if two of them overlap. `run` finds that out in the files, and this in memory.
+pub fn KvDb.begin_add(mut db: KvDb, move files: Vec<NewFile>) -> AddJob needs { std.sys.Fs } {
+    let j: AddJob = AddJob { c: Change.new(db.dir.clone()), files, set: .None, verify: db.opts.verify_on_open, is_refused: false }
+    let done: std.Result<(), Error> = try {
+        if !db.has_files() || db.is_staged { fail Error.Usage }
+        db.sync_before()?
+        for i: u64 in 0u64..j.files.len_linear() {
+            let r: KeyRange = KeyRange { first: owned_vec(j.files[i].meta.min_key.view_of()), last: owned_vec(j.files[i].meta.max_key.view_of()) }
+            if db.is_in_memory(r)? { j.is_refused = true }
+            for n: u64 in 0u64..i {
+                if ranges_overlap(j.files[n].meta.min_key.view_of(), j.files[n].meta.max_key.view_of(), r.first.view_of(), r.last.view_of()) { j.is_refused = true }
+            }
+            j.files[i].meta.level = db.lowest_free_level(r)
+        }
+        if db.files is .Some(f) { swap_files(mut j.set, Option.Some { value: std.sync.Shared.share(f) }) }
+    }
+    if done is .Err(error) { j.c.fault = Option.Some { value: error } }
+    j
+}
+
+/// The lowest level where no file overlaps with these keys, and none will when the merge that is under way ends
+priv fn KvDb.lowest_free_level(db: KvDb, r: KeyRange) -> u8 {
+    let l: u64 = NUM_LEVELS - 1u64
+    while l > 0u64 {
+        let is_soon_taken: bool = false
+        if db.merging_to is .Some((level, m)) {
+            is_soon_taken = level.to_u64() == l && ranges_overlap(m.first.view_of(), m.last.view_of(), r.first.view_of(), r.last.view_of())
+        }
+        if !is_soon_taken && overlapping_ids(db.manifest.levels[l].view_of(), r.first.view_of(), r.last.view_of()).is_empty() { return l.to_u8() }
+        l -= 1u64
+    }
+    0u8
+}
+
+/// Looks into the files that are there, and maps the new ones. True beside the change if they are refused. Then nothing changes, and the
+/// new files are gone.
+pub fn AddJob.run(move j: AddJob) -> (Change, bool) needs { std.sys.Fs } {
+    let AddJob { c, files, set, verify, is_refused } = move j
+    if c.fault is .None && !is_refused {
+        let found: std.Result<bool, Error> = try {
+            let found: bool = false
+            for i: u64 in 0u64..files.len_linear() {
+                let r: KeyRange = KeyRange { first: owned_vec(files[i].meta.min_key.view_of()), last: owned_vec(files[i].meta.max_key.view_of()) }
+                if set is .Some(f) {
+                    match std.sync.Shared.with(f, { x => try x.has_between(r) }) { .Ok(it) => found = found || it, .Err(error) => fail error }
+                }
+            }
+            found
+        }
+        match found { .Ok(it) => is_refused = it, .Err(error) => c.fault = Option.Some { value: error } }
+    }
+    if move set is .Some(f) { close_files(move f) }
+    if is_refused || c.fault is .Some(_) {
+        for f in move files { f.leave() }
+        return (c, is_refused)
+    }
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    for f in move files {
+        let NewFile { meta, table, .. } = move f
+        c.made.push(move meta)
+        tables.push_linear(move table)
+    }
+    c.take_new(verify, move tables, Vec.new_linear<OpenBlob>())
+    (c, false)
+}
+
+// ---- clearing ranges
+
+/// Begins to clear ranges. None of their keys may be in memory. See [[KvDb.is_in_memory]].
+pub fn KvDb.begin_clear(mut db: KvDb, move ranges: Vec<KeyRange>) -> ClearJob needs { std.sys.Fs } {
+    let j: ClearJob = ClearJob {
+        c: Change.new(db.dir.clone()), opts: db.opts, ranges, cuts: Vec.new<SstFileMeta>(), set: .None, ids: IdRange { first: 0u32, end: 0u32 },
+    }
+    let done: std.Result<(), Error> = try {
+        if !db.has_files() || db.is_staged || db.is_merging { fail Error.Usage }
+        for i: u64 in 0u64..j.ranges.len() { if db.is_in_memory(j.ranges[i])? { fail Error.Usage } }
+        db.sync_before()?
+        db.is_merging = true
+        j.c.is_merge = true
+        for l: u64 in 0u64..NUM_LEVELS {
+            for i: u64 in 0u64..db.manifest.levels[l].len() {
+                let m: SstFileMeta = db.manifest.levels[l][i]
+                if j.ranges.any({ r => r.has(m.min_key.view_of()) && r.has(m.max_key.view_of()) }) { j.c.gone.push(m.id); continue }
+                if j.ranges.any({ r => ranges_overlap(m.min_key.view_of(), m.max_key.view_of(), r.first.view_of(), r.last.view_of()) }) { j.cuts.push(dup_sst_meta(m)) }
+            }
+        }
+        // What is left of a file can come in as many parts as there are ranges, and one more.
+        j.ids = db.manifest.reserve(1u64 + j.cuts.len() * (j.ranges.len() + 1u64))?
+        if db.files is .Some(f) { swap_files(mut j.set, Option.Some { value: std.sync.Shared.share(f) }) }
+    }
+    if done is .Err(error) { j.c.fault = Option.Some { value: error } }
+    j
+}
+
+/// Writes what is left of the files that lie in a range only in part. A file that only begins before a range and ends after it stays.
+pub fn ClearJob.run(move j: ClearJob) -> Change needs { std.sys.Fs } {
+    let ClearJob { c, opts, ranges, cuts, set, ids } = move j
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    if c.fault is .None {
+        let plan: ManifestState = plan_with(ids)
+        let done: std.Result<(), Error> = try {
+            for i: u64 in 0u64..cuts.len() {
+                let is_hit: bool = false
+                if set is .Some(f) {
+                    for n: u64 in 0u64..ranges.len() {
+                        match std.sync.Shared.with(f, { x => try x.file_has(cuts[i].id, ranges[n]) }) {
+                            .Ok(it) => is_hit = is_hit || it
+                            .Err(error) => fail error
+                        }
+                    }
+                }
+                if !is_hit { continue }
+                c.gone.push(cuts[i].id)
+                c.cut_file(opts, cuts[i], ranges.view_of(), mut plan, mut tables)?
+            }
+        }
+        if done is .Err(error) { c.fault = Option.Some { value: error } }
+        if plan.next_file_id > ids.end { c.fault = Option.Some { value: Error.Exhausted } }
+    }
+    if move set is .Some(f) { close_files(move f) }
+    c.take_new(opts.verify_on_open, move tables, Vec.new_linear<OpenBlob>())
+    c
+}
+
+/// Copies the rows of a file that lie in no range. Where rows are left out, a new file begins, so that none of them spans a range.
+priv fn Change.cut_file(mut c: Change, opts: Config, old: SstFileMeta, ranges: [KeyRange], mut plan: ManifestState, mut tables: Vec<OpenTable>)
+    needs { std.sys.Fs } fails { Error } {
+    let inputs: Vec<OpenTable> = open_inputs(c.dir, [dup_sst_meta(old)])?
+    defer close_all_tables(move inputs)
+    let sink: SstSink = SstSink.new()
+    defer sink.close()
+    let it: TableIter = TableIter.new_raw()
+    table_iter_seek_first_parts(mut it, inputs[0u64].backing, inputs[0u64].meta)?
+    let id: u32 = 0u32
+    while it.valid() {
+        let is_out: bool = false
+        for r in ranges { if r.has(it.key_view()) { is_out = true } }
+        if is_out {
+            if id != 0u32 { c.end_part(mut sink, id, old, mut tables)?; id = 0u32 }
+        } else {
+            if id == 0u32 {
+                id = plan.alloc_id()?
+                SstSink.open(mut sink, c.dir, id, sst_opts_for_level(opts, old.level), old.file_size, old.entries, SST_STREAM_BOUND)?
+            }
+            sink.add(it.key_view(), it.seq(), it.kind(), it.val_view())?
+        }
+        table_iter_next_parts(mut it, inputs[0u64].backing, inputs[0u64].meta)?
+    }
+    if id != 0u32 { c.end_part(mut sink, id, old, mut tables)? }
+}
+
+priv fn Change.end_part(mut c: Change, mut sink: SstSink, id: u32, old: SstFileMeta, mut tables: Vec<OpenTable>) needs { std.sys.Fs } fails { Error } {
+    let (meta, table) = sink.install(c.dir, id, old.level)?
+    c.made.push(move meta)
+    tables.push_linear(move table)
+    // It takes the place of the old one, which counts in level 0.
+    c.places.push((id, old.id))
+}

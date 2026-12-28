@@ -1,0 +1,135 @@
+/// Files from outside, cleared ranges and reads of ranges, all beside batches and the housekeeping
+namespace store
+
+/// A row's number with a letter for the table before it and a value that shows which round wrote it
+priv fn far_key(table: u8, n: u64) -> Vec<u8> { word_key(table, small(n)) }
+
+priv fn far_value(n: u64, round: u64) -> Vec<u8> { Vec.filled(8 + n % 90, ((n + round) % 251).to_u8()) }
+
+priv fn open_by_hand() -> Disk needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open_with("/db", BY_HAND)?
+    if (try db.remap_tables()) is .Err(e) { db.close_quiet(); fail e }
+    Disk.new(move db, 8192)
+}
+
+/// Writes the rows from one number to another into files of about 3,000 bytes and adds each. True if all were taken.
+priv fn bring_rows(states: std.sync.Shared<std.sync.Mutex<Database>>, table: u8, first: u64, end: u64, round: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let n = first
+    while n < end {
+        let f = new_file(states)?
+        while n < end && f.size() < 3000 {
+            if (try f.add(far_key(table, n), far_value(n, round))) is .Err(e) { f.leave(); fail e }
+            n += 1
+        }
+        let made = f.finish()?
+        let files: Vec<kv.NewFile> = Vec.new_linear<kv.NewFile>()
+        if move made is .Some(it) { files.push_linear(move it) }
+        if !add_files(states, move files)? { return false }
+    }
+    true
+}
+
+/// How many rows of a table there are from one number to another, or none if one of them is wrong or out of order
+priv fn count_rows(states: std.sync.Shared<std.sync.Mutex<Database>>, table: u8, first: u64, end: u64, round: u64) -> Option<u64> needs { std.sys.Fs } fails { kv.Error } {
+    let (from, to) = (far_key(table, first), far_key(table, end))
+    let (n, is_right) = (first, true)
+    // Every 100 rows it stops and goes on, as if it had enough.
+    while rows(states, from, to, { key, value =>
+        is_right = is_right && std.slice.eq(key, far_key(table, n)) && std.slice.eq(value, far_value(n, round))
+        n += 1
+        n % 100 != 0
+    })? is .Some(next) { from = next }
+    if is_right { .Some(n - first) } else { .None }
+}
+
+/// The database never writes a table to a file by itself.
+priv const BY_HAND: kv.Config = kv.Config { memtable_bytes: 1 << 26, l0_trigger: 2, l1_max_bytes: 16384, level_ratio: 2, target_file_bytes: 8192, auto_compact: false }
+
+/// Four tasks write files, one keeps house, and this one writes batches. How often something went wrong.
+priv fn all_at_once(states: std.sync.Shared<std.sync.Mutex<Database>>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let (is_over, bad) = (std.sync.Atomic<bool>.new(false), std.sync.Atomic<u64>.new(0))
+    scope {
+        let house = fork { while !is_over.load(.Acquire) { if (try rest(states)) is .Err(_) { let _ = bad.fetch_add(1000, .Relaxed) } } }
+        let work = fork {
+            std.tasks.par_for([0u64, 2000, 4000, 6000]) { n =>
+                if (try bring_rows(states, 0x61, n, n + 2000, 1)).ok() != .Some(true) { let _ = bad.fetch_add(1, .Relaxed) }
+            }
+        }
+        for n in 0..2000 {
+            let batch = kv.WriteBatch.new()
+            batch.put(far_key(0x73, n), far_value(n, 2))
+            let is_done = try {
+                make_room(states)?
+                std.sync.Shared.with_mutex(states) { mut i => i.db.write_batch(batch)? }
+            }
+            if is_done is .Err(_) { let _ = bad.fetch_add(1, .Relaxed) }
+        }
+        std.tasks.Task.join_ok(move work)
+        is_over.store(true, .Release)
+        std.tasks.Task.join_ok(move house)
+    }
+    bad.load(.Acquire)
+}
+
+/// Sixteen readers with a part each. Whether each found all of its rows
+priv fn read_at_once(states: std.sync.Shared<std.sync.Mutex<Database>>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let parts = std.tasks.par_map(Vec.from_fn(16, { i: u64 => 500 * i })) { n => (try count_rows(states, 0x61, n, n + 500, 1)).ok() ?? .None }
+    parts.all({ it => it == .Some(500) })
+}
+
+test "files are added by four tasks while others write batches, keep house and read" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let d = open_by_hand()?
+        defer d.close_quiet()
+        assert all_at_once(d.inside) == 0
+        assert read_at_once(d.inside)
+        assert count_rows(d.inside, 0x73, 0, 2000, 2)? == .Some(2000)
+    }
+}
+
+test "files are refused where something is, and taken after the range is cleared" {
+    provide { std.sys.MemFs } {
+        let d = open_by_hand()?
+        defer d.close_quiet()
+        assert bring_rows(d.inside, 0x61, 0, 1000, 1)?
+        // In a file, in memory, and only as a mark that something was deleted
+        assert !bring_rows(d.inside, 0x61, 999, 1100, 2)?
+        d.put(far_key(0x61, 1500), far_value(1500, 1))?
+        assert !bring_rows(d.inside, 0x61, 1490, 1510, 2)?
+        let batch = kv.WriteBatch.new()
+        batch.delete(far_key(0x61, 1600))
+        d.write_batch(batch)?
+        assert !bring_rows(d.inside, 0x61, 1590, 1610, 2)?
+        assert count_rows(d.inside, 0x61, 0, 1000, 1)? == .Some(1000)
+
+        d.put(far_key(0x73, 7), far_value(7, 1))?
+        d.clear_ranges([kv.KeyRange { first: far_key(0x61, 300), last: far_key(0x61, 5000) }])?
+        assert count_rows(d.inside, 0x61, 0, 300, 1)? == .Some(300)
+        assert count_rows(d.inside, 0x61, 300, 9000, 1)? == .Some(0)
+        assert d.get(far_key(0x73, 7))? == .Some(far_value(7, 1))
+        assert bring_rows(d.inside, 0x61, 300, 1700, 2)?
+        assert count_rows(d.inside, 0x61, 300, 1700, 2)? == .Some(1400)
+        // What was begun and isn't wanted
+        let f = d.new_file()?
+        if (try f.add(far_key(0x61, 8000), [1])) is .Err(e) { f.leave(); fail e }
+        if move f.finish()? is .Some(it) { it.leave() }
+    }
+}
+
+test "added files are there after a new start" {
+    provide { std.sys.MemFs } {
+        {
+            let d = open_by_hand()?
+            defer d.close_quiet()
+            assert bring_rows(d.inside, 0x61, 0, 1700, 1)?
+            d.clear_ranges([kv.KeyRange { first: far_key(0x61, 300), last: far_key(0x61, 1699) }])?
+            assert bring_rows(d.inside, 0x61, 300, 1700, 2)?
+        }
+        let d = open_by_hand()?
+        defer d.close_quiet()
+        assert count_rows(d.inside, 0x61, 0, 300, 1)? == .Some(300)
+        assert count_rows(d.inside, 0x61, 300, 1700, 2)? == .Some(1400)
+        assert d.get(far_key(0x61, 8000))? is .None
+        assert bring_rows(d.inside, 0x61, 7990, 8010, 2)?
+    }
+}

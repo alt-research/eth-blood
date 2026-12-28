@@ -70,28 +70,6 @@ priv fn open_pread_backing(path: str) -> TableBacking needs { std.sys.Fs } fails
     backing_from_pread(move fd, len)
 }
 
-/// Map `b`'s open descriptor read-only via [[backing_map_same_fd]] (re-statting it through
-/// `std.sys.Fs.stat_fd` so a file shrunk or extended since open fails `Error.Corrupt`), then
-/// always close `b`.
-priv fn map_validated(move b: TableBacking) -> TableBacking needs { std.sys.Fs } fails { Error } {
-    let mapped: std.Result<TableBacking, Error> = try {
-        std.Result.Ok { value: backing_map_same_fd(b)? }
-    } catch { e => std.Result.Err { error: e } }
-    match move mapped {
-        .Err(error) => { let _ = (try backing_close(move b)).ok(); fail error }
-        .Ok(value) => backing_with_fd(move value, move b)
-    }
-}
-
-/// The map of `made` with the open file of `from`: the index and the filter come from the map, and blocks from the file.
-priv fn backing_with_fd(move made: TableBacking, move from: TableBacking) -> TableBacking needs { std.sys.Fs } {
-    let TableBacking { kind, map, fd: none, len, bytes } = move made
-    let TableBacking { map: empty, fd, .. } = move from
-    let _ = (try empty.close()).ok()
-    kv_fd_close_quiet(move none)
-    TableBacking { kind, map, fd: move fd, len, bytes }
-}
-
 /// Maps the file `b`'s descriptor already names, read-only, leaving `b` open: the map covers the
 /// very file that was validated, never whatever a path names now.
 priv fn backing_map_same_fd(b: TableBacking) -> TableBacking needs { std.sys.Fs } fails { Error } {
@@ -165,13 +143,15 @@ priv fn backing_read_exact(b: TableBacking, off: u64, len: u64, mut dst: std.byt
         backing_read_exact_slice(b, off, len, mut dst)?
         return
     }
-    backing_pread(b, off, len, mut dst)?
+    match b.fd {
+        .Some(fd) => fd_read_exact(fd, backing_len(b), off, len, mut dst)?
+        .None => { dst.clear(); fail if fits_to(backing_len(b), off, len) { Error.Io } else { Error.Corrupt } }
+    }
 }
 
-/// The same, but always with the open file
-priv fn backing_pread(b: TableBacking, off: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+/// The same from an open file of `total` bytes
+priv fn fd_read_exact(fd: std.os.Fd, total: u64, off: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     errdefer dst.clear()
-    let total: u64 = backing_len(b)
     if !fits_to(total, off, len) { fail Error.Corrupt }
     dst.clear()
     if len == 0u64 { return }
@@ -179,10 +159,7 @@ priv fn backing_pread(b: TableBacking, off: u64, len: u64, mut dst: std.bytes.By
     let got: u64 = 0u64
     while got < len {
         let before: u64 = dst.len()
-        let n: u64 = match b.fd {
-            .Some(fd) => try { std.sys.Fs.read_at(fd, off + got, len - got, mut dst)? } catch { _ => fail Error.Io }
-            .None => fail Error.Io
-        }
+        let n: u64 = try { std.sys.Fs.read_at(fd, off + got, len - got, mut dst)? } catch { _ => fail Error.Io }
         if n == 0u64 || n > len - got || dst.len() != before + n { fail Error.Corrupt }
         got = got + n
     }
