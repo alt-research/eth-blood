@@ -41,20 +41,46 @@ pub struct Board {
     /// The bytes of all long answers together, and for each connection the number of the last request with one and its bytes
     priv held: std.sync.Atomic<u64>
     priv answers: Vec<std.sync.Atomic<u64>>
-    /// The places for work that takes much memory
+    /// The places for work that takes much memory, and how many wait for one
     priv deep: std.sync.Semaphore
+    priv waiting: std.sync.Atomic<u64>
 }
 
 /// How many proofs of states whose nodes have to be made are at work at once. Each can take 250 MB.
 const MOST_DEEP: u64 = 2
+/// How many may wait for them. Two take 4 to 5 seconds, and a request has 20, so more would mostly wait in vain.
+const MOST_WAITING: u64 = 4
 
-/// Waits for one of those places. Says no if this request is over before there is one.
-pub fn enter_deep(board: std.sync.Shared<Board>, it: Ticket) -> bool {
-    while !std.sync.Shared.with(board, { b => b.deep.acquire_timeout(1, std.time.millis(20)) }) {
-        if std.sync.Shared.with(board, { b => b.has(it) }) { return false }
-    }
-    true
+/// What whoever comes after them hears, and with which number (EIP-1474: limit exceeded)
+pub const BUSY: str = "too many proofs of old states at once, ask again in a few seconds"
+pub const BUSY_CODE: i32 = -32005
+
+@derive(Copy, Eq, Show)
+pub enum Entry {
+    Entered
+    /// The request was over before there was a place.
+    Over
+    /// Too many wait already.
+    Busy
 }
+
+/// Waits for one of those places, unless too many do.
+pub fn enter_deep(board: std.sync.Shared<Board>, it: Ticket) -> Entry {
+    if std.sync.Shared.with(board, { b => b.deep.try_acquire(1) }) { return .Entered }
+    if std.sync.Shared.with(board, { b => b.waiting.fetch_add(1, .AcqRel) }) >= MOST_WAITING {
+        std.sync.Shared.with(board) { b => let _ = b.waiting.fetch_sub(1, .AcqRel) }
+        return .Busy
+    }
+    let out: Entry = .Entered
+    while !std.sync.Shared.with(board, { b => b.deep.acquire_timeout(1, std.time.millis(20)) }) {
+        if std.sync.Shared.with(board, { b => b.has(it) }) { out = .Over; break }
+    }
+    std.sync.Shared.with(board) { b => let _ = b.waiting.fetch_sub(1, .AcqRel) }
+    out
+}
+
+/// How many wait for one now
+pub fn Board.many_wait(b: Board) -> u64 { b.waiting.load(.Acquire) }
 
 pub fn leave_deep(board: std.sync.Shared<Board>) { std.sync.Shared.with(board) { b => b.deep.release(1) } }
 
@@ -70,7 +96,10 @@ pub fn Board.new(places: u64) -> Board {
         rested.push(std.sync.Atomic.new(0u64))
         answers.push(std.sync.Atomic.new(0u64))
     }
-    Board { last: move last, rested: move rested, blocks: std.sync.Atomic.new(0u64), held: std.sync.Atomic.new(0u64), answers: move answers, deep: std.sync.Semaphore.new(MOST_DEEP) }
+    Board {
+        last: move last, rested: move rested, blocks: std.sync.Atomic.new(0u64), held: std.sync.Atomic.new(0u64), answers: move answers, deep: std.sync.Semaphore.new(MOST_DEEP),
+        waiting: std.sync.Atomic.new(0u64),
+    }
 }
 
 /// A request's number and the size of its answer in one word, so that both change at once. The number loses all beyond 2^40, but it is only

@@ -55,6 +55,35 @@ priv fn hex(x: u64) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+/// Writes everything in the newest log once more that no batch says was on the disk, and waits for it. Once a sync has failed, Linux takes
+/// what it couldn't write for written: whoever reads the file still sees it, and the next sync says that all is well. So a client that starts
+/// again after such a fault would go on from blocks that a loss of power still takes. Bytes that are written anew get to the disk, or the
+/// sync says that they don't.
+priv fn write_again(dir: str, mut db: kv.KvDb) needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
+    let id = db.log_id()
+    // The newest batch of all says how far its log was on the disk. If it is in an older log, the newest one has none.
+    let mark = read_mark(db.get(LOG_KEY)? ?? [])
+    let sure = if mark is .Some(it) && it.log == id.to_u64() { it.sure } else { 0 }
+    let path = "$dir/wal-${hex(id.to_u64())}.log"
+    let log = std.sys.Fs.read(path)?
+    let body = unmark(log)
+    let at: u64 = 0
+    while kv.internal.wal_frame_at(body, at) is .Some(frame) {
+        if frame.base_seq + frame.op_count.to_u64() > sure + 1 { break }
+        at = frame.end
+    }
+    let from = place_in_log(at)
+    if from >= log.len() { return }
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    while from < log.len() {
+        let many = std.sys.Fs.write_at(fd, from, log[from..log.len()])?
+        if many == 0 { fail kv.Error.Io }
+        from += many
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
 /// Repairs the newest log. There are two if a table was on its way from memory to a file. Then the older one was on the disk before
 /// anything went into the newer one, so if it isn't whole, no loss of power has done that, and nothing gets repaired.
 priv fn repair(dir: str) -> Option<u64> needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {

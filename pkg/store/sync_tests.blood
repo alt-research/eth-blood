@@ -238,13 +238,12 @@ priv fn can_step(mut s: Store, mut model: Model, number: u64, seed: u64) -> bool
     try { step(mut s, mut model, number, seed)?; true } catch { _ => false }
 }
 
-/// Runs blocks that don't wait, lets the disk fail at its `at`th write or sync, and cuts the power. Says what is wrong, and whether all
-/// blocks came through before.
-priv fn fail_soon(at: u64, seed: u64, mut is_through: bool) -> Option<str> needs { std.sim.Disk } fails { std.sys.IoError } {
+/// Runs blocks that don't wait on a disk with such faults, and cuts the power. Says what is wrong, and whether all blocks came through before.
+priv fn fail_soon(faults: std.sim.SimFsFaults, seed: u64, mut is_through: bool) -> Option<str> needs { std.sim.Disk } fails { std.sys.IoError } {
     let model = new_model()
     let (done, sure): (u64, u64) = (0, 0)
     let wrong: Option<str> = .None
-    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: at % 2 == 0 })
+    std.sim.Disk.faults(faults)
     provide { std.sys.SimFs } {
         try {
             let s = Store.open("/db", SMALL)?
@@ -268,7 +267,7 @@ priv fn fail_soon(at: u64, seed: u64, mut is_through: bool) -> Option<str> needs
     }
     if wrong is .Some(_) { return wrong }
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-    std.sim.Disk.crash(at * 7919 + seed)
+    std.sim.Disk.crash((faults.eio_at + faults.space + faults.short_write_at) * 7919 + seed)
     provide { std.sys.SimFs } {
         try {
             let s = Store.open("/db", SMALL)?
@@ -286,10 +285,34 @@ test "the disk fails at any write or sync beside the blocks" {
     let is_through = false
     let at: u64 = 1
     while !is_through {
-        if provide { std.sim.SimDisk } { fail_soon(at, 5, mut is_through)? } is .Some(what) { bad.push("$at: $what\n") }
+        let faults = std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: at % 2 == 0 }
+        if provide { std.sim.SimDisk } { fail_soon(faults, 5, mut is_through)? } is .Some(what) { bad.push("$at: $what\n") }
         at += 1
     }
-    assert bad == "" && at > 30
+    assert bad == ""
+    assert at > 30
+}
+
+test "the disk is full at any time, or takes only a part of a write" {
+    let bad = ""
+    let is_through = false
+    let space: u64 = 1000
+    while !is_through {
+        if provide { std.sim.SimDisk } { fail_soon(std.sim.SimFsFaults { eio_at: 0, space }, 6, mut is_through)? } is .Some(what) { bad.push("$space bytes: $what\n") }
+        space += 733
+    }
+    assert bad == ""
+    assert space > 30_000
+    // A write that takes only half of its bytes counts as failed.
+    let at: u64 = 1
+    is_through = false
+    while !is_through {
+        let faults = std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: at }
+        if provide { std.sim.SimDisk } { fail_soon(faults, 7, mut is_through)? } is .Some(what) { bad.push("$at short: $what\n") }
+        at += 1
+    }
+    assert bad == ""
+    assert at > 15
 }
 
 test "bytes in a block that look like a batch don't count" {
@@ -360,6 +383,42 @@ test "a sector that is lost among zeros counts as lost" {
     }
 }
 
+/// What a system has done with the bytes of a log. Linux tells whoever syncs that the disk couldn't take them. Then it takes them for written:
+/// they are still there to read, and the next sync says that all is well.
+priv enum Byte { OnDisk, Waits, Lost }
+
+/// For each log that somebody has written to, by its inode. `syncs` counts them, and the one with number `fails_at` fails.
+priv struct Forgetful { fails_at: u64, syncs: u64 = 0, logs: std.Map<u64, Vec<Byte>> }
+
+priv layer ForgetfulFs(state: std.sync.Shared<std.sync.Mutex<Forgetful>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let many = std.sys.Fs.write_at(fd, at, bytes)?
+        let inode = std.sys.Fs.stat_fd(fd)?.inode
+        std.sync.Shared.with_mutex(state) { mut it =>
+            let all = it.logs.remove(inode) ?? []
+            while all.len() < at { all.push(.OnDisk) }
+            // Nobody changes bytes of a log that are on the disk already, so writing them once more changes nothing.
+            for i in at..at + many { if i == all.len() { all.push(.Waits) } else if !(all[i] is .OnDisk) { all[i] = .Waits } }
+            let _ = it.logs.put(inode, move all)
+        }
+        many
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let inode = std.sys.Fs.stat_fd(fd)?.inode
+        let is_fine = std.sync.Shared.with_mutex(state) { mut it =>
+            let all = it.logs.remove(inode) ?? return true
+            it.syncs += 1
+            let is_fine = it.syncs != it.fails_at
+            for i in 0..all.len() { if all[i] is .Waits { all[i] = if is_fine { .OnDisk } else { .Lost } } }
+            let _ = it.logs.put(inode, move all)
+            is_fine
+        }
+        if !is_fine { fail std.sys.io_of(std.os.EIO, "a log") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
 /// How it went with a sync that may fail, and a flush at the worst moment: the system has told somebody of the failure, but the database
 /// doesn't know of it yet.
 priv enum Race { Earlier, Synced, Right, Wrong(str) }
@@ -421,4 +480,73 @@ test "no new log begins after a sync that has failed" {
         at += 1
     }
     assert bad == "" && right > 0
+}
+
+/// Copies the store as it is if the client is killed now. What the disk never got is there to read or, if the power went, reads as zeros.
+priv fn copy_folder(state: std.sync.Shared<std.sync.Mutex<Forgetful>>, from: str, to: str, has_power: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(to)?
+    for it in std.sys.Fs.list(from)? {
+        let bytes = std.sys.Fs.read("$from/${it.name}")?
+        let inode = std.sys.Fs.stat("$from/${it.name}")?.inode
+        let how = std.sync.Shared.with_mutex(state, { mut f => f.logs.remove(inode) }) ?? []
+        if !has_power { for i in 0..how.len() { if !(how[i] is .OnDisk) { bytes[i] = 0 } } }
+        std.sys.Fs.write("$to/${it.name}", bytes)?
+        let new = std.sys.Fs.stat("$to/${it.name}")?.inode
+        if !how.is_empty() { std.sync.Shared.with_mutex(state) { mut f => let _ = f.logs.put(new, move how) } }
+    }
+}
+
+/// Blocks until the disk fails, then a kill, more blocks after a new start, and the power goes. Says what is wrong, and in `syncs` how many
+/// there were until then.
+priv fn go_on_after_fault(at: u64, mut syncs: u64) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = std.sync.Shared.new_mutex(Forgetful { fails_at: at, logs: std.Map.new() })
+    defer std.sync.Shared.release_mutex(move state)
+    let model = new_model()
+    let (done, sure): (u64, u64) = (0, 0)
+    let config = kv.Config { durability: .Ordered }
+    let folders = ["/first", "/second", "/cut"]
+    let wrong = provide { ForgetfulFs(state) } {
+        try {
+            for turn in 0..2 {
+                let s = Store.open(folders[turn], config)?
+                defer s.close_quiet()
+                set_syncer(s.db.inside, true)
+                if turn == 1 && s.head().number + 1 != done { return .Some("block ${s.head().number} after a kill, and not ${done - 1}") }
+                for _ in 0..6 {
+                    step(mut s, mut model, done, 1000 * done)?
+                    done += 1
+                    if done % 2 == 1 { continue }
+                    if (try sync_log(s.db.inside)).is_err() { break }
+                    sure = done
+                }
+                copy_folder(state, folders[turn], folders[turn + 1], turn == 0)?
+            }
+            Option<str>.None
+        } catch { _ => .None }
+    }
+    syncs = std.sync.Shared.with_mutex(state) { mut it => it.syncs }
+    if wrong is .Some(_) { return wrong }
+    // If the disk failed at the second start, there was none.
+    if !std.sys.Fs.exists("/cut")? { return if at > 3 && syncs >= at { .None } else { .Some("a start fails") } }
+    try {
+        let s = Store.open("/cut", config)?
+        defer s.close_quiet()
+        let here = if s.is_new() { 0 } else { s.head().number + 1 }
+        if here < sure || here > done { return .Some("$here blocks after $done, and $sure were synced") }
+        if here > 0 && s.head().root != model.roots[here - 1] { return .Some("not the state of block ${here - 1}") }
+        s.examine()?
+    } catch { kv.Error.Corrupt => .Some("the log has a gap after the loss of power"), _ => .Some("the store doesn't open after the loss of power") }
+}
+
+test "a new start doesn't believe what an earlier sync couldn't write" {
+    let bad = ""
+    let at: u64 = 1
+    loop {
+        let syncs: u64 = 0
+        if provide { std.sys.MemFs } { go_on_after_fault(at, mut syncs)? } is .Some(what) { bad.push("$at: $what\n") }
+        if syncs < at { break }
+        at += 1
+    }
+    assert bad == ""
+    assert at > 6
 }
