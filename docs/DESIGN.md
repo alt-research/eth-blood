@@ -116,6 +116,18 @@ The tasks read through the service `state.Source`, which has one layer for a sto
 
 No task reads anymore when the block is over, whether it ended well or not, since the tasks are joined first (`pkg/chain/helped.blood`). Only then does the store write. So all of them see the state before the block without holding a snapshot, and a block that fails or that goes back to another branch leaves nothing of them behind. What stays from block to block is a memory of codes, each known by its hash. It has a lock of its own. A read takes the database's lock only to look into the tables in memory and to see which files there are, and reads the files without it, so that slow disks don't make the tasks wait for one another (`pkg/store/look.blood`).
 
+### Which transactions run ahead, and who runs them
+
+A run ahead has a price beside the transaction's own work: somebody writes down what it leaves, the others hear of it, and the block compares and takes it. On a server that was 8 µs for each plain transfer, and the block needs 1 to 3 µs to run one itself. In a block with 2,857 transfers of one sender, each one depends on the one before, so everybody ran after the same account. That block took 51 ms with 12 helpers and 27 without. So:
+
+- **What only moves ether doesn't run ahead** (`is_simple`): a transaction to an account without code, with no input, access list, blobs or delegations. A helper reads the two accounts, 16 transactions at a time, so that the block doesn't wait for the disk. If it finds a code at the target, the transaction runs ahead like any other. Whoever sends something else in the same block and gets ether from such a transaction may not have been able to pay before, so the others are told of these gifts at the start (`show_gifts`).
+- **One task runs the transactions of a sender, one after the other** (`run_line`). They almost always depend on each other, at least by the nonce. The second one may begin only when the first one has run, ahead or in the block.
+- **Small blocks get fewer helpers** (`worth`): one for each 2^20 of gas, and one for each 64 that only move ether.
+- **Only news that may matter wakes somebody.** If nobody has begun a transaction that comes later, a changed guess makes nothing old (`Signals.furthest`).
+- **What a lock guards is small.** Blood moves all of it out of its place and back at every look ([BLOOD.md](BLOOD.md)), and tasks without work look at all places. What a transaction has left takes 800 bytes, so it lies in a list of one behind the lock.
+
+None of this decides what is right. That is still only `World.agrees`.
+
 ### What a hostile block can do
 
 A block could be made so that nothing that runs ahead is of any use. The worst ones have contracts that read a slot which the transaction before has changed: with the right value they end at once, and with a wrong guess they go on until all of their gas is burnt. Without the limits below such a block took 40 times as long as without runs ahead. So:
@@ -167,7 +179,7 @@ A call names a part of the caller's memory as its input. Whoever copies that for
 | The identity, with all of the gas | 21.6 | 6.9 | 9.7 |
 | Addition on bn254, with all of the gas | 3,700 | 13.5 | 22.7 |
 
-The idea to let a transaction read what the last one before it has written, and to run it again if that changes, is Block-STM's. Reth takes results that ran ahead in the same way, with balances that are added, and so does eth-rattle. Unlike Block-STM, the block here has one task that goes through it in order, so nothing has to be marked for others to wait, and nobody has to find out when all is done.
+The idea to let a transaction read what the last one before it has written, and to run it again if that changes, is Block-STM's. Reth takes results that ran ahead in the same way, with balances that are added, and so does eth-rattle. Unlike Block-STM, the block here has one task that goes through it in order, so nothing has to be marked for others to wait, and nobody has to find out when all is done. The gas for each helper is eth-rattle's number, and to run a sender's transactions one after the other is an idea of Nethermind's.
 
 ## Blocks with witnesses
 
