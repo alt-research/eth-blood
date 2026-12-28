@@ -30,6 +30,8 @@ pub fn FillBatch.note(mut b: FillBatch, bytes: [u8]) { b.batch.put(note_key(), b
 /// Beside the head's record
 priv fn note_key() -> Vec<u8> { [0x6d, 1] }
 
+fn oldest_key() -> Vec<u8> { [0x6d, 2] }
+
 /// Reads and writes the parts, beside the store and without the lock that this may be behind
 pub linear struct Filler { priv db: Disk }
 
@@ -51,9 +53,10 @@ pub fn Store.begin_fill(mut s: Store) needs { std.sys.Fs } fails { kv.Error } {
     batch.delete(note_key())
     s.db.write_batch(batch)?
     std.sync.Shared.with_mutex(s.db.inside) { mut i =>
-        i.held = .None
         let old = std.mem.replace(mut i.past, Vec.new_linear<Kept>())
-        for it in move old { let_go(mut i.db, move it) }
+        i.held = .None
+        // Whoever still reads one of the old states can go on.
+        for it in move old { if i.pins.contains(it.id) { i.past.push_linear(move it) } else { let_go(mut i.db, move it) } }
     }
     s.is_whole = false
     s.is_filling = true
@@ -83,14 +86,17 @@ pub fn Store.end_fill(mut s: Store, head: Head, headers: Vec<(Head, Vec<u8>)>, b
         batch.put(number_key(it.number), it.hash.to_be_bytes())
     }
     batch.put(block_key(head.hash), block)
-    // It counts as known. What it changed isn't known, so nobody can go back before it.
+    // This block counts as known, and the one from before doesn't anymore, since nobody can go back to it.
+    batch.delete(changes_key(s.head.hash))
     batch.put(changes_key(head.hash), state.Changes { accounts: [], codes: [] }.encode())
     batch.put(head_key(), encode_head(head, VERSION))
+    batch.put(oldest_key(), uint.U256.from_u64(head.number).to_be_bytes()[24..])
     batch.delete(note_key())
     s.db.write_batch(batch)?
     s.head = head
     s.is_whole = true
     s.is_filling = false
+    s.oldest = head.number
     s.trie = mpt.Trie.new(head.root)
 }
 
