@@ -1,0 +1,182 @@
+/// A state that changes from block to block, for tests, and what the stock has to look like for it
+namespace snap
+
+/// A small generator of numbers (splitmix64), so that each seed gives the same test
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let x = seed
+    x = (x ^ x >> 30) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ x >> 27) * 0x94d0_49bb_1331_11eb
+    x ^ x >> 31
+}
+
+priv fn random_word(mut seed: u64) -> uint.U256 {
+    uint.U256.from_limbs([next(mut seed), next(mut seed), next(mut seed), next(mut seed)])
+}
+
+/// The key of a leaf. Some have nearly all of their way in common, so there are extensions, and nodes inside of others.
+priv fn some_key(mut seed: u64) -> uint.U256 {
+    let key = random_word(mut seed)
+    if next(mut seed) % 8 != 0 { return key }
+    let family = uint.U256.from_u64(next(mut seed) % 3 + 1).shl(250)
+    family.bit_or(uint.U256.from_u64(next(mut seed) % 0x400))
+}
+
+priv struct Person { nonce: u64, code: Option<u64>, slots: std.BTreeMap<uint.U256, Vec<u8>> }
+
+struct World { people: std.BTreeMap<uint.U256, Person>, codes: Vec<Vec<u8>>, seed: u64 }
+
+priv fn World.some_slot(mut w: World, mut to: Person) {
+    let value = state.encode_value(uint.U256.from_u64(1 + next(mut w.seed) % if next(mut w.seed) % 2 == 0 { 100 } else { 0xffff_ffff }))
+    to.slots.insert(some_key(mut w.seed), move value)
+}
+
+priv fn World.add_person(mut w: World) {
+    let it = Person { nonce: next(mut w.seed) % 1000, code: .None, slots: std.BTreeMap.new() }
+    let kind = next(mut w.seed) % 100
+    let count: u64 = if kind < 60 { 0 } else if kind < 98 { 1 + next(mut w.seed) % 20 } else { 200 + next(mut w.seed) % 1500 }
+    for _ in 0..count { w.some_slot(mut it) }
+    if next(mut w.seed) % 4 == 0 { it.code = .Some(next(mut w.seed) % w.codes.len()) }
+    w.people.insert(some_key(mut w.seed), move it)
+}
+
+fn World.new(seed: u64, count: u64) -> World {
+    let w = World { people: std.BTreeMap.new(), codes: [], seed }
+    for i in 0..20 {
+        let code: Vec<u8> = [0x5b, i.to_u8()]
+        for _ in 0..next(mut w.seed) % 700 { code.push((next(mut w.seed) & 0xff).to_u8()) }
+        w.codes.push(move code)
+    }
+    for _ in 0..count { w.add_person() }
+    w
+}
+
+/// One of the people, or nobody if there are none left
+priv fn World.any_key(mut w: World) -> Option<uint.U256> {
+    let from = random_word(mut w.seed)
+    let after = w.people.range_cloned(.Included(from), .Unbounded)
+    if !after.is_empty() { return .Some(after[0].0) }
+    if w.people.first_key_value_cloned() is .Some(it) { .Some(it.0) } else { .None }
+}
+
+/// What a block may do
+fn World.change(mut w: World, count: u64) {
+    for _ in 0..count {
+        let what = next(mut w.seed) % 10
+        if what == 0 { w.add_person(); continue }
+        let .Some(key) = w.any_key() else { return }
+        let .Some(it) = w.people.remove(key) else { return }
+        if what == 1 { continue }
+        if what < 6 { it.nonce += 1 }
+        if what == 6 { it.code = .Some(next(mut w.seed) % w.codes.len()) }
+        if what > 6 {
+            for _ in 0..1 + next(mut w.seed) % 5 {
+                w.some_slot(mut it)
+                let from = random_word(mut w.seed)
+                let some = it.slots.range_cloned(.Included(from), .Unbounded)
+                if !some.is_empty() && next(mut w.seed) % 3 != 0 { let _ = it.slots.remove(some[0].0) }
+            }
+            if next(mut w.seed) % 10 == 0 { it.slots = std.BTreeMap.new() }
+        }
+        w.people.insert(key, move it)
+    }
+}
+
+/// What the stock has to have in the end. The tries are made by `mpt.Trie`, which the sync doesn't use for that.
+fn World.ideal(w: World) -> (uint.U256, Shelf) fails { mpt.Missing } {
+    let out = Shelf.new()
+    let top = mpt.Trie.new(mpt.EMPTY_ROOT)
+    for (key, it) in w.people.entries_cloned() {
+        let t = mpt.Trie.new(mpt.EMPTY_ROOT)
+        for (slot, value) in it.slots.entries_cloned() {
+            out.make(.Leaf { owner: .Some(key), key: slot, value: value.clone() })
+            t.set(slot, value.clone())?
+        }
+        let r = state.Record { nonce: it.nonce, balance: uint.U256.from_u64(key.low_u64() % 1000), root: t.seal(), code: state.NO_CODE }
+        out.keep_nodes(.Some(key), t.take_written())
+        if it.code is .Some(i) {
+            r.code = evm.keccak(w.codes[i])
+            out.make(.Code { hash: r.code, bytes: w.codes[i].clone() })
+        }
+        out.make(.Leaf { owner: .None, key, value: r.encode() })
+        top.set(key, r.encode())?
+    }
+    let root = top.seal()
+    out.keep_nodes(.None, top.take_written())
+    (root, move out)
+}
+
+priv fn Shelf.keep_nodes(mut s: Shelf, owner: Option<uint.U256>, all: Vec<mpt.Written>) {
+    for it in all {
+        if it.bytes.is_empty() { s.make(.NoNode { owner, place: it.place }) } else {
+            s.make(.Node { owner, place: it.place, bytes: it.bytes.clone() })
+        }
+    }
+}
+
+/// The same state for the nodes that serve it
+fn Shelf.as_state(s: Shelf, root: uint.U256) -> net.MemoryState {
+    let out = net.MemoryState { root: root.to_be_bytes(), accounts: [], slots: [], codes: [] }
+    for (at, value) in s.leaves.entries_cloned() {
+        let leaf = wire.Leaf { key: at.key.to_be_bytes(), value: value.clone() }
+        if !at.is_slot {
+            out.accounts.push(move leaf)
+            continue
+        }
+        let account = at.owner.to_be_bytes()
+        if out.slots.is_empty() || out.slots[out.slots.len() - 1].account != account {
+            out.slots.push(net.MemorySlots { account, leaves: [] })
+        }
+        let i = out.slots.len() - 1
+        out.slots[i].leaves.push(move leaf)
+    }
+    for (_, bytes) in s.codes.entries_cloned() { out.codes.push(bytes.clone()) }
+    out
+}
+
+/// Whether all leaves and nodes are the same, and all codes of the second one are here
+fn Shelf.fits(s: Shelf, ideal: Shelf) -> bool {
+    if s.leaves.entries_cloned() != ideal.leaves.entries_cloned() || s.nodes.entries_cloned() != ideal.nodes.entries_cloned() { return false }
+    for (hash, bytes) in ideal.codes.entries_cloned() { if s.codes.get_cloned(hash) != .Some(bytes.clone()) { return false } }
+    true
+}
+
+/// Whether the rule of `stock.blood` holds: below each node there is what it says, and nothing else.
+fn Shelf.keeps_rule(s: Shelf) -> bool {
+    for (at, bytes) in s.nodes.entries_cloned() {
+        let place = mpt.Place { key: at.key, depth: at.depth }
+        let shape = try { mpt.read_shape(place, bytes)? } catch { mpt.BadNode { .. } => { return false } }
+        for it in shape.named {
+            let .Some(own) = s.nodes.get_cloned(Spot { is_slot: at.is_slot, owner: at.owner, key: it.place.key, depth: it.place.depth }) else { return false }
+            if evm.keccak(own) != it.hash { return false }
+        }
+        for it in shape.leaves {
+            if s.leaves.get_cloned(Spot { is_slot: at.is_slot, owner: at.owner, key: it.key, depth: 64 }) != .Some(it.value.clone()) { return false }
+            if at.is_slot { continue }
+            let r = try { state.read_record(it.value)? } catch { evm.NotRlp { .. } => { return false } }
+            if r.code != state.NO_CODE && !s.codes.contains(r.code) { return false }
+            let top = s.nodes.get_cloned(spot(.Some(it.key), uint.U256.ZERO, 0))
+            if r.root == mpt.EMPTY_ROOT {
+                if top is .Some(_) || !s.row_is_empty(.Some(it.key), uint.U256.ZERO, uint.U256.MAX) { return false }
+            } else if top is .Some(own) {
+                if evm.keccak(own) != r.root { return false }
+            } else { return false }
+        }
+        let owner: Option<uint.U256> = if at.is_slot { .Some(at.owner) } else { .None }
+        for (from, to) in shape.gaps(place) { if !s.row_is_empty(owner, from, to) { return false } }
+        for it in shape.bare { if s.nodes.contains(spot(owner, it.key, it.depth)) { return false } }
+    }
+    true
+}
+
+/// Whether there is neither a leaf nor a node between these keys
+priv fn Shelf.row_is_empty(s: Shelf, owner: Option<uint.U256>, from: uint.U256, to: uint.U256) -> bool {
+    let (low, high) = (spot(owner, from, 0), spot(owner, to, 64))
+    if !s.leaves.range_cloned(.Included(low), .Included(high)).is_empty() { return false }
+    for (at, _) in s.nodes.range_cloned(.Included(low), .Included(high)) {
+        let place = mpt.Place { key: at.key, depth: at.depth }
+        if place.last().le(to) { return false }
+    }
+    true
+}

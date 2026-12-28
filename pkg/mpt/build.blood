@@ -1,0 +1,118 @@
+/// Makes a trie from all of its leaves, which come in the order of their keys. It keeps only the nodes on the way to the last
+/// leaf in memory, so a trie may have any size.
+namespace mpt
+
+/// How the node above names one: by its hash, or by all of its bytes if these are fewer than 32. Nothing if `len` is 0.
+@derive(Copy)
+priv struct Link { bytes: [u8; 32], len: u8 }
+
+/// A branch that isn't finished yet
+@derive(Copy)
+priv struct Level { depth: u64, links: [Link; 16], is_open: bool }
+
+priv struct Pending { key: uint.U256, value: Vec<u8>, is_open: bool }
+
+pub struct Builder {
+    /// From the root down
+    priv levels: Vec<Level>
+    priv last: Option<Pending>
+    /// The nodes that are finished, each after those below it. Whoever uses the builder takes them out.
+    pub done: Vec<Written>
+}
+
+pub fn Builder.new() -> Builder { Builder { levels: [], last: .None, done: [] } }
+
+/// Adds the next leaf. If it is open, something that belongs to it isn't here. Then no node above it is given out.
+pub fn Builder.add(mut b: Builder, key: uint.U256, value: Vec<u8>, is_open: bool) {
+    let before: Option<uint.U256> = if b.last is .Some(it) { .Some(it.key) } else { .None }
+    if before is .Some(old) { b.close(old, shared(old, key)) }
+    b.last = .Some(Pending { key, value: value.clone(), is_open })
+}
+
+/// Ends the trie, and gives its root. The builder is a new one after that.
+pub fn Builder.finish(mut b: Builder) -> uint.U256 {
+    let before: Option<uint.U256> = if b.last is .Some(it) { .Some(it.key) } else { .None }
+    let .Some(old) = before else { return EMPTY_ROOT }
+    if !b.levels.is_empty() { b.close(old, b.levels[0].depth) }
+    let link = Link { bytes: [0; 32], len: 0 }
+    if b.levels.is_empty() {
+        let .Some(it) = std.mem.replace(mut b.last, Option<Pending>.None) else { return EMPTY_ROOT }
+        link = b.seal_leaf(it, 0)
+    } else {
+        let .Some(top) = b.levels.try_pop() else { return EMPTY_ROOT }
+        link = b.seal_branch(top, old, 0)
+    }
+    b.last = .None
+    uint.U256.from_be_bytes(link.bytes)
+}
+
+/// Finishes the last leaf and every branch below the depth `until`. `key` is that of the last leaf.
+priv fn Builder.close(mut b: Builder, key: uint.U256, until: u64) {
+    let .Some(it) = std.mem.replace(mut b.last, Option<Pending>.None) else { return }
+    let depth = b.make_level(until)
+    let link = b.seal_leaf(it, depth + 1)
+    b.hang(key, depth, link, it.is_open)
+    while b.levels[b.levels.len() - 1].depth > until {
+        let .Some(done) = b.levels.try_pop() else { return }
+        let above = b.make_level(until)
+        let link = b.seal_branch(done, key, above + 1)
+        b.hang(key, above, link, done.is_open)
+    }
+}
+
+/// The depth of the deepest branch, which is a new one at `until` if all others are higher
+priv fn Builder.make_level(mut b: Builder, until: u64) -> u64 {
+    let count = b.levels.len()
+    if count > 0 && b.levels[count - 1].depth >= until { return b.levels[count - 1].depth }
+    b.levels.push(Level { depth: until, links: [Link { bytes: [0; 32], len: 0 }; 16], is_open: false })
+    until
+}
+
+priv fn Builder.hang(mut b: Builder, key: uint.U256, depth: u64, link: Link, is_open: bool) {
+    let i = b.levels.len() - 1
+    b.levels[i].links[nibble(key, depth)] = link
+    if is_open { b.levels[i].is_open = true }
+}
+
+priv fn Builder.seal_leaf(mut b: Builder, it: Pending, depth: u64) -> Link {
+    let items: Vec<u8> = []
+    push_way(mut items, it.key, depth, KEY_LEN, true)
+    evm.push_bytes(mut items, it.value)
+    b.seal_one(evm.as_list(items), it.key, depth, it.is_open)
+}
+
+/// Seals a branch, and the extension that leads to it if it isn't right at `depth`.
+priv fn Builder.seal_branch(mut b: Builder, l: Level, key: uint.U256, depth: u64) -> Link {
+    let items: Vec<u8> = Vec.with_capacity(532)
+    for i in 0..16 { push_name(mut items, l.links[i]) }
+    items.push(0x80)
+    let link = b.seal_one(evm.as_list(items), key, l.depth, l.is_open)
+    if l.depth == depth { return link }
+    let items: Vec<u8> = []
+    push_way(mut items, key, depth, l.depth, false)
+    push_name(mut items, link)
+    b.seal_one(evm.as_list(items), key, depth, l.is_open)
+}
+
+priv fn push_name(mut out: Vec<u8>, link: Link) {
+    if link.len == 0 {
+        out.push(0x80)
+    } else if link.len == 32 {
+        out.push(0xa0)
+        out.push_bytes(link.bytes)
+    } else {
+        out.push_bytes(link.bytes[0..link.len.to_u64()])
+    }
+}
+
+priv fn Builder.seal_one(mut b: Builder, move bytes: Vec<u8>, key: uint.U256, depth: u64, is_open: bool) -> Link {
+    let link = Link { bytes: [0; 32], len: 32 }
+    if bytes.len() >= 32 || depth == 0 {
+        link.bytes = std.crypto.keccak256(bytes)
+        if !is_open { b.done.push(Written { place: Place.new(key, depth), bytes: move bytes }) }
+        return link
+    }
+    for i in 0..bytes.len() { link.bytes[i] = bytes[i] }
+    link.len = bytes.len().to_u8()
+    link
+}

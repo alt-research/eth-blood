@@ -1,0 +1,224 @@
+/// Finds out what is wrong in a state, from its root down, and puts it right.
+///
+/// If the node at a place has the hash that the one above names, then all below it is right too, by the rule in `stock.blood`. So only
+/// ways to something wrong are followed. The right node comes from others. What it doesn't lead to goes, and it is written itself when
+/// all below it is right.
+namespace snap
+
+/// Something that has to be at a place, or a code
+@derive(Copy)
+struct Want { owner: Option<uint.U256>, place: mpt.Place, hash: uint.U256, is_code: bool, above: u64 }
+
+/// A right node, while something below it is still wrong
+priv struct Open { owner: Option<uint.U256>, place: mpt.Place, hash: uint.U256, bytes: Vec<u8>, missing: u64, above: u64 }
+
+struct Heal {
+    /// What nobody has looked for yet. The last one is next, so there are never many.
+    left: Vec<Want>
+    /// What isn't here, so others have to be asked
+    missing: Vec<Want>
+    /// How many others are being asked for now
+    asked: u64
+    open: std.Map<u64, Open>
+    last_id: u64
+    draft: Draft
+    /// Right nodes from states before this one. Many of them are in this one too.
+    spare: std.Map<uint.U256, Vec<u8>>
+    spare_size: u64
+    /// How many nodes and codes others have given
+    given: u64
+}
+
+/// How many bytes of nodes from earlier states are kept
+priv const MOST_SPARE: u64 = 0x400_0000
+/// How much is looked for ahead
+priv const MOST_MISSING: u64 = 8192
+
+fn Heal.new() -> Heal {
+    Heal {
+        left: [], missing: [], asked: 0, open: std.Map.new(), last_id: 0, draft: Draft.new(), spare: std.Map.new(), spare_size: 0,
+        given: 0,
+    }
+}
+
+/// Begins with the state that has this root. What is right already stays.
+fn Heal.start(mut h: Heal, root: uint.U256) {
+    for id in h.open.keys() {
+        let .Some(it) = h.open.remove(id) else { continue }
+        if h.spare_size > MOST_SPARE {
+            h.spare = std.Map.new()
+            h.spare_size = 0
+        }
+        h.spare_size += 100 + it.bytes.len()
+        h.spare.insert(it.hash, it.bytes.clone())
+    }
+    h.left = [Want { owner: .None, place: TOP, hash: root, is_code: false, above: 0 }]
+    h.missing = []
+    h.asked = 0
+}
+
+/// Whether all of the state is right
+fn Heal.is_done(h: Heal) -> bool { h.left.is_empty() && h.missing.is_empty() && h.asked == 0 }
+
+/// Looks for some of what is wanted, and says whether that was of any use.
+fn Heal.look(mut h: Heal, most: u64) -> bool needs { Stock } fails { Trouble } {
+    let count: u64 = 0
+    while count < most && h.missing.len() < MOST_MISSING {
+        let .Some(it) = h.left.try_pop() else { break }
+        count += 1
+        if it.is_code {
+            if Stock.has_code(it.hash)? { h.close(it.above) } else { h.missing.push(it) }
+            continue
+        }
+        if Stock.node(it.owner, it.place)? is .Some(bytes) && evm.keccak(bytes) == it.hash {
+            h.close(it.above)
+        } else if h.spare.get_cloned(it.hash) is .Some(bytes) {
+            h.open_node(it, bytes)?
+        } else {
+            h.missing.push(it)
+        }
+    }
+    h.draft.write()?
+    count > 0
+}
+
+/// Up to so many nodes to ask one other node for, or codes. Each has to come back to `take` or `give_back`.
+fn Heal.next(mut h: Heal, most: u64) -> Vec<Want> {
+    let out: Vec<Want> = []
+    let rest: Vec<Want> = []
+    while h.missing.try_pop() is .Some(it) {
+        if out.len() < most && (out.is_empty() || out[0].is_code == it.is_code) { out.push(it) } else { rest.push(it) }
+        if out.len() == most { break }
+    }
+    h.missing.append_copy(rest)
+    h.asked += out.len()
+    out
+}
+
+/// Nobody has given it.
+fn Heal.give_back(mut h: Heal, it: Want) {
+    h.asked -= 1
+    h.missing.push(it)
+}
+
+/// It has come, and has the right hash.
+fn Heal.take(mut h: Heal, it: Want, bytes: Vec<u8>) needs { Stock } fails { Trouble } {
+    h.asked -= 1
+    h.given += 1
+    if it.is_code {
+        h.draft.add(.Code { hash: it.hash, bytes: bytes.clone() })
+        h.close(it.above)
+        return
+    }
+    h.open_node(it, bytes)?
+    h.draft.write_if_long()?
+}
+
+/// Whether something belongs to one of these keys, that is a node or a leaf of the shape
+priv fn touches(s: mpt.Shape, from: uint.U256, to: uint.U256) -> bool {
+    s.named.any({ it => it.place.key.le(to) && it.place.last().ge(from) }) || s.leaves.any({ it => it.key.le(to) && it.key.ge(from) })
+}
+
+priv fn shape_of(place: mpt.Place, bytes: [u8]) -> mpt.Shape fails { Trouble } {
+    mpt.read_shape(place, bytes) ?? fail Trouble { why: "a node of the state's tries isn't one" }
+}
+
+/// Makes room for a right node, and wants what is below it.
+priv fn Heal.open_node(mut h: Heal, it: Want, bytes: Vec<u8>) needs { Stock } fails { Trouble } {
+    let (owner, place) = (it.owner, it.place)
+    let shape = shape_of(place, bytes)?
+    // What is here now is right by itself. So whatever it has in common with the new one can stay as it is.
+    let old: Option<mpt.Shape> = if Stock.node(owner, place)? is .Some(own) { .Some(shape_of(place, own)?) } else { .None }
+    h.draft.add(.NoNode { owner, place })
+    for (from, to) in shape.gaps(place) {
+        if old is .Some(o) && !touches(o, from, to) { continue }
+        h.draft.clear(owner, from, to)?
+    }
+    for at in shape.bare { h.draft.add(.NoNode { owner, place: at }) }
+    let wants: Vec<Want> = []
+    for leaf in shape.leaves {
+        if old is .Some(o) {
+            if o.leaves.any({ one => one.key == leaf.key && one.value == leaf.value }) { continue }
+            if touches(o, leaf.place.key, leaf.place.last()) { h.draft.clear_nodes(owner, leaf.place.key, leaf.place.last())? }
+        } else {
+            h.draft.clear_nodes(owner, leaf.place.key, leaf.place.last())?
+        }
+        h.draft.add(.Leaf { owner, key: leaf.key, value: leaf.value.clone() })
+        if owner is .Some(_) { continue }
+        let r = read_account(leaf.value)?
+        if r.root == mpt.EMPTY_ROOT {
+            h.draft.clear(.Some(leaf.key), uint.U256.ZERO, uint.U256.MAX)?
+        } else {
+            wants.push(Want { owner: .Some(leaf.key), place: TOP, hash: r.root, is_code: false, above: 0 })
+        }
+        if r.code != state.NO_CODE { wants.push(Want { owner: .None, place: TOP, hash: r.code, is_code: true, above: 0 }) }
+    }
+    for one in shape.named {
+        if old is .Some(o) && o.named.any({ was => was == one }) { continue }
+        wants.push(Want { owner, place: one.place, hash: one.hash, is_code: false, above: 0 })
+    }
+    if wants.is_empty() {
+        h.draft.add(.Node { owner, place, bytes: bytes.clone() })
+        h.close(it.above)
+        return
+    }
+    h.last_id += 1
+    for one in wants {
+        let want = one
+        want.above = h.last_id
+        h.left.push(want)
+    }
+    h.open.insert(h.last_id, Open { owner, place, hash: it.hash, bytes: bytes.clone(), missing: wants.len(), above: it.above })
+}
+
+/// One thing less is wrong below this node, and so on up.
+priv fn Heal.close(mut h: Heal, above: u64) {
+    let id = above
+    while id != 0 {
+        let .Some(it) = h.open.remove(id) else { return }
+        it.missing -= 1
+        if it.missing > 0 {
+            h.open.insert(id, move it)
+            return
+        }
+        id = it.above
+        h.draft.add(.Node { owner: it.owner, place: it.place, bytes: it.bytes.clone() })
+    }
+}
+
+/// The way to a place, as other nodes want to have it: two steps in a byte, after a byte that says whether their number is odd.
+priv fn way_bytes(place: mpt.Place) -> Vec<u8> {
+    let key = place.key.to_be_bytes()
+    if place.depth % 2 == 0 {
+        let out: Vec<u8> = [0]
+        out.push_bytes(key[0..place.depth / 2])
+        return out
+    }
+    let out: Vec<u8> = [0x10 | key[0] >> 4]
+    for i in 0..place.depth / 2 { out.push(key[i] << 4 | key[i + 1] >> 4) }
+    out
+}
+
+/// The question for these nodes or codes. They are put into the order in which the answer has to have them.
+fn question_for(mut wants: Vec<Want>, root: uint.U256) -> net.Question {
+    let hashes: Vec<[u8; 32]> = []
+    if !wants.is_empty() && wants[0].is_code {
+        for it in wants { hashes.push(it.hash.to_be_bytes()) }
+        return .Codes(move hashes)
+    }
+    wants.sort_by_key { it => (it.owner is .Some(_), it.owner ?? uint.U256.ZERO, it.place.key, it.place.depth) }
+    let paths: Vec<Vec<Vec<u8>>> = []
+    let last: Option<uint.U256> = .None
+    for it in wants {
+        hashes.push(it.hash.to_be_bytes())
+        if it.owner is .Some(owner) {
+            if last != .Some(owner) { paths.push([std.slice.to_vec(owner.to_be_bytes())]) }
+            let i = paths.len() - 1
+            paths[i].push(way_bytes(it.place))
+        } else {
+            paths.push([way_bytes(it.place)])
+        }
+        last = it.owner
+    }
+    .Nodes { root: root.to_be_bytes(), paths: move paths, hashes: move hashes }
+}

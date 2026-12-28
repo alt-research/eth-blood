@@ -1,0 +1,104 @@
+/// Makes the tries from the leaves that have come. The leaves may be from several states, one after the other, so some tries come out
+/// with another root than their account says. No node above such an account is written, and so `heal` finds out what is wrong there.
+namespace snap
+
+struct Build {
+    /// Whether the slots are done, and it is the accounts' turn
+    is_top: bool
+    /// The first account whose slots haven't been looked at
+    next: uint.U256
+    /// The account whose slots are being read now
+    owner: Option<uint.U256>
+    /// The first leaf that isn't in the trie yet
+    from: uint.U256
+    b: mpt.Builder
+    draft: Draft
+    /// Codes that are known to be here
+    codes: Map<uint.U256, bool>
+}
+
+/// For how many codes nobody has to look twice
+priv const MOST_CODES: u64 = 0x4_0000
+
+/// Goes on with the slots of the first account from this one on. Whatever is before has its tries.
+fn Build.new(next: uint.U256) -> Build {
+    Build {
+        is_top: false, next, owner: .None, from: uint.U256.ZERO, b: mpt.Builder.new(), draft: Draft.new(), codes: Map.new(),
+    }
+}
+
+/// Does some of the work, and says whether there is more.
+fn Build.step(mut w: Build) -> bool needs { Stock } fails { Trouble } {
+    if w.is_top { return w.step_top()? }
+    if w.owner is .None {
+        let .Some(owner) = Stock.owner(w.next)? else {
+            w.start_top()?
+            return true
+        }
+        let row = Stock.leaves(.None, owner, owner, 0)?
+        let has_slots = !row.leaves.is_empty() && read_account(row.leaves[0].1)?.root != mpt.EMPTY_ROOT
+        if !has_slots {
+            // A state before the last one had these.
+            w.draft.clear(.Some(owner), uint.U256.ZERO, uint.U256.MAX)?
+            w.leave(owner)?
+            return true
+        }
+        w.owner = .Some(owner)
+        w.from = uint.U256.ZERO
+    }
+    let .Some(owner) = w.owner else { return true }
+    let row = Stock.leaves(.Some(owner), w.from, uint.U256.MAX, READ_AT_ONCE)?
+    for (key, value) in row.leaves { w.b.add(key, value, false) }
+    if !row.is_cut { let _ = w.b.finish() }
+    for it in std.mem.take(mut w.b.done) { w.draft.add(.Node { owner: .Some(owner), place: it.place, bytes: it.bytes.clone() }) }
+    if row.is_cut {
+        w.from = after(row.leaves[row.leaves.len() - 1].0) ?? uint.U256.MAX
+        w.draft.write_if_long()?
+    } else {
+        w.owner = .None
+        w.leave(owner)?
+    }
+    true
+}
+
+/// The slots of this account are done.
+priv fn Build.leave(mut w: Build, owner: uint.U256) needs { Stock } fails { Trouble } {
+    let .Some(next) = after(owner) else { return w.start_top()? }
+    w.next = next
+    if w.draft.size < WRITE_AT_ONCE { return }
+    w.draft.add(.Note(Note { phase: .Build, next, shares: [] }.encode()))
+    w.draft.write()?
+}
+
+priv fn Build.start_top(mut w: Build) needs { Stock } fails { Trouble } {
+    w.draft.write()?
+    w.is_top = true
+    w.from = uint.U256.ZERO
+}
+
+/// Whether all that belongs to an account is here, and fits it
+priv fn Build.has_all(mut w: Build, key: uint.U256, r: state.Record) -> bool needs { Stock } fails { Trouble } {
+    if r.root != mpt.EMPTY_ROOT {
+        let .Some(top) = Stock.node(.Some(key), TOP)? else { return false }
+        if evm.keccak(top) != r.root { return false }
+    }
+    if r.code == state.NO_CODE || w.codes.contains(r.code) { return true }
+    if !Stock.has_code(r.code)? { return false }
+    if w.codes.len() >= MOST_CODES { w.codes = Map.new() }
+    w.codes.insert(r.code, true)
+    true
+}
+
+priv fn Build.step_top(mut w: Build) -> bool needs { Stock } fails { Trouble } {
+    let row = Stock.leaves(.None, w.from, uint.U256.MAX, READ_AT_ONCE)?
+    for (key, value) in row.leaves { w.b.add(key, value, !w.has_all(key, read_account(value)?)?) }
+    if !row.is_cut { let _ = w.b.finish() }
+    for it in std.mem.take(mut w.b.done) { w.draft.add(.Node { owner: .None, place: it.place, bytes: it.bytes.clone() }) }
+    if row.is_cut {
+        w.from = after(row.leaves[row.leaves.len() - 1].0) ?? uint.U256.MAX
+        w.draft.write_if_long()?
+        return true
+    }
+    w.draft.write()?
+    false
+}

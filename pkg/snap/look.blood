@@ -1,0 +1,142 @@
+/// Reads all of a state that is said to be whole, and finds out whether it is. Nothing that the sync did before counts here.
+///
+/// The leaves are read in the order of their keys, and every trie is made anew from them. So the roots come from the leaves alone. The
+/// nodes on the disk have to be exactly those of these tries. To see that without looking for each of them, both sides are added up:
+/// a number for each node, which depends on a secret, from the new tries and then from the table.
+namespace snap
+
+/// How many nodes there are, and the sum of their numbers
+@derive(Copy, Eq)
+priv struct Sum { count: u64, low: u64, high: u64 }
+
+struct Look {
+    root: uint.U256
+    keys: (std.crypto.SipKey, std.crypto.SipKey)
+    stage: LookStage
+    /// The first account that hasn't been read yet
+    next: uint.U256
+    /// The next account that has slots
+    owner: Option<uint.U256>
+    top: mpt.Builder
+    made: Sum
+    here: Sum
+    at: Option<Vec<u8>>
+    /// Codes that accounts have, and whether they have been seen
+    codes: std.SecureMap<net.Id, bool>
+    first_code: uint.U256
+    accounts: u64
+    slots: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum LookStage { Start, Leaves, Nodes, Codes, Over }
+
+/// `secret` is 48 random bytes.
+fn Look.new(root: uint.U256, secret: [u8; 48]) -> Look {
+    let part: [[u8; 16]; 3] = [[0; 16]; 3]
+    for i in 0..48 { part[i / 16][i % 16] = secret[i] }
+    let none = Sum { count: 0, low: 0, high: 0 }
+    Look {
+        root, keys: (std.crypto.SipKey.from_bytes(part[0]), std.crypto.SipKey.from_bytes(part[1])), stage: .Start, next: uint.U256.ZERO,
+        owner: .None, top: mpt.Builder.new(), made: none, here: none, at: .None,
+        codes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(part[2])), first_code: uint.U256.ZERO, accounts: 0, slots: 0,
+    }
+}
+
+@overflow(wrap)
+priv fn Look.count(l: Look, mut sum: Sum, owner: Option<uint.U256>, place: mpt.Place, bytes: [u8]) {
+    let text: Vec<u8> = []
+    if owner is .Some(it) { text.push_bytes(it.to_be_bytes()) }
+    text.push(if owner is .Some(_) { 1 } else { 0 })
+    place.push_to(mut text)
+    text.push_bytes(bytes)
+    sum.count += 1
+    sum.low += l.keys.0.hash24(text)
+    sum.high += l.keys.1.hash24(text)
+}
+
+priv fn wrong(move why: str) -> Trouble { Trouble { why: "the state isn't right: $why" } }
+
+/// Reads some more, and says whether there is anything left to read.
+fn Look.step(mut l: Look) -> bool needs { Stock } fails { Trouble } {
+    match l.stage {
+        .Start => {
+            l.owner = Stock.owner(uint.U256.ZERO)?
+            l.stage = .Leaves
+        }
+        .Leaves => l.read_accounts()?
+        .Nodes => l.read_nodes()?
+        .Codes => l.read_codes()?
+        .Over => {}
+    }
+    l.stage != .Over
+}
+
+priv fn Look.read_accounts(mut l: Look) needs { Stock } fails { Trouble } {
+    let row = Stock.leaves(.None, l.next, uint.U256.MAX, READ_AT_ONCE)?
+    for (key, value) in row.leaves {
+        let r = read_account(value)?
+        l.accounts += 1
+        if l.owner is .Some(owner) && owner.lt(key) { fail wrong("there are slots of an account that isn't there") }
+        if l.owner == .Some(key) {
+            if l.read_slots(key)? != r.root { fail wrong("the slots of an account have another root") }
+            l.owner = if after(key) is .Some(next) { Stock.owner(next)? } else { .None }
+        } else if r.root != mpt.EMPTY_ROOT {
+            fail wrong("the slots of an account are missing")
+        }
+        if r.code != state.NO_CODE { l.codes.insert(net.Id { bytes: r.code.to_be_bytes() }, false) }
+        l.top.add(key, value, false)
+    }
+    let is_last = !row.is_cut
+    if is_last {
+        if l.owner is .Some(_) { fail wrong("there are slots of an account that isn't there") }
+        if l.top.finish() != l.root { fail wrong("the accounts have another root") }
+        l.stage = .Nodes
+    } else {
+        l.next = after(row.leaves[row.leaves.len() - 1].0) ?? fail wrong("there is an account after the last key")
+    }
+    for it in std.mem.take(mut l.top.done) { l.count(mut l.made, .None, it.place, it.bytes) }
+}
+
+/// The root of an account's slots
+priv fn Look.read_slots(mut l: Look, owner: uint.U256) -> uint.U256 needs { Stock } fails { Trouble } {
+    let b = mpt.Builder.new()
+    let from = uint.U256.ZERO
+    loop {
+        let row = Stock.leaves(.Some(owner), from, uint.U256.MAX, READ_AT_ONCE)?
+        for (key, value) in row.leaves { b.add(key, value, false) }
+        l.slots += row.leaves.len()
+        let root = if row.is_cut { uint.U256.ZERO } else { b.finish() }
+        for it in std.mem.take(mut b.done) { l.count(mut l.made, .Some(owner), it.place, it.bytes) }
+        if !row.is_cut { return root }
+        from = after(row.leaves[row.leaves.len() - 1].0) ?? fail wrong("there is a slot after the last key")
+    }
+}
+
+priv fn Look.read_nodes(mut l: Look) needs { Stock } fails { Trouble } {
+    let some = Stock.nodes(l.at, READ_AT_ONCE)?
+    for it in some.all { l.count(mut l.here, it.owner, it.place, it.bytes) }
+    l.at = some.next.clone()
+    if l.at is .Some(_) { return }
+    if l.here != l.made { fail wrong("${l.here.count} nodes are here, and the leaves make ${l.made.count}, or some are others") }
+    l.stage = .Codes
+}
+
+priv fn Look.read_codes(mut l: Look) needs { Stock } fails { Trouble } {
+    let some = Stock.codes(l.first_code, READ_AT_ONCE)?
+    for (hash, bytes) in some.all {
+        let id = net.Id { bytes: hash.to_be_bytes() }
+        // More codes than those of the accounts do no harm.
+        if !l.codes.contains(id) { continue }
+        if evm.keccak(bytes) != hash { fail wrong("a code has another hash") }
+        l.codes.insert(id, true)
+    }
+    if some.is_cut {
+        l.first_code = after(some.all[some.all.len() - 1].0) ?? fail wrong("there is a code after the last hash")
+        return
+    }
+    let missing: u64 = 0
+    for id in l.codes.keys() { if l.codes.get_cloned(id) != .Some(true) { missing += 1 } }
+    if missing > 0 { fail wrong("$missing codes are missing") }
+    l.stage = .Over
+}

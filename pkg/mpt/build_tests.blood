@@ -1,0 +1,124 @@
+/// Tries made at once from all of their leaves, and what their nodes say about the places below them
+namespace mpt
+
+priv fn keep(mut nodes: Map<Vec<u8>, Vec<u8>>, move all: Vec<Written>) {
+    for it in all {
+        if it.bytes.is_empty() { let _ = nodes.remove(shelf_key(it.place)) } else { nodes.insert(shelf_key(it.place), it.bytes.clone()) }
+    }
+}
+
+/// The leaves of one test: some keys share nearly all of their way, and some values are so short that nodes lie inside of others.
+priv fn some_leaves(mut seed: u64, count: u64) -> std.BTreeMap<uint.U256, Vec<u8>> {
+    let all: std.BTreeMap<uint.U256, Vec<u8>> = std.BTreeMap.new()
+    let spread = 2 + next(mut seed) % 15
+    for _ in 0..count { all.insert(random_key(mut seed, spread), random_value(mut seed)) }
+    all
+}
+
+test "a trie from its leaves in order, against one that grows in any order" {
+    let seed: u64 = 7
+    for round in 0..300 {
+        let all = some_leaves(mut seed, round % 60)
+        let slow = Trie.new(EMPTY_ROOT)
+        let b = Builder.new()
+        for (key, value) in all.entries_cloned() {
+            slow.set(key, value.clone())?
+            b.add(key, value, false)
+        }
+        let root = slow.seal()
+        assert b.finish() == root
+        let nodes: Map<Vec<u8>, Vec<u8>> = Map.new()
+        keep(mut nodes, slow.take_written())
+        let written = std.mem.take(mut b.done)
+        assert written.len() == nodes.len()
+        for it in written {
+            let .Some(bytes) = nodes.get_cloned(shelf_key(it.place)) else { assert false; return }
+            assert bytes == it.bytes
+        }
+        assert b.finish() == EMPTY_ROOT
+    }
+}
+
+test "nothing above an open leaf is given out" {
+    let seed: u64 = 11
+    for round in 0..200 {
+        let all = some_leaves(mut seed, 1 + round % 40).entries_cloned()
+        let chosen = next(mut seed) % all.len()
+        let (closed, open) = (Builder.new(), Builder.new())
+        for i in 0..all.len() {
+            closed.add(all[i].0, all[i].1, false)
+            open.add(all[i].0, all[i].1, i == chosen)
+        }
+        assert closed.finish() == open.finish()
+        let given: Map<Vec<u8>, bool> = Map.new()
+        for it in open.done { given.insert(shelf_key(it.place), true) }
+        for it in closed.done {
+            let is_above = shared(it.place.key, all[chosen].0) >= it.place.depth
+            assert given.contains(shelf_key(it.place)) == !is_above
+        }
+    }
+}
+
+test "shapes cover all of a trie, and nothing twice" {
+    let seed: u64 = 5
+    for round in 0..200 {
+        let all = some_leaves(mut seed, 1 + round % 50)
+        let b = Builder.new()
+        for (key, value) in all.entries_cloned() { b.add(key, value, false) }
+        let root = b.finish()
+        let nodes: Map<Vec<u8>, Vec<u8>> = Map.new()
+        keep(mut nodes, std.mem.take(mut b.done))
+        let count: u64 = 0
+        let found: u64 = 0
+        let todo: Vec<Named> = [Named { place: Place.new(uint.U256.ZERO, 0), hash: root }]
+        while !todo.is_empty() {
+            let it = todo.pop()?
+            let bytes = nodes.get(shelf_key(it.place))?
+            assert evm.keccak(bytes) == it.hash
+            count += 1
+            let shape = read_shape(it.place, bytes)?
+            for one in shape.leaves {
+                assert all.get_cloned(one.key) == .Some(one.value.clone())
+                assert it.place.covers(one.place) && one.place.covers(Place.new(one.key, KEY_LEN))
+                assert all.range_cloned(.Included(one.place.key), .Included(one.place.last())).len() == 1
+                if one.place != it.place { assert !nodes.contains(shelf_key(one.place)) }
+                found += 1
+            }
+            for one in shape.bare {
+                assert it.place.covers(one) && one != it.place && !nodes.contains(shelf_key(one))
+                assert !all.range_cloned(.Included(one.key), .Included(one.last())).is_empty()
+            }
+            for (from, to) in shape.gaps(it.place) {
+                assert from.le(to) && it.place.key.le(from) && to.le(it.place.last())
+                assert all.range_cloned(.Included(from), .Included(to)).is_empty()
+            }
+            for one in shape.named {
+                assert it.place.covers(one.place) && !one.place.covers(it.place)
+                todo.push(one)
+            }
+        }
+        assert count == nodes.len() && found == all.len()
+    }
+}
+
+test "a place as a database has it" {
+    let seed: u64 = 3
+    for depth in 0..65 {
+        let place = Place.new(random_key(mut seed, 16), depth)
+        assert Place.read(shelf_key(place)) == .Some(place)
+        assert place.covers(place) && place.key.le(place.last())
+    }
+    assert Place.read([]) == .None && Place.read([0x12, 1]) == .None && Place.read([0x12, 3]) == .None && Place.read([65]) == .None
+}
+
+test "two keys that differ in the last half-byte only" {
+    let (one, two) = (uint.U256.from_u64(0x70), uint.U256.from_u64(0x71))
+    let slow = Trie.new(EMPTY_ROOT)
+    slow.set(one, [1])?
+    slow.set(two, [2])?
+    let b = Builder.new()
+    b.add(one, [1], false)
+    b.add(two, [2], false)
+    assert b.finish() == slow.seal()
+    assert slow.get(one)?.is_some() && slow.get(two)?.is_some()
+}

@@ -1,0 +1,144 @@
+/// Whom to ask. Nodes differ a lot: some are slow, some don't have the state, and some answer at once but give next to nothing. So this
+/// asks the one that will probably be done first, from what each has shown so far.
+namespace snap
+
+/// Questions that wait at one node, and at all of them
+const ASKED_OF_ONE: u64 = 4
+const ASKED_OF_ALL: u64 = 32
+const FIRST_SIZE: u64 = 0x1_0000
+const MOST_SIZE: u64 = 0x8_0000
+/// If an answer comes within this time, the next one may be larger. All times are in milliseconds.
+const QUICK: u64 = 2000
+/// An answer with fewer bytes doesn't show how fast a node is.
+const LEAST_SHOWN: u64 = 0x8000
+/// What a node costs that has given nothing, at first and at most: microseconds for 1024 bytes
+const FAIL_COST: u64 = 2000
+const MOST_COST: u64 = 1_000_000
+/// How long a node isn't asked again that doesn't have the state
+const REST_TIME: u64 = 5000
+
+struct Hand {
+    conn: u64
+    asked: u64
+    size: u64
+    /// Microseconds for 1024 bytes, or 0 if it hasn't shown that yet
+    cost: u64
+    rests_until: u64
+}
+
+struct Crew {
+    hands: Vec<Hand>
+    asked: u64
+    /// How many bytes an answer may have, at first and at most
+    first_size: u64
+    most_size: u64
+}
+
+fn Crew.new() -> Crew { Crew { hands: [], asked: 0, first_size: FIRST_SIZE, most_size: MOST_SIZE } }
+
+priv fn Crew.find(c: Crew, conn: u64) -> Option<u64> { c.hands.find_index { it => it.conn == conn } }
+
+fn Crew.join(mut c: Crew, conn: u64) {
+    if c.find(conn) is .None { c.hands.push(Hand { conn, asked: 0, size: c.first_size, cost: 0, rests_until: 0 }) }
+}
+
+/// Its questions have to be given back one by one.
+fn Crew.leave(mut c: Crew, conn: u64) { c.hands.retain { it => it.conn != conn } }
+
+/// The node to ask next, how many bytes it may send, and how many questions it has then
+fn Crew.choose(mut c: Crew, now: u64) -> Option<(u64, u64, u64)> {
+    if c.asked >= ASKED_OF_ALL { return .None }
+    let best: Option<(u64, u64)> = .None
+    for i in 0..c.hands.len() {
+        let h: view Hand = c.hands[i]
+        // Whoever is new has to show first how fast it is, and the worst ones that they are better by now.
+        let is_tried = h.cost == 0 || h.cost == MOST_COST
+        if h.rests_until > now || h.asked >= ASKED_OF_ONE || is_tried && h.asked > 0 { continue }
+        let time = (h.asked + 1) * h.cost
+        if best is .Some(it) && it.0 <= time { continue }
+        best = .Some((time, i))
+    }
+    let .Some((_, i)) = best else { return .None }
+    c.hands[i].asked += 1
+    c.asked += 1
+    .Some((c.hands[i].conn, c.hands[i].size, c.hands[i].asked))
+}
+
+/// A question isn't under way any more.
+fn Crew.free(mut c: Crew, conn: u64) {
+    c.asked -= 1
+    if c.find(conn) is .Some(i) { c.hands[i].asked -= 1 }
+}
+
+/// Notes a right answer: its bytes, how long it took, how many questions the node had with it, and whether it has left something out.
+fn Crew.praise(mut c: Crew, conn: u64, size: u64, time: u64, ahead: u64, is_cut: bool) {
+    let .Some(i) = c.find(conn) else { return }
+    c.hands[i].note(size, time, ahead, is_cut)
+    c.hands[i].size = std.num.clamp(c.hands[i].size, c.first_size, c.most_size)
+}
+
+priv fn Hand.note(mut h: Hand, size: u64, time: u64, ahead: u64, is_cut: bool) {
+    // Whoever gives only crumbs would hold everything up, however quick it is.
+    if is_cut && size < h.size / 4 { return h.slow_down() }
+    if size >= LEAST_SHOWN || h.cost == 0 {
+        let cost = std.num.min(MOST_COST - 1, time * 1000 / (ahead * (std.num.max(size, LEAST_SHOWN) / 1024)) + 1)
+        h.cost = if h.cost == 0 { cost } else { (3 * h.cost + cost) / 4 }
+    }
+    if time < QUICK { h.size *= 2 }
+}
+
+priv fn Hand.slow_down(mut h: Hand) {
+    h.size = h.size / 2
+    h.cost = std.num.clamp(2 * h.cost, FAIL_COST, MOST_COST)
+}
+
+/// A node has given nothing.
+fn Crew.blame(mut c: Crew, conn: u64) {
+    let .Some(i) = c.find(conn) else { return }
+    c.hands[i].slow_down()
+    c.hands[i].size = std.num.max(c.hands[i].size, c.first_size)
+}
+
+/// A node doesn't have the state.
+fn Crew.let_rest(mut c: Crew, conn: u64, now: u64) { if c.find(conn) is .Some(i) { c.hands[i].rests_until = now + REST_TIME } }
+
+/// There is a newer state to ask for, and those that rest may have that one.
+fn Crew.wake(mut c: Crew) { for i in 0..c.hands.len() { c.hands[i].rests_until = 0 } }
+
+/// Whether there is anybody that may have the state
+fn Crew.has_any(c: Crew, now: u64) -> bool { c.hands.any({ it => it.rests_until <= now }) }
+
+test "whoever is quick gets more, and crumbs don't count as quick" {
+    let c = Crew.new()
+    for conn in 1..4 { c.join(conn) }
+    // Each one is tried once.
+    let first: Vec<u64> = []
+    while c.choose(0) is .Some((conn, size, ahead)) {
+        assert size == FIRST_SIZE && ahead == 1
+        first.push(conn)
+    }
+    assert first == [1, 2, 3]
+    c.praise(1, FIRST_SIZE, 100, 1, true)
+    c.praise(2, FIRST_SIZE, 900, 1, true)
+    // The third is there at once, with next to nothing, time after time.
+    for _ in 0..5 { c.praise(3, 100, 1, 1, true) }
+    for conn in 1..4 { c.free(conn) }
+    assert c.asked == 0
+    let counts: [u64; 4] = [0; 4]
+    for _ in 0..5 { if c.choose(0) is .Some((conn, _, _)) { counts[conn] += 1 } }
+    assert counts[1] == 4 && counts[2] + counts[3] == 1
+    c.let_rest(1, 0)
+    c.leave(2)
+    assert c.has_any(0)
+    c.let_rest(3, 0)
+    assert !c.has_any(0) && c.has_any(REST_TIME)
+}
+
+test "any number of failures, and a way back" {
+    let c = Crew.new()
+    c.join(1)
+    for _ in 0..200 { c.blame(1) }
+    assert c.hands[0].cost == MOST_COST && c.hands[0].size == FIRST_SIZE
+    for _ in 0..60 { c.praise(1, MOST_SIZE, 50, 1, false) }
+    assert c.hands[0].cost < FAIL_COST && c.hands[0].size == MOST_SIZE
+}

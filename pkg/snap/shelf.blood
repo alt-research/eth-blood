@@ -1,0 +1,136 @@
+/// A stock in memory, for tests
+namespace snap
+
+/// The key of a leaf or a node: whose trie, and where. The trie of accounts comes first.
+@derive(Copy, Eq, Ord)
+priv struct Spot { is_slot: bool, owner: uint.U256, key: uint.U256, depth: u64 }
+
+pub struct Shelf {
+    pub note: Option<Vec<u8>>
+    pub leaves: std.BTreeMap<Spot, Vec<u8>>
+    pub nodes: std.BTreeMap<Spot, Vec<u8>>
+    pub codes: std.BTreeMap<uint.U256, Vec<u8>>
+    /// How many batches have been written, and after how many none is written any more, as after a kill
+    pub batches: u64
+    pub last_batch: Option<u64>
+}
+
+pub fn Shelf.new() -> Shelf {
+    Shelf {
+        note: .None, leaves: std.BTreeMap.new(), nodes: std.BTreeMap.new(), codes: std.BTreeMap.new(), batches: 0, last_batch: .None,
+    }
+}
+
+priv fn spot(owner: Option<uint.U256>, key: uint.U256, depth: u64) -> Spot {
+    if owner is .Some(it) { Spot { is_slot: true, owner: it, key, depth } } else { Spot { is_slot: false, owner: uint.U256.ZERO, key, depth } }
+}
+
+fn Shelf.make(mut s: Shelf, change: Change) {
+    match change {
+        .Leaf { owner, key, value } => s.leaves.insert(spot(owner, key, 64), value.clone())
+        .NoLeaf { owner, key } => { let _ = s.leaves.remove(spot(owner, key, 64)) }
+        .Node { owner, place, bytes } => s.nodes.insert(spot(owner, place.key, place.depth), bytes.clone())
+        .NoNode { owner, place } => { let _ = s.nodes.remove(spot(owner, place.key, place.depth)) }
+        .Code { hash, bytes } => s.codes.insert(hash, bytes.clone())
+        .Note(bytes) => s.note = .Some(bytes.clone())
+    }
+}
+
+pub layer Stock.Shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf>>): Stock {
+    fn note() -> Option<Vec<u8>> { shelf.with_mutex { s => s.note.clone() } }
+
+    fn write(changes: Vec<Change>) fails { Trouble } {
+        let is_over = shelf.with_mutex { s =>
+            if s.last_batch == .Some(s.batches) { return true }
+            s.batches += 1
+            for it in changes { s.make(it) }
+            false
+        }
+        if is_over { fail Trouble { why: "killed" } }
+    }
+
+    fn leaves(owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Row {
+        shelf.with_mutex { s =>
+            let row = Row { leaves: [], is_cut: false }
+            let size: u64 = 0
+            for (at, value) in s.leaves.range_cloned(.Included(spot(owner, from, 0)), .Included(spot(owner, to, 64))) {
+                if size > most {
+                    row.is_cut = true
+                    break
+                }
+                size += 32 + value.len()
+                row.leaves.push((at.key, value.clone()))
+            }
+            row
+        }
+    }
+
+    fn node(owner: Option<uint.U256>, place: mpt.Place) -> Option<Vec<u8>> {
+        shelf.with_mutex { s => s.nodes.get_cloned(spot(owner, place.key, place.depth)) }
+    }
+
+    fn places(owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Places {
+        shelf.with_mutex { s =>
+            let out = Places { all: [], is_cut: false }
+            for (at, _) in s.nodes.range_cloned(.Included(spot(owner, from, 0)), .Included(spot(owner, to, 64))) {
+                let place = mpt.Place { key: at.key, depth: at.depth }
+                if place.last().gt(to) { continue }
+                if out.all.len() == most {
+                    out.is_cut = true
+                    break
+                }
+                out.all.push(place)
+            }
+            out
+        }
+    }
+
+    fn nodes(from: Option<Vec<u8>>, most: u64) -> Nodes {
+        shelf.with_mutex { s =>
+            // The place to go on is the number of the next node.
+            let start: u64 = if from is .Some(bytes) { std.bytes.load_u64_be(bytes, 0) } else { 0 }
+            let out = Nodes { all: [], next: .None }
+            let all = s.nodes.entries_cloned()
+            let (i, size) = (start, 0u64)
+            while i < all.len() {
+                if size > most {
+                    out.next = .Some(std.slice.to_vec(uint.U256.from_u64(i).to_be_bytes()[24..]))
+                    break
+                }
+                let (at, bytes) = all[i]
+                size += 100 + bytes.len()
+                out.all.push(NodeAt {
+                    owner: if at.is_slot { .Some(at.owner) } else { .None }, place: mpt.Place { key: at.key, depth: at.depth }, bytes: bytes.clone(),
+                })
+                i += 1
+            }
+            out
+        }
+    }
+
+    fn owner(from: uint.U256) -> Option<uint.U256> {
+        shelf.with_mutex { s =>
+            let last = spot(.Some(uint.U256.MAX), uint.U256.MAX, 64)
+            let all = s.leaves.range_cloned(.Included(spot(.Some(from), uint.U256.ZERO, 0)), .Included(last))
+            if all.is_empty() { .None } else { .Some(all[0].0.owner) }
+        }
+    }
+
+    fn has_code(hash: uint.U256) -> bool { shelf.with_mutex { s => s.codes.contains(hash) } }
+
+    fn codes(from: uint.U256, most: u64) -> Codes {
+        shelf.with_mutex { s =>
+            let out = Codes { all: [], is_cut: false }
+            let size: u64 = 0
+            for (hash, bytes) in s.codes.range_cloned(.Included(from), .Unbounded) {
+                if size > most {
+                    out.is_cut = true
+                    break
+                }
+                size += bytes.len()
+                out.all.push((hash, bytes.clone()))
+            }
+            out
+        }
+    }
+}

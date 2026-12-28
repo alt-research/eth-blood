@@ -1,0 +1,89 @@
+/// What a node says about everything below its place: which nodes and leaves are there, and where nothing may be.
+namespace mpt
+
+/// A node with a hash of its own, and where it is
+@derive(Copy, Eq, Show)
+pub struct Named { pub place: Place, pub hash: uint.U256 }
+
+pub struct Shape {
+    /// The nodes below, but not those below them. They are in the order of their places.
+    pub named: Vec<Named>
+    /// The leaves that are in the node itself, in the order of their keys
+    pub leaves: Vec<LeafAt>
+    /// Places below that have no node of their own, though something is below them: they lie on the way of an extension, or have a
+    /// short node that is inside of this one.
+    pub bare: Vec<Place>
+}
+
+/// A leaf, and the place of its node. Nothing else is below that.
+pub struct LeafAt { pub place: Place, pub key: uint.U256, pub value: Vec<u8> }
+
+/// The last key whose way goes through this place
+pub fn Place.last(p: Place) -> uint.U256 {
+    if p.depth == KEY_LEN { return p.key }
+    p.key.bit_or(uint.U256.MAX.shr(4 * p.depth))
+}
+
+/// Whether the way to `other` goes through this place, or ends there
+pub fn Place.covers(p: Place, other: Place) -> bool { p.depth <= other.depth && cut(other.key, p.depth) == p.key }
+
+/// The first bytes that such a place has in a database, and how to read it again
+pub fn Place.read(bytes: [u8]) -> Option<Place> {
+    if bytes.is_empty() { return .None }
+    let depth = bytes[bytes.len - 1].to_u64()
+    if depth > KEY_LEN || bytes.len != (depth + 1) / 2 + 1 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..bytes.len - 1 { out[i] = bytes[i] }
+    let key = uint.U256.from_be_bytes(out)
+    if cut(key, depth) != key { return .None }
+    .Some(Place { key, depth })
+}
+
+/// Reads a node that belongs to this place, with those that are inside of it.
+pub fn read_shape(place: Place, bytes: [u8]) -> Shape fails { BadNode } {
+    // The hash doesn't matter here, only that there is a node which isn't known yet.
+    let t = Trie.new(uint.U256.ZERO)
+    let at = t.root
+    t.reveal_known(Missing { at, depth: place.depth, place, hash: uint.U256.ZERO }, bytes)?
+    let out = Shape { named: [], leaves: [], bare: [] }
+    t.add_shape(mut out, at, place.key, place.depth)
+    out
+}
+
+priv fn Trie.add_shape(t: Trie, mut out: Shape, at: u32, key: uint.U256, depth: u64) {
+    let node: view Node = t.nodes[at]
+    match node.kind {
+        .Unknown => out.named.push(Named { place: Place.new(key, depth), hash: uint.U256.from_be_bytes(node.link) })
+        .Leaf => out.leaves.push(LeafAt { place: Place.new(key, depth), key: node.key, value: node.value.clone() })
+        .Extension => {
+            for at in depth + 1..node.end { out.bare.push(Place.new(node.key, at)) }
+            if t.nodes[node.below[0]].kind == .Branch { out.bare.push(Place.new(node.key, node.end)) }
+            t.add_shape(mut out, node.below[0], node.key, node.end)
+        }
+        .Branch => for i in 0..16 {
+            if node.below[i] == NONE { continue }
+            let next = with_nibble(key, depth, i)
+            let kind = t.nodes[node.below[i]].kind
+            if kind == .Branch || kind == .Extension { out.bare.push(Place.new(next, depth + 1)) }
+            t.add_shape(mut out, node.below[i], next, depth + 1)
+        }
+    }
+}
+
+/// The keys below the place that belong to none of its nodes and leaves, as first and last ones. Nothing may be there.
+pub fn Shape.gaps(s: Shape, place: Place) -> Vec<(uint.U256, uint.U256)> {
+    let taken: Vec<(uint.U256, uint.U256)> = []
+    for it in s.named { taken.push((it.place.key, it.place.last())) }
+    for it in s.leaves { taken.push((it.key, it.key)) }
+    taken.sort_by_key { it => it.0 }
+    let out: Vec<(uint.U256, uint.U256)> = []
+    // The first key that nothing has been said about
+    let next: Option<uint.U256> = .Some(place.key)
+    for (first, last) in taken {
+        let .Some(from) = next else { break }
+        if from.lt(first) { out.push((from, first.wrapping_sub(uint.U256.ONE))) }
+        next = if last == uint.U256.MAX { .None } else { .Some(last.wrapping_add(uint.U256.ONE)) }
+    }
+    if next is .Some(from) && from.le(place.last()) { out.push((from, place.last())) }
+    out
+}

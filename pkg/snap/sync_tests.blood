@@ -1,0 +1,485 @@
+/// The whole sync against nodes in memory, which are slow, lie or vanish, while the state changes and the program is killed
+namespace snap
+
+/// How another node behaves
+@derive(Copy, Eq, Show)
+priv enum Manner {
+    Honest,
+    /// Takes a second or two for everything
+    Slow,
+    /// Gives only crumbs, whatever it is asked for
+    Stingy,
+    /// Has no state at all
+    Empty,
+    /// Answers now and then, and otherwise not at all
+    Silent,
+    /// Goes away with questions open, and comes back
+    Fickle,
+    /// Leaves out the last leaf of a range that isn't the end of the trie
+    ShortEnd,
+    /// Leaves out a leaf in the middle
+    Gap,
+    /// Changes a value
+    Forger,
+    /// Answers from another state
+    OtherRoot,
+    /// Says that a range is empty that isn't
+    Nothing,
+    /// Gives another code or node than the one with the hash
+    WrongPart,
+}
+
+priv struct Post { order: Order, due: u64 }
+
+/// What happened: right answers, lies that were found out, and so on
+@derive(Show)
+priv struct Tally { stuck: str, answers: u64, lies: u64, kills: u64, moves: u64, steps: u64, healed: u64, phases: Vec<Phase>, pieces: u64 }
+
+priv struct Plan { seed: u64, people: u64, manners: Vec<Manner>, blocks: u64, kills: u64, changes: u64 }
+
+/// How such a node changes its answer. What it can't lie about stays as it is.
+priv fn lie(manner: Manner, id: u64, body: Vec<u8>) -> Vec<u8> fails { wire.Bad } {
+    if id == wire.GET_ACCOUNTS + 1 {
+        let was = wire.Accounts.decode(body)?
+        if was.leaves.is_empty() || was.proof.is_empty() { return body.clone() }
+        if manner == .Nothing { return wire.Accounts { id: 1, leaves: [], proof: [was.proof[0].clone()] }.encode() }
+        spoil(manner, mut was.leaves, true)
+        return was.encode()
+    }
+    if id == wire.GET_SLOTS + 1 {
+        let was = wire.Slots.decode(body)?
+        if was.accounts.is_empty() { return body.clone() }
+        let i = was.accounts.len() - 1
+        if manner == .Nothing { was.accounts[i] = [] }
+        spoil(manner, mut was.accounts[i], !was.proof.is_empty())
+        return was.encode()
+    }
+    if manner != .WrongPart { return body.clone() }
+    let was = wire.Parts.decode(body, 1024, wire.MOST_CODE)?
+    if was.parts.is_empty() || was.parts[0].is_empty() { return body.clone() }
+    was.parts[0][0] ^= 1
+    was.encode()
+}
+
+priv fn spoil(manner: Manner, mut leaves: Vec<wire.Leaf>, has_proof: bool) {
+    let count = leaves.len()
+    if manner == .ShortEnd && count > 1 { let _ = leaves.try_pop() }
+    if manner == .Gap && count > 2 { let _ = leaves.remove(count / 2) ?? return }
+    if manner == .Forger && count > 0 {
+        let last = leaves[count / 2].value.len() - 1
+        leaves[count / 2].value[last] ^= 1
+    }
+}
+
+priv fn empty_chain() -> net.Memory {
+    let none: [u8; 32] = [0; 32]
+    let facts = net.Facts {
+        hash: none, parent: none, number: 0, time: 0, state: none, ommers: none, transactions: none, receipts: none, withdrawals: .None,
+    }
+    net.Memory.new(1, net.MemoryBlock { facts, header: [], body: [], receipts: [] })
+}
+
+/// The same question with less room for the answer, or about another state
+priv fn turned(q: net.Question, manner: Manner, other: [u8; 32]) -> net.Question {
+    match q {
+        .Accounts { root, from, to, size } => {
+            if manner == .Stingy { .Accounts { root, from, to, size: 100 } } else { .Accounts { root: other, from, to, size } }
+        },
+        .Slots { root, accounts, roots, from, to, size } => {
+            .Slots { root, accounts: accounts.clone(), roots: roots.clone(), from, to, size: if manner == .Stingy { 100 } else { size } }
+        },
+        _ => q.clone(),
+    }
+}
+
+priv struct Town { plan: Plan, seed: u64, now: u64, s: Sync, posts: Vec<Post>, away: Vec<(u64, u64)>, tally: Tally, other_root: [u8; 32] }
+
+priv fn Town.start(mut t: Town, target: Target) needs { Stock } fails { Trouble } {
+    t.s = Sync.open([7; 48])?
+    // Small answers and pieces, so that even these states need many of them
+    if t.plan.seed % 3 != 0 {
+        t.s.crew.first_size = 0x200
+        t.s.crew.most_size = 0x2000
+        t.s.fill.piece_size = 0x1000
+    }
+    t.posts = []
+    t.s.aim(target)
+    for conn in 0..t.plan.manners.len() { if !t.away.any({ it => it.0 == conn }) { t.s.join(conn) } }
+}
+
+/// A connection ends. Without a time to come back, the node stays away.
+priv fn Town.end(mut t: Town, conn: u64, back: Option<u64>) {
+    t.s.leave(conn)
+    t.away.push((conn, back ?? std.u64.MAX))
+    let i: u64 = 0
+    while i < t.posts.len() {
+        if t.posts[i].order.conn != conn { i += 1; continue }
+        let post = t.posts.remove(i) ?? return
+        t.s.fail_question(post.order.id)
+    }
+}
+
+/// How long a node takes for an answer
+priv fn Town.delay(mut t: Town, manner: Manner) -> u64 {
+    match manner {
+        .Slow => 1000 + next(mut t.seed) % 1000, .Silent => if next(mut t.seed) % 3 == 0 { 100 } else { 15_000 }, .Stingy => 5,
+        _ => 20 + next(mut t.seed) % 200,
+    }
+}
+
+/// Brings one answer.
+priv fn Town.deliver(
+    mut t: Town, move post: Post, right: std.sync.Shared<std.sync.Mutex<net.Memory>>, wrong: std.sync.Shared<std.sync.Mutex<net.Memory>>,
+) needs { Stock } fails { Trouble } {
+    let Post { order, .. } = move post
+    let Order { conn, id, question } = move order
+    let manner = t.plan.manners[conn]
+    if manner == .Silent && next(mut t.seed) % 3 != 0 { return t.s.fail_question(id) }
+    if manner == .Empty { return t.s.take(id, .NoState, t.now)? }
+    let has_lied = false
+    let reply: Option<net.Reply> = try {
+        let answer = if manner == .OtherRoot {
+            let other = turned(question, manner, t.other_root)
+            provide { net.Chain.Memory(wrong.share()) } { net.answer_from_memory(other)? }
+        } else if manner == .Stingy {
+            let small = turned(question, manner, t.other_root)
+            provide { net.Chain.Memory(right.share()) } { net.answer_from_memory(small)? }
+        } else {
+            provide { net.Chain.Memory(right.share()) } { net.answer_from_memory(question)? }
+        }
+        let body = lie(manner, answer.id, answer.body)?
+        has_lied = body != answer.body
+        .Some(net.read_from_memory(question, body)?)
+    } catch { wire.Bad { .. } => .None }
+    let .Some(it) = move reply else {
+        t.tally.lies += 1
+        assert !is_honest(manner)
+        t.s.fail_question(id)
+        t.end(conn, .None)
+        return
+    }
+    // A shorter range that says so is no lie.
+    assert !has_lied || manner == .ShortEnd
+    t.tally.answers += 1
+    for share in t.s.fill.shares { for it in share.larges { t.tally.pieces = std.num.max(t.tally.pieces, it.pieces.len()) } }
+    t.s.take(id, move it, t.now)?
+}
+
+priv fn is_honest(manner: Manner) -> bool {
+    match manner { .Honest => true, .Slow => true, .Stingy => true, .Empty => true, .Silent => true, .Fickle => true, _ => false }
+}
+
+/// Lets some time go by.
+priv fn Town.step(
+    mut t: Town, right: std.sync.Shared<std.sync.Mutex<net.Memory>>, wrong: std.sync.Shared<std.sync.Mutex<net.Memory>>,
+) needs { Stock } fails { Trouble } {
+    let has_more = t.s.work(t.now)?
+    for order in move t.s.ask(t.now) {
+        let due = t.now + t.delay(t.plan.manners[order.conn])
+        t.posts.push(Post { order: move order, due })
+    }
+    let i: u64 = 0
+    while i < t.posts.len() {
+        if t.posts[i].due > t.now { i += 1; continue }
+        let post = t.posts.remove(i) ?? break
+        t.deliver(move post, right, wrong)?
+        // Somebody may have gone with that.
+        i = 0
+    }
+    for conn in 0..t.plan.manners.len() {
+        if t.plan.manners[conn] == .Fickle && next(mut t.seed) % 25 == 0 && !t.away.any({ it => it.0 == conn }) {
+            t.end(conn, .Some(t.now + 3000))
+        }
+    }
+    let k: u64 = 0
+    while k < t.away.len() {
+        let (conn, back) = t.away[k]
+        if back > t.now { k += 1; continue }
+        let _ = t.away.remove(k) ?? break
+        t.s.join(conn)
+    }
+    t.now += if has_more { 1 } else { 1 + next(mut t.seed) % 100 }
+}
+
+/// Runs a whole sync, and says what happened on the way.
+priv fn play(move plan: Plan) -> Tally fails { Trouble, mpt.Missing } {
+    let seed = plan.seed
+    let w = World.new(next(mut seed), plan.people)
+    let (root, ideal) = w.ideal()?
+    let first = empty_chain()
+    first.states.push(ideal.as_state(root))
+    let right = std.sync.Shared.new_mutex<net.Memory>(move first)
+    defer std.sync.Shared.release_mutex(move right)
+    let (other_root, other) = World.new(999, 60).ideal()?
+    let second = empty_chain()
+    second.states.push(other.as_state(other_root))
+    let wrong = std.sync.Shared.new_mutex<net.Memory>(move second)
+    defer std.sync.Shared.release_mutex(move wrong)
+    // Something is left from a time before, in every other test.
+    let (_, old) = World.new(77, 20).ideal()?
+    if plan.seed % 2 == 0 { old = Shelf.new() }
+    let shelf = std.sync.Shared.new_mutex<Shelf>(move old)
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { Stock.Shelf(shelf.share()) } {
+        let target = Target { number: 100, hash: uint.U256.from_u64(100), root }
+        let t = Town {
+            plan: move plan, seed, now: 1000, s: Sync.open([7; 48])?, posts: [], away: [], other_root: other_root.to_be_bytes(),
+            tally: Tally { stuck: "", answers: 0, lies: 0, kills: 0, moves: 0, steps: 0, healed: 0, phases: [], pieces: 0 },
+        }
+        // A kill right at the start, while old things are cleared away
+        if t.plan.kills > 0 { shelf.with_mutex { s => s.last_batch = .Some(t.plan.seed / 2 % 5) } }
+        let is_early = try { t.start(target)?; false } catch { Trouble { .. } => true }
+        assert !is_early
+        while t.s.phase() != .Over {
+            t.tally.steps += 1
+            if t.tally.steps > 20_000 {
+                let c = shelf.with_mutex { s => (s.leaves.len(), s.nodes.len(), s.batches) }
+                let n = t.s.numbers()
+                t.tally.stuck = "stuck: healing ${n.phase == .Heal} filling ${n.phase == .Fill} share ${n.share} healed ${n.healed} seed ${t.plan.seed} kills ${t.tally.kills} moves ${t.tally.moves} posts ${t.posts.len()} away ${t.away.len()} left ${t.s.heal.left.len()} missing ${t.s.heal.missing.len()} asked ${t.s.heal.asked} open ${t.s.heal.open.len()} crew ${t.s.crew.asked} tickets ${t.s.tickets.len()} leaves ${c.0} of ${ideal.leaves.len()} nodes ${c.1} of ${ideal.nodes.len()} batches ${c.2} answers ${t.tally.answers}"
+                return t.tally.clone()
+            }
+            if t.tally.moves < t.plan.blocks && t.s.can_move() && next(mut t.seed) % 12 == 0 {
+                t.tally.moves += 1
+                w.change(1 + next(mut t.seed) % t.plan.changes)
+                let (new_root, new_ideal) = w.ideal()?
+                ideal = move new_ideal
+                let served = ideal.as_state(new_root)
+                right.with_mutex { m =>
+                    if m.states.len() > 2 { let _ = m.states.remove(0) ?? return }
+                    m.states.push(move served)
+                }
+                target = Target { number: target.number + 1, hash: uint.U256.from_u64(target.number + 1), root: new_root }
+                t.s.aim(target)
+            }
+            if t.tally.kills < t.plan.kills && next(mut t.seed) % 20 == 0 {
+                let ahead = next(mut t.seed) % 4
+                shelf.with_mutex { s => if s.last_batch is .None { s.last_batch = .Some(s.batches + ahead) } }
+            }
+            let is_killed = try {
+                t.step(right, wrong)?
+                // The last phases are short, so these need more of them.
+                let chance: u64 = if t.s.phase() == .Look { 4 } else { 60 }
+                t.tally.kills < t.plan.kills && next(mut t.seed) % chance == 0
+            } catch { Trouble { why } => {
+                assert why == "killed"
+                true
+            } }
+            if is_killed {
+                t.tally.kills += 1
+                t.tally.phases.push(t.s.phase())
+                assert shelf.with_mutex { s =>
+                    s.last_batch = .None
+                    s.keeps_rule()
+                }
+                t.tally.healed += t.s.numbers().healed
+                t.start(target)?
+            }
+        }
+        t.tally.healed += t.s.numbers().healed
+        assert shelf.with_mutex { s => s.fits(ideal) }
+        t.tally.clone()
+    }
+}
+
+priv fn plan(seed: u64) -> Plan { Plan { seed, people: 150, manners: [.Honest, .Honest], blocks: 0, kills: 0, changes: 10 } }
+
+test "a state that stands still" {
+    let pieces: u64 = 0
+    for seed in 1..6 {
+        let tally = play(plan(seed))?
+        assert tally.stuck == ""
+        // Whatever fits needs no healing.
+        assert tally.healed == 0 && tally.answers > 16
+        pieces = std.num.max(pieces, tally.pieces)
+    }
+    // Large accounts come in pieces.
+    assert pieces > 8
+}
+
+test "a state that changes all the time" {
+    let (healed, moves) = (0u64, 0u64)
+    for seed in 11..31 {
+        let p = plan(seed)
+        p.blocks = 30
+        p.changes = 1 + seed * 3 % 60
+        let tally = play(move p)?
+        assert tally.stuck == ""
+        healed += tally.healed
+        moves += tally.moves
+    }
+    assert healed > 100 && moves > 200
+}
+
+test "nodes that are slow, give crumbs, have nothing or vanish" {
+    for seed in 31..46 {
+        let p = plan(seed)
+        p.blocks = seed % 3 * 8
+        p.manners = [.Slow, .Stingy, .Empty, .Silent, .Fickle, .Honest]
+        assert play(move p)?.stuck == ""
+    }
+}
+
+/// How many lies are found out in some runs, where most nodes are of one kind
+priv fn lies_of(manner: Manner) -> (str, u64) fails { Trouble, mpt.Missing } {
+    let lies: u64 = 0
+    for seed in 51..57 {
+        let p = plan(seed)
+        p.people = 70
+        p.blocks = seed % 2 * 10
+        p.manners = [manner, .Honest, manner, .Slow, manner]
+        let tally = play(move p)?
+        if tally.stuck != "" { return (tally.stuck, 0) }
+        lies += tally.lies
+    }
+    ("", lies)
+}
+
+test "ranges that end too early" {
+    // Where the proof says that there is more, a shorter range is no lie. Where it is said to be all of a trie, it is one.
+    let (stuck, lies) = lies_of(.ShortEnd)?
+    assert stuck == "" && lies >= 6
+}
+
+test "ranges with a gap" {
+    let (stuck, lies) = lies_of(.Gap)?
+    assert stuck == "" && lies >= 6
+}
+
+test "ranges with a changed value" {
+    let (stuck, lies) = lies_of(.Forger)?
+    assert stuck == "" && lies >= 6
+}
+
+test "ranges of another state" {
+    let (stuck, lies) = lies_of(.OtherRoot)?
+    assert stuck == "" && lies >= 6
+}
+
+test "nothing where there is something" {
+    let (stuck, lies) = lies_of(.Nothing)?
+    assert stuck == "" && lies >= 6
+}
+
+test "codes and nodes that are others" {
+    let (stuck, lies) = lies_of(.WrongPart)?
+    assert stuck == "" && lies >= 6
+}
+
+/// How often some runs are killed, and a bit for each phase in which that happened
+priv fn kills_of(first: u64) -> (str, u64, u64) fails { Trouble, mpt.Missing } {
+    let (kills, phases) = (0u64, 0u64)
+    for seed in first..first + 10 {
+        let p = plan(seed)
+        p.kills = 25
+        p.people = 60
+        p.blocks = seed % 3 * 10
+        p.manners = [.Honest, .Fickle, .Honest, .Gap]
+        let tally = play(move p)?
+        if tally.stuck != "" { return (tally.stuck, 0, 0) }
+        kills += tally.kills
+        for i in 0..PHASES.len() { if tally.phases.contains(PHASES[i]) { phases = phases | 1 << i } }
+    }
+    ("", kills, phases)
+}
+
+test "killed at any moment" {
+    let (stuck, kills, phases) = kills_of(70)?
+    assert stuck == ""
+    // Bits 0 to 4 for the phases before the last one
+    assert phases == 31
+    assert kills > 100
+}
+
+test "killed at any moment, once more" {
+    let (stuck, kills, phases) = kills_of(80)?
+    assert stuck == ""
+    // Bits 0 to 4 for the phases before the last one
+    assert phases == 31
+    assert kills > 100
+}
+
+/// The last look with one thing wrong. Whoever comes after it believes everything that is here.
+priv fn what_look_says(move shelf: Shelf, root: uint.U256) -> str {
+    let shared = std.sync.Shared.new_mutex<Shelf>(move shelf)
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { Stock.Shelf(shared.share()) } {
+        let look = Look.new(root, [9; 48])
+        try {
+            while look.step()? {}
+            "fine"
+        } catch { Trouble { why } => why }
+    }
+}
+
+priv fn spoiled(ideal: Shelf, kind: u64, mut seed: u64) -> Shelf {
+    let s = ideal.clone()
+    let any = next(mut seed)
+    let leaves = s.leaves.entries_cloned()
+    let nodes = s.nodes.entries_cloned()
+    let codes = s.codes.entries_cloned()
+    let (at, value) = leaves[any % leaves.len()]
+    let (node_at, node) = nodes[any % nodes.len()]
+    let stray = Spot { is_slot: at.is_slot, owner: at.owner, key: at.key.wrapping_add(uint.U256.ONE), depth: 64 }
+    match kind {
+        0 => { let _ = s.leaves.remove(at) }
+        1 => {
+            let other = value.clone()
+            let last = other.len() - 1
+            other[last] ^= 1
+            s.leaves.insert(at, move other)
+        }
+        2 => s.leaves.insert(stray, value.clone())
+        3 => { let _ = s.nodes.remove(node_at) }
+        4 => {
+            let other = node.clone()
+            other[any / 7 % node.len()] ^= 1
+            s.nodes.insert(node_at, move other)
+        }
+        5 => {
+            // A node that no way leads to
+            let _ = s.nodes.remove(node_at)
+            s.nodes.insert(Spot { is_slot: node_at.is_slot, owner: node_at.owner, key: node_at.key, depth: node_at.depth + 1 }, node.clone())
+        }
+        6 => s.nodes.insert(Spot { is_slot: node_at.is_slot, owner: node_at.owner, key: stray.key, depth: 64 }, node.clone())
+        7 => { let _ = s.codes.remove(codes[any % codes.len()].0) }
+        8 => {
+            let (hash, bytes) = codes[any % codes.len()]
+            let other = bytes.clone()
+            other[0] ^= 1
+            s.codes.insert(hash, move other)
+        }
+        // Slots of an account that isn't there
+        _ => s.leaves.insert(Spot { is_slot: true, owner: at.key.wrapping_add(uint.U256.ONE), key: at.key, depth: 64 }, [7])
+    }
+    s
+}
+
+test "the last look finds one wrong byte anywhere" {
+    let seed: u64 = 5
+    for round in 0..6 {
+        let (root, ideal) = World.new(200 + round, 60).ideal()?
+        assert what_look_says(ideal.clone(), root) == "fine"
+        assert what_look_says(ideal.clone(), root.bit_xor(uint.U256.ONE)) != "fine"
+        for kind in 0..10 {
+            for _ in 0..8 { assert what_look_says(spoiled(ideal, kind, mut seed), root) != "fine" }
+        }
+    }
+    assert what_look_says(Shelf.new(), mpt.EMPTY_ROOT) == "fine"
+}
+
+test "notes survive, and nothing else is one" {
+    let fill = Fill.new([])
+    fill.shares[3].is_done = true
+    fill.shares[4].next = uint.U256.from_u64(4).shl(252).wrapping_add(uint.U256.from_u64(77))
+    fill.shares[4].larges.push(Large { account: uint.U256.from_u64(9), pieces: [
+        Piece { next: uint.U256.ONE, end: uint.U256.from_u64(50), is_done: true, is_asked: false },
+        Piece { next: uint.U256.from_u64(51), end: uint.U256.MAX, is_done: false, is_asked: true },
+    ] })
+    let bytes = encode_fill(fill.shares)
+    let note = read_note(bytes)?
+    assert note.phase == .Fill && encode_fill(note.shares) == bytes
+    assert note.shares[4].larges[0].pieces.len() == 2 && !note.shares[4].larges[0].pieces[1].is_asked
+    for i in 0..bytes.len() {
+        assert try { let _ = read_note(bytes[0..i])?; false } catch { evm.NotRlp { .. } => true }
+    }
+}

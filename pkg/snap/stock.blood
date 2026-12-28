@@ -1,0 +1,115 @@
+/// Where the parts of a state are while they come.
+///
+/// The accounts and slots are in flat tables, in the order of their keys, and the nodes of the tries are under their places. One rule
+/// holds at any time, also after a kill: if a node is here, then all that is below it is here and fits it. That is the nodes and
+/// leaves below, and for an account also its slots and its code. So a node goes before the first change below it, and comes only after
+/// the last one.
+namespace snap
+
+/// Below, `owner` says which trie is meant: that of the slots of the account with this key, or without one that of all accounts.
+pub enum Change {
+    Leaf { owner: Option<uint.U256>, key: uint.U256, value: Vec<u8> },
+    NoLeaf { owner: Option<uint.U256>, key: uint.U256 },
+    Node { owner: Option<uint.U256>, place: mpt.Place, bytes: Vec<u8> },
+    NoNode { owner: Option<uint.U256>, place: mpt.Place },
+    Code { hash: uint.U256, bytes: Vec<u8> },
+    /// How far the sync is. As long as there is such a note, the state isn't whole, and nobody else may use it.
+    Note(Vec<u8>),
+}
+
+/// The disk doesn't do what it should, or the state can't be what it is said to be. The sync can't go on.
+pub struct Trouble { pub why: str }
+
+/// Leaves in the order of their keys
+pub struct Row { pub leaves: Vec<(uint.U256, Vec<u8>)>, pub is_cut: bool }
+
+pub struct Places { pub all: Vec<mpt.Place>, pub is_cut: bool }
+
+pub struct NodeAt { pub owner: Option<uint.U256>, pub place: mpt.Place, pub bytes: Vec<u8> }
+
+/// Nodes of all tries, and where the next ones begin if there are more
+pub struct Nodes { pub all: Vec<NodeAt>, pub next: Option<Vec<u8>> }
+
+pub struct Codes { pub all: Vec<(uint.U256, Vec<u8>)>, pub is_cut: bool }
+
+pub shareable service Stock {
+    fn note() -> Option<Vec<u8>> fails { Trouble }
+    /// Makes all of these changes in this order, or none.
+    fn write(changes: Vec<Change>) fails { Trouble }
+    /// The leaves from one key to another, both with them, or until they have so many bytes. At least one, if there is any.
+    fn leaves(owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Row fails { Trouble }
+    fn node(owner: Option<uint.U256>, place: mpt.Place) -> Option<Vec<u8>> fails { Trouble }
+    /// Where there are nodes from whose places all ways lead only to keys from the first to the last one, both with them. At most so
+    /// many
+    fn places(owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Places fails { Trouble }
+    /// Nodes of all tries, each once, from the start or from where the last answer said, up to so many bytes
+    fn nodes(from: Option<Vec<u8>>, most: u64) -> Nodes fails { Trouble }
+    /// The first account from this key on that has slots here, whether the account itself is here or not
+    fn owner(from: uint.U256) -> Option<uint.U256> fails { Trouble }
+    fn has_code(hash: uint.U256) -> bool fails { Trouble }
+    /// Codes in the order of their hashes, from this one on, up to so many bytes
+    fn codes(from: uint.U256, most: u64) -> Codes fails { Trouble }
+}
+
+/// The key after this one
+fn after(key: uint.U256) -> Option<uint.U256> { if key == uint.U256.MAX { .None } else { .Some(key.wrapping_add(uint.U256.ONE)) } }
+
+/// The place of a trie's root
+const TOP: mpt.Place = mpt.Place { key: uint.U256.ZERO, depth: 0 }
+
+/// How many bytes of leaves are read, and how many bytes of changes are written at once
+const READ_AT_ONCE: u64 = 0x10_0000
+const WRITE_AT_ONCE: u64 = 0x20_0000
+
+/// Changes on their way to the stock
+struct Draft { changes: Vec<Change>, size: u64 }
+
+fn Draft.new() -> Draft { Draft { changes: [], size: 0 } }
+
+fn Draft.add(mut d: Draft, move it: Change) {
+    d.size += 100 + match it {
+        .Leaf { value, .. } => value.len(), .Node { bytes, .. } => bytes.len(), .Code { bytes, .. } => bytes.len(),
+        .Note(bytes) => bytes.len(), _ => 0,
+    }
+    d.changes.push(move it)
+}
+
+/// Writes them, if there are any.
+fn Draft.write(mut d: Draft) needs { Stock } fails { Trouble } {
+    if d.changes.is_empty() { return }
+    d.size = 0
+    Stock.write(std.mem.take(mut d.changes))?
+}
+
+fn Draft.write_if_long(mut d: Draft) needs { Stock } fails { Trouble } { if d.size >= WRITE_AT_ONCE { d.write()? } }
+
+/// Takes out all nodes whose ways lead only to keys from the first to the last one, both with them.
+fn Draft.clear_nodes(mut d: Draft, owner: Option<uint.U256>, from: uint.U256, to: uint.U256) needs { Stock } fails { Trouble } {
+    loop {
+        let found = Stock.places(owner, from, to, 1000)?
+        for place in found.all { d.add(.NoNode { owner, place }) }
+        if !found.is_cut { return }
+        d.write()?
+    }
+}
+
+/// Takes out everything from the first key to the last one, both with them: nodes, leaves, and all slots of accounts among those. The
+/// nodes above have to be gone already, or go with the changes before these.
+fn Draft.clear(mut d: Draft, owner: Option<uint.U256>, from: uint.U256, to: uint.U256) needs { Stock } fails { Trouble } {
+    d.clear_nodes(owner, from, to)?
+    let next: Option<uint.U256> = .Some(from)
+    while next is .Some(start) {
+        let row = Stock.leaves(owner, start, to, READ_AT_ONCE)?
+        for (key, _) in row.leaves {
+            if owner is .None { d.clear(.Some(key), uint.U256.ZERO, uint.U256.MAX)? }
+            d.add(.NoLeaf { owner, key })
+        }
+        d.write_if_long()?
+        next = if row.is_cut { after(row.leaves[row.leaves.len() - 1].0) } else { .None }
+    }
+}
+
+/// An account of the tables. Whoever put it there has checked it against the root of a state.
+fn read_account(value: [u8]) -> state.Record fails { Trouble } {
+    state.read_record(value) ?? fail Trouble { why: "an account in the state can't be read" }
+}
