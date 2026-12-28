@@ -1,0 +1,247 @@
+/// Runs tests on the client's own way to import blocks: from the database, onto the database. After each block the
+/// database is closed. Before the next one it is opened again, and everything in it is looked at.
+namespace ethtest
+
+/// The tests need no safety against power cuts, only what gets to the files.
+priv fn open(dir: str) -> store.Store needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+    store.Store.open(dir, kv.Config { durability: .Async })?
+}
+
+/// Opens the database, lets `run` use it, and closes it. Gives what `run` finds wrong.
+priv fn with_store(dir: str, run: |mut store.Store| -> Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let s = try { open(dir)? } catch {
+        store.Broken { what } => return .Some("the database can't be opened, it is broken: $what")
+        why => return .Some("the database can't be opened: $why")
+    }
+    let out = run(mut s)
+    try { s.close()? } catch { why => return .Some(out ?? "the database can't be closed: $why") }
+    out
+}
+
+/// What is wrong with a database that has to have the state after the block `hash`, with this root
+priv fn look(mut s: store.Store, hash: uint.U256, root: uint.U256) -> Option<str> needs { std.sys.Fs } {
+    let head = s.head()
+    if head.hash != hash { return .Some("the database is at the block ${hex(head.hash)}, not ${hex(hash)}") }
+    if head.root != root { return .Some("the database has the root ${hex(head.root)}, not ${hex(root)}") }
+    let wrong = try { s.examine()? } catch { why => return .Some("the database can't be read: $why") }
+    if wrong is .Some(what) { return .Some("the database is wrong: $what") }
+    .None
+}
+
+/// Compares the state in the database with the one that the test wants, account by account.
+priv fn compare_stored(mut s: store.Store, codes: Vec<evm.Code>, wanted: evm.World) -> Option<str> needs { std.sys.Fs } {
+    try {
+        for i in 0..wanted.accounts.len() {
+            let want = wanted.accounts[i]
+            let name = hex(want.address)
+            let filled = wanted.filled_slots(i)
+            let Some(has) = s.account(want.address)? else {
+                if wanted.is_empty(i) && filled.is_empty() { continue }
+                return .Some("$name isn't in the database")
+            }
+            if has.balance != want.balance { return .Some("$name has ${has.balance} wei, not ${want.balance}") }
+            if has.nonce != want.nonce { return .Some("$name has the nonce ${has.nonce}, not ${want.nonce}") }
+            let code = codes[want.code].hash
+            if has.code != code || evm.keccak(s.code(has.code)?) != code { return .Some("$name has other code") }
+            for (key, value) in filled {
+                let found = s.slot(want.address, key)?
+                if found != value { return .Some("$name has ${short_hex(found)} at ${short_hex(key)}, not ${short_hex(value)}") }
+            }
+        }
+    } catch {
+        store.Broken { what } => return .Some("the database is broken: $what")
+        why => return .Some("the database can't be read: $why")
+    }
+    .None
+}
+
+/// What came of a block that was given to the client
+enum Import {
+    Valid { header: evm.Header }
+    Refused { why: Refused }
+    NotChecked { why: str }
+    /// The client itself has a fault.
+    Fault { why: str }
+}
+
+priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>) -> Import needs { std.sys.Fs } {
+    let blobs = [chain.Blobs { from: it.from, schedule: it.schedule } for it in network.phases]
+    // A new one each time, so that it knows only what is in the database
+    let c = chain.Chain.new(chain.Network { chain_id: network.chain_id, blobs }, [7; 32])
+    try { .Valid(c.put(mut s, raw)?) } catch {
+        chain.Invalid { why } => .Refused(refused_block(why))
+        evm.TooLong { } => .Refused(refused_size())
+        evm.NotRlp { } => .Refused(refused_bytes())
+        evm.BadSignature { } => .Refused(refused_signature())
+        chain.NotChecked.Contracts { missing } => .NotChecked(missing_name(missing))
+        chain.NotChecked.Fork => .Fault("it says that it doesn't know the fork")
+        chain.NotChecked.Parent => .Fault("it says that it doesn't know the parent")
+        store.Broken { what } => .Fault("the database is broken: $what")
+        store.OtherRoot { root } => .Fault("the database comes to the root ${hex(root)}")
+        why => .Fault("the database fails: $why")
+    }
+}
+
+/// Makes a new database with a first state. Gives what is wrong.
+priv fn begin_store(dir: str, codes: Vec<evm.Code>, w: evm.World, header: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    // Usually there is none from the test before. If there is and it stays, `begin` finds it.
+    let _ = try std.sys.Fs.remove_tree(dir)
+    with_store(dir) { mut s =>
+        try {
+            chain.begin(mut s, state.first_changes(w, codes)?, header.clone())?
+            .None
+        } catch {
+            store.OtherRoot { root } => .Some("the first state gets the root ${hex(root)} in the database")
+            store.Broken { what } => .Some("the first state breaks the database: $what")
+            state.NotLoaded { } => .Some("the first state isn't whole")
+            evm.NotRlp { } => .Some("the first header can't be read")
+            why => .Some("the first state doesn't get into the database: $why")
+        }
+    }
+}
+
+/// The header of a block that has nothing but a state
+priv fn bare_header(parent: uint.U256, number: u64, root: uint.U256) -> Vec<u8> {
+    let out: Vec<u8> = []
+    evm.push_word(mut out, parent)
+    evm.push_word(mut out, uint.U256.ZERO)
+    evm.push_bytes(mut out, Vec.zeroed_u8(20))
+    evm.push_word(mut out, root)
+    for _ in 0..2 { evm.push_word(mut out, uint.U256.ZERO) }
+    evm.push_bytes(mut out, Vec.zeroed_u8(256))
+    for value in [0u64, number, 0, 0, 0] { evm.push_number(mut out, uint.U256.from_u64(value)) }
+    evm.push_bytes(mut out, [])
+    evm.push_word(mut out, uint.U256.ZERO)
+    evm.push_bytes(mut out, Vec.zeroed_u8(8))
+    evm.push_number(mut out, uint.U256.ZERO)
+    evm.push_word(mut out, uint.U256.ZERO)
+    for _ in 0..2 { evm.push_number(mut out, uint.U256.ZERO) }
+    for _ in 0..2 { evm.push_word(mut out, uint.U256.ZERO) }
+    evm.as_list(out)
+}
+
+/// Runs a transaction on a state in a database, writes what it changes, and looks at it after opening it again. `post` is
+/// the state that the test wants, if it says so.
+fn transact_stored(
+    dir: str, codes: Vec<evm.Code>, w: evm.World, env: evm.Env, tx: evm.Transaction, wanted: uint.U256,
+    post: Option<std.json.Cursor>,
+) -> Ran needs { std.sys.Fs } fails { std.json.Bad, BadTest } {
+    let root = evm.state_root(codes, w)
+    let first = bare_header(uint.U256.ZERO, 0, root)
+    let first_hash = evm.keccak(first)
+    let ran = Ran { receipt: .None, refused: .None, missing: 0, logs: uint.U256.ZERO, root, fault: .None }
+    if begin_store(dir, codes, w, first) is .Some(what) {
+        ran.fault = .Some(what)
+        return ran
+    }
+    let next = bare_header(first_hash, 1, wanted)
+    let next_hash = evm.keccak(next)
+    let wants: Vec<state.Want> = []
+    chain.wants_of_all(mut wants)
+    chain.wants_of_transaction(mut wants, tx)
+    let fault = with_store(dir) { mut s =>
+        if look(mut s, first_hash, root) is .Some(what) { return .Some(what) }
+        let m = evm.Machine.new()
+        let part = state.Part.new([7; 32])
+        try {
+            let (out, after) = chain.run_on(mut part, mut s, wants) { mut world, mut own => transact(mut m, mut own, env, mut world, tx) }?
+            ran = move out
+            // Until it is written, the root is that of the state before.
+            ran.root = root
+            if ran.missing != 0 { return .None }
+            s.put(part.changes(after)?, store.Next { hash: next_hash, number: 1, root: wanted, header: next.clone(), block: [] })?
+            ran.root = wanted
+            .None
+        } catch {
+            store.OtherRoot { root: other } => {
+                ran.root = other
+                look(mut s, first_hash, root)
+            }
+            store.Broken { what } => .Some("the database is broken: $what")
+            state.NotLoaded { } => .Some("a part of the state was read that isn't loaded")
+            why => .Some("the database fails: $why")
+        }
+    }
+    let is_written = ran.missing == 0 && ran.root == wanted && fault is .None
+    ran.fault = fault
+    if !is_written { return ran }
+    ran.fault = check_last(dir, (first_hash, root), (next_hash, wanted), post)?
+    ran
+}
+
+/// Opens the database after the last block and looks at it, compares it with the state that the test wants, and goes all
+/// the way back and forward again. Gives what is wrong.
+priv fn check_last(dir: str, first: (uint.U256, uint.U256), last: (uint.U256, uint.U256), post: Option<std.json.Cursor>) -> Option<str>
+    needs { std.sys.Fs } fails { std.json.Bad, BadTest } {
+    let wanted = evm.World.new(std.crypto.SipKey.from_bytes([0; 16]))
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    if post is .Some(it) { wanted = load_world(it, mut codes)? }
+    with_store(dir) { mut s =>
+        if look(mut s, last.0, last.1) is .Some(what) { return .Some(what) }
+        if compare_stored(mut s, codes, wanted) is .Some(what) { return .Some(what) }
+        for (to, root) in [first, last] {
+            try { chain.go_to(mut s, to)? } catch {
+                store.OtherRoot { root: other } => return .Some("going to the block ${hex(to)} gives the root ${hex(other)}")
+                store.Broken { what } => return .Some("going to the block ${hex(to)} breaks the database: $what")
+                why => return .Some("the database can't go to the block ${hex(to)}: $why")
+            }
+            if look(mut s, to, root) is .Some(what) { return .Some("after going to the block ${hex(to)}, $what") }
+        }
+        .None
+    }
+}
+
+/// Runs a test of blocks. `it` is all of it, and `c` is what was read from it.
+fn run_client(dir: str, it: std.json.Cursor, c: Case, mut notes: Vec<str>) -> Verdict
+    needs { std.sys.Fs } fails { std.json.Bad, BadTest } {
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let w = load_world(it.field("pre")?, mut codes)?
+    let root = evm.state_root(codes, w)
+    if root != c.first.state_root { return .Failed("the first state root is ${hex(root)}, not ${hex(c.first.state_root)}") }
+    if begin_store(dir, codes, w, c.first_header) is .Some(what) { return .Failed(what) }
+    let parent = c.first.clone()
+    let at: u64 = 0
+    for step in c.steps {
+        at += 1
+        let is_done = false
+        let problem = check_call(step, mut is_done)
+        if problem is .Some(what) { return .Failed("block $at: $what") }
+        if is_done { continue }
+        let result: Option<Import> = .None
+        let fault = with_store(dir) { mut s =>
+            if look(mut s, parent.hash, parent.state_root) is .Some(what) { return .Some(what) }
+            let out = import_block(c.network, mut s, step.block)
+            let kept: Option<str> = if out is .Valid(header) {
+                let stored = try { s.block(header.hash)? } catch { why => return .Some("the database can't be read: $why") }
+                if stored == .Some(step.block.clone()) { .None } else { .Some("the database doesn't have the block's bytes") }
+            } else {
+                // Whatever isn't valid may leave nothing behind.
+                look(mut s, parent.hash, parent.state_root)
+            }
+            result = .Some(move out)
+            kept
+        }
+        if fault is .Some(what) { return .Failed("block $at: $what") }
+        let .Some(out) = result else { return .Failed("block $at: nothing came of it") }
+        let refused: Option<Refused> = .None
+        match out {
+            .Valid(header) => {
+                note_outcome(mut notes, at, Outcome.Valid(header.clone()))
+                parent = header.clone()
+            }
+            .Refused(why) => {
+                note_outcome(mut notes, at, Outcome.Refused(why.clone()))
+                refused = .Some(why.clone())
+            }
+            .NotChecked(why) => return .Skipped(why.clone())
+            .Fault(why) => return .Failed("block $at: $why")
+        }
+        if compare(step.expected, refused) is .Some(what) { return .Failed("block $at: $what") }
+    }
+    if parent.hash != c.last { return .Failed("the last block is ${hex(parent.hash)}, not ${hex(c.last)}") }
+
+    let first = (c.first.hash, c.first.state_root)
+    let wrong = check_last(dir, first, (parent.hash, parent.state_root), it.opt_field("postState")?)?
+    if wrong is .Some(what) { return .Failed(what) }
+    .Passed
+}

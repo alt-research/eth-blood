@@ -36,16 +36,42 @@ priv fn other_field(tx: evm.Transaction, c: std.json.Cursor, indexes: std.json.C
     .None
 }
 
-/// Runs a test. `want` is what has to come of it.
-fn run_state(it: std.json.Cursor, want: std.json.Cursor, network: Network, mut notes: Vec<str>) -> Verdict
-    fails { std.json.Bad, BadTest } {
+/// What came of a transaction
+struct Ran {
+    receipt: Option<evm.Receipt>
+    refused: Option<Refused>
+    /// Contracts that were called but aren't there
+    missing: u64
+    logs: uint.U256
+    root: uint.U256
+    /// What is wrong with the client itself, if anything is
+    fault: Option<str>
+}
+
+/// Runs a transaction, or finds out that it isn't valid.
+fn transact(mut m: evm.Machine, mut codes: Vec<evm.Code>, env: evm.Env, mut w: evm.World, tx: evm.Transaction) -> Ran {
+    let own = env.clone()
+    let ran = Ran { receipt: .None, refused: .None, missing: 0, logs: uint.U256.ZERO, root: uint.U256.ZERO, fault: .None }
+    m.missing = 0
+    try { ran.receipt = .Some(m.transact(mut codes, mut own, evm.Used { }, mut w, tx)?) } catch {
+        why => { ran.refused = .Some(refused_transaction(why)) }
+    }
+    ran.missing = m.missing
+    ran.logs = evm.keccak(evm.encode_logs(w.logs))
+    ran
+}
+
+/// Runs a test. `want` is what has to come of it, and `dir` a folder for a database if the test goes through one.
+fn run_state(it: std.json.Cursor, want: std.json.Cursor, network: Network, dir: Option<str>, mut notes: Vec<str>) -> Verdict
+    needs { std.sys.Fs } fails { std.json.Bad, BadTest } {
     let codes: Vec<evm.Code> = [evm.Code.empty()]
     let w = load_world(it.field("pre")?, mut codes)?
     let env = load_env(it, network)?
     let raw = bytes_at(want, "txbytes")?
-    let m = evm.Machine.new()
+    let expected = want.opt_str("expectException")?
+    let wanted_root = word_at(want, "hash")?
+    let wanted_logs = word_at(want, "logs")?
     let refused: Option<Refused> = .None
-    let receipt: Option<evm.Receipt> = .None
     let read: Option<evm.Transaction> = try { .Some(evm.read_transaction(raw)?) } catch {
         evm.NotRlp { } => {
             refused = .Some(refused_bytes())
@@ -56,36 +82,42 @@ fn run_state(it: std.json.Cursor, want: std.json.Cursor, network: Network, mut n
             .None
         }
     }
-    let expected = want.opt_str("expectException")?
-    if read is .Some(tx) {
-        // A transaction to refuse may have a wrong signature on purpose, and so another sender.
-        if expected is .None && other_field(tx, it.field("transaction")?, want.field("indexes")?)? is .Some(what) {
-            return .Failed("the transaction's bytes have another $what than the test says")
-        }
-        try { receipt = .Some(m.transact(mut codes, mut env, evm.Used { }, mut w, tx)?) } catch {
-            why => { refused = .Some(refused_transaction(why)) }
-        }
+    let .Some(tx) = read else {
+        // Nothing has run, so the state is the one before.
+        if compare(expected, refused) is .Some(what) { return .Failed("transaction: $what") }
+        let root = evm.state_root(codes, w)
+        return if root == wanted_root { .Passed } else { .Failed("the state root is ${hex(root)}, not ${hex(wanted_root)}") }
     }
-    if receipt is .Some(r) {
-        notes.push("the transaction ran, success: ${r.is_ok}, gas ${r.gas_used}, logs: ${w.logs.len()}")
-    } else if refused is .Some(why) {
+    // A transaction to refuse may have a wrong signature on purpose, and so another sender.
+    if expected is .None && other_field(tx, it.field("transaction")?, want.field("indexes")?)? is .Some(what) {
+        return .Failed("the transaction's bytes have another $what than the test says")
+    }
+    let post = want.opt_field("state")?
+    let ran = if dir is .Some(place) {
+        transact_stored(place, codes, w, env, tx, wanted_root, post)?
+    } else {
+        let m = evm.Machine.new()
+        let ran = transact(mut m, mut codes, env, mut w, tx)
+        ran.root = evm.state_root(codes, w)
+        if ran.root != wanted_root && ran.missing == 0 && post is .Some(other) { compare_state(other, codes, w, mut notes)? }
+        ran
+    }
+    if ran.receipt is .Some(r) {
+        notes.push("the transaction ran, success: ${r.is_ok}, gas ${r.gas_used}")
+    } else if ran.refused is .Some(why) {
         notes.push("the transaction is refused: ${why.says}")
     }
-    if m.missing != 0 { return .Skipped(missing_name(m.missing)) }
-    if compare(expected, refused) is .Some(what) { return .Failed("transaction: $what") }
-
-    let root = evm.state_root(codes, w)
-    let is_same = root == word_at(want, "hash")?
-    if !is_same && want.opt_field("state")? is .Some(post) { compare_state(post, codes, w, mut notes)? }
-    if receipt is .Some(r) && want.opt_field("receipt")? is .Some(other) {
+    if ran.fault is .Some(what) { return .Failed(what) }
+    if ran.missing != 0 { return .Skipped(missing_name(ran.missing)) }
+    if compare(expected, ran.refused) is .Some(what) { return .Failed("transaction: $what") }
+    if ran.receipt is .Some(r) && want.opt_field("receipt")? is .Some(other) {
         let gas = number_at(other, "cumulativeGasUsed")?
         if r.gas_used != gas { return .Failed("the transaction uses ${r.gas_used} gas, not $gas") }
         if other.opt_field("status")? is .Some(status) && status.as_bool()? != r.is_ok {
             return .Failed("the transaction's success is ${r.is_ok}, and has to be ${!r.is_ok}")
         }
     }
-    let logs = evm.keccak(evm.encode_logs(w.logs))
-    if logs != word_at(want, "logs")? { return .Failed("the hash of the logs is ${hex(logs)}, not ${hex(word_at(want, "logs")?)}") }
-    if !is_same { return .Failed("the state root is ${hex(root)}, not ${hex(word_at(want, "hash")?)}") }
+    if ran.logs != wanted_logs { return .Failed("the hash of the logs is ${hex(ran.logs)}, not ${hex(wanted_logs)}") }
+    if ran.root != wanted_root { return .Failed("the state root is ${hex(ran.root)}, not ${hex(wanted_root)}") }
     .Passed
 }
