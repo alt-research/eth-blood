@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""The public port at its worst, beside a consensus client: crowd.py PROGRAM [--full 10] [--logs 10] [--slots 140] [--most MS]
+"""The public port at its worst, beside a consensus client: crowd.py PROGRAM [--full 10] [--logs 10] [--slots 320] [--most MS]
 
 One client builds blocks: some with 2,857 transfers, some with logs of 100 KB, and many that write about 2,200 slots. Another one gets them,
 and then it is asked for what costs most: all logs, fees over many blocks, proofs in old states, traces, estimates. Prints how long each takes
-alone, whether somebody else still gets answers after callers have hung up, and how long newPayload and forkchoiceUpdated take without
-and with a crowd that keeps every task of the public port busy. With --most, it fails if the consensus client waited longer in the crowd."""
+alone, what a crowd of each does to blocks that come meanwhile, whether somebody else still gets answers after callers have hung up, and how
+long newPayload and forkchoiceUpdated take without and with a crowd of all kinds. With --most, it fails if the consensus client waited longer
+in the crowd. With --chain FILE, the blocks are kept there for the next time."""
 import argparse
 import json
 import os
@@ -170,7 +171,9 @@ def main():
     p.add_argument("program")
     p.add_argument("--full", type=int, default=10, help="blocks with 2,857 transfers")
     p.add_argument("--logs", type=int, default=10, help="blocks with 6 MB of logs")
-    p.add_argument("--slots", type=int, default=240, help="blocks that write 2,200 slots")
+    p.add_argument("--slots", type=int, default=320, help="blocks that write 2,200 slots")
+    p.add_argument("--chain", help="a file for the blocks")
+    p.add_argument("--before", default="", help="what stands before the client's command, such as taskset -c 0-7")
     p.add_argument("--callers", type=int, default=24)
     p.add_argument("--turns", type=int, default=5, help="how often the crowd comes and goes, for 10 blocks each")
     p.add_argument("--most", type=float)
@@ -180,11 +183,21 @@ def main():
         for name in ("builder", "node"):
             os.mkdir(os.path.join(folder, name))
         begun = time.time()
-        blocks, places = made(program, folder + "/builder", ["full"] * a.full + ["logs"] * a.logs + ["slots"] * a.slots)
+        if a.chain and os.path.exists(a.chain):
+            blocks, places = json.load(open(a.chain))
+        else:
+            blocks, places = made(program, folder + "/builder", ["full"] * a.full + ["logs"] * a.logs + ["slots"] * a.slots)
+            if a.chain:
+                json.dump([blocks, places], open(a.chain, "w"))
         print("%d blocks built in %.0f s" % (len(blocks), time.time() - begun))
+        if a.before:
+            with open(folder + "/run", "w") as f:
+                f.write('#!/bin/sh\nexec %s %s "$@"\n' % (a.before, program))
+            os.chmod(folder + "/run", 0o755)
+            program = folder + "/run"
         c = drive.Client(program, folder + "/node")
         try:
-            last = len(blocks) - 20 * a.turns
+            last = len(blocks) - 20 * a.turns - 8 * 12
             give(c, blocks[:last])
             everything = {"fromBlock": "0x1", "toBlock": "latest"}
             spin = {"from": drive.ME, "to": places[2], "gas": hex(2**24)}
@@ -201,17 +214,26 @@ def main():
                 "an estimate": lambda n: ("eth_estimateGas", [{"from": drive.ME, "to": places[0], "data": "0x" + "33" * 32}]),
                 "a block's traces": lambda n: ("debug_traceBlockByNumber", [hex(n), {"tracer": "callTracer"}]),
             }
-            print("%.0f MB of memory with %d blocks. Each call alone, and then %d callers of it for 2 s:" % (memory(c), last, a.callers))
+            print("%.0f MB of memory with %d blocks. Each call alone, and then %d callers of it while 8 blocks come:" % (memory(c), last, a.callers))
+            took = give(c, blocks[last : last + 8], 0.1)[0]
+            last += 8
+            print("  %-24s %s newPayload %s" % ("nobody", " " * 60, shown(took)))
             for name, question in questions.items():
                 # Anew, so that the memory is this call's
                 c.kill()
                 c.start()
                 all = [ask(c.public.number, *question(last)) for _ in range(3)]
                 before = memory(c)
+                begun = time.time()
                 with Peak(c) as peak, Crowd(c, [question], a.callers) as crowd:
-                    time.sleep(2)
-                print("  %-24s %7.1f ms, %s; %d answers a second, memory %.0f MB, at most %.0f, others waited at most %.1f ms" % (
-                    name, 1000 * sorted(t for t, _ in all)[1], all[0][1][:60], len(crowd.said) / 2, before, peak.most, 1000 * max(crowd.light)))
+                    time.sleep(0.3)
+                    took = []
+                    for it in blocks[last : last + 8]:
+                        took += give(c, [it], 0.1)[0]
+                        crowd.newest += 1
+                last += 8
+                print("  %-24s %7.1f ms, %-6s %5.0f a second, memory %4.0f to %4.0f MB, others at most %6.1f ms, newPayload %s" % (
+                    name, 1000 * sorted(t for t, _ in all)[1], all[0][1][:6], len(crowd.said) / (time.time() - begun), before, peak.most, 1000 * max(crowd.light), shown(took)))
             # Callers that hang up
             method, params = questions["logs that nobody has"](last)
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
