@@ -177,6 +177,8 @@ A leaf has its whole key and an extension a key that leads through it, not only 
 
 A block is one batch: accounts, slots, codes, nodes, the block, what it changed, and which block the state now belongs to. `kv` writes a batch with a checksum and syncs it, so either all of it is there afterwards or nothing. The root is compared before anything is written.
 
+The file `FORMAT` beside the database has the number of the format. `pkg/store/format.blood` reads it before anything else, and writes it into a new folder before the database is there. A folder with a higher number, or one below the oldest that the program knows, doesn't open: the client says which version it needs, and changes nothing. A folder without the file is from before there was a number. Whoever makes a change that an older program can't read raises `FORMAT`, and also `OLDEST_FORMAT` if the new program can't go on with older folders.
+
 `kv` refuses to open if a sector of its log is missing and a later one is there, since it takes that for damage. A power cut can do this to the batch that was being written. `pkg/store/repair.blood` then keeps all whole batches and puts the rest into a file `lost-N`. If a whole batch comes after the bad place, it is real damage, and the store doesn't open.
 
 `store.settings()` are the settings for a client: a large table in memory, and a sync that keeps the order of the writes but doesn't wait for the disk's own cache. So a power cut may cost the last blocks, which the consensus client then sends again, but never leaves a state between two blocks. A file has up to 64 MB, so a state of 350 GB has about 5,500 of them.

@@ -1,0 +1,71 @@
+/// A folder of another format stays as it is.
+namespace store
+
+priv fn write_format(text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("/f/state/FORMAT", std.bytes.of_str(text))? }
+
+/// The names, lengths and bytes of all files, as one number
+priv fn all_files(dir: str) -> uint.U256 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for it in std.sys.Fs.list(dir)? { names.push(it.name.clone()) }
+    names.sort()
+    let all: Vec<u8> = []
+    for name in names {
+        let bytes = std.sys.Fs.read("$dir/$name")?
+        all.push_bytes(std.bytes.of_str("$name ${bytes.len()} "))
+        all.push_bytes(bytes)
+    }
+    evm.keccak(all)
+}
+
+/// What opening says
+priv fn try_open() -> Option<What> needs { std.sys.Fs } fails { kv.Error } {
+    try { Store.open("/f/state", kv.Config { })?.close()?; .None } catch { Broken { what } => .Some(what), it => fail it }
+}
+
+test "a new folder gets the number, and one from before there was a number goes on" {
+    provide { std.sys.MemFs } {
+        assert format_of("/f/state")? == .None
+        assert try_open()? == .None
+        assert std.sys.Fs.read_text("/f/state/FORMAT")? == "eth-blood store $FORMAT\n"
+        assert format_of("/f/state")? == .Some(FORMAT)
+        std.sys.Fs.remove("/f/state/FORMAT")?
+        assert format_of("/f/state")? == .Some(1)
+        assert try_open()? == .None
+        assert format_of("/f/state")? == .Some(FORMAT)
+    }
+}
+
+test "a folder of another format is refused, and nothing in it changes" {
+    provide { std.sys.MemFs } {
+        assert try_open()? == .None
+        // The end of the log is torn, which an opening would mend.
+        for it in std.sys.Fs.list("/f/state")? {
+            if it.name.ends_with(".log") {
+                let bytes = std.sys.Fs.read("/f/state/${it.name}")?
+                bytes.push_bytes([1, 2, 3])
+                std.sys.Fs.write("/f/state/${it.name}", bytes)?
+            }
+        }
+        for (text, number) in [
+            ("eth-blood store ${FORMAT + 1}\n", FORMAT + 1), ("eth-blood store 999999999999999999\n", 999_999_999_999_999_999),
+            ("eth-blood store ${OLDEST_FORMAT - 1}\n", OLDEST_FORMAT - 1), ("", 0), ("eth-blood store 2", 0), ("eth-blood store \n", 0),
+            ("eth-blood store 2 \n", 0), ("eth-blood store 9999999999999999999\n", 0), ("another store 02\n", 0),
+        ] {
+            write_format(text)?
+            let before = all_files("/f/state")?
+            assert try_open()? == .Some(.Format(number))
+            assert all_files("/f/state")? == before
+        }
+        write_format("eth-blood store $FORMAT\n")?
+        assert try_open()? == .None
+    }
+}
+
+test "the number is there before the database is" {
+    // At whatever operation the power goes: a folder with a database and without the number would be one from before.
+    provide { std.sys.MemFs } {
+        check_format("/f/state")?
+        assert std.sys.Fs.exists("/f/state/FORMAT")?
+        assert !std.sys.Fs.exists("/f/state/CURRENT")?
+    }
+}

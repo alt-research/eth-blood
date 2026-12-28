@@ -158,7 +158,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 ### Known faults
 
 - A block waits for the disk's sync of the log, and whoever reads the state meanwhile waits too, since the database's lock is held for it. With 250 blocks that each fill 2,200 new slots (`tools/slow-disk.py`), `newPayload` took 58 ms at the median, and 77, 67 and 230 ms at most in three runs; a balance took up to 37, 23 and 208 ms. In the third run a single sync of the log took 201 ms, and we do not know why. The sync is to leave the lock next. The database's own housekeeping doesn't hold anybody up anymore: before, it was up to 1.7 s
-- A program from before 29 December 2026 can't open a store that a newer one has written, and only says `Error.Corrupt`. The other way works. The store has no version number yet that a program could name instead
+- A program from before 29 December 2026 can't open a store that a newer one has written, and only says `Error.Corrupt`. The other way works. From then on the folder has the number of its format, and a program that doesn't know it says so in words and changes nothing
 - Blocks take about 10 % longer than before the storage flushed and merged beside them: `newPayload` 101 and 102 ms at the median against 92 and 92 (`tools/crowd.py --together`, the consensus client alone). The cause isn't known yet
 - With more files, a flush has the lock a little longer: 0.04 ms with 36 files, 0.37 ms with 969. A state of the main network has about 5,500
 - `state_root` leaves out accounts of a first state that have no nonce, balance and code. The specs keep them until a transaction touches them. It can't happen on a real network ([TESTS.md](TESTS.md#accounts-with-nothing-in-them))
