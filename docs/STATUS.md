@@ -10,11 +10,11 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 | State on disk, back and forward | Works against a model in memory |
 | Power cuts and write errors at each write to a simulated disk, which may keep any part of what wasn't synced | The state is always that of a block, and at most the block that was being written is lost |
 | Real kills | 1,200 with SIGKILL at random moments, in 8 stores of about 300 blocks: sound after each (`tools/crash.sh`) |
-| Import of blocks | All official tests of blocks for Osaka, BPO1 and BPO2 (tests@v21.0.3) on a database in memory: 16,373 passed, 0 failed, 1,494 skipped, since they call contracts that the EVM lacks. After each test the whole database was compared with tries made anew, and the head went back to the first block and on again |
+| Import of blocks | All official tests of blocks for Osaka, BPO1 and BPO2 (tests@v21.0.3) on a database in memory: 17,867 passed, 0 failed, 0 skipped. After each test the whole database was compared with tries made anew, and the head went back to the first block and on again |
 | Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes. In 9 tests with a block of the largest size a transaction is left out, since the builder keeps a few bytes free |
 | Reorganizations | In the same tests a block without transactions is put beside each valid block, and then the block itself |
-| Real blocks of the main network, each with a witness and no state | 147 blocks from 26,687,119 on. 101 come out as their headers say, with the root of the state. 46 call contracts that the EVM lacks. None counts as valid: the EVM looks for accounts that it doesn't read, a witness lacks those, and nobody can tell the two apart yet |
-| Speed | Bad for real blocks: about 0.5 s on average and up to 2.1 s, measured roughly, with 15 programs at a time. A transaction runs again for each thing that it finds only on its way: 1,020 runs for a block on average |
+| Real blocks of the main network, each with a witness and no state | 147 blocks from 26,687,119 on. All 147 come out as their headers say, with the root of the state. Yet none counts as valid: the EVM looks for accounts that it doesn't read, a witness lacks those, and nobody can tell the two apart yet |
+| Speed | Bad for real blocks: about 1.2 s on average and up to 5 s, measured roughly, with 15 programs at a time. A transaction runs again for each thing that it finds only on its way, with all its precompiled contracts: 1,087 runs for a block on average |
 | Reading state that wasn't loaded | Noticed. With that rule taken out, 6,319 of the same tests fail |
 
 ### Next

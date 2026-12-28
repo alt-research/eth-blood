@@ -11,38 +11,59 @@ pub struct Unfit { }
 /// Puts the changes into the tries. Gives the root of the state, puts the roots of the slots into the changes, and adds
 /// the changed nodes to `nodes`. `fetch` gives the bytes of a node that is missing in the trie of accounts, or of an
 /// account's slots.
+///
+/// In each trie, what stays goes first, and what is taken out goes last. Taking a key out can leave a node with one child,
+/// which has to be read then. If another key comes to that node in the same block, there is no need, and a witness may
+/// lack that child.
 pub fn Changes.apply(
     mut c: Changes, mut accounts: mpt.Trie, mut nodes: Vec<NodeChanges>,
     fetch: |Option<uint.U256>, mpt.Missing| -> Vec<u8> fails E,
 ) -> uint.U256 fails { E, Unfit, mpt.BadNode } {
-    for i in 0..c.accounts.len() {
-        let key = c.accounts[i].key
-        if !c.accounts[i].slots.is_empty() {
-            let old = if c.accounts[i].before is .Some(r) { r.root } else { mpt.EMPTY_ROOT }
-            let slots = mpt.Trie.new(old)
-            for slot in c.accounts[i].slots {
-                put(mut slots, slot.key, if slot.after.is_zero() { [] } else { encode_value(slot.after) }) { m =>
-                    fetch(.Some(key), m)?
-                }?
-            }
-            let root = slots.seal()
-            nodes.push(NodeChanges { owner: .Some(key), nodes: slots.take_written() })
-            if c.accounts[i].after is .Some(r) {
-                let with_root = r
-                with_root.root = root
-                c.accounts[i].after = .Some(with_root)
-            } else if root != mpt.EMPTY_ROOT {
-                fail Unfit { }
-            }
-        } else if c.accounts[i].after is .None && c.accounts[i].before is .Some(r) && r.root != mpt.EMPTY_ROOT {
-            fail Unfit { }
-        }
-        let leaf: Vec<u8> = if c.accounts[i].after is .Some(r) { r.encode() } else { [] }
-        put(mut accounts, key, move leaf) { m => fetch(.None, m)? }?
-    }
+    for i in 0..c.accounts.len() { put_slots(mut c.accounts[i], mut nodes, fetch)? }
+    put_records(c.accounts, mut accounts, fetch)?
     let root = accounts.seal()
     nodes.push(NodeChanges { owner: .None, nodes: accounts.take_written() })
     root
+}
+
+priv fn put_slots(
+    mut it: AccountChange, mut nodes: Vec<NodeChanges>, fetch: |Option<uint.U256>, mpt.Missing| -> Vec<u8> fails E,
+) fails { E, Unfit, mpt.BadNode } {
+    let key = it.key
+    let old = if it.before is .Some(r) { r.root } else { mpt.EMPTY_ROOT }
+    if it.slots.is_empty() {
+        if it.after is .None && old != mpt.EMPTY_ROOT { fail Unfit { } }
+        return
+    }
+    let slots = mpt.Trie.new(old)
+    for is_last in [false, true] {
+        for slot in it.slots {
+            if slot.after.is_zero() != is_last { continue }
+            let value: Vec<u8> = if is_last { [] } else { encode_value(slot.after) }
+            put(mut slots, slot.key, move value) { m => fetch(.Some(key), m)? }?
+        }
+    }
+    let root = slots.seal()
+    nodes.push(NodeChanges { owner: .Some(key), nodes: slots.take_written() })
+    if it.after is .Some(r) {
+        let with_root = r
+        with_root.root = root
+        it.after = .Some(with_root)
+    } else if root != mpt.EMPTY_ROOT {
+        fail Unfit { }
+    }
+}
+
+priv fn put_records(
+    all: Vec<AccountChange>, mut accounts: mpt.Trie, fetch: |Option<uint.U256>, mpt.Missing| -> Vec<u8> fails E,
+) fails { E, mpt.BadNode } {
+    for is_last in [false, true] {
+        for it in all {
+            if it.after.is_none() != is_last { continue }
+            let leaf: Vec<u8> = if it.after is .Some(r) { r.encode() } else { [] }
+            put(mut accounts, it.key, move leaf) { m => fetch(.None, m)? }?
+        }
+    }
 }
 
 /// Sets a key of a trie, or takes it out if the value is empty.
