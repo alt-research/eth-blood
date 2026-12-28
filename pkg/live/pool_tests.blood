@@ -40,12 +40,60 @@ priv fn after(p: Pool, usual: u64, of_8: u64) -> std.SecureMap<Key, Sender> {
     all
 }
 
+/// What all accounts here have after a block: each about so many nonces used, which is less than before if a branch is left, and any
+/// balance. Some have got code, and some aren't there.
+priv fn changed(p: Pool, usual: u64, mut seed: u64) -> std.SecureMap<Key, Sender> {
+    let all: std.SecureMap<Key, Sender> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([1; 16]))
+    for it in p.senders() {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        if seed % 16 == 0 { continue }
+        let balance = if seed >> 62 == 0 { uint.U256.MAX } else { word(21000 * ((seed >> 8) % 40_000)) }
+        all.insert(Key { word: it }, Sender { nonce: usual + (seed >> 30) % 3, balance, has_code: (seed >> 40) % 16 == 0 })
+    }
+    all
+}
+
+/// Whether each transaction of an account has the rank and the sums that all those up to it give, one after the other from the first one
+priv fn is_rated(a: Account, prices: Prices) -> bool {
+    let (next, left, lowest) = (a.has.nonce, a.has.balance, BEST)
+    for i in 0..a.rows.len() {
+        let it = a.rows[i]
+        let blobs = 0u64
+        for k in 0..i + 1 { blobs += a.rows[k].blobs.len() }
+        let rank = it.worth(prices, it.nonce - a.has.nonce, blobs)
+        if it.nonce != next || left.lt(it.cost) || a.has.has_code && i > 0 { rank.kind = STUCK } else {
+            left = left.wrapping_sub(it.cost)
+            next = it.nonce + 1
+        }
+        lowest = lower(lowest, rank)
+        if it.rank != lowest || it.blobs_so_far != blobs { return false }
+    }
+    // What a new one looks at, wherever it would go
+    for at in 0..a.rows.len() + 1 {
+        for goes in [false, true] {
+            if goes && at == a.rows.len() { continue }
+            let (count, cost, blobs) = (0u64, uint.U256.ZERO, 0u64)
+            for k in 0..a.rows.len() {
+                if goes && k == at { continue }
+                count += 1
+                cost = cost.saturating_add(a.rows[k].cost)
+                if k < at { blobs += a.rows[k].blobs.len() }
+            }
+            if a.beside(at, goes) != (count, cost, blobs) { return false }
+        }
+    }
+    true
+}
+
 /// Whether the pool's lists and sums are what its transactions say
 priv fn is_whole(p: Pool) -> bool {
     let (count, slots, blobs, delegates) = (0u64, 0u64, 0u64, 0u64)
     for i in 0..p.accounts.len() {
         let a = p.accounts[i]
         if a.rows.is_empty() || p.place(a.address) != .Some(i) || a.last != a.rows[a.rows.len() - 1].rank || a.blobs != blobs_in(a.rows) { return false }
+        if !is_rated(a, p.prices ?? FREE) { return false }
         for k in 0..a.rows.len() {
             let it = a.rows[k]
             if it.sender != a.address || !p.has(it.hash) || p.get(it.hash) != .Some(it.raw.clone()) { return false }
@@ -377,7 +425,7 @@ test "whatever comes and goes, the pool's lists are right" {
         }
         assert is_whole(p)
         if round % 3 == 2 {
-            p.renew(after(p, round, 0), Prices { gas: word(round * 20), blob_gas: word(round * 10) })
+            p.renew(changed(p, if round % 6 == 5 { round / 2 } else { round }, mut seed), Prices { gas: word(round * 20), blob_gas: word(round * 10) })
             assert is_whole(p)
             let before = p.len()
             let picked = p.best(Prices { gas: word(round * 20), blob_gas: word(round * 10) }, after(p, round, 0))

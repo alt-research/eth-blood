@@ -61,10 +61,13 @@ struct Waiting {
     order: u64 = 0
     /// What it is worth, which is never more than what those are that have to go first
     rank: Rank = BEST
+    /// What it costs with all of its account before it, and how many blobs they have
+    cost_so_far: uint.U256 = uint.U256.ZERO
+    blobs_so_far: u64 = 0
 }
 
 /// An account with transactions that wait, by their nonces
-priv struct Account {
+struct Account {
     address: uint.U256
     has: Sender
     rows: Vec<Waiting>
@@ -218,7 +221,7 @@ fn blobs_in(all: Vec<Waiting>) -> u64 {
 
 /// What a transaction is worth if all before it are here and fine. `ahead` is how many nonces are before it, and `blobs` how many blobs of
 /// its account there are with its own.
-priv fn Waiting.worth(w: Waiting, prices: Prices, ahead: u64, blobs: u64) -> Rank {
+fn Waiting.worth(w: Waiting, prices: Prices, ahead: u64, blobs: u64) -> Rank {
     let is_cheap = w.max_fee.lt(prices.gas) || !w.blobs.is_empty() && w.max_blob_fee.lt(prices.blob_gas)
     let fee = if is_cheap { w.max_fee } else { w.max_fee.wrapping_sub(prices.gas).min(w.max_tip) }
     let kind = if ahead >= MOST_OF_ONE || blobs > MOST_BLOBS_OF_ONE { MANY } else if is_cheap { CHEAP } else { GOOD }
@@ -227,24 +230,39 @@ priv fn Waiting.worth(w: Waiting, prices: Prices, ahead: u64, blobs: u64) -> Ran
 
 priv fn lower(a: Rank, b: Rank) -> Rank { if a.cmp(b) is .Less { a } else { b } }
 
-/// Finds out anew what all transactions of an account are worth.
-priv fn Account.rate(mut a: Account, prices: Prices) {
-    let (next, left, blobs) = (a.has.nonce, a.has.balance, 0u64)
-    let lowest = BEST
-    for i in 0..a.rows.len() {
-        let (nonce, cost) = (a.rows[i].nonce, a.rows[i].cost)
+/// Finds out what an account's transactions are worth from this one on. Those before it have to be right already, so that an account with
+/// thousands doesn't need more time for each new one.
+priv fn Account.rate(mut a: Account, prices: Prices, from: u64) {
+    let (next, cost, blobs, lowest) = if from == 0 { (a.has.nonce, uint.U256.ZERO, 0u64, BEST) } else {
+        let before = a.rows[from - 1]
+        (before.nonce.saturating_add(1), before.cost_so_far, before.blobs_so_far, before.rank)
+    }
+    for i in from..a.rows.len() {
+        let (nonce, own) = (a.rows[i].nonce, a.rows[i].cost)
         blobs += a.rows[i].blobs.len()
         let rank = a.rows[i].worth(prices, nonce - a.has.nonce, blobs)
+        // Behind one that is stuck, all are. If none is so far, their costs are no more than the balance.
+        let is_stuck = lowest.kind == STUCK || nonce != next || a.has.balance.wrapping_sub(cost).lt(own)
         // Of an account with code, others can take all the money at any time, so only its first one counts.
-        if nonce != next || left.lt(cost) || a.has.has_code && i > 0 { rank.kind = STUCK } else {
-            left = left.wrapping_sub(cost)
-            next = nonce.saturating_add(1)
-        }
+        if is_stuck || a.has.has_code && i > 0 { rank.kind = STUCK }
+        next = nonce.saturating_add(1)
+        cost = cost.saturating_add(own)
         lowest = lower(lowest, rank)
         a.rows[i].rank = lowest
+        a.rows[i].cost_so_far = cost
+        a.rows[i].blobs_so_far = blobs
     }
     a.last = lowest
     a.blobs = blobs
+}
+
+/// Without the transaction at this place, if that one is about to go: how many there are, what they cost, and how many blobs those before
+/// the place have
+fn Account.beside(a: Account, at: u64, goes: bool) -> (u64, uint.U256, u64) {
+    let (cost, blobs) = if at == 0 { (uint.U256.ZERO, 0u64) } else { (a.rows[at - 1].cost_so_far, a.rows[at - 1].blobs_so_far) }
+    let behind = if goes { at + 1 } else { at }
+    for i in behind..a.rows.len() { cost = cost.saturating_add(a.rows[i].cost) }
+    (at + a.rows.len() - behind, cost, blobs)
 }
 
 /// An account that loses its transactions from this one on
@@ -278,13 +296,10 @@ priv fn Pool.plan(p: Pool, new: Waiting, asked: Sender, prices: Prices) -> Plan 
         let (place_here, is_taken) = account.find(new.nonce)
         at = place_here
         replaces = is_taken
-        for i in 0..account.rows.len() {
-            if replaces && i == at { continue }
-            let one = account.rows[i]
-            others += 1
-            queued = queued.saturating_add(one.cost)
-            if i < at { blobs += one.blobs.len() }
-        }
+        let (count, cost, blobs_before) = account.beside(at, replaces)
+        others = count
+        queued = cost
+        blobs += blobs_before
         if at > 0 {
             before = account.rows[at - 1].rank
             next = account.rows[at - 1].nonce.saturating_add(1)
@@ -392,7 +407,7 @@ fn Pool.add(mut p: Pool, move new: Waiting, has: Sender, prices: Prices) fails {
             let last = p.accounts[it.place].rows.pop() ?? break
             p.forget(last)
         }
-        p.accounts[it.place].rate(now)
+        p.accounts[it.place].rate(now, it.at)
         if it.at == 0 { empty.push(p.accounts[it.place].address) }
     }
     for it in empty { if p.place(it) is .Some(place) { p.drop_account(place) } }
@@ -416,7 +431,7 @@ fn Pool.add(mut p: Pool, move new: Waiting, has: Sender, prices: Prices) fails {
         let old = std.mem.replace(mut p.accounts[place].rows[plan.at], move new)
         p.forget(old)
     } else { p.accounts[place].rows.insert(plan.at, move new) ?? {} }
-    p.accounts[place].rate(now)
+    p.accounts[place].rate(now, plan.at)
 }
 
 /// Takes a transaction off all lists but its account's.
@@ -506,7 +521,7 @@ fn Pool.renew(mut p: Pool, states: std.SecureMap<Key, Sender>, prices: Prices) {
                 }
             }
         }
-        if p.accounts[place].rows.is_empty() { p.drop_account(place) } else { p.accounts[place].rate(prices) }
+        if p.accounts[place].rows.is_empty() { p.drop_account(place) } else { p.accounts[place].rate(prices, 0) }
     }
     while blobs_in(p.used) > MOST_BLOBS { let _ = p.used.remove(0) ?? break }
 }
