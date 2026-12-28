@@ -98,12 +98,12 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 | Blocks of the main network with witnesses | 147 of 147 come out as their headers say. None counts as valid. What is missing for that: the EVM has to tell what it has read from what it has only looked for, since a witness lacks the latter |
 | Random blocks, against eth-rattle | 352,880 random blocks and 360,000 changed official tests: both clients say the same of each |
 | Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed |
-| Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 0 of 9, since `admin_addPeer` is missing. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
+| Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 9 of 9, `eels/consume-rlp` for five of the EIPs 301 of 301. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
 | Most of this before a push | `tools/check.sh`, about a minute and a half |
 
 ### Next
 
-1. The rest of hive: `eels/consume-sync` needs `admin_addPeer`, `eels/consume-rlp` an import from a file, and `devp2p` a chain that begins with Osaka
+1. The rest of hive: all of `eels/consume-rlp`, and `devp2p` with a chain that begins with Osaka
 2. Longer chains of random blocks, with reorganizations
 
 ### Not tested

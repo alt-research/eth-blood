@@ -175,11 +175,10 @@ On 28 December 2026, with hive at 28abc34d and tests@v21.0.3:
 | `eels/consume-engine`, the tests of Osaka's EIPs | 1,464 | 0 | 0 |
 | `eels/consume-enginex`, all tests for Osaka, BPO1 and BPO2, with clients that go on from test to test | 17,911 | 0 | 0 |
 | `eels/consume-reorg` for Osaka | 83 | 0 | 0 |
-| `eels/consume-sync` for Osaka, where one client gets the blocks from another | 0 | 9 | 0 |
+| `eels/consume-sync` for Osaka, where one client gets the blocks from another | 9 | 0 | 0 |
+| `eels/consume-rlp`, where the client gets the blocks from files, for five of Osaka's EIPs | 301 | 0 | 0 |
 | `ethereum/engine` | 0 | 0 | 378: they begin with older forks |
-| `ethereum/rpc-compat` | 0 | 0 | all: it wants a chain with older forks from a file |
-
-All 9 of `consume-sync` fail at the same point: the client lacks the method `admin_addPeer`, with which the simulator connects the two.
+| `ethereum/rpc-compat` | 0 | 0 | all: its chain begins with older forks |
 
 The simulators don't know the names of this client's errors. So they only look whether a block is refused, and not why. `ethtest` compares the reasons.
 
