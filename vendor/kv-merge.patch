@@ -63,11 +63,12 @@
      }
 --- a/beside.blood
 +++ b/beside.blood
-@@ -0,0 +1,663 @@
+@@ -0,0 +1,678 @@
 +/// Flushes and merges whose work is done beside the database. Reads and writes wait only for the short moments between, which take
 +/// no longer if the files are larger. The caller has the database behind a lock and does the steps in this order:
 +///
 +///   a flush:  begin_flush, with the lock;  NewLog.make, without;  put_aside, with;  FlushJob.run, without
++///             (between make and put_aside: as long as is_behind says so, with the lock, make again, without)
 +///   a merge:  begin_merge, with the lock;  MergeJob.run, without
 +///   and then the change that comes of it:  stage, with the lock;  Change.commit, without;  install, with;  Change.finish, without
 +///
@@ -218,13 +219,15 @@
 +}
 +
 +/// Syncs the older log, and makes the new one, whose header names the older one. As long as nothing is in it, it is as if it weren't there.
++/// The second time it only syncs the older one.
 +pub fn NewLog.make(mut l: NewLog) needs { std.sys.Fs } {
-+    if l.is_again { return }
++    if l.is_again || l.fault is .Some(_) { return }
 +    if (try sync_log(wal_file_path(l.dir, l.old_id))) is .Err(error) {
 +        l.is_old_bad = true
 +        l.fault = Option.Some { value: error }
 +        return
 +    }
++    if l.writer is .Some(_) { return }
 +    let path: str = wal_file_path(l.dir, l.id)
 +    let header: Vec<u8> = wal_encode_next_header(l.id, l.old_id)
 +    try {
@@ -232,6 +235,18 @@
 +        let none: Option<WalWriter> = std.mem.replace(mut l.writer, Option.Some { value: kv.internal.wal_open(path, l.id, l.checksum, WAL_SEG_HEADER_LEN)? })
 +        if move none is .Some(w) { let _ = (try w.close()).ok() }
 +    } catch { error => l.fault = Option.Some { value: error } }
++}
++
++/// Whether more than this many bytes have come into the older log since `make` that no sync covers. Then `make` should sync them too, since
++/// otherwise `put_aside` does it while everybody waits.
++pub fn KvDb.is_behind(mut db: KvDb, mut l: NewLog, most: u64) -> bool needs { std.sys.Fs } {
++    if l.is_again || l.fault is .Some(_) || db.wal.is_poisoned() || db.wal.id() != l.old_id { return false }
++    // What fails here leaves the log as `put_aside` has to find it.
++    if db.wal.pending_buf.len() > 0u64 && (try db.wal.flush_pending()).is_err() { return false }
++    if !db.wal.is_ahead() || db.wal.written_bytes - l.old_len <= most { return false }
++    l.old_len = db.wal.written_bytes
++    l.old_seq = db.manifest.next_seq - 1u64
++    true
 +}
 +
 +/// Puts the table in memory aside and begins the new log. From here on the database can take new entries while `run` writes the old ones.
@@ -729,7 +744,7 @@
 +}
 --- a/beside_tests.blood
 +++ b/beside_tests.blood
-@@ -0,0 +1,611 @@
+@@ -0,0 +1,612 @@
 +/// Flushes and merges beside the database: all steps in random order with writes and reads between them, compared with a model, and the
 +/// power cut at any moment.
 +namespace kv
@@ -772,7 +787,8 @@
 +            BtStep.Idle
 +        }
 +        .Log { l, is_made } => {
-+            if is_made { return BtStep.Flush { j: db.put_aside(move l)? } }
++            // Once more only if there is a batch or two, so that both ways occur
++            if is_made && !db.is_behind(mut l, 150u64) { return BtStep.Flush { j: db.put_aside(move l)? } }
 +            l.make()
 +            BtStep.Log { l, is_made: true }
 +        }
@@ -2897,6 +2913,48 @@
          }
          std.Result<(), Error>.Ok { value: () }
      } catch { e => std.Result<(), Error>.Err { error: e } }
+--- a/sst/builder.blood
++++ b/sst/builder.blood
+@@ -40,6 +40,10 @@
+     }
+ }
+ 
++/// So many bytes of a table go to the disk at once. A log that is synced meanwhile waits for what the disk has already got, and with a
++/// whole table at once it would wait for all of that. The table counts only after its last sync anyway.
++priv const SST_PART_BYTES: u64 = 0x40_0000u64
++
+ /// One open `<path>.tmp` table: the owned descriptor, its final paths, and the incremental seal
+ /// over every byte written, so the seal equals
+ /// `blake3_domain_seal(SST_SEAL_DOMAIN, whole_file_before_seal)`.
+@@ -49,6 +53,8 @@
+     priv target_path: str,
+     priv fd: Option<std.os.Fd>,
+     priv hasher: std.hash.Blake3,
++    /// Bytes since the last sync
++    priv loose: u64,
+ }
+ 
+ priv fn SstFile.open(dir: str, id: u32) -> SstFile needs { std.sys.Fs } fails { Error } {
+@@ -62,6 +68,7 @@
+         target_path: target,
+         fd: Option.Some(fd),
+         hasher: std.hash.Blake3.derive_key(SST_SEAL_DOMAIN),
++        loose: 0u64,
+     }
+ }
+ 
+@@ -81,6 +88,11 @@
+ priv fn SstFile.append(mut f: SstFile, data: [u8]) needs { std.sys.Fs } fails { Error } {
+     sst_file_write(f, data)?
+     f.hasher.update(data)
++    f.loose += data.len
++    if f.loose >= SST_PART_BYTES {
++        f.loose = 0u64
++        if f.fd is .Some(fd) { try { std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)? } catch { _ => fail Error.Io } }
++    }
+ }
+ 
+ /// The seal over every byte written so far, i.e. the file before its seal.
 --- a/sst.blood
 +++ b/sst.blood
 @@ -429,34 +429,6 @@
@@ -3019,6 +3077,15 @@
  /// Appends one already-validated WAL frame, marking the writer `poisoned` on any I/O failure.
  priv fn wal_append_body_unchecked(mut w: WalWriter, body: [u8], op_count: u32, base_seq: u64, dur: Durability) needs { std.sys.Fs } fails { Error } {
      if w.poisoned { fail Error.Poisoned }
+@@ -545,7 +565,7 @@
+ /// cap overflow, an unacknowledged frame, or an unsynced close. Advances `written_bytes` and clears
+ /// `pending_buf` on write success so a later rollback never truncates acknowledged frames; on
+ /// failure, keeps `pending_buf` intact so a later `close` can repair any tail and retry.
+-priv fn WalWriter.flush_pending(mut w: WalWriter) needs { std.sys.Fs } fails { Error } {
++fn WalWriter.flush_pending(mut w: WalWriter) needs { std.sys.Fs } fails { Error } {
+     if w.durability_uncertain { fail Error.Io }
+     let n: u64 = w.pending_buf.len()
+     if n == 0u64 { return }
 @@ -562,6 +582,7 @@
              w.written_bytes = w.written_bytes + n
              w.pending_buf.clear()

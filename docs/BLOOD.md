@@ -51,7 +51,10 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **A `Vec<str>` that a function returns counts as borrowed from its `str` parameter**, also if each part was cloned and with `from {}`. Keep the text, and split it where the parts are used.
 - **`all { .. }` can't take an outer value with it.** Its arms can't `move` one or change one. Put it into a `Shared<Mutex<Option<T>>>`, and take it out there.
 - **A block after a call can't stand in the head of `if`, `while` or `for`**: `if o.look { d => d.x }` needs parentheses, `if (o.look { d => d.x })`.
-- **`kv.KvDb.scan_at` can't stop early**, and there is no `scan_each_while` for a snapshot. `pkg/store/ranges.blood` first asks the present state how far a part goes.
+- **`kv.KvDb.scan_at` can't stop early**, and there is no `scan_each_while` for a snapshot. `KvDb.rows_at` in our copy can (`vendor/kv/look.blood`).
+- **A method of a `priv struct` can't be called with a dot from another file of the package**, although the function itself isn't `priv`: `t.find(key)` is refused there, and works again once neither of the two is `priv`.
+- **`kv` writes compressed blocks with a second checksum inside**, the one of zstd, and compares both with every read. For a block of 16 KB that is a tenth of the time of a lookup. There is no option for it, neither in `kv` nor in `std.compress.zstd.compress_with_scratch_into`.
+- **`std.os` can read the limit of open files, but not raise it.** `pkg/open_files` declares `setrlimit` itself.
 - **An error that a closure's type leaves open (`fails E`) can't be caught**, only handed on with `?`, not even beside other types that are named in the `catch`. So `fn f(read: |u64| -> () fails E) -> bool { try { read(1)?; true } catch { _ => false } }` is refused. Do without `E` if the function has to catch, or let the closure give back a `Result`.
 - **A struct that is declared `linear` is never `Shareable`**, so a layer of a shareable service can't get one, whatever is in it. Without the word it can, though the struct is linear anyway through its field, and the compiler still insists that it is closed. A bare `std.sync.Shared<std.sync.Mutex<T>>` can be given to it as well. If no field is linear either, as in `kzg.Setup`, nobody notices any more that the struct is never freed.
 

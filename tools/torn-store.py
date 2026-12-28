@@ -83,6 +83,10 @@ class Quiet(Client):
         pid = self.process.pid
         if self.calls:
             pid = int(open("/proc/%d/task/%d/children" % (pid, pid)).read().split()[0])
+            if how == signal.SIGKILL:
+                # It stops first, so that no call is halfway at the end: strace couldn't say whether that one did anything.
+                os.kill(pid, signal.SIGSTOP)
+                time.sleep(0.5)
         os.kill(pid, how)
         self.process.wait()
 
@@ -413,7 +417,9 @@ def replay(logs, first):
     here, there = disk.whole(), files_in(first)
     # That one is mine.
     del there["said.txt"]
-    assert here.keys() == there.keys() and all(here[k] == there[k] for k in here), "strace has missed something"
+    other = ["%s (%s bytes by the calls, %s really)" % (k, len(here[k]) if k in here else "no", len(there[k]) if k in there else "no")
+             for k in sorted(here.keys() | there.keys()) if here.get(k) != there.get(k)]
+    assert not other, "strace has missed something: " + ", ".join(other)
 
 
 HEAD = 32

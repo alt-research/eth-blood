@@ -2,6 +2,7 @@
 /// no longer if the files are larger. The caller has the database behind a lock and does the steps in this order:
 ///
 ///   a flush:  begin_flush, with the lock;  NewLog.make, without;  put_aside, with;  FlushJob.run, without
+///             (between make and put_aside: as long as is_behind says so, with the lock, make again, without)
 ///   a merge:  begin_merge, with the lock;  MergeJob.run, without
 ///   and then the change that comes of it:  stage, with the lock;  Change.commit, without;  install, with;  Change.finish, without
 ///
@@ -152,13 +153,15 @@ pub fn KvDb.begin_flush(mut db: KvDb) -> Option<NewLog> fails { Error } {
 }
 
 /// Syncs the older log, and makes the new one, whose header names the older one. As long as nothing is in it, it is as if it weren't there.
+/// The second time it only syncs the older one.
 pub fn NewLog.make(mut l: NewLog) needs { std.sys.Fs } {
-    if l.is_again { return }
+    if l.is_again || l.fault is .Some(_) { return }
     if (try sync_log(wal_file_path(l.dir, l.old_id))) is .Err(error) {
         l.is_old_bad = true
         l.fault = Option.Some { value: error }
         return
     }
+    if l.writer is .Some(_) { return }
     let path: str = wal_file_path(l.dir, l.id)
     let header: Vec<u8> = wal_encode_next_header(l.id, l.old_id)
     try {
@@ -166,6 +169,18 @@ pub fn NewLog.make(mut l: NewLog) needs { std.sys.Fs } {
         let none: Option<WalWriter> = std.mem.replace(mut l.writer, Option.Some { value: kv.internal.wal_open(path, l.id, l.checksum, WAL_SEG_HEADER_LEN)? })
         if move none is .Some(w) { let _ = (try w.close()).ok() }
     } catch { error => l.fault = Option.Some { value: error } }
+}
+
+/// Whether more than this many bytes have come into the older log since `make` that no sync covers. Then `make` should sync them too, since
+/// otherwise `put_aside` does it while everybody waits.
+pub fn KvDb.is_behind(mut db: KvDb, mut l: NewLog, most: u64) -> bool needs { std.sys.Fs } {
+    if l.is_again || l.fault is .Some(_) || db.wal.is_poisoned() || db.wal.id() != l.old_id { return false }
+    // What fails here leaves the log as `put_aside` has to find it.
+    if db.wal.pending_buf.len() > 0u64 && (try db.wal.flush_pending()).is_err() { return false }
+    if !db.wal.is_ahead() || db.wal.written_bytes - l.old_len <= most { return false }
+    l.old_len = db.wal.written_bytes
+    l.old_seq = db.manifest.next_seq - 1u64
+    true
 }
 
 /// Puts the table in memory aside and begins the new log. From here on the database can take new entries while `run` writes the old ones.

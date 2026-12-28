@@ -323,6 +323,26 @@ With that same program, 900 cut or missing logs gave no wrong answer. 190 were r
 | wasn't tried, since a port was taken | 1 |
 | answered wrongly | 0 |
 
+### Whole files that come in, and ranges that go
+
+```
+tools/crash.sh CRASH FOLDER SEED ROUNDS fill
+tools/torn-fill.py CRASH COUNT [SEED]
+```
+
+The state of another node doesn't come in blocks. It comes in whole files with rows in order, and ranges that turn out wrong go at once. `crash fill` (`apps/crash/fill.blood`) does that: each step puts a run of rows for four tables into 4 to 12 files, adds these all together, and says with a batch that it is done. Every fifth step takes a range out. Meanwhile tables go to files, files are merged, and somebody else writes other rows. How many steps are done says what each row has to be.
+
+`crash.sh` with `fill` kills it at random moments, and `torn-fill.py` makes the power cuts of `torn-store.py` for it. Files that were added have to be there all together or not at all, no row may come back from a range that went, and each step that was said to be done has to be there. If a range is gone and the files that were added before that are missing, files got lost, unless there were two kills in one step. So the check notes what it saw, and allows this only if it had seen the range gone before.
+
+| 28 December 2026 | Times | Wrong |
+|---|---:|---:|
+| Kills | 1,200 | 0 |
+| Power cuts | 4,000 | 0 |
+| Power cuts, if new files aren't synced | 300 | 252 |
+| Power cuts, if the folder isn't synced before the new list of files counts | 300 | 0 |
+
+The last line is a fault that the tool can't see: it takes for granted that a folder's names reach the disk in the order in which they were changed.
+
 ### What it found
 
 - `node.key` was written in place. A cut in the first start could leave a part of it, and then the client never started again. `jwt.hex` was the same, and it wasn't synced at all. Now both get their names once they are whole and on the disk (`peers.write_secret`).
@@ -345,6 +365,14 @@ Three faults were put into the database on purpose, one at a time. 600 cuts each
 - A drive that says it has written something and then loses it
 - A chain with branches, and the snapshot sync. The latter has tests with kills (`tools/net_sync.py`)
 - Other file systems than one that keeps the order of names in a folder
+
+## Readers beside everything else
+
+Reads don't have the database's lock while they are in the files (see [DESIGN.md](DESIGN.md)). If a file were closed too early, or if two readers got the same buffer, only a test with all of it at the same time would show it. `pkg/store/many_tests.blood` has readers beside batches, tables on their way to files, merges, files that are added and ranges that are cleared. Each row has one writer and a version that only grows, and each answer has to be between what was surely written before the question and what was begun before the answer. There are lookups, ranges, and both in up to 40 kept states, which have to stay as they were.
+
+It runs for a second with each push. For a longer run, `MANY_BATCHES` and `MANY_READERS` are at the top. 3,000 batches with 12 readers on real files, with 8 seeds, once with 32 buffers and once with 2: all answers right.
+
+Four faults on purpose were noticed, one at a time: a kept state that is read as of now, one without the rows in memory, a lookup that forgets the table on its way to a file, and merges that throw away what only a kept state still needs. The last one was not at first, since six kept states were gone before a merge came to them. That's why there are 40 now, and why the random steps in `vendor/kv/beside_tests.blood` keep snapshots too.
 
 ## Hive
 
