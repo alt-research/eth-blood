@@ -55,10 +55,10 @@ test "names of this machine, and types of content" {
 }
 
 /// How a chain is asked by a request that takes long: how many blocks were looked at so far, and whether each takes a while
-priv struct Work { asked: std.sync.Atomic<u64>, is_slow: std.sync.Atomic<bool> }
+priv struct Asked { asked: std.sync.Atomic<u64>, is_slow: std.sync.Atomic<bool> }
 
 /// A chain of a thousand blocks, of which each takes 5 ms to be looked up, and which has nothing else
-priv layer Slow(work: std.sync.Shared<Work>): rpc.Chain needs { std.sys.Clock } {
+priv layer Slow(work: std.sync.Shared<Asked>): rpc.Chain needs { std.sys.Clock } {
     fn network() -> rpc.Network { rpc.Network { chain_id: 7, shanghai: 0, cancun: 0, prague: 0, osaka: 0, amsterdam: 9, builds_amsterdam: false, blobs: [] } }
     fn heads() -> rpc.Heads { rpc.Heads { head: rpc.Place { hash: uint.U256.from_u64(1001), number: 1000 }, safe: .None, finalized: .None } }
     fn progress() -> Option<rpc.Progress> { .None }
@@ -100,11 +100,19 @@ priv layer Slow(work: std.sync.Shared<Work>): rpc.Chain needs { std.sys.Clock } 
     fn blobs(_hashes: Vec<uint.U256>) -> Vec<Option<rpc.BlobAndProofs>> { [] }
 }
 
-priv layer Nothing: rpc.Runner {
-    fn run(_at: rpc.Point, _message: rpc.Call, _over: rpc.Over, _wish: rpc.Wish) -> rpc.Ran fails { rpc.Unavailable, rpc.Refused } { fail rpc.Unavailable { why: "" } }
-    fn estimate(_at: uint.U256, _message: rpc.Call, _over: rpc.Over) -> rpc.Estimate fails { rpc.Unavailable, rpc.Refused } { fail rpc.Unavailable { why: "" } }
-    fn again(_block: uint.U256, _which: Option<u64>, _wish: rpc.Wish) -> Vec<rpc.Ran> fails { rpc.Unavailable } { [] }
-    fn simulate(_at: uint.U256, _plan: rpc.Plan) -> Vec<rpc.TriedBlock> fails { rpc.Unavailable, rpc.Refused } { [] }
+/// A message runs here until nobody needs it anymore, or for 5 seconds.
+priv layer Endless(ended: std.sync.Shared<rpc.Ended>, work: std.sync.Shared<Asked>): rpc.Runner needs { std.sys.Clock } {
+    fn run(_at: rpc.Point, _message: rpc.Call, _over: rpc.Over, _wish: rpc.Wish, who: rpc.Ticket) -> rpc.Ran fails { rpc.Unavailable, rpc.Refused } {
+        for _ in 0..1000 {
+            if std.sync.Shared.with(ended, { e => e.has(who) }) { break }
+            std.sync.Shared.with(work) { w => let _ = w.asked.fetch_add(1, .AcqRel) }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        fail rpc.Unavailable { why: "whatever it was in the middle of" }
+    }
+    fn estimate(_at: uint.U256, _message: rpc.Call, _over: rpc.Over, _who: rpc.Ticket) -> rpc.Estimate fails { rpc.Unavailable, rpc.Refused } { fail rpc.Unavailable { why: "" } }
+    fn again(_block: uint.U256, _which: Option<u64>, _wish: rpc.Wish, _who: rpc.Ticket) -> Vec<rpc.Ran> fails { rpc.Unavailable } { [] }
+    fn simulate(_at: uint.U256, _plan: rpc.Plan, _who: rpc.Ticket) -> Vec<rpc.TriedBlock> fails { rpc.Unavailable, rpc.Refused } { [] }
 }
 
 /// Sends a body to a port, and leaves the connection open.
@@ -133,40 +141,44 @@ priv fn ask_all(port: u16, many: u64) -> Vec<str> needs { std.sys.Net, std.tasks
 
 const LONG: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getLogs\",\"params\":[{\"fromBlock\":\"0x0\",\"toBlock\":\"0x3e8\",\"address\":\"0x${"11".repeat(20)}\"}]}"
 
+const RUN: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_call\",\"params\":[{\"input\":\"0x5b600056\"},\"latest\"]}"
+
 const SHORT: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_chainId\"}"
 const SHORT_ANSWER: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x7\"}"
 
 /// Runs both ports on the slow chain while `run` calls them. It gets their numbers: the public one first, and then the engine's.
 @inline
 priv fn with_server(
-    work: std.sync.Shared<Work>, times: Times, run: |u16, u16| -> () fails E,
+    work: std.sync.Shared<Asked>, times: Times, run: |u16, u16| -> () fails E,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { E, std.sys.IoError, http.RouteConflict } {
     let first = http.listen(0)?
     defer std.sys.Net.close_quiet(move first)
     let second = http.listen(0)?
     defer std.sys.Net.close_quiet(move second)
     let numbers = (std.sys.Net.local_port(first)?, std.sys.Net.local_port(second)?)
-    provide { Slow(work), Nothing, rpc.Desk.Live } {
+    let ended = std.sync.Shared.new(rpc.Ended.new(MOST_CONNECTIONS))
+    defer std.sync.Shared.release(move ended)
+    provide { Slow(work), Endless(ended, work), rpc.Desk.Live } {
         scope {
-            let public = fork { try { serve_on(first, Port { times, ..Port.public(0) })? } catch { _ => {} } }
+            let public = fork { try { serve_on(first, Port { times, first: 32, ..Port.public(0) }, ended)? } catch { _ => {} } }
             // Without a key, so that the test needs no tokens
-            let engine = fork { try { serve_on(second, Port { key: .None, times, ..Port.engine(0, [0; 32]) })? } catch { _ => {} } }
+            let engine = fork { try { serve_on(second, Port { key: .None, times, ..Port.engine(0, [0; 32]) }, ended)? } catch { _ => {} } }
             defer { public.cancel(); engine.cancel() }
             run(numbers.0, numbers.1)?
         }
     }
 }
 
-priv fn new_work() -> std.sync.Shared<Work> { std.sync.Shared.new(Work { asked: std.sync.Atomic.new(0u64), is_slow: std.sync.Atomic.new(true) }) }
+priv fn new_work() -> std.sync.Shared<Asked> { std.sync.Shared.new(Asked { asked: std.sync.Atomic.new(0u64), is_slow: std.sync.Atomic.new(true) }) }
 
-priv fn asked(work: std.sync.Shared<Work>) -> u64 { std.sync.Shared.with(work) { w => w.asked.load(.Acquire) } }
+priv fn asked(work: std.sync.Shared<Asked>) -> u64 { std.sync.Shared.with(work) { w => w.asked.load(.Acquire) } }
 
 test "work ends when its caller has gone" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let work = new_work()
         defer std.sync.Shared.release(move work)
         with_server(work, Times { }) { public, _ =>
-            for body in [LONG, "[$LONG,$LONG]"] {
+            for body in [LONG, "[$LONG,$LONG]", RUN, "[$RUN,$RUN]"] {
                 let before = asked(work)
                 let fd = send_to(public, body)?
                 std.sys.Clock.sleep(std.time.millis(100))
@@ -192,8 +204,36 @@ test "a request has a time limit, and so has a batch" {
             let all = ask(public, "[$SHORT,$LONG,$LONG,$SHORT]")
             assert all.contains(SHORT_ANSWER) && all.replace(late, "").len() == all.len() - 3 * late.len()
             assert asked(work) < 150
+            // The one that waits is told so, also if the time is over in the middle of a run. The next one on the same connection has its own time.
+            let fd = send_to(public, RUN)?
+            defer std.sys.Net.close_quiet(move fd)
+            for _ in 0..2 {
+                let text = std.bytes.Bytes.new()
+                while !std.text.from_utf8_lossy(text.view_of()).contains(late) { assert std.sys.Net.recv_upto(fd, mut text, 65536)? != 0 }
+                std.sys.Net.send(fd, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${RUN.len()}\r\n\r\n$RUN")?
+            }
         }?
     }
+}
+
+test "only the requests of one connection end with it, and only those so far" {
+    let e = rpc.Ended.new(3)
+    let one = rpc.Ticket { place: 1, number: 7 }
+    e.add(one)
+    e.add(rpc.Ticket { place: 1, number: 5 })
+    e.add(rpc.Ticket { place: 9, number: 5 })
+    assert e.has(one) && e.has(rpc.Ticket { place: 1, number: 6 }) && !e.has(rpc.Ticket { place: 1, number: 8 })
+    assert !e.has(rpc.Ticket { place: 0, number: 1 }) && !e.has(rpc.Ticket { place: 9, number: 1 }) && !e.has(rpc.PATIENT)
+    let w = Waits.new(1, 2, 1, 1)
+    let late = rpc.Ticket { place: 2, number: 4 }
+    w.begin(late, 100)
+    w.end_late(e, 99)
+    assert !e.has(late)
+    w.end_late(e, 100)
+    assert e.has(late) && !e.has(rpc.Ticket { place: 2, number: 5 }) && !e.has(rpc.Ticket { place: 0, number: 1 })
+    w.begin(rpc.Ticket { place: 2, number: 5 }, 200)
+    w.end_late(e, 150)
+    assert !e.has(rpc.Ticket { place: 2, number: 5 })
 }
 
 test "those who ask little find a task beside those who ask much" {

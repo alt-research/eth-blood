@@ -1,0 +1,116 @@
+/// Runs of the EVM that end because nobody needs them anymore
+namespace live
+
+/// Says that nobody needs the run anymore, from the question after the first `most` on.
+priv layer Impatient(asked: std.sync.Shared<std.sync.Atomic<u64>>, most: u64): evm.Curves {
+    fn run(_number: u64, _input: [u8]) -> evm.Answer { .Unknown }
+    fn is_stopped() -> bool { std.sync.Shared.with(asked) { it => it.fetch_add(1, .Relaxed) >= most } }
+}
+
+/// Jumps back 254 times.
+const LOOP: str = "60ff5b60019003806002570000"
+/// Calls the loop, takes no notice of what comes of it, and gives back 1.
+const CALLS: str = "5f5f5f5f5f60aa5af15060015f5260205ff3"
+
+/// A chain with these two, and with a loop as the system's contract that each block calls first
+priv fn stop_genesis() -> str {
+    let own = [
+        ("00000000000000000000000000000000000000aa", LOOP), ("00000000000000000000000000000000000000bb", CALLS),
+        ("000f3df6d732807ef1319fb7b8bb8522d0beac02", LOOP), ("0000f90827f1c53a10cb7a02335b175320002935", LOOP),
+        ("00000961ef480eb55e80d19ad83579a64c007002", "00"), ("0000bbddc7ce488642fb579f8b00f3a590007251", "00"),
+    ]
+    let all = ""
+    for (address, code) in own { all.push("${if all.is_empty() { "" } else { "," }}\"$address\":{\"balance\":\"0x0\",\"nonce\":\"0x1\",\"code\":\"0x$code\"}") }
+    let blobs = "{\"target\":6,\"max\":9,\"baseFeeUpdateFraction\":5007716}"
+    let config = "{\"chainId\":1337,\"londonBlock\":0,\"terminalTotalDifficulty\":0,\"shanghaiTime\":0,\"cancunTime\":0,\"pragueTime\":0,\"osakaTime\":0,\"blobSchedule\":{\"cancun\":$blobs,\"prague\":$blobs,\"osaka\":$blobs}}"
+    "{\"config\":$config,\"timestamp\":\"0x1\",\"extraData\":\"0x\",\"gasLimit\":\"0x3938700\",\"difficulty\":\"0x0\",\"baseFeePerGas\":\"0x7\",\"alloc\":{$all}}"
+}
+
+priv fn a_call(to: u64) -> rpc.Call {
+    rpc.Call {
+        to: .Some(uint.U256.from_u64(to)), gas: .None, gas_price: .None, max_fee: .None, max_tip: .None, input: [], access_list: [], max_blob_fee: .None,
+        blobs: .None, authorizations: .None,
+    }
+}
+
+priv fn no_change() -> rpc.Over { rpc.Over.none() }
+
+/// Runs a message in the four ways that there are. Of each: whether it was refused, as nobody waits for it, or its output is right.
+priv fn stopped(head: uint.U256, who: rpc.Ticket) -> Vec<bool> needs { rpc.Runner } fails { rpc.Unavailable, rpc.Refused } {
+    let out: Vec<bool> = []
+    for look in [Option<evm.Look>.None, .Some(evm.Look { })] {
+        out.push(try { assert rpc.Runner.run(rpc.Point { block: head }, a_call(0xbb), no_change(), rpc.Wish { look }, who)?.outcome.output[31] == 1; false } catch {
+            rpc.Unavailable { why } => { assert why == "nobody waits for this"; true }
+            it => fail it
+        })
+    }
+    out.push(try { assert rpc.Runner.estimate(head, a_call(0xbb), no_change(), who)? is .Gas(_); false } catch {
+        rpc.Unavailable { why } => { assert why == "nobody waits for this"; true }
+        it => fail it
+    })
+    let plan = rpc.Plan { blocks: [rpc.Planned { change: rpc.BlockChange { }, accounts: [], calls: [a_call(0xbb)] }], shows_transfers: false, is_strict: false }
+    out.push(try { assert rpc.Runner.simulate(head, plan, who)?[0].calls[0].outcome.output[31] == 1; false } catch {
+        rpc.Unavailable { why } => { assert why == "nobody waits for this"; true }
+        it => fail it
+    })
+    out
+}
+
+/// The test itself, with a node that somebody else closes
+priv fn check_stops(node: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { rpc.Unavailable, rpc.Refused, evm.NotRlp } {
+    let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move asked)
+    let ended = std.sync.Shared.new(rpc.Ended.new(2))
+    defer std.sync.Shared.release(move ended)
+    let (gone, other) = (rpc.Ticket { place: 1, number: 3 }, rpc.Ticket { place: 1, number: 4 })
+    std.sync.Shared.with(ended) { e => e.add(gone) }
+    let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+    // Whoever imports or builds a block doesn't even ask.
+    let next = provide { Impatient(asked, 0) } {
+        std.sync.Shared.with_mutex(node) { mut n =>
+            let built = n.build(head, rpc.Attributes { timestamp: 13, random: uint.U256.ZERO, coinbase: uint.U256.ZERO, withdrawals: .Some([]), beacon_root: .Some(uint.U256.from_u64(5)) })?
+            assert n.import(read_arrived(built.block)?)? is .Valid
+            evm.keccak(rpc.header_bytes(built.block)?)
+        }
+    }
+    assert std.sync.Shared.with(asked) { it => it.load(.Relaxed) } == 0
+    provide { evm.NoCurves } {
+        provide { NodeRunner(front, states, ended) } {
+            assert stopped(next, gone)? == [true, true, true, true]
+            assert stopped(next, other)? == [false, false, false, false]
+            assert stopped(next, rpc.PATIENT)? == [false, false, false, false]
+            // The first loop of a block that runs again is the system's.
+            assert (try { rpc.Runner.again(next, .None, rpc.Wish { }, gone)?; false } catch { rpc.Unavailable { .. } => true })
+            assert rpc.Runner.again(next, .None, rpc.Wish { }, other)?.is_empty()
+        }
+    }
+    // At whatever question it is stopped, the caller gets nothing.
+    let most: u64 = 0
+    loop {
+        let is_over = provide { Impatient(asked, std.sync.Shared.with(asked) { it => it.load(.Relaxed) } + most) } {
+            provide { NodeRunner(front, states, ended) } {
+                try { rpc.Runner.run(rpc.Point { block: next }, a_call(0xbb), no_change(), rpc.Wish { }, other)?.outcome.output[31] == 1 } catch { rpc.Unavailable { .. } => false, it => fail it }
+            }
+        }
+        if is_over { break }
+        most += if most < 3 || most > 250 { 1 } else { 50 }
+    }
+    // The message and the call in it ask once each, and the loop does at each of its jumps back.
+    if most != 256 { fail rpc.Unavailable { why: "it asked $most times" } }
+}
+
+test "a call that was stopped says nothing, even if the contract ends well, and a block is never stopped" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+        let (node, front, states) = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?.share()
+        let failed = try { check_stops(node, front, states)?; "" } catch {
+            rpc.Unavailable { why } | rpc.Refused { why, .. } => why.clone()
+            evm.NotRlp { } => "a block that can't be read"
+        }
+        std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        assert failed == ""
+    }
+}

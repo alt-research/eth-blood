@@ -5,7 +5,8 @@ One client builds blocks: some with 2,857 transfers, some with logs of 100 KB, a
 and then it is asked for what costs most: all logs, fees over many blocks, proofs in old states, traces, estimates. Prints how long each takes
 alone, what a crowd of each does to blocks that come meanwhile, whether somebody else still gets answers after callers have hung up, and how
 long newPayload and forkchoiceUpdated take without and with a crowd of all kinds. With --most, it fails if the consensus client waited longer
-in the crowd. With --chain FILE, the blocks are kept there for the next time."""
+in the crowd. With --chain FILE, the blocks are kept there for the next time. With --steps 1,2,4,8, only so many callers of each kind come, one
+number after the other: if few of them already slow the blocks, it isn't for want of processors."""
 import argparse
 import json
 import os
@@ -175,6 +176,8 @@ def main():
     p.add_argument("--chain", help="a file for the blocks")
     p.add_argument("--before", default="", help="what stands before the client's command, such as taskset -c 0-7")
     p.add_argument("--callers", type=int, default=24)
+    p.add_argument("--steps", help="numbers of callers, with commas")
+    p.add_argument("--only", help="kinds of calls, with commas")
     p.add_argument("--turns", type=int, default=5, help="how often the crowd comes and goes, for 10 blocks each")
     p.add_argument("--most", type=float)
     a = p.parse_args()
@@ -214,6 +217,23 @@ def main():
                 "an estimate": lambda n: ("eth_estimateGas", [{"from": drive.ME, "to": places[0], "data": "0x" + "33" * 32}]),
                 "a block's traces": lambda n: ("debug_traceBlockByNumber", [hex(n), {"tracer": "callTracer"}]),
             }
+            if a.only:
+                questions = {name: questions[name] for name in a.only.split(",")}
+            if a.steps:
+                for name, question in questions.items():
+                    c.kill()
+                    c.start()
+                    for callers in [0] + [int(n) for n in a.steps.split(",")]:
+                        begun = time.time()
+                        with Crowd(c, [question], callers) as crowd:
+                            time.sleep(0.2)
+                            took = []
+                            for it in blocks[last : last + 5]:
+                                took += give(c, [it], 0.05)[0]
+                                crowd.newest += 1
+                        last += 5
+                        print("  %-24s %2d callers, %5.0f a second, newPayload %s" % (name, callers, len(crowd.said) / (time.time() - begun), shown(took)), flush=True)
+                return
             print("%.0f MB of memory with %d blocks. Each call alone, and then %d callers of it while 8 blocks come:" % (memory(c), last, a.callers))
             took = give(c, blocks[last : last + 8], 0.1)[0]
             last += 8

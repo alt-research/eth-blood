@@ -167,14 +167,15 @@ priv fn load_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fai
 const WORKERS: u64 = 3
 
 /// Answers requests at both ports. What the consensus client says there reaches other nodes through the office.
-priv fn answer(s: Settings, key: [u8; 32], office: peers.Office)
+priv fn answer(s: Settings, key: [u8; 32], office: peers.Office, ended: std.sync.Shared<rpc.Ended>)
     needs { rpc.Chain, rpc.Runner, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, std.tasks.Cancelled } {
     provide { peers.Among(office), rpc.Desk.Live } {
         let engine = rpc_server.Port.engine(s.engine_port, key)
         let public_port = rpc_server.Port.public(s.port)
         engine.address = s.address
         public_port.address = s.address
-        let _ = all { rpc_server.serve(engine)?, rpc_server.serve(public_port)? }
+        public_port.first = engine.connections
+        let _ = all { rpc_server.serve(engine, ended)?, rpc_server.serve(public_port, ended)? }
     }
 }
 
@@ -188,7 +189,7 @@ priv fn fill(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, has: live.Has, 
 }
 
 /// Runs everything until something fails. Says what.
-priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<std.sync.Mutex<live.Node>>, is_early: bool)
+priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<std.sync.Mutex<live.Node>>, is_early: bool, ended: std.sync.Shared<rpc.Ended>)
     needs {
         rpc.Chain, rpc.Runner, peers.States, net.Callers, net.Seeker, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
         std.tasks.Tasks, live.BlobCheck,
@@ -213,7 +214,7 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<
     let box = std.sync.Shared.new_mutex<Option<net.Host>>(.Some(move host))
     defer std.sync.Shared.release_mutex(move box)
     let failed = try {
-        let _ = all { answer(s, key, office)?, office.run(plan, box, WORKERS)?, office.follow(), fill(shared, has, office)? }
+        let _ = all { answer(s, key, office, ended)?, office.run(plan, box, WORKERS)?, office.follow(), fill(shared, has, office)? }
         ""
     } catch {
         std.sys.IoError { path, kind } => "a port can't be used: $path $kind"
@@ -280,10 +281,13 @@ priv fn go(s: Settings)
     let (shared, front, states) = node.share()
     let seed: [u8; 16] = [0; 16]
     for i in 0..16 { seed[i] = random[32 + i] }
-    let failed = provide { live.NodeChain(shared, front, states), live.NodeRunner(front, states), OwnStates(shared) } {
+    // Both ports say here which requests nobody needs anymore.
+    let ended = std.sync.Shared.new(rpc.Ended.new(rpc_server.MOST_CONNECTIONS))
+    defer std.sync.Shared.release(move ended)
+    let failed = provide { live.NodeChain(shared, front, states), live.NodeRunner(front, states, ended), OwnStates(shared) } {
         try {
             import_files(s.blocks)?
-            let _ = all { run(s, key, seed, shared, is_early)?, live.keep_house(shared, front, states) }
+            let _ = all { run(s, key, seed, shared, is_early, ended)?, live.keep_house(shared, front, states) }
             ""
         } catch { NoStart { why } => why }
     }

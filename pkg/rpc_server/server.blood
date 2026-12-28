@@ -9,6 +9,8 @@ pub struct Port {
     /// The key for the tokens, or nothing if anyone on this machine may ask
     pub key: Option<[u8; 32]>
     pub connections: u64
+    /// Its first place in `rpc.Ended`
+    pub first: u64 = 0
     pub times: Times = Times { }
     /// Where to listen. Whoever reaches the public port can ask anything there.
     pub address: u32 = http.LOOPBACK
@@ -21,6 +23,9 @@ pub fn Port.engine(number: u16, key: [u8; 32]) -> Port {
 pub fn Port.public(number: u16) -> Port {
     Port { number, kind: .Public, limits: rpc.Limits { }, key: .None, connections: 128 }
 }
+
+/// Those of both ports together
+pub const MOST_CONNECTIONS: u64 = 32 + 128
 
 /// The consensus client asks for a few things at once at most.
 const ENGINE_TASKS: u64 = 8
@@ -49,7 +54,7 @@ pub fn is_json(content_type: str) -> bool {
 }
 
 /// Takes requests, and refuses the wrong ones before their bodies are read. `Methods` answers them, in other tasks.
-pub layer Gate(key: Option<[u8; 32]>, waits: std.sync.Shared<Waits>): http.Exchange needs { std.sys.Clock } {
+pub layer Gate(key: Option<[u8; 32]>, waits: std.sync.Shared<Waits>, ended: std.sync.Shared<rpc.Ended>): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add_with_plan(.Post, "/", 1, .Worker { })? }
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if req.header("Host") is .Some(host) && !is_own_host(host) { return .Reply(http.Response.text(403, "invalid host specified\n")) }
@@ -75,7 +80,19 @@ pub layer Gate(key: Option<[u8; 32]>, waits: std.sync.Shared<Waits>): http.Excha
         // Only the tasks answer.
         .Reply(http.Response.status(500))
     }
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { std.sync.Shared.with(waits) { w => w.end(meta) } }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let who = std.sync.Shared.with(waits) { w => w.ticket(meta) }
+        std.sync.Shared.with(ended) { e => e.add(who) }
+    }
+}
+
+/// Ends the requests whose time is over, also if somebody is in the middle of a long run for one.
+priv layer Late(waits: std.sync.Shared<Waits>, ended: std.sync.Shared<rpc.Ended>): http.Ticker needs { std.sys.Clock } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with(waits) { w => std.sync.Shared.with(ended) { e => w.end_late(e, now) } }
+        .Continue
+    }
 }
 
 /// Whether something in this request changes the chain or depends on what the calls before it have changed
@@ -88,7 +105,7 @@ priv fn needs_order(body: [u8]) -> bool {
 
 /// Answers requests, several at once. Those of the consensus client that need an order come one after the other. They also have all the
 /// time that they take, since a block has to be run to its end, and the head is wanted even by one who has given up on the answer.
-pub layer Methods(kind: rpc.Port, limits: rpc.Limits, waits: std.sync.Shared<Waits>, times: Times): http.WorkerHandler
+pub layer Methods(kind: rpc.Port, limits: rpc.Limits, waits: std.sync.Shared<Waits>, ended: std.sync.Shared<rpc.Ended>, times: Times): http.WorkerHandler
     needs { rpc.Chain, rpc.Desk, rpc.Runner, std.sys.Clock } {
     let line: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
 
@@ -97,23 +114,30 @@ pub layer Methods(kind: rpc.Port, limits: rpc.Limits, waits: std.sync.Shared<Wai
         let out = if kind == .Engine && needs_order(body) {
             provide { rpc.Patient } { std.sync.Shared.with_mutex(line) { mut count => { count += 1; rpc.answer(body, kind, limits) } } }
         } else {
-            provide { Client(waits, meta, std.sys.Clock.now(), times) } { rpc.answer(body, kind, limits) }
+            let begun = std.sys.Clock.now()
+            let who = std.sync.Shared.with(waits) { w =>
+                let it = w.ticket(meta)
+                w.begin(it, begun + times.most_ms * 1_000_000)
+                it
+            }
+            provide { Client(waits, ended, who, begun, times) } { rpc.answer(body, kind, limits) }
         }
         if out.is_empty() { return .Reply(http.Response.no_content()) }
         .Reply(http.Response.bytes(200, (move out).into_vec()).with_content_type("application/json"))
     }
 }
 
-/// Serves a port until the tasks around it are cancelled.
-pub fn serve(port: Port) needs { rpc.Chain, rpc.Desk, rpc.Runner, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+/// Serves a port until the tasks around it are cancelled. It says in `ended` which requests nobody needs anymore. Each port has places of its
+/// own there, as many as it has connections, from `Port.first` on.
+pub fn serve(port: Port, ended: std.sync.Shared<rpc.Ended>) needs { rpc.Chain, rpc.Desk, rpc.Runner, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict } {
     let listener = http.listen_on(port.address, port.number)?
     defer std.sys.Net.close_quiet(move listener)
-    serve_on(listener, port)?
+    serve_on(listener, port, ended)?
 }
 
 /// The same on a listener that is there already
-pub fn serve_on(listener: std.os.Fd, port: Port) needs { rpc.Chain, rpc.Desk, rpc.Runner, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+pub fn serve_on(listener: std.os.Fd, port: Port, ended: std.sync.Shared<rpc.Ended>) needs { rpc.Chain, rpc.Desk, rpc.Runner, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict } {
     let most = http.WorkerPool.max_workers()
     let options = http.ServeOptions {
@@ -122,14 +146,14 @@ pub fn serve_on(listener: std.os.Fd, port: Port) needs { rpc.Chain, rpc.Desk, rp
             max_body: port.limits.body, max_chunked_wire: port.limits.body * 2, idle_ms: 60_000, read_progress_ms: 10_000,
             write_ms: 30_000,
         },
-        // Wakes up now and then to see whether it should stop.
+        // Wakes up now and then to see whether it should stop, and whose time is over.
         tick_ms: .Some(500),
     }
     // A task for each connection, so that a small question never waits for a task behind large ones. Most of these tasks sleep.
     let workers = std.num.min(if port.kind == .Engine { ENGINE_TASKS } else { port.connections }, most)
     // If the system allows fewer, the line for long work has to leave some of them free.
     let line = if workers < port.connections { std.num.max(workers * 3 / 4, 1) } else { workers }
-    let waits = std.sync.Shared.new(Waits.new(port.connections, places_for(port.kind, std.tasks.Tasks.width()), line))
+    let waits = std.sync.Shared.new(Waits.new(port.first, port.connections, places_for(port.kind, std.tasks.Tasks.width()), line))
     defer std.sync.Shared.release(move waits)
     let pool = http.WorkerPool.new(http.WorkerConfig {
         // A connection has one request at a time, so nobody is ever turned away here.
@@ -138,14 +162,14 @@ pub fn serve_on(listener: std.os.Fd, port: Port) needs { rpc.Chain, rpc.Desk, rp
         max_response_bytes: port.limits.answer * 4,
     }) ?? fail std.sys.io(.Invalid, "the pool of tasks")
     defer pool.release()
-    provide { Methods(port.kind, port.limits, waits, port.times), Gate(port.key, waits), http.SseHub.None } {
+    provide { Methods(port.kind, port.limits, waits, ended, port.times), Gate(port.key, waits, ended), Late(waits, ended), http.SseHub.None } {
         // If one of them ends, the other one is cancelled.
         let _ = all { pool.run(), listen(listener, pool, options)? }
     }
 }
 
 priv fn listen(listener: std.os.Fd, pool: http.WorkerPool, options: http.ServeOptions)
-    needs { http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, http.RouteConflict } {
+    needs { http.Exchange, http.Ticker, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, http.RouteConflict } {
     defer pool.close()
-    provide { http.WorkerLane.FromPool(pool), http.SseHub.None, http.Ticker.None, http.PipeLane.None } { http.serve_exchange_on(listener, options)? }
+    provide { http.WorkerLane.FromPool(pool), http.SseHub.None, http.PipeLane.None } { http.serve_exchange_on(listener, options)? }
 }
