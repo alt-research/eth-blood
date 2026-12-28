@@ -136,6 +136,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 ### Known faults
 
+- **Don't begin a large sync yet.** Since ff079fe all files of the database are mapped into memory. If the state is larger than the memory, each read then takes about 9 times as much from the disk: 266 instead of 28 MB for 4,000 reads. A change in `vendor/kv` that ends this has been measured and is on its way
 - `state_root` leaves out accounts of a first state that have no nonce, balance and code. The specs keep them until a transaction touches them. It can't happen on a real network ([TESTS.md](TESTS.md#accounts-with-nothing-in-them))
 
 ## Other nodes
