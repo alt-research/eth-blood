@@ -1,6 +1,6 @@
 /// `ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N]
 /// [--import FILE,FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,NODE,..]
-/// [--bootnodes NODE,NODE,..] [--discovery on] [--admin on] [--sync snap|blocks]
+/// [--bootnodes NODE,NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|blocks]
 /// [--examine on]
 /// [--test-tables BYTES]`
 ///
@@ -38,7 +38,11 @@ struct Settings {
     outside: Option<std.sys.IpAddr> = .None
     peers: Vec<wire.Neighbor> = []
     bootnodes: Vec<wire.Neighbor> = []
+    /// Those that were named by their records
+    records: Vec<str> = []
     is_finding: bool = false
+    uses_v4: bool = true
+    uses_v5: bool = true
     /// Whether `admin_addPeer` works
     is_open: bool = false
     /// `snap`, `blocks`, or nothing
@@ -51,7 +55,7 @@ struct Settings {
 /// The client can't start.
 struct NoStart { why: str }
 
-const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on] [--admin on] [--sync snap|blocks] [--examine on] [--test-tables BYTES]"
+const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|blocks] [--examine on] [--test-tables BYTES]"
 
 priv fn number_of(name: str, text: str, most: u64) -> u64 fails { NoStart } {
     let n = std.num.parse_u64(text) ?? fail NoStart { why: "$name isn't a number: $text" }
@@ -79,6 +83,15 @@ priv fn nodes_of(name: str, text: str) -> Vec<wire.Neighbor> fails { NoStart } {
         out.push(wire.Neighbor.parse(it) ?? fail NoStart { why: "$name has something else than nodes like enode://KEY@ADDRESS:PORT: $it" })
     }
     out
+}
+
+/// The records in a list of nodes, and the others with commas between them
+priv fn by_kind(text: str) -> (Vec<str>, str) {
+    let (records, others): (Vec<str>, str) = ([], "")
+    for it in std.text.split(text, ",") {
+        if it.starts_with("enr:") { records.push("$it") } else { others.push("$it,") }
+    }
+    (move records, move others)
 }
 
 priv fn switch_of(name: str, text: str) -> bool fails { NoStart } {
@@ -109,10 +122,17 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
             "--public" => s.outside = .Some(std.sys.IpAddr.parse(value) ?? fail NoStart { why: "$name isn't an address: $value" })
             "--peers" => s.peers = nodes_of(name, value)?
             "--bootnodes" => {
-                s.bootnodes = nodes_of(name, value)?
+                let (records, others) = by_kind(value)
+                s.records = move records
+                s.bootnodes = nodes_of(name, others)?
                 s.is_finding = true
             }
-            "--discovery" => s.is_finding = switch_of(name, value)?
+            "--discovery" => {
+                if value != "on" && value != "off" && value != "v4" && value != "v5" { fail NoStart { why: "$name has to be on, off, v4 or v5" } }
+                s.is_finding = value != "off"
+                s.uses_v4 = value != "v5"
+                s.uses_v5 = value != "v4"
+            }
             "--admin" => s.is_open = switch_of(name, value)?
             "--sync" => {
                 if value != "snap" && value != "blocks" { fail NoStart { why: "$name has to be snap or blocks" } }
@@ -173,7 +193,7 @@ priv fn fill(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, has: live.Has, 
 /// Runs everything until something fails. Says what.
 priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<std.sync.Mutex<live.Node>>, is_early: bool)
     needs {
-        rpc.Chain, peers.States, net.Callers, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        rpc.Chain, peers.States, net.Callers, net.Seeker, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
         std.tasks.Tasks, live.BlobCheck,
     } fails { NoStart } {
     let (has, oldest) = std.sync.Shared.with_mutex(shared) { mut n => (n.has_state(), n.oldest()) }
@@ -185,7 +205,7 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<
     }
     let plan = peers.Plan {
         folder: s.folder.clone(), listen: s.listen, outside: s.outside, named: s.peers.clone(), first: s.bootnodes.clone(),
-        is_finding: s.is_finding, is_open: s.is_open,
+        first_records: s.records.clone(), is_finding: s.is_finding, uses_v4: s.uses_v4, uses_v5: s.uses_v5, is_open: s.is_open,
         // The first block after a sync has no receipts.
         is_bare: has != .All, oldest: if oldest > 0 { oldest + 1 } else { 0 }, client: rpc.CLIENT,
     }
@@ -209,7 +229,7 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<
 priv fn start(args: Vec<str>)
     needs {
         std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck,
-        net.Callers, keys.Curve,
+        net.Callers, net.Seeker, keys.Curve,
     } fails { NoStart } {
     let s = read_settings(args)?
     // This loads the two trusted setups, so that no block and no transaction has to wait for them.
@@ -261,10 +281,12 @@ priv fn start(args: Vec<str>)
 }
 
 pub fn main() -> u8 {
+    let search = seek.Seek.new()
     provide {
         std.sys.Host, std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, precompiles.Native(), blob_proofs.Ckzg(), std.os.Libc,
-        secp256k1.Native, curve.Native, net.Callers.Live,
+        secp256k1.Native, curve.Native, seek.Fifth(search), net.Callers.Live,
     } {
+        defer seek.Seek.close(move search)
         try { start(std.os.args())?; 0 } catch {
             NoStart { why } => {
                 std.sys.Stdio.eprintln("ethblood: $why")
