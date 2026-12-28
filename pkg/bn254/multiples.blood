@@ -1,0 +1,300 @@
+/// Sums and multiples of points of the first group (EIP-196): all points of y² = x³ + 3 with coordinates in `Fp`, and the one
+/// at infinity. There are r of them, which is a prime, so none but the last has y = 0 or is its own negative.
+namespace bn254
+
+/// The point (x, y), which isn't the one at infinity
+@derive(Copy)
+pub struct Flat { priv x: Loose, priv y: Loose }
+
+/// The point (x / z², y / z³), or the one at infinity if z is 0
+@derive(Copy)
+pub struct Point { priv x: Loose, priv y: Loose, priv z: Loose }
+
+priv const NOWHERE: Point = Point { x: Loose { l: ONE.limbs }, y: Loose { l: ONE.limbs }, z: NONE }
+
+/// Right for the point at infinity, too. The slope and z are half of what they are usually, which takes fewer sums.
+///
+/// xx, yy, s and z are below 1.76·p, the slope m before it is settled below 3.2·p, and y before that below 3.1·p.
+@inline(always)
+pub fn Point.double(q: Point) -> Point {
+    let xx = q.x.square()
+    let yy = q.y.square()
+    let s = q.x.times(yy)
+    let m = xx.half_more().settled()
+    let x = m.square().minus_twice(s)
+    Point { x, y: m.times_and(s.above(x), yy, NONE.above(yy)).settled(), z: q.y.times(q.z) }
+}
+
+/// Adds a point to one that isn't at infinity. y is below 3.2·p before it is settled.
+@inline(always)
+pub fn Point.add(q: Point, r: Flat) -> Point {
+    let zz = q.z.square()
+    let h = r.x.times(zz).minus(q.x)
+    let d = r.y.times(q.z.times(zz)).minus(q.y)
+    if h.is_nothing() { return if d.is_nothing() { q.double() } else { NOWHERE } }
+    let hh = h.square()
+    let hhh = h.times(hh)
+    let v = q.x.times(hh)
+    let x = d.square().minus(hhh).minus_twice(v)
+    Point { x, y: d.times_and(v.above(x), q.y, NONE.above(hhh)).settled(), z: q.z.times(h) }
+}
+
+/// The first eight odd multiples of a point, as if their z were 1, and the z that all of them have.
+///
+/// Two points with the same z take fewer products to add, and that gives the first one with the z of the sum on the way
+/// (Meloni, "New point addition formulae for ECC applications"). So the double goes along from sum to sum. No sum here
+/// meets a double, as the order of the points is a large prime.
+priv fn odd_multiples(q: Flat) -> ([Flat; 8], Loose) {
+    // The double, whose z is y. With that z, q itself is at (x·y², y·y³).
+    let xx = q.x.square()
+    let yy = q.y.square()
+    let s = q.x.times(yy)
+    let t = yy.square()
+    let m = xx.half_more().settled()
+    let x = m.square().minus_twice(s)
+    let two = Flat { x, y: m.times(s.above(x)).minus(t) }
+    let out: [Flat; 8] = [Flat { x: s, y: t }; 8]
+    // The z of each one is that of the one before times this.
+    let steps: [Loose; 8] = [q.y; 8]
+    for i in 1..8 {
+        let last = out[i - 1]
+        let h = last.x.minus(two.x)
+        let d = last.y.minus(two.y)
+        let hh = h.square()
+        let a = two.x.times(hh)
+        let b = last.x.times(hh)
+        let e = two.y.times(b.minus(a))
+        let x = d.square().minus(a).minus(b)
+        out[i] = Flat { x, y: d.times(a.above(x)).minus(e) }
+        two = Flat { x: a, y: e }
+        steps[i] = h
+    }
+    let z = steps[7]
+    for j in 0..7 {
+        let i = 6 - j
+        let zz = z.square()
+        out[i] = Flat { x: out[i].x.times(zz), y: out[i].y.times(z.times(zz)) }
+        z = z.times(steps[i])
+    }
+    (out, z)
+}
+
+/// The order of the groups
+priv const R: [u64; 4] = [0x43e1_f593_f000_0001, 0x2833_e848_79b9_7091, 0xb850_45b6_8181_585d, 0x3064_4e72_e131_a029]
+
+/// LAMBDA times a point (x, y) is the point (BETA·x, y), where LAMBDA is 0xb3c4d79d41a917585bfc41088d8daaa78b17ea66b99c90dd.
+/// (Gallant, Lambert and Vanstone, "Faster Point Multiplication on Elliptic Curves with Efficient Endomorphisms")
+priv const BETA: Loose = Loose { l: [0x7193_0c11_d782_e155, 0xa6bb_947c_ffbe_3323, 0xaa30_3344_d474_1444, 0x2c3b_3f0d_2659_4943] }
+
+/// SMALL - MIDDLE·LAMBDA and LARGE + SMALL·LAMBDA are multiples of r. For the curve's parameter x these are 2·x + 1,
+/// 6·x² + 2·x, and their sum.
+priv const SMALL: u64 = 0x89d3_2568_94d2_13e3
+priv const MIDDLE: [u64; 2] = [0x8211_bbeb_7d4f_1128, 0x6f4d_8248_eeb8_59fc]
+priv const LARGE: [u64; 2] = [0x0be4_e154_1221_250b, 0x6f4d_8248_eeb8_59fd]
+
+/// 2²⁵⁶·SMALL / r and 2²⁵⁶·MIDDLE / r, rounded down. The part above two limbs of the second one is 2.
+priv const SMALL_SHARE: [u64; 2] = [0xd91d_232e_c7e0_b3d7, 0x0000_0000_0000_0002]
+priv const MIDDLE_SHARE: [u64; 2] = [0x7a7b_d9d4_391e_b18d, 0x4cce_f014_a773_d2cf]
+
+/// The lower half of the difference
+@inline(always)
+priv fn low_difference(a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
+    let (d0, c) = a[0].borrowing_sub(b[0], false)
+    let (d1, _) = a[1].borrowing_sub(b[1], c)
+    [d0, d1]
+}
+
+/// The lower half of the product
+@inline(always)
+priv fn low_product(a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
+    let p = std.u64.mul_wide(a[0], b[0])
+    [p.lo, p.hi.wrapping_add(a[0].wrapping_mul(b[1])).wrapping_add(a[1].wrapping_mul(b[0]))]
+}
+
+/// Numbers a and b below 2¹²⁸ with k = a + b·LAMBDA modulo r, or k = a - b·LAMBDA if the last value says so. `k` has to be
+/// below r.
+///
+/// As k = c·(SMALL - MIDDLE·LAMBDA) + d·(LARGE + SMALL·LAMBDA) for c = k·SMALL / r and d = k·MIDDLE / r, the same with c and d
+/// rounded down leaves a small rest. It is between 0 and 1.2 times each of the two sums, as the shares, too, are rounded
+/// down, which takes off up to k / 2²⁵⁶ more.
+priv fn split(k: [u64; 4]) -> ([u64; 2], [u64; 2], bool) {
+    let (_, t1, t2, t3, t4) = row(k, SMALL_SHARE[0])
+    let (r0, r1, r2, r3, _) = row(k, SMALL_SHARE[1])
+    let (_, o) = t1.carrying_add(r0, false)
+    let (_, o) = t2.carrying_add(r1, o)
+    let (_, o) = t3.carrying_add(r2, o)
+    let (c, _) = t4.carrying_add(r3, o)
+
+    let (_, t1, t2, t3, t4) = row(k, MIDDLE_SHARE[0])
+    let (r0, r1, r2, r3, r4) = row(k, MIDDLE_SHARE[1])
+    let (_, o) = t1.carrying_add(r0, false)
+    let (t2, o) = t2.carrying_add(r1, o)
+    let (t3, o) = t3.carrying_add(r2, o)
+    let (t4, o) = t4.carrying_add(r3, o)
+    let (t5, _) = r4.carrying_add(0, o)
+    // And 2·k from limb 2 on
+    let (_, o) = t2.carrying_add(k[0] << 1, false)
+    let (_, o) = t3.carrying_add(k[1] << 1 | k[0] >> 63, o)
+    let (d0, o) = t4.carrying_add(k[2] << 1 | k[1] >> 63, o)
+    let (d1, _) = t5.carrying_add(k[3] << 1 | k[2] >> 63, o)
+
+    let small = [SMALL, 0]
+    let a = low_difference(low_difference([k[0], k[1]], low_product([c, 0], small)), low_product([d0, d1], LARGE))
+    let b = low_difference(low_product([c, 0], MIDDLE), low_product([d0, d1], small))
+    // This is above -1.2·MIDDLE and below 1.2·SMALL, so the upper limb of one that isn't below 0 is 0 or 1.
+    let is_negative = b[1] > 1
+    (a, if is_negative { low_difference([0, 0], b) } else { b }, is_negative)
+}
+
+/// A number as a sum of powers of 2 times odd numbers between -15 and 15, with four zeros or more after each: the one at i
+/// stands for itself times 2ⁱ.
+priv struct Digits { at: [i8; 129], count: u64 }
+
+priv fn digits(k: [u64; 2], is_negative: bool) -> Digits {
+    let out = Digits { at: [0; 129], count: 0 }
+    let low = k[0]
+    let high = k[1]
+    // After a digit below 0, the rest of the number is one more, which can take it to 2¹²⁸.
+    let top: u64 = 0
+    let i: u64 = 0
+    while low | high | top != 0 {
+        let zeros = if low != 0 { low.trailing_zeros() } else if high != 0 { 64 + high.trailing_zeros() } else { 128 }
+        if zeros >= 64 {
+            low = high
+            high = top
+            top = 0
+            zeros -= 64
+            i += 64
+            if zeros == 64 {
+                low = high
+                high = 0
+                zeros = 0
+                i += 64
+            }
+        }
+        if zeros != 0 {
+            low = low >> zeros | high << (64 - zeros)
+            high = high >> zeros | top << (64 - zeros)
+            top = 0
+            i += zeros
+        }
+        let digit = low & 31
+        low = low ^ digit
+        let is_below = digit > 16
+        if is_below {
+            // 32 more, of which the lowest five bits are none
+            let (l, o) = low.carrying_add(32, false)
+            let (h, o) = high.carrying_add(0, o)
+            low = l
+            high = h
+            if o { top = 1 }
+        }
+        let size = if is_below { (32 - digit).to_i8() } else { digit.to_i8() }
+        out.at[i] = if is_below != is_negative { -size } else { size }
+        out.count = i + 1
+    }
+    out
+}
+
+@inline(always)
+priv fn pick(table: [Flat], digit: i8) -> Flat {
+    if digit > 0 { return table[(digit / 2).to_u64()] }
+    let q = table[(-digit / 2).to_u64()]
+    Flat { x: q.x, y: NONE.minus(q.y) }
+}
+
+/// k·q for a k below r
+pub fn Flat.multiple(q: Flat, k: [u64; 4]) -> Point {
+    let (own, z) = odd_multiples(q)
+    let turned = own
+    for i in 0..8 { turned[i].x = own[i].x.times(BETA) }
+    let (a, b, is_negative) = split(k)
+    let a = digits(a, false)
+    let b = digits(b, is_negative)
+    let i = std.num.max(a.count, b.count)
+    let total = NOWHERE
+    while i > 0 {
+        i -= 1
+        total = total.double()
+        if a.at[i] != 0 { total = total.and(pick(own, a.at[i])) }
+        if b.at[i] != 0 { total = total.and(pick(turned, b.at[i])) }
+    }
+    Point { x: total.x, y: total.y, z: total.z.times(z) }
+}
+
+/// The sum with a point that may be at infinity
+@inline(always)
+pub fn Point.and(q: Point, r: Flat) -> Point {
+    if q.z.is_nothing() { return Point { x: r.x, y: r.y, z: Loose { l: ONE.limbs } } }
+    q.add(r)
+}
+
+/// 32 bytes, the highest first
+priv fn put(mut out: [u8; 64], at: u64, x: Fp) {
+    let l = x.leave()
+    for i in 0..4 { std.bytes.store_u64_be_slice(mut out, at + 24 - 8 * i, l[i]) }
+}
+
+priv fn written(q: Point) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    if q.z.is_nothing() { return out }
+    let i = q.z.exact().inverse().loose()
+    let ii = i.square()
+    put(mut out, 0, q.x.times(ii).exact())
+    put(mut out, 32, q.y.times(ii.times(i)).exact())
+    out
+}
+
+/// The input's first bytes, where those past its end count as 0
+priv fn padded(input: [u8]) -> [u8; 128] {
+    let out: [u8; 128] = [0; 128]
+    let _ = std.slice.copy_bytes(mut out[..], input[0..std.num.min(input.len(), 128)])
+    out
+}
+
+/// The sum of the two points in the first 128 bytes, or nothing if one of them is none. The point at infinity is all zeros.
+pub fn add(input: [u8]) -> Option<[u8; 64]> {
+    let bytes = padded(input)
+    let q = First.read(bytes, 0)
+    let r = First.read(bytes, 64)
+    let out: [u8; 64] = [0; 64]
+    match (q, r) {
+        (.Bad, _) | (_, .Bad) => return .None
+        (.Infinity, .Infinity) => {}
+        (.At { x, y }, .Infinity) | (.Infinity, .At { x, y }) => {
+            put(mut out, 0, x)
+            put(mut out, 32, y)
+        }
+        (.At { x, y }, .At { x: x2, y: y2 }) => {
+            // The slope of the line through both, or of the tangent if they are the same
+            let (rise, run) = if x != x2 { (y2.minus(y), x2.minus(x)) } else if y == y2 {
+                let xx = x.times(x)
+                (xx.plus(xx).plus(xx), y.plus(y))
+            } else { return .Some(out) }
+            let slope = rise.times(run.inverse())
+            let x3 = slope.times(slope).minus(x).minus(x2)
+            put(mut out, 0, x3)
+            put(mut out, 32, slope.times(x.minus(x3)).minus(y))
+        }
+    }
+    .Some(out)
+}
+
+/// The point in the first 64 bytes times the number in the 32 after them, or nothing if it is no point
+pub fn multiply(input: [u8]) -> Option<[u8; 64]> {
+    let bytes = padded(input)
+    let q = match First.read(bytes, 0) {
+        .Bad => return .None
+        .Infinity => return .Some([0; 64])
+        .At { x, y } => Flat { x: x.loose(), y: y.loose() }
+    }
+    let k: [u64; 4] = [0; 4]
+    for i in 0..4 { k[i] = std.bytes.load_u64_be(bytes, 88 - 8 * i) }
+    // r times any point is the one at infinity. 2²⁵⁶ is less than six times r.
+    while true {
+        let (rest, is_below) = difference(k, R)
+        if is_below { break }
+        k = rest
+    }
+    .Some(written(q.multiple(k)))
+}

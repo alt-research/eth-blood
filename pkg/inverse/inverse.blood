@@ -1,0 +1,158 @@
+/// The division steps of Bernstein and Yang, "Fast constant-time gcd computation and modular inversion". A step takes an
+/// odd number f, any number g and a small one, d, to
+///
+///     g, (g - f) / 2, 1 - d    if g is odd and d is above 0
+///     f, (g + f) / 2, 1 + d    if g is odd and d isn't
+///     f, g / 2, 1 + d          if g is even
+///
+/// None of them changes what divides both, and after enough of them g is 0. Then f is the greatest common divisor or minus
+/// that. What 62 steps do depends on d and the 62 lowest bits of f and g alone, and is a matrix for both numbers, divided
+/// by 2⁶². So most of the work is done with single limbs. This isn't the constant-time way: steps that only halve go
+/// together.
+namespace inverse
+
+/// A number between -2³¹⁹ and 2³¹⁹, the lowest limb first, where 2³²⁰ less stands for one below 0
+@derive(Copy)
+struct Long { l: [u64; 5] }
+
+/// How many steps go into one matrix
+priv const STEPS: u64 = 62
+
+/// 2⁶² times what these steps do: f becomes ff·f + fg·g, and g becomes gf·f + gg·g. The entries may be below 0, and then
+/// stand there like numbers of the type `Long`. The sizes of those in one line are at most 2⁶² together, since a step
+/// doubles one line, and makes the other one the sum or the difference of both or leaves it.
+@derive(Copy)
+priv struct Matrix { ff: u64, fg: u64, gf: u64, gg: u64 }
+
+@overflow(wrap)
+priv fn steps(mut d: i64, f: u64, g: u64) -> Matrix {
+    let f = f
+    let g = g
+    let m = Matrix { ff: 1, fg: 0, gf: 0, gg: 1 }
+    let left = STEPS
+    while true {
+        // Instead of halving g's line, this doubles the other one.
+        let zeros = (g | 1 << left).trailing_zeros()
+        g = g >> zeros
+        m.ff = m.ff << zeros
+        m.fg = m.fg << zeros
+        d += zeros.to_i64()
+        left -= zeros
+        if left == 0 { break }
+        if d > 0 {
+            d = 0 - d
+            let old = f
+            f = g
+            g = 0 - old
+            m = Matrix { ff: m.gf, fg: m.gg, gf: 0 - m.ff, gg: 0 - m.fg }
+        }
+        // Until d is above 0 again, all steps add f to g or not, and halve. So together they add a multiple of f that makes
+        // the lowest bits of g zeros. As f² is 1 modulo 8, f·(f² - 2) is minus the inverse of f modulo 64.
+        let many = std.num.min(std.num.min(left, (1 - d).to_u64()), 6)
+        let times = g * f * (f * f - 2) & (1 << many) - 1
+        g += f * times
+        m.gf += m.ff * times
+        m.gg += m.fg * times
+    }
+    m
+}
+
+/// `a` times a limb, modulo 2³²⁰
+@inline(always)
+@overflow(wrap)
+priv fn row(a: Long, y: u64) -> Long {
+    let p0 = std.u64.mul_wide(a.l[0], y)
+    let p1 = std.u64.mul_wide(a.l[1], y)
+    let p2 = std.u64.mul_wide(a.l[2], y)
+    let p3 = std.u64.mul_wide(a.l[3], y)
+    let (r1, c) = p1.lo.carrying_add(p0.hi, false)
+    let (r2, c) = p2.lo.carrying_add(p1.hi, c)
+    let (r3, c) = p3.lo.carrying_add(p2.hi, c)
+    let (r4, _) = (a.l[4] * y).carrying_add(p3.hi, c)
+    Long { l: [p0.lo, r1, r2, r3, r4] }
+}
+
+@inline(always)
+fn Long.plus(a: Long, b: Long) -> Long {
+    let (s0, c) = a.l[0].carrying_add(b.l[0], false)
+    let (s1, c) = a.l[1].carrying_add(b.l[1], c)
+    let (s2, c) = a.l[2].carrying_add(b.l[2], c)
+    let (s3, c) = a.l[3].carrying_add(b.l[3], c)
+    let (s4, _) = a.l[4].carrying_add(b.l[4], c)
+    Long { l: [s0, s1, s2, s3, s4] }
+}
+
+@inline(always)
+fn Long.minus(a: Long, b: Long) -> Long {
+    let (d0, c) = a.l[0].borrowing_sub(b.l[0], false)
+    let (d1, c) = a.l[1].borrowing_sub(b.l[1], c)
+    let (d2, c) = a.l[2].borrowing_sub(b.l[2], c)
+    let (d3, c) = a.l[3].borrowing_sub(b.l[3], c)
+    let (d4, _) = a.l[4].borrowing_sub(b.l[4], c)
+    Long { l: [d0, d1, d2, d3, d4] }
+}
+
+/// All bits, if the number is below 0
+@inline(always)
+priv fn sign(x: u64) -> u64 { if x >> 63 == 1 { std.u64.MAX } else { 0 } }
+
+@inline(always)
+fn Long.kept(a: Long, mask: u64) -> Long {
+    Long { l: [a.l[0] & mask, a.l[1] & mask, a.l[2] & mask, a.l[3] & mask, a.l[4] & mask] }
+}
+
+/// a·x + b·y for two factors of one limb with a sign. What `row` takes for a factor below 0 is 2⁶⁴ more.
+@inline(always)
+priv fn mixed(a: Long, x: u64, b: Long, y: u64) -> Long {
+    let extra = a.kept(sign(x)).plus(b.kept(sign(y)))
+    row(a, x).plus(row(b, y)).minus(Long { l: [0, extra.l[0], extra.l[1], extra.l[2], extra.l[3]] })
+}
+
+/// A number that 2⁶² divides, divided by it
+@inline(always)
+fn Long.shorter(a: Long) -> Long {
+    let l = a.l
+    Long {
+        l: [
+            l[0] >> 62 | l[1] << 2, l[1] >> 62 | l[2] << 2, l[2] >> 62 | l[3] << 2, l[3] >> 62 | l[4] << 2,
+            l[4] >> 62 | sign(l[4]) << 2,
+        ],
+    }
+}
+
+/// a·x + b·y, divided by 2⁶² modulo p. If a and b are between -p and p, so is this: before the division, it is at most
+/// 2⁶²·p away from 0, and then something between 0 and 2⁶²·p is added to a number below 0, or taken off one that isn't.
+@inline(always)
+@overflow(wrap)
+priv fn mixed_modulo(a: Long, x: u64, b: Long, y: u64, p: Long, k: u64) -> Long {
+    let sum = mixed(a, x, b, y)
+    let is_below = sign(sum.l[4])
+    // This multiple of p makes the lowest 62 bits 0.
+    let times = sum.l[0] * k & (1 << STEPS) - 1
+    sum.plus(row(p, times)).shorter().minus(p.kept(~is_below))
+}
+
+/// scale / a modulo p, or 0 if a is 0. `a` and `scale` have to be below p, which has to be odd and share no divisor with a,
+/// and `k` has to be -1 / p modulo 2⁶⁴. All numbers have the lowest limb first.
+pub fn modulo(a: [u64; 4], p: [u64; 4], k: u64, scale: [u64; 4]) -> [u64; 4] {
+    let p = Long { l: [p[0], p[1], p[2], p[3], 0] }
+    let f = p
+    let g = Long { l: [a[0], a[1], a[2], a[3], 0] }
+    // At each point x·a is f·scale and y·a is g·scale, modulo p.
+    let x = Long { l: [0; 5] }
+    let y = Long { l: [scale[0], scale[1], scale[2], scale[3], 0] }
+    let d: i64 = 1
+    while g.l[0] | g.l[1] | g.l[2] | g.l[3] | g.l[4] != 0 {
+        let m = steps(mut d, f.l[0], g.l[0])
+        let new_f = mixed(f, m.ff, g, m.fg).shorter()
+        g = mixed(f, m.gf, g, m.gg).shorter()
+        f = new_f
+        let new_x = mixed_modulo(x, m.ff, y, m.fg, p, k)
+        y = mixed_modulo(x, m.gf, y, m.gg, p, k)
+        x = new_x
+    }
+    // Now f is 1 or -1, or a was 0 and so is x.
+    if f.l[4] != 0 { x = Long { l: [0; 5] }.minus(x) }
+    if x.l[4] != 0 { x = x.plus(p) }
+    [x.l[0], x.l[1], x.l[2], x.l[3]]
+}

@@ -1,0 +1,350 @@
+/// Sums and multiples of points against the plainest way to get them, and the numbers they use at the limits that they allow
+namespace bn254
+
+/// Points with coordinates that are exact, one slope and one inversion for each sum
+priv struct Plain { at: Option<(Fp, Fp)> }
+
+priv fn plain_sum(q: Plain, r: Plain) -> Plain {
+    let .Some((x, y)) = q.at else { return Plain { at: r.at } }
+    let .Some((x2, y2)) = r.at else { return Plain { at: q.at } }
+    let (rise, run) = if x != x2 { (y2.minus(y), x2.minus(x)) } else {
+        if y != y2 { return Plain { at: .None } }
+        (x.times(x).times(small(3)), y.plus(y))
+    }
+    let slope = rise.times(run.power([P[0] - 2, P[1], P[2], P[3]]))
+    let x3 = slope.times(slope).minus(x).minus(x2)
+    Plain { at: .Some((x3, slope.times(x.minus(x3)).minus(y))) }
+}
+
+priv fn plain_multiple(q: Plain, k: [u64; 4]) -> Plain {
+    let out = Plain { at: .None }
+    for i in 0..256 {
+        out = plain_sum(out, out)
+        if k[3 - i / 64] >> (63 - i % 64) & 1 == 1 { out = plain_sum(out, q) }
+    }
+    out
+}
+
+priv fn small(x: u64) -> Fp { product(SQUARE, [x, 0, 0, 0]) }
+
+priv fn generator() -> Flat { Flat { x: small(1).loose(), y: small(2).loose() } }
+
+priv fn exact(q: Flat) -> Plain { Plain { at: .Some((q.x.exact(), q.y.exact())) } }
+
+priv fn flat(q: Plain) -> Flat {
+    let (x, y) = q.at ?? (ONE, ONE)
+    Flat { x: x.loose(), y: y.loose() }
+}
+
+priv fn bytes_of(q: Plain) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let .Some((x, y)) = q.at else { return out }
+    put(mut out, 0, x)
+    put(mut out, 32, y)
+    out
+}
+
+/// A number with limbs that look random, the same for the same `i`
+priv fn limbs(i: u64) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    let x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(0x1234_5678_9abc_def1)
+    for j in 0..4 {
+        for _ in 0..3 { x = (x ^ x >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ x >> 13 }
+        out[j] = x
+    }
+    out
+}
+
+/// The rest modulo m, for any number of four limbs and an m from 2²⁵³ on
+priv fn rest(a: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let out = a
+    while true {
+        let (less, is_below) = difference(out, m)
+        if is_below { return out }
+        out = less
+    }
+    out
+}
+
+/// How often p goes into a number
+priv fn size(a: Loose) -> u64 {
+    let out = a.l
+    let count: u64 = 0
+    while true {
+        let (less, is_below) = difference(out, P)
+        if is_below { return count }
+        out = less
+        count += 1
+    }
+    count
+}
+
+priv fn value(a: Loose) -> Fp { Fp { limbs: rest(a.l, P) } }
+
+/// Numbers below `most` times p, among them the smallest and the largest and those around each multiple of p
+priv fn loose_numbers(most: u64) -> Vec<Loose> {
+    let out: Vec<Loose> = []
+    let base: [u64; 4] = [0; 4]
+    for i in 0..most {
+        for x in [[0u64, 0, 0, 0], [1, 0, 0, 0], [std.u64.MAX, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]] { out.push(Loose { l: sum(base, x) }) }
+        for j in 0..3 { out.push(Loose { l: sum(base, rest(limbs(100 * i + j), P)) }) }
+        base = sum(base, P)
+        for x in [1u64, 2, 0x1_0000_0000] {
+            let (less, _) = difference(base, [x, 0, 0, 0])
+            out.push(Loose { l: less })
+        }
+    }
+    out
+}
+
+test "loose numbers" {
+    let two = loose_numbers(2)
+    let four = loose_numbers(4)
+    let any = loose_numbers(5)
+    any.push(Loose { l: [std.u64.MAX; 4] })
+    any.push(Loose { l: [0, 0, 0, std.u64.MAX] })
+    for a in two {
+        assert size(a) < 2 && a.exact() == value(a)
+        assert a.is_nothing() == (value(a) == ZERO)
+        let more = a.half_more()
+        assert value(more).plus(value(more)) == value(a).plus(value(a)).plus(value(a)) && size(more) < 4
+        for b in two {
+            assert value(a.minus(b)) == value(a).minus(value(b)) && size(a.minus(b)) < 2
+            assert value(a.minus_twice(b)) == value(a).minus(value(b)).minus(value(b)) && size(a.minus_twice(b)) < 2
+            assert value(a.above(b)) == value(a).minus(value(b)) && size(a.above(b)) < 4
+            assert size(a.times(b)) < 2 && size(a.square()) < 2
+        }
+    }
+    for a in four {
+        assert value(a.settled()) == value(a) && size(a.settled()) < 2
+        assert value(a.square()) == value(a).times(value(a))
+        for b in any { assert value(a.times(b)) == value(a).times(value(b)) }
+    }
+    // The two sums in `double` and `add`, with factors as large as they get there
+    for a in two {
+        for b in four {
+            let c = two[two.len() - 1]
+            for d in [two[0], c, any[any.len() - 3]] {
+                let both = a.times_and(b, c, d)
+                assert value(both) == value(a).times(value(b)).plus(value(c).times(value(d)))
+                if size(d) < 2 { assert size(both) < 4 }
+            }
+        }
+    }
+}
+
+/// a·b modulo r, with nothing but sums
+priv fn product_r(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..256 {
+        out = rest(sum(out, out), R)
+        if b[3 - i / 64] >> (63 - i % 64) & 1 == 1 { out = rest(sum(out, a), R) }
+    }
+    out
+}
+
+/// Factors around which something could go wrong, and others, all below r
+priv fn factors() -> Vec<[u64; 4]> {
+    let lambda: [u64; 4] = [0x8b17_ea66_b99c_90dd, 0x5bfc_4108_8d8d_aaa7, 0xb3c4_d79d_41a9_1758, 0]
+    let out: Vec<[u64; 4]> = [
+        [0; 4], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [15, 0, 0, 0], [16, 0, 0, 0], [17, 0, 0, 0], [31, 0, 0, 0], [32, 0, 0, 0],
+        [std.u64.MAX, 0, 0, 0], [0, 1, 0, 0], [std.u64.MAX, std.u64.MAX, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1],
+        [std.u64.MAX, std.u64.MAX, std.u64.MAX, 0], lambda, rest(sum(lambda, lambda), R), product_r(lambda, lambda),
+        [SMALL, 0, 0, 0], [SMALL - 1, 0, 0, 0], [MIDDLE[0], MIDDLE[1], 0, 0], [LARGE[0], LARGE[1], 0, 0], [LARGE[0] - 1, LARGE[1], 0, 0],
+    ]
+    let few = out.len()
+    for i in 0..few {
+        let (other, _) = difference(R, out[i])
+        out.push(rest(other, R))
+    }
+    // Those that `split` rounds down the most are just below a multiple of r / MIDDLE and of r / SMALL.
+    for i in 1..20 {
+        let near = product_r(product_r(lambda, [i, 0, 0, 0]), [MIDDLE[0], MIDDLE[1], 0, 0])
+        out.push(near)
+        out.push(rest(sum(near, [1, 0, 0, 0]), R))
+        let (one_less, is_below) = difference(near, [1, 0, 0, 0])
+        if !is_below { out.push(one_less) }
+    }
+    for i in 0..60 { out.push(rest(limbs(i), R)) }
+    // Few bits, so that sums meet points that are the same
+    for i in 0..12 { out.push([limbs(i)[0] >> (5 * i), 0, 0, 0]) }
+    out
+}
+
+test "a factor in two halves" {
+    let lambda: [u64; 4] = [0x8b17_ea66_b99c_90dd, 0x5bfc_4108_8d8d_aaa7, 0xb3c4_d79d_41a9_1758, 0]
+    let all = factors()
+    for i in 0..3000 { all.push(rest(limbs(1000 + i), R)) }
+    let negatives: u64 = 0
+    for k in all {
+        let (a, b, is_negative) = split(k)
+        let part = product_r([b[0], b[1], 0, 0], lambda)
+        if is_negative {
+            negatives += 1
+            let (other, _) = difference(R, part)
+            part = rest(other, R)
+        }
+        assert rest(sum([a[0], a[1], 0, 0], part), R) == k
+        assert a[1] <= 0x8500_0000_0000_0000
+        assert b[1] <= 0x8500_0000_0000_0000
+    }
+    assert negatives > 1000
+}
+
+test "a number in odd digits" {
+    let all: Vec<[u64; 2]> = [
+        [0, 0], [1, 0], [16, 0], [17, 0], [31, 0], [std.u64.MAX, 0], [0, 1], [0, 1 << 63], [std.u64.MAX, std.u64.MAX],
+        [0, std.u64.MAX], [1, std.u64.MAX], [1 << 63, 0], [1 << 63, 1], [17 << 59, std.u64.MAX], [0, 17 << 59], [0x1111_1111_1111_1111; 2],
+    ]
+    for i in 0..500 { all.push([limbs(i)[0], limbs(i)[1] >> (i % 64)]) }
+    for k in all {
+        for is_negative in [false, true] {
+            let d = digits(k, is_negative)
+            let up: [u64; 4] = [0; 4]
+            let down: [u64; 4] = [0; 4]
+            let last: u64 = 200
+            for j in 0..129 {
+                let i = 128 - j
+                up = sum(up, up)
+                down = sum(down, down)
+                let digit = d.at[i]
+                if digit == 0 { continue }
+                assert i < d.count && last - i >= 5 && digit <= 15 && digit >= -15 && digit % 2 != 0
+                last = i
+                if digit > 0 { up = sum(up, [digit.to_u64(), 0, 0, 0]) } else { down = sum(down, [(-digit).to_u64(), 0, 0, 0]) }
+            }
+            let (found, _) = if is_negative { difference(down, up) } else { difference(up, down) }
+            assert found == [k[0], k[1], 0, 0]
+        }
+    }
+}
+
+test "multiples of points" {
+    let g = generator()
+    let points: Vec<Flat> = [g, flat(plain_multiple(exact(g), [7, 0, 0, 0])), flat(plain_multiple(exact(g), limbs(3)))]
+    // The same point with larger numbers for the same coordinates
+    points.push(Flat { x: Loose { l: sum(points[2].x.l, P) }, y: Loose { l: sum(points[2].y.l, P) } })
+    assert plain_multiple(exact(g), R).at is .None
+    for q in points {
+        let (odd, z) = odd_multiples(q)
+        for i in 0..8 {
+            let wanted = plain_multiple(exact(q), [2 * i + 1, 0, 0, 0])
+            assert written(Point { x: odd[i].x, y: odd[i].y, z }) == bytes_of(wanted)
+        }
+        for i in 0..6 {
+            let k = rest(limbs(70 + i), R)
+            assert written(q.multiple(k)) == bytes_of(plain_multiple(exact(q), k))
+        }
+    }
+    let q = points[1]
+    for k in factors() { assert written(q.multiple(k)) == bytes_of(plain_multiple(exact(q), k)) }
+}
+
+test "sums of points, step by step" {
+    let g = exact(generator())
+    let q = plain_multiple(g, limbs(5))
+    // With a z other than 1, and coordinates with p in them
+    let own = generator().multiple(rest(limbs(5), R))
+    let more = Point { x: own.x, y: own.y, z: Loose { l: sum(own.z.exact().limbs, P) } }
+    for p in [own, more] {
+        assert written(p.double()) == bytes_of(plain_sum(q, q))
+        for k in [[1u64, 0, 0, 0], [2, 0, 0, 0], limbs(6), rest(limbs(5), R)] {
+            let r = plain_multiple(g, k)
+            assert written(p.add(flat(r))) == bytes_of(plain_sum(q, r))
+        }
+        let opposite = Flat { x: flat(q).x, y: NONE.minus(flat(q).y) }
+        assert written(p.add(opposite)) == NOWHERE_1 && p.add(opposite).double().z.is_nothing()
+        assert written(p.add(opposite).and(flat(g))) == bytes_of(g)
+    }
+}
+
+/// Two points' bytes, or a point's and a number's
+priv fn after(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.slice.to_vec(a)
+    out.append_copy(std.slice.to_vec(b))
+    out
+}
+
+priv fn number_bytes(k: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4 { std.bytes.store_u64_be_slice(mut out, 24 - 8 * i, k[i]) }
+    out
+}
+
+test "the contract for sums" {
+    let g = exact(generator())
+    let points: Vec<Plain> = [Plain { at: .None }, plain_multiple(g, [1, 0, 0, 0]), plain_multiple(g, [2, 0, 0, 0]), plain_multiple(g, limbs(8))]
+    let (opposite, _) = difference(R, rest(limbs(8), R))
+    points.push(plain_multiple(g, opposite))
+    for q in points {
+        for r in points { assert add(after(bytes_of(q), bytes_of(r))) == .Some(bytes_of(plain_sum(q, r))) }
+        // What isn't there counts as zeros, and what is too much for nothing.
+        assert add(bytes_of(q)) == .Some(bytes_of(q))
+        assert add(after(after(bytes_of(q), NOWHERE_1), [1, 2, 3])) == .Some(bytes_of(q))
+    }
+    assert add([]) == .Some(NOWHERE_1)
+}
+
+test "the contract for multiples" {
+    let g = exact(generator())
+    let q = plain_multiple(g, limbs(9))
+    let top = [std.u64.MAX; 4]
+    let factors: Vec<[u64; 4]> = [[0; 4], [1, 0, 0, 0], [5, 0, 0, 0], R, sum(R, [1, 0, 0, 0]), sum(R, R), sum(R, sum(R, [3, 0, 0, 0])), top, limbs(11)]
+    let (last, _) = difference(R, [1, 0, 0, 0])
+    factors.push(last)
+    for k in factors {
+        assert multiply(after(bytes_of(q), number_bytes(k))) == .Some(bytes_of(plain_multiple(q, k)))
+        assert multiply(after(NOWHERE_1, number_bytes(k))) == .Some(NOWHERE_1)
+        assert multiply(after(after(bytes_of(q), number_bytes(k)), [9; 32])) == .Some(bytes_of(plain_multiple(q, k)))
+    }
+    // A factor whose end isn't there: 0x03 stands for 3·2²⁴⁸.
+    assert multiply(after(bytes_of(q), [3])) == .Some(bytes_of(plain_multiple(q, [0, 0, 0, 3 << 56])))
+    assert multiply(bytes_of(q)) == .Some(NOWHERE_1) && multiply([]) == .Some(NOWHERE_1)
+}
+
+test "what is no point" {
+    let p = number_bytes(P)
+    let zero: [u8; 32] = [0; 32]
+    let one = number_bytes([1, 0, 0, 0])
+    let two = number_bytes([2, 0, 0, 0])
+    let more = number_bytes(sum(P, [1, 0, 0, 0]))
+    let good = after(one, two)
+    let (last, _) = difference(P, [2, 0, 0, 0])
+    assert add(after(after(one, number_bytes(last)), good)) == .Some(NOWHERE_1)
+    for bad in [
+        after(p, zero), after(zero, p), after(p, p), after(more, two), after(one, number_bytes(sum(P, [2, 0, 0, 0]))), after(one, one),
+        after(two, one), after(zero, one), after(one, zero), after([255; 32], [255; 32]), after(one, [255; 32]),
+    ] {
+        assert add(bad) is .None && add(after(bad, good)) is .None && add(after(good, bad)) is .None && add(after(NOWHERE_1, bad)) is .None
+        assert multiply(bad) is .None && multiply(after(bad, zero)) is .None && multiply(after(bad, one)) is .None
+        // The rules look at the point even if the factor is 0.
+    }
+    // Half of a point
+    assert add(one) is .None && multiply(one) is .None && add(after(good, one)) is .None
+}
+
+pub fn bench_multiply(mut b: std.perf.Bencher) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    let input = after(bytes_of(plain_multiple(exact(generator()), limbs(1))), [0; 32])
+    while b.step() {
+        i += 1
+        let k = number_bytes(rest(limbs(i), R))
+        for j in 0..32 { input[64 + j] = k[j] }
+        if multiply(input) is .Some(bytes) { out ^= bytes[0].to_u64() }
+    }
+    out
+}
+
+pub fn bench_add(mut b: std.perf.Bencher) -> u64 {
+    let out: u64 = 0
+    let g = exact(generator())
+    let input = after(bytes_of(plain_multiple(g, limbs(1))), bytes_of(plain_multiple(g, limbs(2))))
+    while b.step() {
+        if add(input) is .Some(bytes) {
+            for j in 0..64 { input[j] = bytes[j] }
+            out ^= bytes[0].to_u64()
+        }
+    }
+    out
+}

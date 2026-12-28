@@ -1,0 +1,166 @@
+/// Numbers modulo p for long chains of work on points of the first group. They may be larger than p, which saves most
+/// comparisons with it.
+///
+/// Every operation says how large its arguments may be and how large its result is, in multiples of p. 2²⁵⁶ is 5.29·p.
+/// A product of a number below α·p and one below β·p, divided by 2²⁵⁶ on the way, is below (1 + 0.19·α·β)·p. So it is below
+/// 2·p whenever α·β is at most 5.29.
+namespace bn254
+
+/// Below 2²⁵⁶, and below 2·p where nothing else is said
+@derive(Copy)
+pub struct Loose { priv l: [u64; 4] }
+
+/// 2·p
+priv const P_2: [u64; 4] = [0x7841_182d_b0f9_fa8e, 0x2f02_d522_d0e3_951a, 0x70a0_8b6d_0302_b0bb, 0x60c8_9ce5_c263_4053]
+
+priv const NONE: Loose = Loose { l: [0; 4] }
+
+/// Adds the multiple of p that makes the lowest of five limbs 0, and takes that limb away. The result has to be below 2²⁵⁶.
+@inline(always)
+priv fn lowered(s0: u64, s1: u64, s2: u64, s3: u64, s4: u64) -> [u64; 4] {
+    let (r0, r1, r2, r3, r4) = row(P, s0.wrapping_mul(K))
+    let (_, c) = s0.carrying_add(r0, false)
+    let (s0, c) = s1.carrying_add(r1, c)
+    let (s1, c) = s2.carrying_add(r2, c)
+    let (s2, c) = s3.carrying_add(r3, c)
+    let (s3, _) = s4.carrying_add(r4, c)
+    [s0, s1, s2, s3]
+}
+
+/// (s + a·y) / 2⁶⁴. It is below a + p, and one more for all of s, which only matters at the very limit.
+@inline(always)
+priv fn round(s: [u64; 4], a: [u64; 4], y: u64) -> [u64; 4] {
+    let (r0, r1, r2, r3, r4) = row(a, y)
+    let (s0, c) = s[0].carrying_add(r0, false)
+    let (s1, c) = s[1].carrying_add(r1, c)
+    let (s2, c) = s[2].carrying_add(r2, c)
+    let (s3, c) = s[3].carrying_add(r3, c)
+    let (s4, _) = r4.carrying_add(0, c)
+    lowered(s0, s1, s2, s3, s4)
+}
+
+/// `a` has to be below 4.2·p, and `b` may be anything.
+@inline(always)
+pub fn Loose.times(a: Loose, b: Loose) -> Loose {
+    let (r0, r1, r2, r3, r4) = row(a.l, b.l[0])
+    let s = lowered(r0, r1, r2, r3, r4)
+    Loose { l: round(round(round(s, a.l, b.l[1]), a.l, b.l[2]), a.l, b.l[3]) }
+}
+
+/// The same as `a.times(a)`, and `a` has to be below 4.2·p as well. The six products of different limbs count twice.
+@inline(always)
+pub fn Loose.square(a: Loose) -> Loose {
+    let l = a.l
+    let p01 = std.u64.mul_wide(l[0], l[1])
+    let p02 = std.u64.mul_wide(l[0], l[2])
+    let p03 = std.u64.mul_wide(l[0], l[3])
+    let p12 = std.u64.mul_wide(l[1], l[2])
+    let p13 = std.u64.mul_wide(l[1], l[3])
+    let p23 = std.u64.mul_wide(l[2], l[3])
+    let (m2, c) = p02.lo.carrying_add(p01.hi, false)
+    let (m3, c) = p03.lo.carrying_add(p02.hi, c)
+    let (m4, c) = p13.lo.carrying_add(p03.hi, c)
+    let (m5, c) = p23.lo.carrying_add(p13.hi, c)
+    let (m6, _) = p23.hi.carrying_add(0, c)
+    let (m3, c) = m3.carrying_add(p12.lo, false)
+    let (m4, c) = m4.carrying_add(p12.hi, c)
+    let (m5, c) = m5.carrying_add(0, c)
+    let (m6, _) = m6.carrying_add(0, c)
+    let q0 = std.u64.mul_wide(l[0], l[0])
+    let q1 = std.u64.mul_wide(l[1], l[1])
+    let q2 = std.u64.mul_wide(l[2], l[2])
+    let q3 = std.u64.mul_wide(l[3], l[3])
+    let (t1, c) = q0.hi.carrying_add(p01.lo << 1, false)
+    let (t2, c) = q1.lo.carrying_add(m2 << 1 | p01.lo >> 63, c)
+    let (t3, c) = q1.hi.carrying_add(m3 << 1 | m2 >> 63, c)
+    let (t4, c) = q2.lo.carrying_add(m4 << 1 | m3 >> 63, c)
+    let (t5, c) = q2.hi.carrying_add(m5 << 1 | m4 >> 63, c)
+    let (t6, c) = q3.lo.carrying_add(m6 << 1 | m5 >> 63, c)
+    let (t7, _) = q3.hi.carrying_add(m6 >> 63, c)
+    let s = lowered(q0.lo, t1, t2, t3, 0)
+    let s = lowered(s[0], s[1], s[2], s[3], 0)
+    let s = lowered(s[0], s[1], s[2], s[3], 0)
+    let s = lowered(s[0], s[1], s[2], s[3], 0)
+    Loose { l: sum(s, [t4, t5, t6, t7]) }
+}
+
+/// a·b + c·d with one reduction for both. a + c has to be below 4.2·p, and the result is below 1 + 0.19·(α·β + γ·δ) times p.
+@inline(always)
+pub fn Loose.times_and(a: Loose, b: Loose, c: Loose, d: Loose) -> Loose {
+    let s: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        let (r0, r1, r2, r3, r4) = row(a.l, b.l[i])
+        let (s0, o) = s[0].carrying_add(r0, false)
+        let (s1, o) = s[1].carrying_add(r1, o)
+        let (s2, o) = s[2].carrying_add(r2, o)
+        let (s3, o) = s[3].carrying_add(r3, o)
+        let (s4, _) = r4.carrying_add(0, o)
+        let (r0, r1, r2, r3, r4) = row(c.l, d.l[i])
+        let (s0, o) = s0.carrying_add(r0, false)
+        let (s1, o) = s1.carrying_add(r1, o)
+        let (s2, o) = s2.carrying_add(r2, o)
+        let (s3, o) = s3.carrying_add(r3, o)
+        let (s4, _) = s4.carrying_add(r4, o)
+        s = lowered(s0, s1, s2, s3, s4)
+    }
+    Loose { l: s }
+}
+
+/// a + b, which has to be below 2²⁵⁶
+@inline(always)
+pub fn Loose.and(a: Loose, b: Loose) -> Loose { Loose { l: sum(a.l, b.l) } }
+
+/// a - b + 2·p, which is below α + 2 times p. `b` has to be below 2·p.
+@inline(always)
+pub fn Loose.above(a: Loose, b: Loose) -> Loose {
+    let (rest, _) = difference(P_2, b.l)
+    Loose { l: sum(a.l, rest) }
+}
+
+/// 2·p more if `is_below`
+@inline(always)
+priv fn lifted(a: [u64; 4], is_below: bool) -> [u64; 4] {
+    let mask: u64 = if is_below { std.u64.MAX } else { 0 }
+    sum(a, [P_2[0] & mask, P_2[1] & mask, P_2[2] & mask, P_2[3] & mask])
+}
+
+/// a - b, below 2·p if both are
+@inline(always)
+pub fn Loose.minus(a: Loose, b: Loose) -> Loose {
+    let (rest, is_below) = difference(a.l, b.l)
+    Loose { l: lifted(rest, is_below) }
+}
+
+/// a - 2·b, below 2·p if both are
+@inline(always)
+pub fn Loose.minus_twice(a: Loose, b: Loose) -> Loose { a.minus(b).minus(b) }
+
+/// A number below 4·p, or 2·p less if it is above that
+@inline(always)
+pub fn Loose.settled(a: Loose) -> Loose {
+    let (rest, is_below) = difference(a.l, P_2)
+    Loose { l: if is_below { a.l } else { rest } }
+}
+
+/// One and a half times `a`, which is below 3.5·p if a is below 2·p
+@inline(always)
+pub fn Loose.half_more(a: Loose) -> Loose {
+    // The prime is odd, so either the number or its sum with the prime is even.
+    let mask: u64 = if a.l[0] & 1 == 1 { std.u64.MAX } else { 0 }
+    let even = sum(a.l, [P[0] & mask, P[1] & mask, P[2] & mask, P[3] & mask])
+    let half = [even[0] >> 1 | even[1] << 63, even[1] >> 1 | even[2] << 63, even[2] >> 1 | even[3] << 63, even[3] >> 1]
+    Loose { l: sum(a.l, half) }
+}
+
+/// Whether a number below 2·p is 0 or p
+@inline(always)
+pub fn Loose.is_nothing(a: Loose) -> bool {
+    let l = a.l
+    l[0] | l[1] | l[2] | l[3] == 0 || l[0] == P[0] && l[1] == P[1] && l[2] == P[2] && l[3] == P[3]
+}
+
+/// The number below p that a number below 2·p stands for
+pub fn Loose.exact(a: Loose) -> Fp { Fp { limbs: reduced(a.l) } }
+
+@inline(always)
+pub fn Fp.loose(a: Fp) -> Loose { Loose { l: a.limbs } }
