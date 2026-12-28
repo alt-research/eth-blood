@@ -161,7 +161,7 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 ## What the client still needs
 
 1. **A driver for the sync by snapshots**: which ranges to ask, and how to repair the tries when the state changes meanwhile. `apps/peer/tour.blood` shows the questions, but holds everything in memory. Until then a new client runs all blocks from the first one on, and a chain that doesn't begin with Osaka can't be followed at all.
-2. **Access lists** for `eth/71`, once Amsterdam is there.
+2. **Access lists** for `eth/71`, once Amsterdam is there, and `eth/72`, in which blobs go around in cells.
 
 ## Tests
 
@@ -196,9 +196,32 @@ The rest are nodes with each other: in memory, on a simulated network that cuts,
 
 The two always agree on `eth/71`. So `eth/69` and `eth/70` are tested only between two of our nodes.
 
+### go-ethereum's own tests
+
+`tools/devp2p.sh` runs go-ethereum's test program for devp2p against a client, in containers without a network, on a chain of 600 blocks that begins with Osaka. The same tests ran against eth-rattle 0.3.0 and Geth 1.17.12, on 28 December 2026.
+
+| Tests | This client | eth-rattle 0.3.0 | Geth 1.17.12 |
+|---|---|---|---|
+| Discovery v4 (15) | 15 passed | Not possible: it has no discovery | 15 passed |
+| `eth` (26) | 23 passed, 3 not possible | 23 passed, 3 not possible | 26 passed |
+| `snap/1` (5) | 3 passed, 2 not possible | 3 passed, 2 not possible | 3 passed, 2 not possible |
+
+The three of `eth` need `eth/72`, which this client doesn't speak. The program calls them passed, although it skips them. The two of `snap/1` (`AccountRange` and `GetTrieNodes`) have fixed values of go-ethereum's own chain in them, which begins with older forks. On this chain they fail with every client. All three clients gave the same answers there.
+
+In the first run this client failed 7 of these tests that Geth passed. What was wrong, and is no longer:
+
+- It took times beyond half of all numbers in packets of discovery for the far future. Now they are past, as with Geth, or else such a packet could be sent again forever.
+- A question for more than 1,024 things ended the connection. Now it gets the first part of its answer.
+- A node could announce a wrong size nine times. Now the first time ends the connection, and somebody else is asked for that transaction.
+- Wrong blobs with a right transaction made this node refuse that transaction for a minute, from everybody. So one node could keep it out. Now the node with the wrong blobs has to go, and somebody else is asked.
+- The empty code wasn't answered.
+- Of an account, 64 transactions could wait at most, however empty the pool was.
+
+Reading Geth's code for the comparison showed one more: the answer for nodes of a state that isn't here was a list of empty strings, for which Geth would have ended the connection. Now it is an empty list.
+
 ### Not tested
 
-- Any public network, and any client but eth-rattle. Go-ethereum's own test program for devp2p (`devp2p rlpx eth-test`, `snap-test` and `discv4 test`) is the next one to try, by itself or in hive.
+- Any public network, and any client but eth-rattle and Geth
 - IPv6 with real sockets, routers that change addresses, and slow or long connections
 - Speed, and how it holds up for hours
 

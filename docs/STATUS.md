@@ -129,6 +129,7 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 | Clients with each other on 127.0.0.1 (`tools/net_sync.py`) | A new client fetches 800 blocks from the newest head alone, in 2 to 4 seconds, to the same state root. Also with a head that moves, another branch, payloads before their parents, SIGKILL on the way, and beside nodes that lie, say nothing, stop in the middle, or have an invalid block |
 | Beside eth-rattle 0.3.0 on a chain of 800 blocks that begins with Osaka (`tools/net_sync.py --other`) | eth-rattle fetches it from this client, and a new one of this client from eth-rattle, to the same state root. Transactions go both ways, with blobs from eth-rattle to here |
 | States for others (`tools/net_sync.py`, parts `states` and `snap`) | Whole states after blocks 800, 736 and 673 of 800, with every proof checked by `apps/peer`. eth-rattle 0.3.0 with `--sync snap` gets its state from this client |
+| go-ethereum's own tests of devp2p, on a chain that begins with Osaka (`tools/devp2p.sh`) | Discovery v4: 15 passed. `eth`: 23 passed, 3 not possible without `eth/72`. `snap/1`: 3 passed, 2 not possible because they have values of another chain in them; Geth 1.17.12 and eth-rattle 0.3.0 give the same answers there |
 | Beside Geth 1.17 behind Lighthouse 9 on a private network (`tools/network.py`) | Comes back to the head from an empty folder in about 30 seconds, 101 blocks, with Geth as its only peer. 137 blocks compared afterwards: no difference |
 | Tests of the packages `keys`, `wire`, `net`, `curve` and `peers` | 74 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
 | Hostile nodes | Tests for bad starts, floods, silence, false answers and random changes. All limits are in one file |
@@ -136,8 +137,8 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 
 ### Next
 
-1. go-ethereum's test program for devp2p, by itself or in hive
-2. A driver for the sync by snapshots, and discovery v5
+1. A driver for the sync by snapshots
+2. `eth/72`, and discovery v5
 
 ### Not tested
 
