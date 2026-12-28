@@ -7,7 +7,7 @@
 #   tools/devp2p.sh FOLDER eth-rattle PROGRAM TEST [PATTERN]
 #   tools/devp2p.sh FOLDER geth IMAGE TEST [PATTERN]
 #
-# TEST is discv4, eth or snap. The test program comes from hive's image for its simulator devp2p, or from the image in DEVP2P_IMAGE.
+# TEST is discv4, discv5, eth or snap. The test program comes from hive's image for its simulator devp2p, or from the image in DEVP2P_IMAGE.
 #
 # Two tests of snap compare with fixed values of go-ethereum's own chain, which begins with older forks. They fail with every client on this
 # one. What counts there is that the answers are the same as Geth's.
@@ -31,7 +31,8 @@ test=$4; pattern=${5:-}; name=eb-net-$kind-$test; run=/work/run-$kind-$test; own
 rm -rf "$own"; mkdir -p "$own/data"; printf '0x%s' "$(printf '5e%.0s' $(seq 32))" > "$own/jwt"
 trap 'docker logs $name > "$own/client.log" 2>&1 || true; docker rm -f $name > /dev/null 2>&1 || true' EXIT
 start() { docker run -d --name "$name" --network none --cpus "${CPUS:-4}" -u "$me" -v "$work:/work" "$@" > /dev/null; }
-finds=$([ "$test" = discv4 ] && echo on || echo off)
+# Both kinds of discovery at one port, as in a real network
+case $test in discv4 | discv5) finds=on ;; *) finds=off ;; esac
 case $kind in
 ethblood)
     cp "$from" "$own/client"
@@ -46,7 +47,7 @@ geth)
     once init /work/chain/genesis.json
     once --gcmode archive --syncmode full import /work/chain/chain.rlp
     start "$from" --datadir "$run/data" --gcmode archive --syncmode full --nat extip:127.0.0.1 --port 30303 --bootnodes "" \
-        "$([ $finds = on ] && echo --discovery.v4 || echo --nodiscover)" --authrpc.jwtsecret "$run/jwt" ;;
+        "$([ $finds = off ] && echo --nodiscover || echo --discovery.v5)" --authrpc.jwtsecret "$run/jwt" ;;
 *) sed -n '2,15p' "$0"; exit 2 ;;
 esac
 node=
@@ -60,6 +61,8 @@ sleep 1
 devp2p() { docker run --rm --network "container:$name" -v "$work/chain:/chain:ro" --entrypoint ./devp2p "$tests" "$@" ${pattern:+--run "$pattern"}; }
 if [ "$test" = discv4 ]; then
     devp2p discv4 test --remote "$node" --listen1 127.0.0.1 --listen2 127.0.0.2
+elif [ "$test" = discv5 ]; then
+    devp2p discv5 test --listen1 127.0.0.1 --listen2 127.0.0.2 "$node"
 else
     devp2p rlpx "$test-test" --chain /chain --node "$node" --engineapi http://127.0.0.1:8551 --jwtsecret "$(cat "$own/jwt")"
 fi

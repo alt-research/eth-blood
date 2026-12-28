@@ -6,21 +6,40 @@
 Each client has a folder of its own and listens at 127.0.0.1 only. A new one gets nothing but the newest head, as from a
 consensus client, and has to come out at the same state root as the one that has built the chain. `--peer` is the program of
 apps/peer, which plays the node that lies. `--other` is eth-rattle's client. A part whose program is missing is skipped, and
-says so. With `--at-once`, N parts run at the same time, each with clients, folders and ports of its own.
+says so. With `--at-once`, N parts run at the same time, each with clients, folders and ports of its own. The chain is built once then,
+for all parts but one.
 """
 import concurrent.futures
+import json
 import os
+import random
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 
 import drive
-from drive import GENESIS, ZERO, Client, Port, check, free_port, transaction
+from drive import GENESIS, ZERO, Client, Port, check, transaction
 
 LENGTH = 800
 skipped = 0
+# The system gives ports above these to anybody who asks for any, also to a process beside this one at the same moment.
+next_port = int(os.environ.get("NET_SYNC_PORT") or random.randrange(20_000, 24_000))
+
+
+def free_port():
+    global next_port
+    while True:
+        next_port += 1
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", next_port))
+                return next_port
+            except OSError:
+                pass
 
 
 def skip(what):
@@ -61,12 +80,15 @@ class Node(Client):
         self.engine, self.public = Line(engine, self.key), Line(public)
 
     def wait_for_start(self, public):
-        for _ in range(200):
+        # It takes about 5 seconds, and more than 10 if many start at once.
+        end = time.time() + 60
+        while time.time() < end:
             time.sleep(0.05)
             try:
                 return Port(public)("eth_chainId")
             except OSError:
                 assert self.process.poll() is None, tail(self)
+        raise AssertionError("no answer 60 seconds after the start: " + tail(self))
 
     def name(self):
         return self.public("admin_nodeInfo")["enode"].split("?")[0]
@@ -137,9 +159,11 @@ class Town:
     def __init__(self, program, folder):
         self.program, self.folder, self.all = program, folder, []
 
-    def node(self, *options, other=None):
+    def node(self, *options, other=None, data=None):
         folder = "%s/%d" % (self.folder, len(self.all))
         os.mkdir(folder)
+        if data:
+            shutil.copytree(data, folder + "/data")
         self.all.append(Other(other, folder, *options) if other else Node(self.program, folder, *options))
         return self.all[-1]
 
@@ -395,9 +419,9 @@ def spoil(raws, number):
     return out, hashes
 
 
-def lies(town, program, source, chain, raws):
+def lies(town, program, source, chain, raws, *which):
     at = LENGTH // 4
-    for lie in "headers", "bodies", "nothing", "silence":
+    for lie in which:
         bad = liar(town, program, source, raws, "--lie", lie, "--from", str(at))
         alone = town.node("--peers", bad.name())
         check("connected with one that lies about " + lie, wait(lambda: alone.public("net_peerCount") == "0x1", 10) is not None)
@@ -570,20 +594,49 @@ def beside(town, program, source, chain, nonce):
     town.leave(a, new)
 
 
-PARTS = "fetch named moving held branches killed imported stops lies invalid beside states busy snap sent".split()
+PARTS = "silence fetch named moving held branches killed imported stops lies invalid beside states busy snap sent".split()
 
 
-def at_once(count, arguments, parts):
-    """Runs each part in a process of its own, prints what each says when it ends, and adds up."""
+def make_chain(source):
+    """All that the parts have to know about the chain, once it is built"""
+    first, at = source.first()
+    begun = time.time()
+    chain, nonce = build(source, first, at, LENGTH, 0)
+    half = chain[LENGTH // 2]
+    other, _ = build(source, hash_of(half), time_of(half) + 1, 60, 0, sent=0)
+    source.choose(hash_of(chain[-1]))
+    raws = [source.public("debug_getRawBlock", it["executionPayload"]["blockNumber"]) for it in chain]
+    print("built %d blocks in %.1f s" % (LENGTH + 60, time.time() - begun), flush=True)
+    return chain, nonce, other, raws
 
-    def run(part):
+
+def at_once(program, count, arguments, parts):
+    """Builds the chain, runs each part in a process of its own, prints what each says when it ends, and adds up."""
+    with tempfile.TemporaryDirectory() as folder:
+        town = Town(program, folder)
+        try:
+            made = make_chain(town.node())
+        finally:
+            town.leave()
+        with open(folder + "/chain.json", "w") as f:
+            json.dump(made, f)
+        run_parts(count, arguments, folder, parts)
+
+
+def run_parts(count, arguments, folder, parts):
+    def run(i):
         begun = time.time()
-        out = subprocess.run([sys.executable, "-B", os.path.abspath(__file__)] + arguments + [part], capture_output=True, text=True)
-        return part, time.time() - begun, out
+        # A client that has just started has only the state after its head, and eth-rattle wants an older one.
+        chain = [] if parts[i] == "snap" else ["--chain", folder]
+        out = subprocess.run(
+            [sys.executable, "-B", os.path.abspath(__file__)] + arguments + chain + [parts[i]],
+            capture_output=True, text=True, env=dict(os.environ, NET_SYNC_PORT=str(next_port + 200 * (i + 1))),
+        )
+        return parts[i], time.time() - begun, out
 
     failed, left_out, fine = 0, 0, 0
     with concurrent.futures.ThreadPoolExecutor(count) as pool:
-        for part, took, out in pool.map(run, parts):
+        for part, took, out in pool.map(run, range(len(parts))):
             print("%s-- after %.1f s\n" % (out.stdout, took), flush=True)
             last = re.search(r"^(\d+) failed, (\d+) skipped$", out.stdout, re.M)
             if last is None:
@@ -605,7 +658,7 @@ def main():
             arguments = [program] + [word for pair in options.items() for word in pair]
             while args and args[0].startswith("--"):
                 arguments += [args.pop(0), os.path.abspath(args.pop(0))]
-            at_once(count, arguments, parts + args or PARTS)
+            at_once(program, count, arguments, parts + args or PARTS)
         if it.startswith("--"):
             options[it] = os.path.abspath(args.pop(0))
         else:
@@ -613,16 +666,18 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         town = Town(program, folder)
         try:
-            source = town.node()
-            first, at = source.first()
-            begun = time.time()
-            chain, nonce = build(source, first, at, LENGTH, 0)
-            half = chain[LENGTH // 2]
-            other, _ = build(source, hash_of(half), time_of(half) + 1, 60, 0, sent=0)
-            source.choose(hash_of(chain[-1]))
-            print("built %d blocks in %.1f s" % (LENGTH + 60, time.time() - begun))
-            peer, other_one = options.get("--peer"), options.get("--other")
-            raws = [source.public("debug_getRawBlock", it["executionPayload"]["blockNumber"]) for it in chain]
+            peer, other_one, made = options.get("--peer"), options.get("--other"), options.get("--chain")
+            if made:
+                source = town.node(data=made + "/0/data")
+                with open(made + "/chain.json") as f:
+                    chain, nonce, other, raws = json.load(f)
+                # The client was killed right after the last block, so it may have lost some.
+                for built in chain + other:
+                    assert source.give(built) == "VALID", tail(source)
+                source.choose(hash_of(chain[-1]))
+            else:
+                source = town.node()
+                chain, nonce, other, raws = make_chain(source)
             for name, run in [
                 ("fetch", lambda: fetch(town, source, chain)),
                 ("named", lambda: named(town, source, chain)),
@@ -632,7 +687,8 @@ def main():
                 ("killed", lambda: killed(town, source, chain)),
                 ("imported", lambda: imported(town, source, chain, raws)),
                 ("stops", lambda: stops(town, source, chain)),
-                ("lies", peer and (lambda: lies(town, peer, source, chain, raws))),
+                ("lies", peer and (lambda: lies(town, peer, source, chain, raws, "headers", "bodies", "nothing"))),
+                ("silence", peer and (lambda: lies(town, peer, source, chain, raws, "silence"))),
                 ("invalid", peer and (lambda: invalid(town, peer, source, chain, raws))),
                 ("beside", other_one and (lambda: beside(town, other_one, source, chain, nonce))),
                 ("states", peer and (lambda: states(town, peer, source, chain))),
