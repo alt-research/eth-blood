@@ -1,0 +1,84 @@
+/// Which accounts and slots a made state has. All follows from three numbers, so nothing else has to be kept to find any of them
+/// again.
+namespace bigstate
+
+/// The address of the first account. The others come right after it, so that a contract can work out any of them.
+const BASE: uint.U256 = uint.U256.from_u64(0xb1).shl(152)
+
+/// Accounts that send transactions. Everybody can know their secrets.
+const SENDERS: u64 = 32
+
+/// What each account with slots has for its code. For each number below the fourth word of its input it makes a random number out of
+/// the first word, and with that reads one of its slots, reads an account's balance, and writes a slot. The second word is the number
+/// of its slots, and the third that of all accounts. One of 9 slots that it writes is a new one, and one of 16 goes away.
+///
+///     0 :loop dup1 96 calldataload gt @more jumpi stop
+///     :more 0 calldataload 0 mstore dup1 32 mstore 64 0 keccak
+///     32 calldataload dup2 mod sload pop
+///     64 calldataload dup2 64 shr mod BASE add balance pop
+///     dup1 15 and iszero iszero dup2 0xffffffffffffffff and mul
+///     1 32 calldataload 3 shr add 32 calldataload add dup3 128 shr mod sstore
+///     pop 1 add @loop jump
+const WORKER: str = "5f5b806060351161000c57005b5f355f528060205260405f20602035810654506040358160401c0673b10000000000000000000000000000000000000001315080600f1615158167ffffffffffffffff1602600160203560031c01602035018260801c06555060010161000156"
+
+struct Plan {
+    accounts: u64
+    /// So many of them have slots: the first ones.
+    contracts: u64
+    /// The first one has so many slots, the second one half of that, the third one a third, and so on, but each has one.
+    most: u64
+    slots: u64
+    seed: u64
+}
+
+/// A state with so many accounts, of which every tenth has slots, and about so many slots
+fn Plan.new(accounts: u64, slots: u64, seed: u64) -> Plan {
+    let contracts = accounts / 10
+    let low: u64 = 1
+    let high = std.num.max(slots, 1)
+    // The highest first one whose sum isn't above
+    while low < high {
+        let middle = low + (high - low + 1) / 2
+        if sum_of(contracts, middle) <= slots { low = middle } else { high = middle - 1 }
+    }
+    Plan { accounts, contracts, most: low, slots: sum_of(contracts, low), seed }
+}
+
+priv fn sum_of(contracts: u64, most: u64) -> u64 {
+    let sum: u64 = 0
+    for k in 0..contracts { sum += std.num.max(most / (k + 1), 1) }
+    sum
+}
+
+/// How many slots an account has
+fn Plan.slots_of(p: Plan, account: u64) -> u64 { if account < p.contracts { std.num.max(p.most / (account + 1), 1) } else { 0 } }
+
+fn address_at(account: u64) -> uint.U256 { BASE.wrapping_add(uint.U256.from_u64(account)) }
+
+/// Two numbers and the seed in one
+fn Plan.mix(p: Plan, a: u64, b: u64) -> u64 { std.hash.mix64(std.hash.mix64(std.hash.mix64(p.seed ^ 0x9e37_79b9_7f4a_7c15) ^ a) ^ b) }
+
+/// What is in a slot: half of them have a small number, and the others one of up to 32 bytes.
+fn Plan.value(p: Plan, account: u64, slot: u64) -> uint.U256 {
+    let x = p.mix(account + 1, slot)
+    let low = uint.U256.from_u64(x >> 8 | 1)
+    if x % 2 == 0 { return uint.U256.from_u64((x >> 8) % 1_000_000 + 1) }
+    low.bit_or(uint.U256.from_u64(p.mix(x, 1)).shl(64 + x % 129))
+}
+
+fn Plan.record(p: Plan, account: u64, root: uint.U256, code: uint.U256) -> state.Record {
+    let x = p.mix(0, account)
+    state.Record {
+        nonce: if account < p.contracts { 1 } else { x % 100 }, balance: uint.U256.from_u64(x).shl(x % 20), root,
+        code: if account < p.contracts { code } else { evm.keccak([]) },
+    }
+}
+
+fn sender(i: u64) -> Option<keys.Key> needs { keys.Curve } {
+    let secret: [u8; 32] = [0; 32]
+    secret[30] = 0xb1
+    secret[31] = i.to_u8() + 1
+    keys.Key.new(secret)
+}
+
+fn address_of(key: keys.Key) -> uint.U256 { evm.keccak(key.public).bit_and(uint.U256.MAX.shr(96)) }

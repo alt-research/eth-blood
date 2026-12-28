@@ -1,0 +1,191 @@
+/// Writes a made state straight into a store, in the way of a client that got it from other nodes.
+///
+/// Each table is written on its own and in the order of its keys, so that the database hardly has to join files afterwards. For that
+/// the slots are gone through twice. In memory there are only the order of the keys and the roots.
+namespace bigstate
+
+/// Accounts beside the made ones: those that the network begins with, and those that send transactions
+struct Extra { key: uint.U256, record: state.Record, slots: Vec<(uint.U256, uint.U256)> }
+
+/// The keys do not come in their order.
+struct Mixed { }
+
+/// The highest nodes of a large trie come much later than the others around their keys, so they wait for the end of the table: those
+/// above this depth.
+priv const HELD: u64 = 3
+/// A trie is large if it has more leaves than this.
+priv const LARGE: u64 = 50_000
+
+/// About how many bytes one batch has
+priv const BATCH: u64 = 0x20_0000
+
+struct Writer { batch: store.FillBatch, size: u64, held: Vec<(Option<uint.U256>, mpt.Written)>, entries: u64, bytes: u64 }
+
+priv fn Writer.count(mut w: Writer, f: store.Filler, size: u64) needs { std.sys.Fs } fails { kv.Error } {
+    w.size += size
+    w.bytes += size
+    w.entries += 1
+    if w.size > BATCH { w.send(f)? }
+}
+
+priv fn Writer.send(mut w: Writer, f: store.Filler) needs { std.sys.Fs } fails { kv.Error } {
+    f.write(std.mem.replace(mut w.batch, store.FillBatch.new()))?
+    w.size = 0
+}
+
+priv fn Writer.leaf(mut w: Writer, f: store.Filler, owner: Option<uint.U256>, key: uint.U256, value: [u8]) needs { std.sys.Fs } fails { kv.Error } {
+    w.batch.leaf(owner, key, value)
+    w.count(f, value.len() + if owner is .Some(_) { 65 } else { 33 })?
+}
+
+priv fn Writer.node(mut w: Writer, f: store.Filler, owner: Option<uint.U256>, it: mpt.Written) needs { std.sys.Fs } fails { kv.Error } {
+    w.batch.node(owner, it.place, it.bytes)
+    w.count(f, it.bytes.len() + it.place.depth / 2 + if owner is .Some(_) { 35 } else { 3 })?
+}
+
+/// Takes the finished nodes out of a trie that is being made.
+priv fn Writer.nodes(mut w: Writer, f: store.Filler, owner: Option<uint.U256>, is_large: bool, mut b: mpt.Builder) needs { std.sys.Fs } fails { kv.Error } {
+    let all = std.mem.replace(mut b.done, [])
+    for it in move all {
+        if is_large && it.place.depth < HELD { w.held.push((owner, move it)) } else { w.node(f, owner, it)? }
+    }
+}
+
+/// Ends a table.
+priv fn Writer.end(mut w: Writer, f: store.Filler) needs { std.sys.Fs } fails { kv.Error } {
+    let all = std.mem.replace(mut w.held, [])
+    for it in all { w.node(f, it.0, it.1)? }
+    w.send(f)?
+}
+
+/// Numbers in the order of their hashes. The first 8 bytes are enough for that: whoever uses this notices if two are the same.
+priv fn sorted(count: u64, hash: |u64| -> uint.U256) -> Vec<u32> {
+    let all: Vec<(u64, u32)> = Vec.with_capacity(count)
+    for i in 0..count { all.push((hash(i).shr(192).to_u64_wrapping(), i.to_u32())) }
+    all.sort()
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for it in all { out.push(it.1) }
+    out
+}
+
+/// The keys of the slots, which all accounts have in common, and their order
+priv struct Slots { keys: Vec<uint.U256>, order: Vec<u32> }
+
+priv fn Slots.new(p: Plan) -> Slots {
+    let keys: Vec<uint.U256> = Vec.with_capacity(p.most)
+    for i in 0..p.most { keys.push(state.slot_key(uint.U256.from_u64(i))) }
+    let order = sorted(p.most) { i => keys[i] }
+    Slots { keys, order }
+}
+
+/// The numbers of an account's slots, in the order of their keys
+priv fn Slots.of(s: Slots, p: Plan, account: u64) -> Vec<u32> {
+    let count = p.slots_of(account)
+    let out: Vec<u32> = Vec.with_capacity(count)
+    if count * 16 > p.most {
+        for i in s.order { if i.to_u64() < count { out.push(i) } }
+        return out
+    }
+    let own: Vec<(u64, u32)> = Vec.with_capacity(count)
+    for i in 0..count { own.push((s.keys[i].shr(192).to_u64_wrapping(), i.to_u32())) }
+    own.sort()
+    for it in own { out.push(it.1) }
+    out
+}
+
+/// Writes the slots of one trie, or its nodes. Then it gives the root.
+priv fn Writer.trie(mut w: Writer, f: store.Filler, owner: uint.U256, is_nodes: bool, count: u64, give: |u64| -> (uint.U256, uint.U256)) -> uint.U256
+    needs { std.sys.Fs } fails { kv.Error, Mixed } {
+    let b = mpt.Builder.new()
+    let last = uint.U256.ZERO
+    for i in 0..count {
+        let (slot, value) = give(i)
+        let bytes = state.encode_value(value)
+        if !is_nodes { w.leaf(f, .Some(owner), slot, bytes)?; continue }
+        if slot.le(last) { fail Mixed { } }
+        last = slot
+        b.add(slot, bytes, false)
+        if i % 1024 == 0 { w.nodes(f, .Some(owner), count > LARGE, mut b)? }
+    }
+    if !is_nodes { return last }
+    let root = b.finish()
+    w.nodes(f, .Some(owner), count > LARGE, mut b)?
+    root
+}
+
+/// Writes the state, and gives its root and how much it is. `extra` are in the order of their keys.
+fn fill(f: store.Filler, p: Plan, extra: Vec<Extra>, codes: Vec<state.NewCode>, mut w: Writer, say: |str| -> ()) -> uint.U256
+    needs { std.sys.Fs } fails { kv.Error, Mixed } {
+    let code = rpc.read_data("0x$WORKER") ?? fail Mixed { }
+    let hash = evm.keccak(code)
+    w.batch.code(hash, code)
+    for it in codes { w.batch.code(it.hash, it.bytes) }
+    let slots = Slots.new(p)
+    // The accounts and, after them, the extra ones
+    let order = sorted(p.accounts + extra.len()) { i =>
+        if i < p.accounts { state.account_key(address_at(i)) } else { extra[i - p.accounts].key }
+    }
+    say("sorted")
+
+    let roots: Vec<uint.U256> = Vec.with_capacity(p.contracts)
+    for _ in 0..p.contracts { roots.push(mpt.EMPTY_ROOT) }
+    let others: Vec<uint.U256> = []
+    for _ in extra { others.push(mpt.EMPTY_ROOT) }
+    for is_first in [true, false] {
+        for number in order {
+            let i = number.to_u64()
+            let key = if i < p.accounts {
+                if i >= p.contracts { continue }
+                state.account_key(address_at(i))
+            } else {
+                if extra[i - p.accounts].slots.is_empty() { continue }
+                extra[i - p.accounts].key
+            }
+            if i < p.accounts {
+                let own = slots.of(p, i)
+                let root = w.trie(f, key, is_first, own.len()) { n =>
+                    let slot = own[n].to_u64()
+                    (slots.keys[slot], p.value(i, slot))
+                }?
+                if is_first { roots[i] = root }
+            } else {
+                let at = i - p.accounts
+                let root = w.trie(f, key, is_first, extra[at].slots.len()) { n => extra[at].slots[n] }?
+                if is_first { others[at] = root }
+            }
+        }
+        w.end(f)?
+        say(if is_first { "wrote the nodes of all slots" } else { "wrote the slots" })
+    }
+
+    let root = uint.U256.ZERO
+    for is_first in [true, false] {
+        let b = mpt.Builder.new()
+        let since: u64 = 0
+        let last = uint.U256.ZERO
+        for number in order {
+            let i = number.to_u64()
+            let (key, record) = if i < p.accounts {
+                (state.account_key(address_at(i)), p.record(i, if i < p.contracts { roots[i] } else { mpt.EMPTY_ROOT }, hash))
+            } else {
+                let it = extra[i - p.accounts].record
+                it.root = others[i - p.accounts]
+                (extra[i - p.accounts].key, it)
+            }
+            let bytes = record.encode()
+            if !is_first { w.leaf(f, .None, key, bytes)?; continue }
+            if key.le(last) { fail Mixed { } }
+            last = key
+            b.add(key, bytes, false)
+            since += 1
+            if since % 1024 == 0 { w.nodes(f, .None, true, mut b)? }
+        }
+        if is_first {
+            root = b.finish()
+            w.nodes(f, .None, true, mut b)?
+        }
+        w.end(f)?
+        say(if is_first { "wrote the nodes of all accounts" } else { "wrote the accounts" })
+    }
+    root
+}

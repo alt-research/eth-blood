@@ -1,0 +1,117 @@
+/// `bigstate make FOLDER GENESIS ACCOUNTS SLOTS SEED` makes a folder for `ethblood` with a large state.
+/// `bigstate blocks FOLDER GENESIS ACCOUNTS SLOTS SEED COUNT FILE` writes blocks for such a state into a file. It takes them into the
+/// folder too, so give it a copy.
+/// `bigstate read FOLDER GENESIS ACCOUNTS SLOTS SEED COUNT` reads at random places.
+/// `bigstate import FOLDER GENESIS FILE EVERY` imports the blocks of a file, and says how it goes after each EVERY blocks.
+/// `bigstate steps FOLDER GENESIS FILE EVERY` does so too, but looks at each step of the housekeeping after each EVERY blocks.
+/// Each of them can have settings of the database at its end, such as `cold=4096,l1=268435456,file=67108864`. See `config_of`.
+/// `bigstate same FOLDER GENESIS ACCOUNTS SLOTS SEED` makes a small one in the folder twice, there and in the normal way, and compares.
+namespace bigstate
+
+priv const USAGE: str = """
+usage: bigstate make|same FOLDER GENESIS ACCOUNTS SLOTS SEED
+       bigstate blocks FOLDER GENESIS ACCOUNTS SLOTS SEED COUNT FILE
+       bigstate read FOLDER GENESIS ACCOUNTS SLOTS SEED COUNT
+       bigstate import|steps FOLDER GENESIS FILE EVERY
+       and settings of the database after all that, if wanted, such as cold=4096,file=67108864
+"""
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? {} }
+
+priv fn number(args: Vec<str>, at: u64) -> u64 fails { Wrong } {
+    if at >= args.len() { fail Wrong { why: "a number is missing" } }
+    std.num.parse_u64(args[at]) ?? fail Wrong { why: "this isn't a number: ${args[at]}" }
+}
+
+/// The database's settings: the client's, but for what the last argument says, such as `cold=4096,l1=268435456,ratio=10,file=67108864`
+priv fn config_of(args: Vec<str>) -> kv.Config fails { Wrong } {
+    let out = store.settings()
+    let last = args[args.len() - 1].clone()
+    if !last.contains("=") { return out }
+    for part in last.split(",") {
+        let at = part.find("=") ?? fail Wrong { why: "what is $part?" }
+        let n = std.num.parse_u64(part[at + 1..]) ?? fail Wrong { why: "this isn't a number: $part" }
+        match part[0..at] {
+            "cold" => out.cold_block_size = n
+            "block" => out.block_size = n
+            "l1" => out.l1_max_bytes = n
+            "ratio" => out.level_ratio = n
+            "file" => out.target_file_bytes = n
+            "table" => out.memtable_bytes = n
+            "l0" => out.l0_trigger = n.to_u32()
+            "slots" => out.block_cache_slots = n
+            _ => fail Wrong { why: "what is $part?" }
+        }
+    }
+    out
+}
+
+priv fn run(args: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, keys.Curve, evm.Curves }
+    fails { std.sys.IoError, kv.Error, store.Broken, store.OtherRoot, evm.NotRlp, evm.TooLong, evm.BadSignature, chain.Invalid, chain.NotChecked, Mixed, Wrong } {
+    if args.len() < 5 { fail Wrong { why: USAGE } }
+    let (what, dir) = (args[0].clone(), args[1].clone())
+    let w = World.read(args[2])?
+    let start = std.sys.Clock.now()
+    let config = config_of(args)?
+    match what {
+        "make" => {
+            let p = Plan.new(number(args, 3)?, number(args, 4)?, number(args, 5)?)
+            say("${p.accounts} accounts, ${p.contracts} of them with slots, the largest with ${p.most}, ${p.slots} slots in all")
+            let (root, entries, bytes) = make(dir, w, p, config) { text =>
+                say("${(std.sys.Clock.now() - start) / 1_000_000_000} s: $text")
+            }?
+            say("$entries entries with ${bytes / 1_000_000} MB, in ${(std.sys.Clock.now() - start) / 1_000_000_000} s, root ${rpc.word(root)}")
+            true
+        }
+        "same" => {
+            let p = Plan.new(number(args, 3)?, number(args, 4)?, number(args, 5)?)
+            match same(dir, w, p, store.small_tables(0x4_0000))? {
+                .Ok(count) => { say("both ways give the same $count entries"); true }
+                .Err(why) => { say("WRONG: $why"); false }
+            }
+        }
+        "read" => {
+            let p = Plan.new(number(args, 3)?, number(args, 4)?, number(args, 5)?)
+            let count = number(args, 6)?
+            let s = open(dir, config)?
+            try { read_some(mut s, p, count, std.sys.Clock.now())? } catch { e => { s.close_quiet(); fail e } }
+            s.close()?
+            true
+        }
+        "blocks" => {
+            let p = Plan.new(number(args, 3)?, number(args, 4)?, number(args, 5)?)
+            let count = number(args, 6)?
+            if args.len() < 8 { fail Wrong { why: USAGE } }
+            let s = open(dir, config)?
+            try {
+                let (bytes, gas) = make_blocks(mut s, w, p, count)?
+                std.sys.Fs.write(args[7], bytes)?
+                say("$count blocks with ${gas / std.num.max(count, 1)} gas each")
+            } catch { e => { s.close_quiet(); fail e } }
+            s.close()?
+            true
+        }
+        "import" => import(dir, w, config, read_blocks(args[3])?, number(args, 4)?)?
+        "steps" => steps(dir, w, config, read_blocks(args[3])?, number(args, 4)?)?
+        _ => fail Wrong { why: USAGE }
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native(), secp256k1.Native, curve.Native } {
+        try { if run(std.os.args())? { 0 } else { 1 } } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 2 }
+            Wrong { why } => { std.sys.Stdio.eprintln(why); 2 }
+            store.Broken { what } => { std.sys.Stdio.eprintln("the database is broken: $what"); 1 }
+            store.OtherRoot { root } => { std.sys.Stdio.eprintln("the database comes to another root: ${rpc.word(root)}"); 1 }
+            Mixed { } => { std.sys.Stdio.eprintln("two keys begin with the same 8 bytes: take another number of accounts"); 1 }
+            evm.NotRlp { } | evm.TooLong { } | evm.BadSignature { } => { std.sys.Stdio.eprintln("a header or a block can't be read"); 1 }
+            chain.Invalid { why } => { std.sys.Stdio.eprintln("a block is invalid: $why"); 1 }
+            chain.NotChecked.Parent => { std.sys.Stdio.eprintln("a block's parent isn't here"); 1 }
+            chain.NotChecked.Contracts { .. } | chain.NotChecked.Fork | chain.NotChecked.State { .. } => { std.sys.Stdio.eprintln("a block can't be checked"); 1 }
+            it => { std.sys.Stdio.eprintln("the database has a fault: $it"); 1 }
+        }
+    }
+}

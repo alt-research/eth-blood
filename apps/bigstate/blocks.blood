@@ -1,0 +1,104 @@
+/// Makes blocks that read and write at places all over a made state.
+namespace bigstate
+
+/// Calls in each block, and how often each reads a slot, reads an account and writes a slot
+priv const CALLS: u64 = 10
+priv const ROUNDS: u64 = 100
+priv const TRANSFERS: u64 = 40
+
+/// Random numbers, which are the same each time
+struct Dice { seed: u64, count: u64 }
+
+fn Dice.next(mut d: Dice, below: u64) -> u64 requires below > 0 {
+    d.count += 1
+    std.hash.mix64(std.hash.mix64(d.seed ^ 0x51_7cc1_b727_220a) ^ d.count) % below
+}
+
+/// An account with slots. Those with many slots come as much more often as they have more of them.
+fn Dice.contract(mut d: Dice, p: Plan) -> u64 {
+    let bits: u64 = 0
+    while p.contracts >> bits > 1 { bits += 1 }
+    let first: u64 = 1 << d.next(bits + 1)
+    std.num.min(first + d.next(first), p.contracts) - 1
+}
+
+priv fn sign(key: keys.Key, chain_id: u64, nonce: u64, gas: u64, to: uint.U256, value: uint.U256, data: [u8]) -> Option<Vec<u8>> needs { keys.Curve } {
+    let fields: Vec<u8> = []
+    for x in [chain_id, nonce, 1, 20_000_000_000, gas] { evm.push_number(mut fields, uint.U256.from_u64(x)) }
+    evm.push_bytes(mut fields, evm.address_bytes(to))
+    evm.push_number(mut fields, value)
+    evm.push_bytes(mut fields, data)
+    fields.push(0xc0)
+    let open: Vec<u8> = [2]
+    open.append_copy(evm.as_list(fields))
+    let .Some(signature) = key.sign(std.crypto.keccak256(open)) else { return .None }
+    evm.push_number(mut fields, uint.U256.from_u64(signature[64].to_u64()))
+    evm.push_number(mut fields, evm.load_word(signature, 0))
+    evm.push_number(mut fields, evm.load_word(signature, 32))
+    let out: Vec<u8> = [2]
+    out.append_copy(evm.as_list(fields))
+    .Some(out)
+}
+
+/// The transactions of a block. `nonces` are those of the senders.
+priv fn transactions(p: Plan, chain_id: u64, number: u64, senders: Vec<keys.Key>, mut nonces: Vec<u64>) -> Vec<Vec<u8>>
+    needs { keys.Curve } fails { Wrong } {
+    let d = Dice { seed: p.mix(number, 7), count: 0 }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..CALLS + TRANSFERS {
+        let from = i % SENDERS
+        let raw = if i < CALLS {
+            let to = d.contract(p)
+            let data: Vec<u8> = []
+            data.push_bytes(evm.keccak(uint.U256.from_u64(d.next(1 << 60)).to_be_bytes()).to_be_bytes())
+            for x in [p.slots_of(to), p.accounts, ROUNDS] { data.push_bytes(uint.U256.from_u64(x).to_be_bytes()) }
+            sign(senders[from], chain_id, nonces[from], 4_000_000, address_at(to), uint.U256.ZERO, data)
+        } else {
+            // One of 11 goes to a new account.
+            let to = address_at(p.contracts + d.next(p.accounts + p.accounts / 10 - p.contracts))
+            sign(senders[from], chain_id, nonces[from], 21_000, to, uint.U256.from_u64(d.next(1_000_000_000) + 1), [])
+        }
+        out.push(raw ?? fail Wrong { why: "a transaction can't be signed" })
+        nonces[from] += 1
+    }
+    out
+}
+
+/// Makes blocks after the head of a store, and puts them into it. Gives them as a file has them, and their gas.
+fn make_blocks(mut s: store.Store, w: World, p: Plan, count: u64) -> (Vec<u8>, u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, keys.Curve, evm.Curves }
+    fails { kv.Error, store.Broken, store.OtherRoot, chain.Invalid, chain.NotChecked, evm.NotRlp, evm.TooLong, evm.BadSignature, Wrong } {
+    let c = chain.Chain.new(w.network.clone(), [7; 32])
+    let senders: Vec<keys.Key> = []
+    let nonces: Vec<u64> = []
+    for i in 0..SENDERS {
+        let .Some(key) = sender(i) else { fail Wrong { why: "a sender has no key" } }
+        let .Some(own) = s.account(address_of(key))? else { fail Wrong { why: "the store lacks a sender: was it made with this tool?" } }
+        nonces.push(own.nonce)
+        senders.push(key)
+    }
+    let out: Vec<u8> = []
+    let gas: u64 = 0
+    for _ in 0..count {
+        let parent = s.header_of(s.head().hash)?
+        let number = parent.number + 1
+        let d = Dice { seed: p.mix(number, 9), count: 0 }
+        let withdrawals: Vec<evm.Withdrawal> = []
+        for i in 0..16 {
+            withdrawals.push(evm.Withdrawal { index: number * 16 + i, validator: d.next(1_000_000), address: address_at(d.next(p.accounts)), amount: d.next(20_000_000) + 1 })
+        }
+        let sent = transactions(p, w.network.chain_id, number, senders, mut nonces)?
+        let built = c.build(mut s, parent.hash, chain.Attributes {
+            timestamp: parent.timestamp + 12, random: evm.keccak(parent.hash.to_be_bytes()), coinbase: uint.U256.from_u64(0xc0), beacon_root: evm.keccak([1]),
+            withdrawals: move withdrawals, gas_limit: 60_000_000, extra: [],
+        }, sent)?
+        if !built.left_out.is_empty() { fail Wrong { why: "${built.left_out.len()} transactions didn't fit into block $number" } }
+        let _ = c.put_ready(mut s, chain.read_with_tasks(built.block.clone())?)?
+        out.push_bytes(uint.U256.from_u64(built.block.len()).to_be_bytes()[24..])
+        out.push_bytes(built.block)
+        gas += built.header.gas_used
+        if number % 500 == 0 { say("block $number") }
+        s.rest()?
+    }
+    (move out, gas)
+}
