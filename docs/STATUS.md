@@ -135,6 +135,8 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 | Blocks of the main network with witnesses | 147 of 147 are valid |
 | Random blocks, against eth-rattle | 352,880 random blocks and 360,000 changed official tests: both clients say the same of each |
 | Random chains with branches (`tools/random-chains.py`), in a random order, with SIGTERM and SIGKILL, beside eth-rattle | 100 trees with 9,986 valid and 2,370 invalid blocks, 1,561 changes to another branch, 151 stops by SIGTERM and 844 by SIGKILL: 651,000 answers checked, none wrong |
+| Whole files that come in and ranges that go, as with a state from other nodes (`tools/crash.sh … fill`, `tools/torn-fill.py`) | 1,200 kills and 4,000 power cuts: every step that was done is there, and none is there in part |
+| Readers beside everything that changes the database (`pkg/store/many_tests.blood`) | 12 readers and 3,000 batches on real files, 8 seeds, with 32 buffers and with 2: each answer right |
 | One changed file of the database | 2,000 tries: never a wrong answer, and never a loss without a word |
 | Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed. Of 29 faults in the parts for branches and saving, the random chains find 28; the last one has no effect |
 | Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 9 of 9, `eels/consume-rlp` for five of the EIPs 301 of 301. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
@@ -152,7 +154,8 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 ### Known faults
 
-- Now and then a block waits long for the database's housekeeping, and so does whoever asks for an account: up to 1.7 s with 250 blocks that each fill 2,200 new slots (`tools/slow-disk.py`). `kv` writes and joins its files while it holds the lock. A change in `vendor/kv` is on its way
+- A block waits for the disk's sync of the log, and whoever reads the state meanwhile waits too, since the database's lock is held for it. With 250 blocks that each fill 2,200 new slots (`tools/slow-disk.py`), `newPayload` took 58 ms at the median, and 77, 67 and 230 ms at most in three runs; a balance took up to 37, 23 and 208 ms. In the third run a single sync of the log took 201 ms, and we do not know why. The sync is to leave the lock next. The database's own housekeeping doesn't hold anybody up anymore: before, it was up to 1.7 s
+- With more files, a flush has the lock a little longer: 0.04 ms with 36 files, 0.37 ms with 969. A state of the main network has about 5,500
 - `state_root` leaves out accounts of a first state that have no nonce, balance and code. The specs keep them until a transaction touches them. It can't happen on a real network ([TESTS.md](TESTS.md#accounts-with-nothing-in-them))
 
 ## Other nodes

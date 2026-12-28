@@ -159,6 +159,7 @@ A block is one batch: accounts, slots, codes, nodes, the block, what it changed,
 
 **Nobody waits for the housekeeping.** Two tasks do it beside the blocks (`live.keep_house` and `live.keep_files`): one writes the table in memory to a file when it is full enough, the other merges files. Each has the lock of the database only for moments: to put the full table aside and begin a new log, and to change the list of files (`vendor/kv/beside.blood`). Everything else happens without it. If the housekeeping is far behind, batches wait a little longer each, up to 40 ms, and only at 40 files for a merge.
 
+- A new file is synced after every 4 MB. With one sync for all of it, the log's own sync had to wait until the disk had written the whole table: `newPayload` took up to 224, 203 and 195 ms with blocks full of new slots, and 77, 67 and 230 ms with parts, in three turns.
 - While a table goes to its file, there are two logs. The newer one says in its first bytes which one it follows, and the older one was synced before the newer got anything. So opening knows if one is missing or cut short.
 - A new list of files becomes valid with one rename, after everything it names is on the disk. Files that no list names go away when the database opens.
 - Whole files can come from outside, with rows in order, and ranges of keys can go at once (`vendor/kv/bring.blood`). That is how a state from other nodes gets here: such a row is written once, not eight times.
