@@ -1,0 +1,56 @@
+/// The database behind a lock of its own. A block takes it for each read and for its one batch, so others can read the last
+/// states while it runs. Nobody may ask for anything else that has a lock while holding this one.
+namespace store
+
+/// The database, and the last states in it
+linear struct Inside { db: kv.KvDb, past: Vec<Kept> }
+
+linear struct Disk { inside: std.sync.Shared<std.sync.Mutex<Inside>> }
+
+fn Disk.new(move db: kv.KvDb) -> Disk { Disk { inside: std.sync.Shared.new_mutex(Inside { db: move db, past: Vec.new_linear<Kept>() }) } }
+
+/// Closes the database.
+fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
+    let Disk { inside } = move d
+    let fault: Option<kv.Error> = .None
+    std.sync.Shared.release_mutex_with(move inside) { move it =>
+        let Inside { db, past } = move it
+        for one in move past { let_go(mut db, move one) }
+        try { db.close()? } catch { e => fault = .Some(e) }
+    }
+    if fault is .Some(e) { fail e }
+}
+
+fn Disk.close_quiet(move d: Disk) needs { std.sys.Fs } {
+    let Disk { inside } = move d
+    std.sync.Shared.release_mutex_with(move inside) { move it =>
+        let Inside { db, past } = move it
+        for one in move past { let_go(mut db, move one) }
+        db.close_quiet()
+    }
+}
+
+fn Disk.get(d: Disk, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.db.get(key)? }
+}
+
+fn Disk.contains(d: Disk, key: [u8]) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.db.contains(key)? }
+}
+
+fn Disk.write_batch(d: Disk, batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.db.write_batch(batch)? }
+}
+
+fn Disk.put(d: Disk, key: [u8], value: [u8]) needs { std.sys.Fs } fails { kv.Error } {
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.db.put(key, value)? }
+}
+
+fn Disk.flush(d: Disk) needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.db.flush()? } }
+
+fn Disk.compact(d: Disk) needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.db.compact()? } }
+
+/// Gives `each` all that begins with these bytes, and holds the lock as long.
+fn Disk.each(d: Disk, prefix: [u8], each: |[u8], [u8]| -> ()) needs { std.sys.Fs } fails { kv.Error } {
+    std.sync.Shared.with_mutex(d.inside) { mut i => let _ = i.db.scan_prefix_each(prefix, each)? }
+}

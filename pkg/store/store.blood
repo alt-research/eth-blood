@@ -30,7 +30,7 @@ const MOST_CODES: u64 = 0x1000_0000
 pub fn settings() -> kv.Config { kv.Config { memtable_bytes: 0x800_0000, durability: .Ordered } }
 
 pub linear struct Store {
-    priv db: kv.KvDb
+    priv db: Disk
     /// What is known of the trie of accounts
     priv trie: mpt.Trie
     priv head: Head
@@ -40,8 +40,6 @@ pub linear struct Store {
     /// How much was written since the database last emptied its table in memory, and how much fits
     priv written: u64
     priv room: u64
-    /// The last states, for nodes that get one from here
-    past: Vec<Kept>
     /// How many bytes of a batch that hadn't got to the disk in whole `open` has put aside. If there are any, the state
     /// may be that of the block before the last.
     pub put_aside: u64
@@ -62,20 +60,18 @@ pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fai
     }
     let (head, is_whole) = try { read_head(mut db)? } catch { it => { db.close_quiet(); fail it } }
     Store {
-        db: move db, trie: mpt.Trie.new(head.root), head, codes: Map.new(), codes_size: 0, written: 0,
-        room: config.memtable_bytes, past: Vec.new_linear<Kept>(), put_aside, is_whole,
+        db: Disk.new(move db), trie: mpt.Trie.new(head.root), head, codes: Map.new(), codes_size: 0, written: 0,
+        room: config.memtable_bytes, put_aside, is_whole,
     }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } fails { kv.Error } {
-    let Store { db, past, .. } = move s
-    for it in move past { let_go(mut db, move it) }
+    let Store { db, .. } = move s
     db.close()?
 }
 
 pub fn Store.close_quiet(move s: Store) needs { std.sys.Fs } {
-    let Store { db, past, .. } = move s
-    for it in move past { let_go(mut db, move it) }
+    let Store { db, .. } = move s
     db.close_quiet()
 }
 
@@ -258,7 +254,7 @@ pub fn Store.root_after(mut s: Store, move changes: state.Changes) -> uint.U256
     let trie = mpt.Trie.new(s.head.root)
     let nodes: Vec<state.NodeChanges> = []
     // Nobody can compare this root with another one, so all nodes have to be the right ones.
-    try { changes.apply(mut trie, mut nodes) { owner, m => read_sound_node(mut s.db, owner, m)? }? } catch {
+    try { changes.apply(mut trie, mut nodes) { owner, m => read_sound_node(s.db, owner, m)? }? } catch {
         mpt.BadNode { } => fail Broken { what: .Node }
         state.Unfit { } => fail Broken { what: .Changes }
         it => fail it
@@ -322,15 +318,15 @@ priv fn Store.changes_of(mut s: Store, hash: uint.U256) -> state.Changes needs {
     try { state.read_changes(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Changes } }
 }
 
-priv fn read_node(mut db: kv.KvDb, owner: Option<uint.U256>, m: mpt.Missing) -> Vec<u8>
+priv fn read_node(db: Disk, owner: Option<uint.U256>, m: mpt.Missing) -> Vec<u8>
     needs { std.sys.Fs } fails { kv.Error, Broken } {
     db.get(node_key(owner, m.place))? ?? fail Broken { what: .Node }
 }
 
 /// The same, if it has the hash that it should have
-priv fn read_sound_node(mut db: kv.KvDb, owner: Option<uint.U256>, m: mpt.Missing) -> Vec<u8>
+priv fn read_sound_node(db: Disk, owner: Option<uint.U256>, m: mpt.Missing) -> Vec<u8>
     needs { std.sys.Fs } fails { kv.Error, Broken } {
-    let bytes = read_node(mut db, owner, m)?
+    let bytes = read_node(db, owner, m)?
     if evm.keccak(bytes) != m.hash { fail Broken { what: .Node } }
     bytes
 }
@@ -340,11 +336,11 @@ priv fn read_sound_node(mut db: kv.KvDb, owner: Option<uint.U256>, m: mpt.Missin
 priv fn Store.confirm(mut s: Store, mut changes: state.Changes) needs { std.sys.Fs } fails { kv.Error, Broken } {
     let root = s.head.root
     try {
-        let is_sound = changes.confirm(root) { owner, m => read_sound_node(mut s.db, owner, m)? }?
+        let is_sound = changes.confirm(root) { owner, m => read_sound_node(s.db, owner, m)? }?
         if !is_sound { fail Broken { what: .Node } }
         let trie = mpt.Trie.new(root)
         let nodes: Vec<state.NodeChanges> = []
-        let _ = changes.apply(mut trie, mut nodes) { owner, m => read_sound_node(mut s.db, owner, m)? }?
+        let _ = changes.apply(mut trie, mut nodes) { owner, m => read_sound_node(s.db, owner, m)? }?
     } catch {
         mpt.BadNode { } => fail Broken { what: .Node }
         state.Unfit { } => fail Broken { what: .Changes }
@@ -360,7 +356,7 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
     let trie = std.mem.replace(mut s.trie, mpt.Trie.new(s.head.root))
     let nodes: Vec<state.NodeChanges> = []
     let root = try {
-        changes.apply(mut trie, mut nodes) { owner, m => read_node(mut s.db, owner, m)? }?
+        changes.apply(mut trie, mut nodes) { owner, m => read_node(s.db, owner, m)? }?
     } catch {
         mpt.BadNode { } => fail Broken { what: .Node }
         state.Unfit { } => fail Broken { what: .Changes }

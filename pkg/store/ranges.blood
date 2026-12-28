@@ -21,20 +21,24 @@ priv const LEAST_PART: u64 = 4096
 pub fn Store.remember(mut s: Store, most: u64) requires most > 0 {
     if !s.is_whole || s.is_new() { return }
     let root = s.head.root
+    std.sync.Shared.with_mutex(s.db.inside) { mut i => i.remember(root, most) }
+}
+
+priv fn Inside.remember(mut i: Inside, root: uint.U256, most: u64) {
     // The same root can come again after the head has gone back. It counts once, and nobody else has to go for it.
-    let again = s.place_of(root)
-    let old = std.mem.replace(mut s.past, Vec.new_linear<Kept>())
+    let again = i.place_of(root)
+    let old = std.mem.replace(mut i.past, Vec.new_linear<Kept>())
     let count = old.len_linear() + 1 - if again is .Some(_) { 1u64 } else { 0 }
-    let i: u64 = 0
+    let at: u64 = 0
     for it in move old {
         if it.root == root {
-            let_go(mut s.db, move it)
+            let_go(mut i.db, move it)
             continue
         }
-        if i + most < count { let_go(mut s.db, move it) } else { s.past.push_linear(move it) }
-        i += 1
+        if at + most < count { let_go(mut i.db, move it) } else { i.past.push_linear(move it) }
+        at += 1
     }
-    s.past.push_linear(Kept { root, snap: s.db.snapshot() })
+    i.past.push_linear(Kept { root, snap: i.db.snapshot() })
 }
 
 /// Lets the database forget what only this state still needs.
@@ -48,16 +52,19 @@ fn let_go(mut db: kv.KvDb, move it: Kept) {
 }
 
 /// How many states can be read
-pub fn Store.remembered(s: Store) -> u64 { s.past.len_linear() }
+pub fn Store.remembered(s: Store) -> u64 { std.sync.Shared.with_mutex(s.db.inside) { mut i => i.past.len_linear() } }
 
-priv fn Store.place_of(s: Store, root: uint.U256) -> Option<u64> {
-    let all = s.past.view_linear()
-    for i in 0..all.len() { if all[i].root == root { return .Some(i) } }
+priv fn Inside.place_of(i: Inside, root: uint.U256) -> Option<u64> {
+    let all = i.past.view_linear()
+    for at in 0..all.len() { if all[at].root == root { return .Some(at) } }
     .None
 }
 
-priv fn Store.get_at(mut s: Store, i: u64, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
-    s.db.get_at(key, s.past.view_linear()[i].snap)?
+/// What a kept state has for a key. The outer nothing says that this state isn't kept.
+priv fn Disk.get_at(d: Disk, root: uint.U256, key: [u8]) -> Option<Option<Vec<u8>>> needs { std.sys.Fs } fails { kv.Error } {
+    std.sync.Shared.with_mutex(d.inside) { mut i =>
+        if i.place_of(root) is .Some(at) { .Some(i.db.get_at(key, i.past.view_linear()[at].snap)?) } else { .None }
+    }
 }
 
 /// The first key after all those that begin with this one
@@ -90,8 +97,8 @@ priv fn end_word(key: [u8]) -> uint.U256 {
 /// isn't here, or has no such account.
 pub fn Store.row(mut s: Store, root: uint.U256, owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Option<Row>
     needs { std.sys.Fs } fails { kv.Error } {
-    let .Some(i) = s.place_of(root) else { return .None }
-    if owner is .Some(account) && s.get_at(i, account_key(account))? is .None { return .None }
+    let its = if owner is .Some(account) { account_key(account) } else { head_key() }
+    if (s.db.get_at(root, its)? ?? return .None) is .None { return .None }
     let out = Row { leaves: [], is_cut: false }
     let size: u64 = 0
     let table: Vec<u8> = if owner is .Some(account) { word_key(0x73, account) } else { [0x61] }
@@ -101,15 +108,19 @@ pub fn Store.row(mut s: Store, root: uint.U256, owner: Option<uint.U256>, from: 
         // Only the state that is here now can be read up to a size. It says where a part ends that isn't too long.
         let (seen, stop): (u64, Option<Vec<u8>>) = (0, .None)
         let room = std.num.max(LEAST_PART, most - std.num.min(size, most))
-        let _ = s.db.scan_each_while(.Some(start), .Some(end)) { key, value =>
-            seen += key.len() + value.len()
-            if seen < room { return true }
-            let after = std.slice.to_vec(key)
-            after.push(0)
-            stop = .Some(move after)
-            false
-        }?
-        let part = s.db.scan_at(.Some(start), .Some(stop ?? end), s.past.view_linear()[i].snap)?
+        let found: Option<Vec<kv.Entry>> = std.sync.Shared.with_mutex(s.db.inside) { mut i =>
+            let .Some(at) = i.place_of(root) else { return Option<Vec<kv.Entry>>.None }
+            let _ = i.db.scan_each_while(.Some(start), .Some(end)) { key, value =>
+                seen += key.len() + value.len()
+                if seen < room { return true }
+                let after = std.slice.to_vec(key)
+                after.push(0)
+                stop = .Some(move after)
+                false
+            }?
+            .Some(i.db.scan_at(.Some(start), .Some(stop ?? end), i.past.view_linear()[at].snap)?)
+        }
+        let part = found ?? return .None
         for it in part {
             if size > most {
                 out.is_cut = true
@@ -157,17 +168,16 @@ priv fn below(bytes: [u8], key: uint.U256, depth: u64) -> Option<(uint.U256, u64
 pub fn Store.way(
     mut s: Store, root: uint.U256, owner: Option<uint.U256>, key: uint.U256, deepest: u64,
 ) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs } fails { kv.Error, Broken } {
-    let .Some(i) = s.place_of(root) else { return [] }
     let hash = root
     if owner is .Some(account) {
-        let bytes = s.get_at(i, account_key(account))? ?? return []
+        let bytes = (s.db.get_at(root, account_key(account))? ?? return []) ?? return []
         hash = (state.read_record(bytes) ?? fail Broken { what: .Account }).root
     }
     let out: Vec<(u64, Vec<u8>)> = []
     if hash == mpt.EMPTY_ROOT { return out }
     let depth: u64 = 0
     while depth <= deepest {
-        let node = s.get_at(i, node_key(owner, mpt.Place.new(key, depth)))? ?? fail Broken { what: .Node }
+        let node = (s.db.get_at(root, node_key(owner, mpt.Place.new(key, depth)))? ?? return []) ?? fail Broken { what: .Node }
         if evm.keccak(node) != hash { fail Broken { what: .Node } }
         let next = below(node, key, depth) ?? fail Broken { what: .Node }
         out.push((depth, move node))
