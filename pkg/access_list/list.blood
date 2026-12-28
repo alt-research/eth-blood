@@ -1,0 +1,196 @@
+/// The list of a block, and the rules that hold for each list, whatever the block does
+///
+/// The parts of a block are numbered: 0 is what the client calls before the transactions, transaction `i` is `i + 1`, and
+/// withdrawals and the calls at the end share the last number.
+namespace access_list
+
+/// What a balance or a slot is after a part of the block
+@derive(Copy, Eq, Show)
+pub struct Value { pub at: u32, pub value: uint.U256 }
+
+@derive(Copy, Eq, Show)
+pub struct Nonce { pub at: u32, pub nonce: u64 }
+
+@derive(Eq, Show)
+pub struct Code { pub at: u32, pub code: Vec<u8> }
+
+/// A slot that at least one part has changed
+@derive(Eq, Show)
+pub struct Slot { pub key: uint.U256, pub changes: Vec<Value> }
+
+/// An account that the block has looked at. If it has changed nothing there, everything but the address is empty.
+@derive(Eq, Show)
+pub struct Account {
+    pub address: uint.U256
+    pub written: Vec<Slot>
+    /// The slots that were looked at and that no part has changed
+    pub read: Vec<uint.U256>
+    pub balances: Vec<Value>
+    pub nonces: Vec<Nonce>
+    pub codes: Vec<Code>
+}
+
+@derive(Eq, Show)
+pub struct AccessList { pub accounts: Vec<Account> }
+
+/// What is wrong with a list
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// The bytes aren't the one way to write a list down.
+    Encoding
+    /// Accounts, slots or changes that don't rise, or that are there twice
+    Order
+    /// A slot that is said to be changed and only read
+    ReadAndWritten
+    /// A slot that is said to be changed, without a change
+    NoChange
+    /// More accounts and slots than the block has gas for
+    TooMany
+    /// A change by a part that the block doesn't have
+    Part
+    /// A code that no account can have
+    CodeSize
+}
+
+/// The gas that each account and each slot in a list has to be worth
+pub const ITEM_GAS: u64 = 2000
+
+/// The size of the longest code since EIP-7954
+pub const MOST_CODE: u64 = 0x10000
+
+/// How many accounts and slots the list of a block with this gas limit may have
+pub fn most_items(gas_limit: u64) -> u64 { gas_limit / ITEM_GAS }
+
+/// The accounts and slots in the list
+pub fn AccessList.count(list: AccessList) -> u64 {
+    let count = list.accounts.len()
+    for it in list.accounts { count += it.written.len() + it.read.len() }
+    count
+}
+
+/// Reads the list of a block with `transactions` transactions. It stops at the first fault, and after `most` accounts and
+/// slots, so a list never costs more than its size or than the block's gas is worth.
+///
+/// A list that comes out of here has only one encoding, the one that it came from.
+pub fn AccessList.decode(bytes: [u8], transactions: u64, most: u64) -> AccessList fails { Fault } {
+    try { read(bytes, transactions + 1, most)? } catch {
+        evm.NotRlp { } => fail Fault.Encoding
+        it => fail it
+    }
+}
+
+priv fn read(bytes: [u8], last_part: u64, most: u64) -> AccessList fails { evm.NotRlp, Fault } {
+    let at: u64 = 0
+    let all = open(bytes, mut at, bytes.len())?
+    if at != bytes.len() { fail evm.NotRlp { } }
+    let list = AccessList { accounts: [] }
+    let count: u64 = 0
+    at = all.from
+    while at < all.to {
+        let fields = open(bytes, mut at, all.to)?
+        count += 1
+        if count > most { fail Fault.TooMany }
+        let account = read_account(bytes, fields, last_part, mut count, most)?
+        if list.accounts.len() > 0 && !is_below(list.accounts[list.accounts.len() - 1].address, account.address) {
+            fail Fault.Order
+        }
+        list.accounts.push(move account)
+    }
+    list
+}
+
+/// Reads the head of a list, and moves `at` to its end.
+priv fn open(bytes: [u8], mut at: u64, end: u64) -> evm.Item fails { evm.NotRlp } {
+    let item = evm.read_item(bytes, mut at, end)?
+    if !item.is_list { fail evm.NotRlp { } }
+    item
+}
+
+priv fn is_below(x: uint.U256, y: uint.U256) -> bool { x.cmp(y) is .Less }
+
+priv fn read_account(
+    bytes: [u8], fields: evm.Item, last_part: u64, mut count: u64, most: u64,
+) -> Account fails { evm.NotRlp, Fault } {
+    let at = fields.from
+    let address = evm.read_address(bytes, evm.read_item(bytes, mut at, fields.to)?)?
+
+    let written: Vec<Slot> = []
+    let slots = open(bytes, mut at, fields.to)?
+    let inner = slots.from
+    while inner < slots.to {
+        let slot = open(bytes, mut inner, slots.to)?
+        count += 1
+        if count > most { fail Fault.TooMany }
+        let next = slot.from
+        let key = evm.read_number(bytes, evm.read_item(bytes, mut next, slot.to)?)?
+        let changes = read_values(bytes, open(bytes, mut next, slot.to)?, last_part)?
+        if next != slot.to { fail evm.NotRlp { } }
+        if changes.is_empty() { fail Fault.NoChange }
+        if written.len() > 0 && !is_below(written[written.len() - 1].key, key) { fail Fault.Order }
+        written.push(Slot { key, changes: move changes })
+    }
+
+    let read: Vec<uint.U256> = []
+    let keys = open(bytes, mut at, fields.to)?
+    inner = keys.from
+    // Both lists rise, so it is enough to go through them side by side.
+    let beside: u64 = 0
+    while inner < keys.to {
+        let key = evm.read_number(bytes, evm.read_item(bytes, mut inner, keys.to)?)?
+        count += 1
+        if count > most { fail Fault.TooMany }
+        if read.len() > 0 && !is_below(read[read.len() - 1], key) { fail Fault.Order }
+        while beside < written.len() && is_below(written[beside].key, key) { beside += 1 }
+        if beside < written.len() && written[beside].key == key { fail Fault.ReadAndWritten }
+        read.push(key)
+    }
+
+    let balances = read_values(bytes, open(bytes, mut at, fields.to)?, last_part)?
+
+    let nonces: Vec<Nonce> = []
+    let items = open(bytes, mut at, fields.to)?
+    inner = items.from
+    let part: Option<u32> = .None
+    while inner < items.to {
+        let (number, value) = read_change(bytes, open(bytes, mut inner, items.to)?, mut part, last_part)?
+        nonces.push(Nonce { at: number, nonce: evm.read_u64(bytes, value)? })
+    }
+
+    let codes: Vec<Code> = []
+    items = open(bytes, mut at, fields.to)?
+    inner = items.from
+    part = .None
+    while inner < items.to {
+        let (number, value) = read_change(bytes, open(bytes, mut inner, items.to)?, mut part, last_part)?
+        if value.to - value.from > MOST_CODE { fail Fault.CodeSize }
+        codes.push(Code { at: number, code: evm.read_bytes(bytes, value)? })
+    }
+
+    if at != fields.to { fail evm.NotRlp { } }
+    Account { address, written: move written, read: move read, balances: move balances, nonces: move nonces, codes: move codes }
+}
+
+/// The two items of a change: the number of a part, which has to be above `before`, and a value
+priv fn read_change(
+    bytes: [u8], change: evm.Item, mut before: Option<u32>, last_part: u64,
+) -> (u32, evm.Item) fails { evm.NotRlp, Fault } {
+    let at = change.from
+    let number = evm.read_u64(bytes, evm.read_item(bytes, mut at, change.to)?)?
+    let value = evm.read_item(bytes, mut at, change.to)?
+    if at != change.to || number > std.u32.MAX.to_u64() { fail evm.NotRlp { } }
+    if number > last_part { fail Fault.Part }
+    if before is .Some(last) && last.to_u64() >= number { fail Fault.Order }
+    before = .Some(number.to_u32())
+    (number.to_u32(), value)
+}
+
+priv fn read_values(bytes: [u8], list: evm.Item, last_part: u64) -> Vec<Value> fails { evm.NotRlp, Fault } {
+    let out: Vec<Value> = []
+    let at = list.from
+    let part: Option<u32> = .None
+    while at < list.to {
+        let (number, value) = read_change(bytes, open(bytes, mut at, list.to)?, mut part, last_part)?
+        out.push(Value { at: number, value: evm.read_number(bytes, value)? })
+    }
+    out
+}

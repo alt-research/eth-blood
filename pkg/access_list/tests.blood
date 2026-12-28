@@ -1,0 +1,270 @@
+/// Lists that are right and lists with each kind of fault. The lists of the official tests are in `apps/ethtest`.
+namespace access_list
+
+priv fn n(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+priv fn bare(address: u64) -> Account {
+    Account { address: n(address), written: [], read: [], balances: [], nonces: [], codes: [] }
+}
+
+/// An account with something in each of its lists
+priv fn full(address: u64) -> Account {
+    Account {
+        address: n(address),
+        written: [
+            Slot { key: n(0), changes: [Value { at: 0, value: n(5) }, Value { at: 3, value: n(0) }] },
+            Slot { key: n(200), changes: [Value { at: 1, value: uint.U256.MAX }] },
+        ],
+        read: [n(1), n(127), n(128), uint.U256.MAX],
+        balances: [Value { at: 1, value: n(0) }, Value { at: 2, value: n(1000) }],
+        nonces: [Nonce { at: 1, nonce: 1 }, Nonce { at: 3, nonce: std.u64.MAX }],
+        codes: [Code { at: 2, code: [0x60] }, Code { at: 3, code: [] }],
+    }
+}
+
+priv fn of(move accounts: Vec<Account>) -> AccessList { AccessList { accounts: move accounts } }
+
+/// What `decode` says about a list, in a block with two transactions
+priv fn fault(list: AccessList) -> Option<Fault> { fault_of(list.encode(), 2, 1000) }
+
+priv fn fault_of(bytes: [u8], transactions: u64, most: u64) -> Option<Fault> {
+    try {
+        let _ = AccessList.decode(bytes, transactions, most)?
+        .None
+    } catch { it => .Some(it) }
+}
+
+test "the empty list" {
+    let empty = of([])
+    assert empty.encode() == [0xc0]
+    // From the text of the EIP
+    let hash: [u8; 32] = [
+        0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a, 0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a,
+        0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a, 0x74, 0x13, 0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47,
+    ]
+    assert empty.hash().to_be_bytes() == hash
+    assert AccessList.decode([0xc0], 0, 0)? == empty
+}
+
+test "a list comes back as it was" {
+    let list = of([bare(1), full(2), bare(3), full(0xffff_ffff)])
+    let bytes = list.encode()
+    assert AccessList.decode(bytes, 2, 1000)? == list
+    assert list.count() == 16
+    // It has as many items as it may have, and then one more.
+    assert fault_of(bytes, 2, 16) == .None
+    assert fault_of(bytes, 2, 15) == .Some(.TooMany)
+    assert fault_of(bytes, 1, 1000) == .Some(.Part)
+    assert most_items(60_000_000) == 30_000 && most_items(1999) == 0
+}
+
+test "the encoding is that of the nested lists" {
+    // One account with one change of a balance: [[address, [], [], [[1, 1000]], [], []]]
+    let account = bare(0x1234)
+    account.balances.push(Value { at: 1, value: n(1000) })
+    let change: Vec<u8> = []
+    evm.push_number(mut change, n(1))
+    evm.push_number(mut change, n(1000))
+    let fields: Vec<u8> = []
+    evm.push_bytes(mut fields, evm.address_bytes(n(0x1234)))
+    fields.append_copy([0xc0, 0xc0])
+    fields.append_copy(evm.as_list(evm.as_list(change)))
+    fields.append_copy([0xc0, 0xc0])
+    assert of([move account]).encode() == evm.as_list(evm.as_list(fields))
+}
+
+test "long codes and long lists have long heads" {
+    for size in [0u64, 1, 55, 56, 255, 256, 65535, 65536, 65537] {
+        let account = bare(9)
+        let code: Vec<u8> = []
+        for i in 0..size { code.push((i & 0xff).to_u8()) }
+        account.codes.push(Code { at: 1, code: move code })
+        let list = of([move account])
+        if size > MOST_CODE {
+            assert fault(list) == .Some(.CodeSize)
+            continue
+        }
+        assert AccessList.decode(list.encode(), 2, 10)? == list
+    }
+}
+
+priv fn one(at: u32) -> Vec<Value> { [Value { at, value: n(1) }] }
+
+test "accounts, slots and changes rise" {
+    assert fault(of([bare(2), bare(1)])) == .Some(.Order)
+    assert fault(of([bare(2), bare(2)])) == .Some(.Order)
+    let cases: Vec<(u64, u64, Option<Fault>)> = [(1, 2, .None), (2, 1, .Some(.Order)), (2, 2, .Some(.Order))]
+    for (x, y, answer) in cases {
+        let written = bare(1)
+        written.written = [Slot { key: n(x), changes: one(1) }, Slot { key: n(y), changes: one(1) }]
+        let read = bare(1)
+        read.read = [n(x), n(y)]
+        assert fault(of([move written])) == answer && fault(of([move read])) == answer
+    }
+    // The same for each of the four kinds of changes
+    let changes: Vec<(u32, u32, Option<Fault>)> = [(1, 2, .None), (2, 1, .Some(.Order)), (2, 2, .Some(.Order)), (1, 4, .Some(.Part))]
+    for (x, y, answer) in changes {
+        let a = bare(1)
+        a.written = [Slot { key: n(7), changes: [Value { at: x, value: n(1) }, Value { at: y, value: n(2) }] }]
+        let b = bare(1)
+        b.balances = [Value { at: x, value: n(1) }, Value { at: y, value: n(2) }]
+        let c = bare(1)
+        c.nonces = [Nonce { at: x, nonce: 1 }, Nonce { at: y, nonce: 2 }]
+        let d = bare(1)
+        d.codes = [Code { at: x, code: [1] }, Code { at: y, code: [] }]
+        assert fault(of([move a])) == answer && fault(of([move b])) == answer
+        assert fault(of([move c])) == answer && fault(of([move d])) == answer
+    }
+}
+
+test "a slot is either changed or read" {
+    for key in [5u64, 6, 7] {
+        let a = bare(1)
+        a.written = [Slot { key: n(5), changes: one(1) }, Slot { key: n(7), changes: one(2) }]
+        a.read = [n(4), n(key), n(9)]
+        let answer: Option<Fault> = if key == 6 { .None } else { .Some(.ReadAndWritten) }
+        assert fault(of([move a])) == answer
+    }
+    let a = bare(1)
+    a.written = [Slot { key: n(5), changes: [] }]
+    assert fault(of([move a])) == .Some(.NoChange)
+}
+
+/// What `decode` says about an account that has these bytes behind its address
+priv fn tail_fault(tail: [u8]) -> Option<Fault> {
+    let fields: Vec<u8> = []
+    evm.push_bytes(mut fields, evm.address_bytes(n(1)))
+    fields.append_copy(std.slice.to_vec(tail))
+    fault_of(evm.as_list(evm.as_list(fields)), 2, 1000)
+}
+
+test "there is one way to write a list" {
+    let good = of([full(2)]).encode()
+    assert fault_of(good, 2, 1000) == .None
+    // Every byte that is missing at the end, and one too many
+    for size in 0..good.len() { assert fault_of(good[0..size], 2, 1000) == .Some(.Encoding) }
+    let more = good.clone()
+    more.push(0xc0)
+    assert fault_of(more, 2, 1000) == .Some(.Encoding)
+    // Four and six lists, a string instead of a list, numbers with a zero in front
+    assert tail_fault([0xc0, 0xc0, 0xc0, 0xc0, 0xc0]) == .None
+    assert tail_fault([0xc0, 0xc0, 0xc0, 0xc0]) == .Some(.Encoding)
+    assert tail_fault([0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0]) == .Some(.Encoding)
+    assert tail_fault([0x80, 0xc0, 0xc0, 0xc0, 0xc0]) == .Some(.Encoding)
+    assert tail_fault([0xc0, 0xc1, 0x00, 0xc0, 0xc0, 0xc0]) == .Some(.Encoding)
+    assert tail_fault([0xc0, 0xc1, 0x80, 0xc0, 0xc0, 0xc0]) == .None
+    // Changes with one and three items, a part that doesn't fit 32 bits, a nonce that doesn't fit 64
+    assert tail_fault([0xc0, 0xc0, 0xc2, 0xc1, 0x01, 0xc0, 0xc0]) == .Some(.Encoding)
+    assert tail_fault([0xc0, 0xc0, 0xc4, 0xc3, 0x01, 0x01, 0x01, 0xc0, 0xc0]) == .Some(.Encoding)
+    assert tail_fault([0xc0, 0xc0, 0xc8, 0xc7, 0x85, 1, 0, 0, 0, 0, 0x01, 0xc0, 0xc0]) == .Some(.Encoding)
+    assert tail_fault([0xc0, 0xc0, 0xc0, 0xcc, 0xcb, 0x01, 0x89, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0]) == .Some(.Encoding)
+    // An address with 19 bytes
+    let short: Vec<u8> = []
+    evm.push_bytes(mut short, evm.address_bytes(n(1))[1..])
+    short.append_copy([0xc0, 0xc0, 0xc0, 0xc0, 0xc0])
+    assert fault_of(evm.as_list(evm.as_list(short)), 2, 1000) == .Some(.Encoding)
+}
+
+/// A small generator of numbers (splitmix64), so that each seed gives the same test
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+test "changed bytes give a fault or another list that comes back" {
+    let seed: u64 = 7
+    let good = of([bare(1), full(2), full(3)]).encode()
+    let count: u64 = 0
+    for _ in 0..20000 {
+        let bytes = good.clone()
+        for _ in 0..1 + next(mut seed) % 3 { bytes[next(mut seed) % good.len()] = (next(mut seed) & 0xff).to_u8() }
+        let list = try { AccessList.decode(bytes, 2, 1000)? } catch { Fault => continue }
+        assert list.encode() == bytes
+        count += 1
+    }
+    assert count > 100
+}
+
+priv fn holding(balance: u64, nonce: u64) -> Holding { Holding { balance: n(balance), nonce, code: evm.keccak([]) } }
+
+test "notes become a list" {
+    let code = evm.keccak([0x60, 0x00])
+    // The parts come in any order, as from several threads.
+    let later = Notes.new()
+    later.accounts.push(AccountNote { at: 2, address: n(5), before: holding(9, 2), after: holding(9, 2) })
+    later.accounts.push(AccountNote { at: 2, address: n(4), before: no_holding(), after: Holding { balance: n(0), nonce: 1, code } })
+    later.slots.push(SlotNote { at: 2, address: n(5), key: n(1), before: n(7), after: n(0) })
+    later.slots.push(SlotNote { at: 2, address: n(5), key: n(2), before: n(3), after: n(3) })
+    later.codes.push(CodeNote { hash: code, code: [0x60, 0x00] })
+    let notes = Notes.new()
+    notes.append(move later)
+    notes.accounts.push(AccountNote { at: 1, address: n(5), before: holding(10, 1), after: holding(9, 2) })
+    notes.slots.push(SlotNote { at: 1, address: n(5), key: n(1), before: n(0), after: n(7) })
+    notes.slots.push(SlotNote { at: 1, address: n(5), key: n(0), before: n(0), after: n(0) })
+    // Two calls at the end: the second one puts back what the first one has changed in one slot, but not in another.
+    for (key, first, second) in [(8u64, 1u64, 0u64), (9, 1, 2)] {
+        notes.accounts.push(AccountNote { at: 3, address: n(6), before: holding(0, 1), after: holding(0, 1) })
+        notes.slots.push(SlotNote { at: 3, address: n(6), key: n(key), before: n(0), after: n(first) })
+        notes.slots.push(SlotNote { at: 3, address: n(6), key: n(key), before: n(first), after: n(second) })
+    }
+    let list = notes.list()?
+    let four = bare(4)
+    four.nonces = [Nonce { at: 2, nonce: 1 }]
+    four.codes = [Code { at: 2, code: [0x60, 0x00] }]
+    let five = bare(5)
+    five.written = [Slot { key: n(1), changes: [Value { at: 1, value: n(7) }, Value { at: 2, value: n(0) }] }]
+    five.read = [n(0), n(2)]
+    five.balances = [Value { at: 1, value: n(9) }]
+    five.nonces = [Nonce { at: 1, nonce: 2 }]
+    let six = bare(6)
+    six.written = [Slot { key: n(9), changes: [Value { at: 3, value: n(2) }] }]
+    six.read = [n(8)]
+    assert list == of([move four, move five, move six])
+    assert AccessList.decode(list.encode(), 2, 1000)? == list
+}
+
+priv fn is_bad(move notes: Notes) -> bool {
+    try {
+        let _ = notes.list()?
+        false
+    } catch { BadNotes { } => true }
+}
+
+test "notes that don't fit" {
+    let after = Holding { balance: n(0), nonce: 0, code: evm.keccak([1]) }
+    let notes = Notes.new()
+    notes.accounts.push(AccountNote { at: 1, address: n(5), before: no_holding(), after })
+    assert is_bad(move notes)
+    // A code that goes away needs none.
+    let cleared = Notes.new()
+    cleared.accounts.push(AccountNote { at: 1, address: n(5), before: after, after: no_holding() })
+    assert cleared.list()?.accounts[0].codes == [Code { at: 1, code: [] }]
+    for address in [4u64, 5, 6] {
+        let slots = Notes.new()
+        slots.accounts.push(AccountNote { at: 1, address: n(5), before: no_holding(), after: no_holding() })
+        slots.slots.push(SlotNote { at: 1, address: n(address), key: n(1), before: n(0), after: n(0) })
+        assert is_bad(move slots) == (address != 5)
+    }
+}
+
+test "the first difference" {
+    let list = of([bare(1), full(2), bare(3)])
+    assert difference(list, list) == .None
+    assert difference(list, of([bare(1), full(2)])) == .Some(Difference { address: n(3), what: .OnlyFirst })
+    assert difference(of([full(2)]), list) == .Some(Difference { address: n(1), what: .OnlySecond })
+    for what in [What.Slots, .Reads, .Balance, .Nonce, .Code] {
+        let other = full(2)
+        match what {
+            .Slots => other.written[0].changes[0].value = n(6)
+            .Reads => other.read[0] = n(2)
+            .Balance => other.balances[0].at = 0
+            .Nonce => other.nonces[0].nonce = 9
+            _ => other.codes[0].code.push(1)
+        }
+        assert difference(list, of([bare(1), move other, bare(3)])) == .Some(Difference { address: n(2), what })
+    }
+}
