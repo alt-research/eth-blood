@@ -243,8 +243,9 @@ Afterwards the client has to call the newest ten blocks valid, give the same ans
 | eth-rattle | 0, 6 | 51, 103 s | 40, 122 |
 | Both | 0, 0 | 42, 42 s | 22, 22 |
 | Both | 5, 19 | 85, 192 s | 23, 147 |
+| Both, after discovery v5 and IPv6 had come | 0, 5 | 51, 78 s | 45, 101 |
 
-These are clients that ran beside each other on a machine with other work, so the times only show the order of magnitude. A kill is a SIGKILL at a random moment, up to 22 seconds after the last start, and a new start at once. All 9 came to the right state, and none ever called a block invalid. The whole state was then read again in 92 to 134 seconds each.
+These are clients that ran beside each other on a machine with other work, so the times only show the order of magnitude. A kill is a SIGKILL at a random moment, up to 22 seconds after the last start, and a new start at once. All 11 came to the right state, and none ever called a block invalid. The whole state was then read again in 92 to 134 seconds each.
 
 In memory, `pkg/snap` has the same with small states and hostile nodes: ranges that end too early, have a gap or a forged value, are for another root, or are empty although there is something, wrong codes and nodes, and nodes that are slow, silent, give crumbs or go away. Kills come at random moments in all phases. For the last look, single faults of ten kinds are put into a finished state, and it finds each. Deliberate faults in the code itself show whether the tests see them.
 
@@ -261,9 +262,9 @@ The two always agree on `eth/71`. So `eth/69` and `eth/70` are tested only betwe
 
 ### Finding each other
 
-`tools/discovery.sh` starts Geth 1.17.12 and this client in a container without a network. Each knows only the record of the first one, and in the end all have to be connected with all. Discovery is v4 alone, v5 alone or both, the addresses are 127.0.0.1 or ::1, and Geth isn't there, is the first one, is all of the others, or is both. On 28 December 2026, 23 of these 24 ways passed, 0.5 to 9.6 seconds after the last client had started. The other one failed each time:
+`tools/discovery.sh` starts Geth 1.17.12 and this client in a container without a network. Each knows only the record of the first one, and in the end all have to be connected with all. Discovery is v4 alone, v5 alone or both, the addresses are 127.0.0.1 or ::1, and Geth isn't there, is the first one, is all of the others, or is both. On 28 December 2026, 23 of these 24 ways passed, 0.5 to 6.5 seconds after the last client had started. Geth always has 127.0.0.1 in its record too, so beside Geth some of the connections went over that one, and in one run of one way all did. This client's own nodes used only ::1 among each other. One way failed, in both runs:
 
-- With v5 alone over IPv6, two Geths that know only this client don't hear of each other. A Geth has an address of IPv4 in its record in any case, and `vendor/discv5` compares only that one with the place a packet came from. So a node with both kinds of addresses that calls over IPv6 doesn't get into its table. A test of the package alone shows the same.
+- With v5 alone over IPv6, two Geths that know only this client don't hear of each other, since `vendor/discv5` compares only the IPv4 address of a record, if there is one, with the place a packet came from. So a node with both kinds of addresses that calls over IPv6 doesn't get into its table. A test of the package alone shows the same.
 
 What came of it:
 
