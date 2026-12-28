@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
+
+    tools/drive.py ./ethblood [blocks] [blobs] [abuse] [fuzz] [restart]
+
+Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
+but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1.
+"""
+import base64
+import copy
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import random
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+GENESIS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "apps", "ethblood", "dev-genesis.json")
+CHAIN = 1337
+ZERO = "0x" + "00" * 32
+failed = 0
+
+
+def check(what, holds, seen=""):
+    global failed
+    failed += not holds
+    print(("ok      " if holds else "FAILED  ") + what + ("" if holds else ": %s" % str(seen)[:400]))
+
+
+# Hashes, RLP and signatures, slow and simple
+
+
+def keccak(data):
+    def turn(x, n):
+        n %= 64
+        return ((x << n) | (x >> (64 - n))) & (2**64 - 1)
+
+    state = [0] * 25
+    padded = bytearray(data) + b"\x01" + b"\0" * ((-len(data) - 1) % 136)
+    padded[-1] |= 0x80
+    for start in range(0, len(padded), 136):
+        for i in range(17):
+            state[i] ^= int.from_bytes(padded[start + 8 * i : start + 8 * i + 8], "little")
+        r = 1
+        for _ in range(24):
+            c = [state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20] for x in range(5)]
+            d = [c[(x - 1) % 5] ^ turn(c[(x + 1) % 5], 1) for x in range(5)]
+            state = [state[i] ^ d[i % 5] for i in range(25)]
+            x, y, now = 1, 0, state[1]
+            for t in range(24):
+                x, y = y, (2 * x + 3 * y) % 5
+                now, state[x + 5 * y] = state[x + 5 * y], turn(now, (t + 1) * (t + 2) // 2)
+            for y in range(0, 25, 5):
+                row = state[y : y + 5]
+                for x in range(5):
+                    state[y + x] = row[x] ^ (~row[(x + 1) % 5] & row[(x + 2) % 5])
+            for j in range(7):
+                r = ((r << 1) ^ ((r >> 7) * 0x171)) % 256
+                if r & 2:
+                    state[0] ^= 1 << ((1 << j) - 1)
+    return b"".join(x.to_bytes(8, "little") for x in state[:4])
+
+
+P = 2**256 - 2**32 - 977
+N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
+
+
+def add(a, b):
+    if a is None or b is None:
+        return b if a is None else a
+    if a[0] == b[0] and (a[1] + b[1]) % P == 0:
+        return None
+    if a == b:
+        slope = 3 * a[0] * a[0] * pow(2 * a[1], -1, P) % P
+    else:
+        slope = (b[1] - a[1]) * pow(b[0] - a[0], -1, P) % P
+    x = (slope * slope - a[0] - b[0]) % P
+    return x, (slope * (a[0] - x) - a[1]) % P
+
+
+def times(k, point=G):
+    out = None
+    while k:
+        if k & 1:
+            out = add(out, point)
+        point, k = add(point, point), k >> 1
+    return out
+
+
+def sign(key, digest):
+    k = int.from_bytes(hashlib.sha256(key.to_bytes(32, "big") + digest).digest(), "big") % N
+    x, y = times(k)
+    s, odd = pow(k, -1, N) * (int.from_bytes(digest, "big") + x * key) % N, y & 1
+    return [odd, x, s] if s <= N // 2 else [odd ^ 1, x, N - s]
+
+
+def rlp(x):
+    if isinstance(x, int):
+        x = x.to_bytes((x.bit_length() + 7) // 8, "big")
+    if isinstance(x, bytes):
+        if len(x) == 1 and x[0] < 128:
+            return x
+        head = 0x80
+    else:
+        x, head = b"".join(map(rlp, x)), 0xC0
+    if len(x) < 56:
+        return bytes([head + len(x)]) + x
+    size = len(x).to_bytes((len(x).bit_length() + 7) // 8, "big")
+    return bytes([head + 55 + len(size)]) + size + x
+
+
+def hexed(b):
+    return "0x" + b.hex()
+
+
+ME = hexed(keccak(b"".join(x.to_bytes(32, "big") for x in G))[12:])
+TO = "0x" + "11" * 20
+
+
+def transaction(nonce, to=b"\x11" * 20, value=0, data=b"", gas=100_000):
+    body = [CHAIN, nonce, 10**9, 10**11, gas, to, value, data, []]
+    return hexed(b"\x02" + rlp(body + sign(1, keccak(b"\x02" + rlp(body)))))
+
+
+# The blob of zeros. Its commitment and all its proofs are the point at infinity.
+INFINITY = b"\xc0" + b"\0" * 47
+BLOB_HASH = b"\x01" + hashlib.sha256(INFINITY).digest()[1:]
+
+
+def with_blobs(nonce, count, proof=INFINITY, hash=BLOB_HASH, version=1):
+    body = [CHAIN, nonce, 10**9, 10**11, 30_000, b"\x11" * 20, 0, b"", [], 100, [hash] * count]
+    body += sign(1, keccak(b"\x03" + rlp(body)))
+    proofs = [INFINITY] * (128 * count - 1) + [proof]
+    return hexed(b"\x03" + rlp([body, version, [b"\0" * 131072] * count, [INFINITY] * count, proofs]))
+
+
+# The client, and requests to it
+
+
+def token(key, ago=0, alg="HS256", claims=None):
+    def part(b):
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+    claims = {"iat": int(time.time()) - ago} if claims is None else claims
+    signed = part(json.dumps({"typ": "JWT", "alg": alg}).encode()) + "." + part(json.dumps(claims).encode())
+    return signed + "." + part(hmac.new(key, signed.encode(), hashlib.sha256).digest())
+
+
+class Port:
+    def __init__(self, number, key=None):
+        self.number, self.key = number, key
+        self.connection = http.client.HTTPConnection("127.0.0.1", number, timeout=60)
+
+    def post(self, body, headers=None):
+        all = {"Content-Type": "application/json"}
+        if self.key:
+            all["Authorization"] = "Bearer " + token(self.key)
+        self.connection.request("POST", "/", body, all | (headers or {}))
+        answer = self.connection.getresponse()
+        return answer.status, answer.read()
+
+    def full(self, method, *params):
+        status, body = self.post(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        assert status == 200, (status, body)
+        return json.loads(body)
+
+    def __call__(self, method, *params):
+        answer = self.full(method, *params)
+        assert "error" not in answer, (method, answer["error"])
+        return answer["result"]
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Client:
+    def __init__(self, program, folder):
+        self.program, self.folder = program, folder
+        self.start()
+
+    def start(self):
+        engine, public, secret = free_port(), free_port(), self.folder + "/jwt.hex"
+        self.process = subprocess.Popen(
+            [self.program, "--genesis", GENESIS, "--folder", self.folder + "/data", "--jwt-secret", secret]
+            + ["--engine-port", str(engine), "--port", str(public)],
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        line = self.process.stderr.readline()
+        assert "engine on" in line, line
+        self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
+        time.sleep(0.2)
+        self.engine, self.public = Port(engine, self.key), Port(public)
+
+    def kill(self):
+        self.process.send_signal(signal.SIGKILL)
+        self.process.wait()
+
+    def first(self):
+        block = self.public("eth_getBlockByNumber", "0x0", False)
+        return block["hash"], int(block["timestamp"], 16)
+
+    def choose(self, head, attributes=None, safe=ZERO):
+        state = {"headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": ZERO}
+        out = self.engine("engine_forkchoiceUpdatedV3", state, attributes)
+        assert out["payloadStatus"] == {"status": "VALID", "latestValidHash": head, "validationError": None}, out
+        return out["payloadId"]
+
+    def make(self, parent, at, withdrawals=()):
+        """Has a block built on `parent`, gives it back to the client, and makes it the head. Gives all of getPayload."""
+        root = "0x" + "%064x" % at
+        attributes = {"timestamp": hex(at), "prevRandao": root, "suggestedFeeRecipient": "0x" + "aa" * 20}
+        attributes |= {"withdrawals": list(withdrawals), "parentBeaconBlockRoot": root}
+        built = self.engine("engine_getPayloadV5", self.choose(parent, attributes))
+        payload = built["executionPayload"]
+        hashes = ["0x01" + hashlib.sha256(bytes.fromhex(c[2:])).hexdigest()[2:] for c in built["blobsBundle"]["commitments"]]
+        status = self.engine("engine_newPayloadV4", payload, hashes, root, built["executionRequests"])
+        assert status["status"] == "VALID", status
+        self.choose(payload["blockHash"], safe=parent)
+        return built | {"hashes": hashes, "root": root}
+
+
+# What is tried
+
+
+def blocks(client):
+    ask = client.public
+    first, at = client.first()
+    sent = [ask("eth_sendRawTransaction", transaction(i, value=5 + i)) for i in range(3)]
+    # A contract that puts 1 into slot 0, logs 0xaa, and gives back 42
+    run = bytes.fromhex("600160005560aa60005260206000a0602a60005260206000f3")
+    sent.append(ask("eth_sendRawTransaction", transaction(3, b"", data=bytes.fromhex("6019600c60003960196000f3") + run, gas=300_000)))
+    gift = {"index": "0x0", "validatorIndex": "0x1", "address": "0x" + "22" * 20, "amount": "0x5"}
+    one = client.make(first, at + 12, [gift])["executionPayload"]
+    check("a block with four transactions", len(one["transactions"]) == 4 and ask("eth_blockNumber") == "0x1")
+    receipt = ask("eth_getTransactionReceipt", sent[3])
+    contract = receipt["contractAddress"]
+    check("a receipt", receipt["status"] == "0x1" and receipt["blockHash"] == one["blockHash"], receipt)
+    check("code", ask("eth_getCode", contract, "latest") == hexed(run))
+    check("a call", int(ask("eth_call", {"to": contract}, "latest"), 16) == 42)
+    check("an estimate", int(ask("eth_estimateGas", {"to": contract, "from": ME}), 16) in range(43_000, 50_000))
+    check("a withdrawal", ask("eth_getBalance", "0x" + "22" * 20, "latest") == hex(5 * 10**9))
+    call = ask("eth_sendRawTransaction", transaction(4, bytes.fromhex(contract[2:])))
+    check("a nonce that waits", ask("eth_getTransactionCount", ME, "pending") == "0x5" and ask("eth_getTransactionCount", ME, "latest") == "0x4")
+    two = client.make(one["blockHash"], at + 24)["executionPayload"]
+    logs = ask("eth_getLogs", {"fromBlock": "0x0", "toBlock": "latest", "address": contract})
+    check("a log", len(logs) == 1 and logs[0]["transactionHash"] == call and logs[0]["blockHash"] == two["blockHash"], logs)
+    check("a slot now and before", [ask("eth_getStorageAt", contract, "0x0", n)[-1] for n in ("0x2", "0x1")] == ["1", "0"])
+    proof = ask("eth_getProof", contract, ["0x0"], "latest")
+    root = bytes.fromhex(two["stateRoot"][2:])
+    check("a proof", keccak(bytes.fromhex(proof["accountProof"][0][2:])) == root and proof["storageProof"][0]["value"] == "0x1", proof)
+    bodies = client.engine("engine_getPayloadBodiesByRangeV1", "0x1", "0x5")
+    check("bodies", [len(b["transactions"]) for b in bodies] == [4, 1])
+    wrong = dict(two, stateRoot=ZERO)
+    status = client.engine("engine_newPayloadV4", wrong, [], "0x" + "%064x" % (at + 24), [])
+    check("another hash", status["status"] == "INVALID" and status["latestValidHash"] is None, status)
+    orphan = client.engine.full("engine_forkchoiceUpdatedV3", {"headBlockHash": "0x" + "77" * 32, "safeBlockHash": ZERO, "finalizedBlockHash": ZERO})
+    check("an unknown head", orphan["result"]["payloadStatus"]["status"] == "SYNCING", orphan)
+    other = client.make(first, at + 13)["executionPayload"]
+    check("another branch, with the transactions of the first", ask("eth_blockNumber") == "0x1" and len(other["transactions"]) == 5, len(other["transactions"]))
+    client.choose(two["blockHash"])
+    check("back to the first branch", ask("eth_getTransactionReceipt", call)["blockHash"] == two["blockHash"])
+
+
+def blobs(client):
+    ask = client.public
+    first, at = client.first()
+    generator = bytes.fromhex("97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb")
+    for what, raw in [
+        ("a wrong proof", with_blobs(0, 1, proof=generator)),
+        ("a proof that is no point", with_blobs(0, 1, proof=b"\xff" * 48)),
+        ("another hash", with_blobs(0, 1, hash=b"\x01" + b"\x22" * 31)),
+        ("seven blobs", with_blobs(0, 7)),
+        ("proofs from before Osaka", with_blobs(0, 1, version=0)),
+    ]:
+        out = ask.full("eth_sendRawTransaction", raw)
+        check(what + " is refused", "error" in out, out)
+    for nonce, count in enumerate((6, 3, 1)):
+        ask("eth_sendRawTransaction", with_blobs(nonce, count))
+    known, unknown = hexed(BLOB_HASH), "0x01" + "22" * 31
+    check("getBlobsV2", len(client.engine("engine_getBlobsV2", [known])[0]["proofs"]) == 128)
+    check("getBlobsV2 with one that isn't here", client.engine("engine_getBlobsV2", [known, unknown]) is None)
+    one = client.make(first, at + 12)
+    count = int(one["executionPayload"]["blobGasUsed"], 16) // 131072
+    bundle = one["blobsBundle"]
+    check("a block with nine blobs", [count, len(bundle["blobs"]), len(bundle["proofs"])] == [9, 9, 9 * 128], count)
+    status = client.engine("engine_newPayloadV4", one["executionPayload"], one["hashes"][1:], one["root"], one["executionRequests"])
+    check("a versioned hash too few", status["status"] == "INVALID", status)
+    two = client.make(one["executionPayload"]["blockHash"], at + 24)
+    client.choose(one["executionPayload"]["blockHash"])
+    again = client.make(one["executionPayload"]["blockHash"], at + 36)
+    same = [x["executionPayload"]["transactions"] for x in (two, again)]
+    check("blobs of a block that was left go into the next one", same[0] == same[1] and len(same[0]) == 1 and len(again["blobsBundle"]["blobs"]) == 1)
+
+
+def raw(port, data, wait=5, close=False):
+    """Sends bytes and gives the status of the answer, or what happened to the connection."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=wait) as s:
+            s.sendall(data)
+            if close:
+                s.shutdown(socket.SHUT_WR)
+            out = s.recv(65536)
+    except TimeoutError:
+        return "silent"
+    except OSError:
+        return "closed"
+    return int(out[9:12]) if out.startswith(b"HTTP/1.1 ") else "closed"
+
+
+def abuse(client):
+    one = b'{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+    engine, public, key = client.engine.number, client.public.number, client.key
+
+    def both_answer():
+        return all(b"result" in Port(*it).post(one)[1] for it in ((public,), (engine, key)))
+
+    for what, header, want in [
+        ("no token", None, 401),
+        ("a token", token(key), 200),
+        ("a token of 58 s ago", token(key, 58), 200),
+        ("a token of 70 s ago", token(key, 70), 401),
+        ("a token from the future", token(key, -70), 401),
+        ("another key", token(b"x" * 32), 401),
+        ("no algorithm", token(key, alg="none"), 401),
+        ("no time", token(key, claims={}), 401),
+        ("no signature", token(key).rsplit(".", 1)[0] + ".", 401),
+    ]:
+        got = Port(engine).post(one, {"Authorization": "Bearer " + header} if header else {})[0]
+        check(what, got == want, got)
+
+    size = b"Content-Length: %d\r\n" % len(one)
+    usual = b"Host: localhost\r\nContent-Type: application/json\r\n"
+
+    def send(headers, body=b"", line=b"POST / HTTP/1.1\r\n", **more):
+        return raw(public, line + headers + b"\r\n" + body, **more)
+
+    for what, got, want in [
+        ("GET", send(usual, line=b"GET / HTTP/1.1\r\n"), [405]),
+        ("a call with PUT", send(usual + size, one, b"PUT / HTTP/1.1\r\n"), [405]),
+        ("another path", send(usual + size, one, b"POST /x HTTP/1.1\r\n"), [404]),
+        ("another host", send(b"Host: evil.example\r\nContent-Type: application/json\r\n" + size, one), [403]),
+        ("another type", send(b"Host: localhost\r\nContent-Type: text/plain\r\n" + size, one), [415]),
+        ("a body that is too long", send(usual + b"Content-Length: 5242881\r\n"), [413]),
+        ("a length beyond 64 bits", send(usual + b"Content-Length: 99999999999999999999999\r\n"), [400, 413]),
+        ("two lengths", send(usual + size + b"Content-Length: 5\r\n", one), [400]),
+        ("a length and chunks", send(usual + size + b"Transfer-Encoding: chunked\r\n", one), [400]),
+        ("chunks", send(usual + b"Transfer-Encoding: chunked\r\n", b"%x\r\n%s\r\n0\r\n\r\n" % (len(one), one)), [200]),
+        ("a huge chunk", send(usual + b"Transfer-Encoding: chunked\r\n", b"ffffffffffffffff\r\nabc"), [400, 413]),
+        ("a huge head", send(usual + b"X: " + b"a" * 200_000 + b"\r\n"), [400, 431, "closed"]),
+        ("half a body", send(usual + size, one[:30], close=True), [400, "closed"]),
+        ("no HTTP", raw(public, b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + b"\0" * 200), [400, "closed"]),
+    ]:
+        check(what, got in want, got)
+    for what, body in [("five million brackets", b"[" * 5_000_000), ("a million objects", b'{"a":' * 1_000_000)]:
+        begun = time.time()
+        check(what, b"error" in client.public.post(body)[1] and time.time() - begun < 3, time.time() - begun)
+    check("100 in a batch", client.public.post(b"[" + b",".join([one] * 100) + b"]")[1].count(b"result") == 100)
+    check("101 in a batch", b"-32600" in client.public.post(b"[" + b",".join([one] * 101) + b"]")[1])
+
+    idle = [socket.create_connection(("127.0.0.1", public)) for _ in range(300)]
+    time.sleep(0.5)
+    check("the engine's port while 300 connections hold the other one", b"result" in Port(engine, key).post(one)[1])
+    for s in idle:
+        s.close()
+    time.sleep(1.5)
+    check("both ports afterwards", both_answer())
+
+    # JUMPDEST, SLOAD(GAS), and again: 50 million gas of new slots. Then a loop without anything.
+    for what, code in [("a call that reads slots without end", "0x5b5a5450600056"), ("a call without end", "0x5b600056")]:
+        begun = time.time()
+        out = client.public.full("eth_call", {"input": code}, "latest")
+        check(what, "error" in out and time.time() - begun < 5, (out, time.time() - begun))
+
+
+def fuzz(client, seconds=10):
+    dice = random.Random(1)
+    first, at = client.first()
+    client.public("eth_sendRawTransaction", transaction(0, value=5))
+    built = client.make(first, at + 12)
+    payload = built["executionPayload"]
+    head = payload["blockHash"]
+    sent = client.public("eth_getBlockByNumber", "latest", False)["transactions"][0]
+    attributes = {"timestamp": "0x99", "prevRandao": ZERO, "suggestedFeeRecipient": TO, "parentBeaconBlockRoot": ZERO}
+    attributes["withdrawals"] = [{"index": "0x0", "validatorIndex": "0x1", "address": TO, "amount": "0x5"}]
+    call = {"from": ME, "to": TO, "gas": "0x5208", "value": "0x1", "input": "0x", "maxFeePerGas": "0x174876e800"}
+    call |= {"accessList": [{"address": TO, "storageKeys": [ZERO]}], "chainId": hex(CHAIN), "nonce": "0x1"}
+    choice = {"headBlockHash": head, "safeBlockHash": first, "finalizedBlockHash": first}
+    right = [
+        ("engine_newPayloadV4", [payload, [], built["root"], []]),
+        ("engine_newPayloadV3", [payload, [], built["root"]]),
+        ("engine_newPayloadV2", [payload]),
+        ("engine_forkchoiceUpdatedV3", [choice, attributes]),
+        ("engine_getPayloadV5", ["0x0000000000000001"]),
+        ("engine_getBlobsV2", [[ZERO]]),
+        ("engine_getPayloadBodiesByRangeV1", ["0x1", "0x2"]),
+        ("engine_getPayloadBodiesByHashV1", [[head]]),
+        ("engine_exchangeCapabilities", [["a"]]),
+        ("eth_getBalance", [ME, "latest"]),
+        ("eth_getBalance", [ME, {"blockHash": head, "requireCanonical": True}]),
+        ("eth_getStorageAt", [TO, "0x0", "latest"]),
+        ("eth_getProof", [ME, ["0x0"], "latest"]),
+        ("eth_getBlockByNumber", ["0x1", True]),
+        ("eth_getBlockByHash", [head, True]),
+        ("eth_getBlockReceipts", ["0x1"]),
+        ("eth_getTransactionByHash", [sent]),
+        ("eth_getTransactionByBlockNumberAndIndex", ["0x1", "0x0"]),
+        ("eth_getTransactionReceipt", [sent]),
+        ("eth_getLogs", [{"fromBlock": "0x0", "toBlock": "latest", "address": [TO], "topics": [None, [ZERO]]}]),
+        ("eth_call", [call, "latest"]),
+        ("eth_estimateGas", [call, "latest"]),
+        ("eth_feeHistory", ["0x5", "latest", [10, 90]]),
+        ("eth_sendRawTransaction", [transaction(1)]),
+        ("debug_getRawBlock", ["0x1"]),
+    ]
+    odd = [None, True, 0, -1, 1.5, 2**64, "", "0x", "0x0", "0x00", "0x1", "0x" + "f" * 16, "0x" + "f" * 17, "0x" + "f" * 64, ZERO]
+    odd += ["0x" + "f" * 40, "latest", "pending", "safe", first, head, [], {}, [[]], "\0", "0x" + "ab" * 3000]
+
+    def change(v):
+        if isinstance(v, (dict, list)) and v and dice.random() < 0.85:
+            v = copy.copy(v)
+            places = list(v) if isinstance(v, dict) else range(len(v))
+            place, throw = dice.choice(places), dice.random()
+            if throw < 0.1:
+                del v[place]
+            elif throw < 0.2:
+                v[place] = dice.choice(odd)
+            else:
+                v[place] = change(v[place])
+            return v
+        if isinstance(v, str) and len(v) > 3 and dice.random() < 0.7:
+            i = dice.randrange(2, len(v))
+            return dice.choice([v[:i] + dice.choice("0123456789abcdefg") + v[i + 1 :], v[:i] + v[i + 1 :], v[:i]])
+        return dice.choice(odd)
+
+    codes, end = {}, time.time() + seconds
+    while time.time() < end:
+        method, params = dice.choice(right)
+        for _ in range(dice.choice([1, 1, 1, 2, 3])):
+            params = change(params)
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        if dice.random() < 0.05:
+            body = body[: dice.randrange(len(body))]
+        status, out = (client.engine if method.startswith("engine") else client.public).post(body)
+        answer = json.loads(out)
+        code = answer["error"]["code"] if "error" in answer else "result"
+        codes[code] = codes.get(code, 0) + 1
+        if status != 200 or code == -32603 or "fault" in str(answer.get("error", "")):
+            check("a changed request", False, (body[:300], out[:300]))
+            return
+    check("%d changed requests, answered with %s" % (sum(codes.values()), codes), True)
+    client.make(client.public("eth_getBlockByNumber", "latest", False)["hash"], at + 1000)
+    check("a block afterwards", True)
+
+
+def restart(client):
+    head, at = client.first()
+    sent = []
+    for turn in range(5):
+        for _ in range(8):
+            sent.append(client.public("eth_sendRawTransaction", transaction(len(sent), value=1)))
+            at += 12
+            head = client.make(head, at)["executionPayload"]["blockHash"]
+        client.kill()
+        client.start()
+        same = client.public("eth_getBlockByNumber", "latest", False)["hash"] == head
+        receipts = all(client.public("eth_getTransactionReceipt", h)["status"] == "0x1" for h in sent)
+        money = int(client.public("eth_getBalance", TO, "latest"), 16) == len(sent)
+        check("block %d after a kill" % len(sent), same and receipts and money)
+
+
+PARTS = {f.__name__: f for f in (blocks, blobs, abuse, fuzz, restart)}
+
+
+def main():
+    if len(sys.argv) < 2 or any(name not in PARTS for name in sys.argv[2:]):
+        sys.exit(__doc__)
+    for name in sys.argv[2:] or PARTS:
+        print("-- " + name)
+        with tempfile.TemporaryDirectory() as folder:
+            client = Client(os.path.abspath(sys.argv[1]), folder)
+            try:
+                PARTS[name](client)
+            finally:
+                client.kill()
+    print("%d failed" % failed)
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()
