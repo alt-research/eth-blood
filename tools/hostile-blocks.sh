@@ -14,8 +14,13 @@
 # With new in place of trap, as in newexp, each transaction creates a contract, and the steps are in the code that does it,
 # with 49,152 bytes or SIZE. The others are slot, balance, path, free, ether, sender, writes, slots, reads, last, accounts,
 # codes, count, makes and memory. The patch says what each does. The blocks in apps/reads/blocks are the traps with COUNT=30.
+#
+# Others are slow in themselves if the EVM copies what nobody has paid for: call99 calls an account without code again and again
+# with 2 MB of memory (or SIZE) that were paid for once, call01, call04 and call06 the contracts ecrecover, identity and ecAdd,
+# poor01, poor04 and poor06 the same with 1 gas, and return wants 32 bytes from a contract that returns 2 MB (or SIZE). They have
+# one transaction, or COUNT.
 set -eu
-[ $# -ge 2 ] || { sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,22s/^# \{0,1\}//p' "$0"; exit 2; }
 commit=f151b07ba7cad96633096a6272134e9a09cf4913
 clone=$1
 mkdir -p "$2"
@@ -33,6 +38,7 @@ fi
 if [ $# = 0 ]; then
     for step in '' fine line exp code move log add mod grow read; do set -- "$@" "trap$step" 16000000; done
     for step in line exp code move log add mod grow read; do set -- "$@" "new$step" 16000000; done
+    for kind in call99 call01 call04 call06 poor01 poor04 poor06 return; do set -- "$@" "$kind" 16000000; done
     set -- "$@" slot 50000 count 50000 writes 1000000 slots 1000000 slots 15000000 codes 1700000 path 1000000 \
         balance 30000 sender 30000 last 1000000 reads 1000000 accounts 1000000 makes 1000000 memory 1000000 free 100000 \
         ether 21000
