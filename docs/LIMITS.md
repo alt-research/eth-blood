@@ -134,10 +134,10 @@ On 29 December 2026 each limit was taken away, one at a time, and the tests of i
 
 | Package | Noticed | Not noticed |
 |---|---|---|
-| `pkg/net` | Starting connections, those of one network, calls of one address, all times but two, unasked bytes and what counts more, questions that wait, transactions that are wanted, wrong and refused ones, known nodes | All 50 connections, questions to one node, transactions wanted of one node, remembered hashes, sources, groups for the pool, what waits to be told or sent, 10 MiB for an answer and the 60 s for late ones, calls at once, callers, steps and bodies on the way |
+| `pkg/net` | Starting connections, those of one network, calls of one address, all times but two, unasked bytes and what counts more, a question's length, questions and transactions that wait in bytes, the number of these questions, transactions that are wanted, wrong and refused ones, known nodes | All 50 connections, questions to one node, transactions wanted of one node, remembered hashes, sources, the number of groups for the pool, what waits to be told or sent, 10 MiB for an answer and the 60 s for late ones, calls at once, callers, steps and bodies on the way |
 | `pkg/wire` | The handshake, the first message, announced hashes, wanted things | Entries of a list, parts, proofs and nodes of `snap`, records, packets of discovery |
 | `pkg/peers`, `pkg/seek` | Payloads that wait, nodes that a user names | The bytes of those payloads, blocks and bytes for others, invalid blocks, transactions in line and those seen before, older headers, misses, pings and nodes that were asked |
-| `pkg/live` | Places, bytes, transactions and blobs of the pool, the blocks in front | Blobs of one transaction, raw transactions for a block, invalid blocks, bytes of transfers |
+| `pkg/live` | Everything of the pool, blobs of one transaction, the blocks in front | Invalid blocks, bytes of transfers |
 | `pkg/rpc` | Batches, values, depth, rounds, accesses, changes, blocks and bytes of logs, their topics and values, fee history, slots of a proof, `eth_simulateV1`, bodies, blobs, orders | The size of a body and of an answer, gas of calls and estimates, blobs of a call, bytes of traces, entries of a payload |
 | `pkg/rpc_server` | The age of a token, long work | 20 s for the work, which its test sets to less |
 
