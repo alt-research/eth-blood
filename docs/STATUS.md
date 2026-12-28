@@ -19,14 +19,17 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 | Somebody who doesn't give what is asked for | 101,550 more runs of these blocks, with a reader that fails or gives nothing at some point, or with none: an error each time, never a result |
 | Real blocks of the main network, each with a witness and no state | 147 of 147 are valid, from 26,687,119 on. With one node or code of the witness taken away, 40 times for each block: 5,874 times the client says which one is missing, 6 times the block is valid without it, and never anything else |
 | The same 147 blocks, one after the other through the database, which gets the parts of the state from the witnesses (`apps/replay`) | All 147 come to the root that their headers say. Going back isn't possible there, since no witness has the nodes for it |
-| Transactions that run ahead on other cores | Works for blocks that come with a witness (`Chain.check_alone`), not yet for the import into the database. [DESIGN.md](DESIGN.md) has the rules, all that a transaction can depend on, and what a hostile block can do |
+| Transactions that run ahead on other cores | Works for the import into the database and for blocks that come with a witness (`Chain.check_alone`). [DESIGN.md](DESIGN.md) has the rules, all that a transaction can depend on, and what a hostile block can do |
 | Whether that ever changes a result | All 17,867 official tests of blocks and three hostile ones: 17,870 passed, 0 failed (`tools/reads.sh`, with 6 and with 17 cores). Each transaction also runs by itself, after it was stopped at three questions (68,841 stops), and each block again with 1, 2, 5 and 16 helpers, with random pauses, wrong guesses and stops, and with runs ahead that end at once, somewhere, never or by the clock: 146,524 times. New random blocks, written and judged by eth-rattle, with many transactions between a few accounts: 120,743 blocks, 679,030 transactions, 0 failed |
+| The same for the import into the database | All 35,753 official tests of blocks for Osaka, BPO1 and BPO2, each on its own database: 0 failed, 0 skipped, in each of six ways: with 1, 5 and 16 helpers, with and without random pauses, wrong guesses and stops, and with the files on a disk. 12 random trees of blocks with branches, with 8 kills and 3 damaged files each, came to what eth-rattle's client says |
+| A disk that fails while many tasks read | Whatever a dead disk doesn't give is unknown, and never nothing or 0 (`pkg/store/look_tests.blood`). Of 16 deliberate faults in the import the tests notice 15. The last one only costs time |
+| Tries on several cores | Each block's root and nodes are those that one task makes, and a root that differs from the header's is made again by one task |
 | Speed of real blocks from their witnesses | 42 ms on average for the 147 blocks, with 16 cores of a server where nothing else ran |
 | Speed of the import into the database, on one core | 59 ms on average for 16 real blocks on a laptop, with 30 million gas and 2,442 reads each. Before the EVM asked by itself it was 285 ms, measured in turns. Earlier numbers here (462 and 396 ms) had the start of the library for blobs in them, 1.7 s once, which a client does before its first block |
 
 ### Next
 
-1. Speed: transactions that run ahead and tries on several cores for the import into the database too
+1. Speed: tries while transactions still run, and less work after the last transaction
 2. Import of Amsterdam's blocks, once the EVM has them ([AMSTERDAM.md](AMSTERDAM.md))
 3. Pruning: changes, blocks and receipts stay forever so far
 

@@ -102,7 +102,7 @@ What the state was before the block is read once for all tasks, and kept beside 
 
 The tasks read through the service `state.Source`, which has one layer for a store (`store.Now`) and one for a witness. A read never says "nothing" unless it is sure of that. If the disk fails, a value can't be read, or a store that isn't whole can't tell, the answer is "unknown", and the run gives nothing. Then the block comes to the same place, asks the store itself, and gets the error. So a fault in the database never looks like an empty account.
 
-No task reads anymore when the block is over, whether it ended well or not, since the tasks are joined first (`pkg/chain/helped.blood`). Only then does the store write. So all of them see the state before the block without holding a snapshot, and a block that fails or that goes back to another branch leaves nothing of them behind. What stays from block to block is a memory of codes, each known by its hash. It has a lock of its own, and each read takes the database's lock for a moment (`pkg/store/look.blood`).
+No task reads anymore when the block is over, whether it ended well or not, since the tasks are joined first (`pkg/chain/helped.blood`). Only then does the store write. So all of them see the state before the block without holding a snapshot, and a block that fails or that goes back to another branch leaves nothing of them behind. What stays from block to block is a memory of codes, each known by its hash. It has a lock of its own. A read takes the database's lock only to look into the tables in memory and to see which files there are, and reads the files without it, so that slow disks don't make the tasks wait for one another (`pkg/store/look.blood`).
 
 ### What a hostile block can do
 
@@ -136,6 +136,24 @@ These blocks were made to lose as much time as possible, by eth-rattle's tool fo
 So the longest of these blocks lose a tenth, and short ones up to half, which is 3 ms. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
 
 Without a jump there are fewer chances to stop, so more blocks have one step again and again in a line, as long as the code or the gas allows. On a laptop with 5 helpers these blocks take 12 ms alone. Before EXP and reads of the state asked, 300 transactions with EXP made it 32 ms, and with SLOAD of slots that nobody had read 27 ms. Now all of them, with EXP, SLOAD, CODECOPY, MCOPY, LOG0, MULMOD, additions and growing memory, take at most 13.3 ms. That holds for codes of 24,576 bytes. Amsterdam allows longer ones.
+
+Code that runs in a creation may be twice as long. 21 transactions of 16 million gas, each with 49,152 bytes of EXP, SLOAD or long hashes in a line, take 17 to 18 ms alone and 1.14 to 1.24 times that with 12 helpers. In the same measurement, which is newer than the table, the worst ones were those with sizes of long codes (1.37 to 1.42 times) and with many slots (1.22 to 1.40), all of them under 30 ms.
+
+### Calls that hand over much for little gas
+
+A call names a part of the caller's memory as its input. Whoever copies that for each call lets a contract pay once for 2 MB, and then have them copied thousands of times for 100 gas each. So a call with more than 1 KB of input gets the caller's memory itself until it ends, and nothing is copied. The contracts for hashes take their gas before they look at the input. One transaction with 16 million gas that hands over 2 MB again and again, in milliseconds without helpers (`tools/hostile-blocks.sh`; with 12 helpers it is at most 0.5 ms more):
+
+| Who is called | Before | Now | eth-rattle |
+|---|---|---|---|
+| An account without code | 8,400 | 19.6 | 20.3 |
+| Signature recovery, with 1 gas, which isn't enough | 7,700 | 13.2 | 18.3 |
+| SHA-256, with 1 gas | minutes | 13.3 | 19.8 |
+| The identity, with 1 gas | 7,800 | 13.3 | 18.8 |
+| The other contracts, with 1 gas | up to 7,900 | 13.4 to 15.4 | 18.5 to 24.5 |
+| Signature recovery, with all of the gas | 356 | 0.8 | 1.4 |
+| SHA-256, with all of the gas | not measured | 58.0 | 113.9 |
+| The identity, with all of the gas | 21.6 | 6.9 | 9.7 |
+| Addition on bn254, with all of the gas | 3,700 | 13.5 | 22.7 |
 
 The idea to let a transaction read what the last one before it has written, and to run it again if that changes, is Block-STM's. Reth takes results that ran ahead in the same way, with balances that are added, and so does eth-rattle. Unlike Block-STM, the block here has one task that goes through it in order, so nothing has to be marked for others to wait, and nobody has to find out when all is done.
 
