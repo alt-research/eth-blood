@@ -236,7 +236,9 @@ class Network:
         kind, command = self.command(i, part)
         if command is None:
             return
-        limits = {"el": ("2", "6g"), "cl": ("2", "4g"), "vc": ("0.5", "1g")}[part]
+        # About 10 cores together
+        cores = "%.1f" % min(2, 4.5 / len(self.nodes))
+        limits = {"el": (cores, "6g"), "cl": (cores, "4g"), "vc": ("0.5", "1g")}[part]
         docker("run", "-d", "--name", name, "--network", "container:ebl-%d-box" % i, "--user", me(), "--cpus", limits[0], "--memory", limits[1],
                "-e", "HOME=/own", "-e", "JAVA_OPTS=-Xmx2g", "-v", self.folder + ":/net:ro", "-v", "%s/%d/%s:/own" % (self.folder, i, part),
                "-v", "%s/%d/keys:/keys" % (self.folder, i), "--log-opt", "max-size=50m", IMAGES[kind], *command)

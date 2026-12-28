@@ -21,6 +21,9 @@ pub fn Port.public(number: u16) -> Port {
     Port { number, kind: .Public, limits: rpc.Limits { }, key: .None, connections: 128 }
 }
 
+/// How many requests a port answers at once
+const WORKERS: u64 = 4
+
 /// Whether the name in `Host` is this machine's. A page in a browser could name another one to get past the browser's own
 /// rules, so only numbers and `localhost` are taken.
 pub fn is_own_host(host: str) -> bool {
@@ -42,8 +45,10 @@ pub fn is_json(content_type: str) -> bool {
 }
 
 /// Looks at the head of a request, before any of its body is read.
-pub layer Gate(key: Option<[u8; 32]>): http.HeadGate needs { std.sys.Clock } {
-    fn check_head(req: http.Request) -> http.HeadVerdict {
+/// Takes requests, and refuses the wrong ones before their bodies are read. `Methods` answers them, in other tasks.
+pub layer Gate(key: Option<[u8; 32]>): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add_with_plan(.Post, "/", 1, .Worker { })? }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if req.header("Host") is .Some(host) && !is_own_host(host) { return .Reply(http.Response.text(403, "invalid host specified\n")) }
         let path = req.path()
         if path.len() != 1 || path[0] != '/' { return .Reply(http.Response.text(404, "404 page not found\n")) }
@@ -57,21 +62,44 @@ pub layer Gate(key: Option<[u8; 32]>): http.HeadGate needs { std.sys.Clock } {
         if !is_json(req.header("Content-Type") ?? "") {
             return .Reply(http.Response.text(415, "invalid content type, only application/json is supported\n"))
         }
-        http.HeadVerdict.for_head(req.head)
+        match http.HeadVerdict.for_head(req.head) {
+            .Proceed => .ProceedNoContinue
+            .ContinueThenProceed => .Proceed
+            .Reply(answer) => .Reply(move answer)
+        }
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // Only the tasks answer.
+        .Reply(http.Response.status(500))
     }
 }
 
-pub layer Methods(kind: rpc.Port, limits: rpc.Limits): http.App needs { rpc.Chain, rpc.Desk } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/", 1)? }
-    fn handle(mut req: http.Request) -> http.Response {
-        let out = rpc.answer(req.body_bytes(), kind, limits)
-        if out.is_empty() { return http.Response.no_content() }
-        http.Response.bytes(200, (move out).into_vec()).with_content_type("application/json")
+/// Whether something in this request changes the chain or depends on what the calls before it have changed
+priv fn needs_order(body: [u8]) -> bool {
+    for name in ["engine_newPayload", "engine_forkchoiceUpdated", "engine_getPayloadV"] {
+        if std.bytes.find(body, 0, body.len(), std.bytes.of_str(name)) < body.len() { return true }
+    }
+    false
+}
+
+/// Answers requests, several at once. Those of the consensus client that need an order come one after the other.
+pub layer Methods(kind: rpc.Port, limits: rpc.Limits): http.WorkerHandler needs { rpc.Chain, rpc.Desk } {
+    let line: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let body: [u8] = req.body_bytes()
+        let out = if kind == .Engine && needs_order(body) {
+            std.sync.Shared.with_mutex(line) { mut count => { count += 1; rpc.answer(body, kind, limits) } }
+        } else {
+            rpc.answer(body, kind, limits)
+        }
+        if out.is_empty() { return .Reply(http.Response.no_content()) }
+        .Reply(http.Response.bytes(200, (move out).into_vec()).with_content_type("application/json"))
     }
 }
 
 /// Serves a port until the tasks around it are cancelled.
-pub fn serve(port: Port) needs { rpc.Chain, rpc.Desk, std.sys.Clock, std.sys.Net, std.sys.Poll }
+pub fn serve(port: Port) needs { rpc.Chain, rpc.Desk, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict } {
     let listener = http.listen_on(port.address, port.number)?
     defer std.sys.Net.close_quiet(move listener)
@@ -79,24 +107,33 @@ pub fn serve(port: Port) needs { rpc.Chain, rpc.Desk, std.sys.Clock, std.sys.Net
 }
 
 /// The same on a listener that is there already
-pub fn serve_on(listener: std.os.Fd, port: Port) needs { rpc.Chain, rpc.Desk, std.sys.Clock, std.sys.Net, std.sys.Poll }
+pub fn serve_on(listener: std.os.Fd, port: Port) needs { rpc.Chain, rpc.Desk, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict } {
-    std.sys.Net.set_nonblocking(listener, true)?
-    let raw = listener.borrow().raw_fd()
-    let config = http.Config {
-        max_body: port.limits.body, max_chunked_wire: port.limits.body * 2, idle_ms: 60_000, read_progress_ms: 10_000,
-        write_ms: 30_000,
+    let most = http.WorkerPool.max_workers()
+    let options = http.ServeOptions {
+        max_conns: port.connections,
+        config: http.Config {
+            max_body: port.limits.body, max_chunked_wire: port.limits.body * 2, idle_ms: 60_000, read_progress_ms: 10_000,
+            write_ms: 30_000,
+        },
+        // Wakes up now and then to see whether it should stop.
+        tick_ms: .Some(500),
     }
-    provide { Methods(port.kind, port.limits), Gate(port.key) } {
-        let router = http.compile_app()?
-        let reactor = http.Reactor.open(config, raw, port.connections)?
-        let sockets = http.SocketTransport { listener: raw }
-        defer reactor.close_sockets(sockets)
-        let dates = http.DateCache.new()
-        while !std.tasks.scope_cancelled() {
-            // Wakes up now and then to see whether it should stop.
-            reactor.wait_capped(std.sys.Clock.now() / 1_000_000, 500)?
-            reactor.dispatch_service_gated_sockets(sockets, router, dates.now())?
-        }
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        // A connection has one request at a time, so nobody is ever turned away here.
+        offload: http.OffloadOptions { max_in_flight: port.connections }, workers: if WORKERS < most { WORKERS } else { most },
+        // What `rpc.answer` lets through, and one large answer on top
+        max_response_bytes: port.limits.answer * 4,
+    }) ?? fail std.sys.io(.Invalid, "the pool of tasks")
+    defer pool.release()
+    provide { Methods(port.kind, port.limits), Gate(port.key), http.SseHub.None } {
+        // If one of them ends, the other one is cancelled.
+        let _ = all { pool.run(), listen(listener, pool, options)? }
     }
+}
+
+priv fn listen(listener: std.os.Fd, pool: http.WorkerPool, options: http.ServeOptions)
+    needs { http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, http.RouteConflict } {
+    defer pool.close()
+    provide { http.WorkerLane.FromPool(pool), http.SseHub.None, http.Ticker.None, http.PipeLane.None } { http.serve_exchange_on(listener, options)? }
 }

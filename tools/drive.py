@@ -488,11 +488,16 @@ def busy(client):
     head, sent = one["executionPayload"]["blockHash"], keccak(bytes.fromhex(one["executionPayload"]["transactions"][0][2:])).hex()
     for i in range(1, 4):
         ask("eth_sendRawTransaction", transaction(i, bytes.fromhex(contract[2:]), gas=2**24))
-    waits = transaction(4, value=1)
+    # Two that can't get into a block, since the ones before them are missing
+    waits, waits_too = with_blobs(50, 1), transaction(51, value=1)
+    waiting = ask("eth_sendRawTransaction", waits_too)
+    ask("eth_sendRawTransaction", waits)
+    for what in (waits, waits_too):
+        check("the same transaction once more is refused", "already known" in str(ask.full("eth_sendRawTransaction", what)))
     root = "0x" + "%064x" % (at + 24)
     attributes = {"timestamp": hex(at + 24), "prevRandao": root, "suggestedFeeRecipient": TO, "withdrawals": [], "parentBeaconBlockRoot": root}
     order = client.choose(head, attributes)
-    built = {}
+    built, other = {}, Port(client.engine.number, client.key)
 
     def get():
         built.update(client.engine("engine_getPayloadV5", order))
@@ -503,7 +508,7 @@ def busy(client):
     reads = [
         ("eth_blockNumber",), ("eth_getBlockByNumber", "latest", True), ("eth_getBlockByHash", head, False), ("eth_getBlockReceipts", "0x1"),
         ("eth_getTransactionReceipt", "0x" + sent), ("eth_getTransactionByHash", "0x" + sent), ("eth_getLogs", {"fromBlock": "0x0", "toBlock": "latest"}),
-        ("eth_chainId",), ("eth_syncing",), ("eth_gasPrice",),
+        ("eth_chainId",), ("eth_syncing",), ("eth_gasPrice",), ("eth_getTransactionByHash", waiting), ("engine_getBlobsV2", [hexed(BLOB_HASH)]),
     ]
     for what, work in (("built", get), ("imported", put)):
         thread, begun = threading.Thread(target=work), time.time()
@@ -513,16 +518,15 @@ def busy(client):
         while thread.is_alive():
             for call in reads:
                 start = time.time()
-                answer = ask(*call)
+                answer = (other if call[0].startswith("engine") else ask)(*call)
                 if thread.is_alive():
                     slowest = max(slowest, (time.time() - start, call[0]))
-                    all.add(call[0])
-                    count += answer is not None
+                    all.add(json.dumps(call))
+                    count += answer not in (None, [None])
         took = time.time() - begun
         check("a block with 50 million gas is %s in %.2f s, and %d reads meanwhile took at most %.3f s (%s)" % (what, took, count, *slowest),
-              len(all) == len(reads) and slowest[0] < max(0.05, took / 5), "too slow, or not all of them were answered")
+              len(all) == len(reads) and count > len(reads) and slowest[0] < max(0.05, took / 5), "too slow, or not all of them were answered")
     check("the block is right", built["status"]["status"] == "VALID" and int(built["executionPayload"]["gasUsed"], 16) == 3 * 2**24, built.get("status"))
-    ask("eth_sendRawTransaction", waits)
 
 
 def restart(client):
