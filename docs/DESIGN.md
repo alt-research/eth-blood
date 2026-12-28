@@ -97,7 +97,21 @@ Most transactions change balances that others change too: the miner's, or that o
 
 Each of these tests has two transactions. The second one runs ahead without a guess, with the right guess, and with a guess about a first one that isn't in the block at all or that is replaced by another one. The result has to be the same as with one after the other, and it has to be taken or not taken as it should.
 
-While a task runs the transaction that the block needs next, the block waits for it. In a block where each transaction depends on the one before, that would be in vain each time. So the block only waits while less than an eighth of its gas, and a million, was lost that way (`Signals.may_wait`).
+What the state was before the block is read once for all tasks, and kept beside the guesses. For balances that are only added to, a guess is the sum of what all earlier transactions have added. These sums are kept, so that a long list isn't gone through each time. Each task keeps the codes that it has used, since most of a code's price is to copy it.
+
+### What a hostile block can do
+
+A block could be made so that nothing that runs ahead is of any use. The worst ones have contracts that read a slot which the transaction before has changed: with the right value they end at once, and with a wrong guess they go on until all of their gas is burnt. Without the limits below such a block took 40 times as long as without runs ahead. So:
+
+- **A run that nobody needs is stopped** (`World.must_stop`). It asks before each jump backwards, before each call, creation and hash, and before a precompiled contract whether the block is over or has left it alone (`Curves.is_stopped`, by the layer `Until`). A precompiled contract can't be stopped, so one that costs more than a million gas doesn't run ahead at all.
+- **The block may lose a quarter of its time so far, and a millisecond** (`Signals.room`). Lost is what it waits for in vain or longer than it would have needed itself, and the time to look at what is of no use. Once that is used up, it doesn't wait anymore. It then takes only what is ready.
+- **All runs ahead together may burn three times the gas** of the block so far and of a full block (`MOST_BURNT`). Beyond that they end, and the block goes on alone. That limit needs no clock.
+
+The second limit looks at a clock, so it differs from run to run. It can only decide who runs a transaction, never what comes out: whatever is taken has to agree in any case, and whatever isn't is run by the block. `apps/reads` shows it: it runs each block with runs ahead that end at once, that end at some transaction, that never end, and with the limits of the client, and the receipts, access marks and roots have to be the same as without any.
+
+**Nothing of a stopped run counts or stays.** To the contract, the call or the loop where it stops looks like any other failure, so it might even come to its end in a normal way. But the world keeps in mind that it was cut (`World.is_cut`), all frames that are still open end at their next question, and `Machine.run_apart` then gives nothing at all. The next transaction clears the machine as always. `apps/reads` stops each transaction of all official tests at its first question, at its last one and at one between them, on the machine that then runs it for good. The tests in `pkg/chain/ahead_tests.blood` do that with a trap, and `apps/reads/blocks` has blocks full of them.
+
+@@NUMBERS@@
 
 The idea to let a transaction read what the last one before it has written, and to run it again if that changes, is Block-STM's. Reth takes results that ran ahead in the same way, with balances that are added, and so does eth-rattle. Unlike Block-STM, the block here has one task that goes through it in order, so nothing has to be marked for others to wait, and nobody has to find out when all is done.
 
