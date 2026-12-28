@@ -55,14 +55,17 @@ checking=$!
 for app in ethtest enginetest ethblood bigstate; do step "build-$app" blood build "apps/$app" -o "$out/$app"; done
 [ -z "$failed" ] || { wait $checking || true; exit 1; }
 
+# A folder that is missing would only make the numbers smaller, and nobody would see it.
 folders=
+changes="osakatobpo1attime15k bpo1tobpo2attime15k bpo2toamsterdamattime15k amsterdamtobpoincreaseattime15k amsterdamtobpodecreaseattime15k"
 for form in state_tests blockchain_tests blockchain_tests_engine blockchain_tests_sync transaction_tests; do
-    for fork in osaka bpo1 bpo2 osakatobpo1attime15k bpo1tobpo2attime15k; do
-        [ ! -d "$fixtures/$form/for_$fork" ] || folders="$folders $fixtures/$form/for_$fork"
+    forks="osaka amsterdam"
+    case $form in blockchain_tests | blockchain_tests_engine) forks="$forks bpo1 bpo2 amsterdambpoincrease amsterdambpodecrease $changes" ;; esac
+    for fork in $forks; do
+        [ -d "$fixtures/$form/for_$fork" ] || { echo "no folder $fixtures/$form/for_$fork" >&2; exit 2; }
+        folders="$folders $fixtures/$form/for_$fork"
     done
-    for folder in "$fixtures/$form"/for_*amsterdam*; do [ ! -d "$folder" ] || folders="$folders $folder"; done
 done
-[ -n "$folders" ] || { echo "no tests in $fixtures" >&2; exit 2; }
 commit=$(git rev-parse HEAD 2> /dev/null || cat .commit 2> /dev/null || date +%j)
 some=$(printf '%s' "$commit" | cksum | cut -d ' ' -f 1)
 PART=${PART:-$((some % 48 + 1))/48}

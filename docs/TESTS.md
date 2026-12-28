@@ -19,7 +19,7 @@ It ends with 0 if no test failed, with 1 if one did, and with 2 if none was chec
 tools/check.sh fixtures [mainnet]
 ```
 
-It checks and builds the workspace, then runs all tests with `evm` and with `client`, a part of them with `disk`, tests through the Engine API, chains with branches, and a part of the mainnet blocks. That takes about four minutes with 8 threads. Which part depends on the commit, and so does the order for the chains, so that over time all have their turn. With `RATTLE=PROGRAM`, eth-rattle's client, it makes four new trees too.
+It checks and builds the workspace, then runs all tests with `evm` and with `client`, a part of them with `disk`, tests through the Engine API, chains with branches, and a part of the mainnet blocks. If a folder of the tests is missing, it says so and stops. That takes about four minutes with 8 threads. Which part depends on the commit, and so does the order for the chains, so that over time all have their turn. With `RATTLE=PROGRAM`, eth-rattle's client, it makes four new trees too.
 
 ## Ways to run a test
 

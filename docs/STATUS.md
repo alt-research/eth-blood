@@ -46,8 +46,8 @@ All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work and 
 
 | What | State |
 |---|---|
-| Official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3): states, blocks and payloads | 50,417 passed, 0 failed, 0 skipped, on the EVM alone and again through the import with its database. Before this work 3,541 of the states and blocks weren't checked |
-| The same payloads and those with choices of the head, through the Engine API (`enginetest`) | 17,969 passed, 0 failed, 0 skipped |
+| Official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3): states, blocks and payloads | 50,467 passed, 0 failed, 0 skipped, on the EVM alone and again through the import with its database. Before this work 3,541 of the states and blocks weren't checked |
+| The same payloads and those with choices of the head, through the Engine API (`enginetest`) | 17,994 passed, 0 failed, 0 skipped |
 | 6, 7 and 8, bn254 sums, multiples and pairing | 16 of 16, 19 of 19 and 14 of 14 cases of Geth |
 | 10, KZG point evaluation | 122 of 122 cases of `verify_kzg_proof` (consensus-specs v1.6.1) |
 | 11 to 17, BLS12-381 | 473 of 473 cases in the files of EIP-2537 |
