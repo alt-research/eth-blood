@@ -53,3 +53,193 @@ test "names of this machine, and types of content" {
     for kind in ["application/json", "Application/JSON; charset=utf-8", "application/json-rpc"] { assert is_json(kind) }
     for kind in ["", "text/plain", "application/x-www-form-urlencoded", "application/jsonx", "text/plain; application/json"] { assert !is_json(kind) }
 }
+
+/// How a chain is asked by a request that takes long: how many blocks were looked at so far, and whether each takes a while
+priv struct Work { asked: std.sync.Atomic<u64>, is_slow: std.sync.Atomic<bool> }
+
+/// A chain of a thousand blocks, of which each takes 5 ms to be looked up, and which has nothing else
+priv layer Slow(work: std.sync.Shared<Work>): rpc.Chain needs { std.sys.Clock } {
+    fn network() -> rpc.Network { rpc.Network { chain_id: 7, shanghai: 0, cancun: 0, prague: 0, osaka: 0, amsterdam: 9, builds_amsterdam: false, blobs: [] } }
+    fn heads() -> rpc.Heads { rpc.Heads { head: rpc.Place { hash: uint.U256.from_u64(1001), number: 1000 }, safe: .None, finalized: .None } }
+    fn progress() -> Option<rpc.Progress> { .None }
+    fn peers() -> u64 { 0 }
+    fn nodes() -> rpc.Nodes { rpc.Nodes { own: .None, others: [] } }
+    fn connect(_node: str) fails { rpc.Refused } {}
+    fn known(_hash: uint.U256) -> rpc.Known fails { rpc.Unavailable } { .Valid }
+    fn block(_hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } { .None }
+    /// A header with a bloom filter in which there is nothing
+    fn header(_hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } {
+        std.sync.Shared.with(work) { w =>
+            let _ = w.asked.fetch_add(1, .AcqRel)
+            if w.is_slow.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        let zero = uint.U256.ZERO
+        let h = rpc.Header {
+            parent_hash: zero, ommers_hash: zero, coinbase: zero, state_root: zero, transactions_root: zero, receipts_root: zero, bloom: Vec.zeroed_u8(256),
+            difficulty: zero, number: 1, gas_limit: 1, gas_used: 0, timestamp: 1, extra: [], random: zero, nonce: 0, base_fee: .None, withdrawals_root: .None,
+            blob_gas_used: .None, excess_blob_gas: .None, beacon_root: .None, requests_hash: .None, access_list_hash: .None, slot: .None,
+        }
+        .Some(h.encode())
+    }
+    fn hash_at(number: u64) -> Option<uint.U256> fails { rpc.Unavailable } { .Some(uint.U256.from_u64(number + 1)) }
+    fn receipts(_hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { rpc.Unavailable } { .None }
+    fn find(_transaction: uint.U256) -> Option<rpc.Found> fails { rpc.Unavailable } { .None }
+    fn import(_block: [u8]) -> rpc.Imported fails { rpc.Unavailable } { .Kept }
+    fn set_heads(_heads: rpc.Heads) fails { rpc.Unavailable } {}
+    fn seek(_named: rpc.Named) -> bool fails { rpc.Unavailable } { false }
+    fn account(_at: uint.U256, _address: uint.U256) -> Option<rpc.Account> fails { rpc.Unavailable } { .None }
+    fn slot(_at: uint.U256, _address: uint.U256, _key: uint.U256) -> uint.U256 fails { rpc.Unavailable } { uint.U256.ZERO }
+    fn code(_at: uint.U256, _address: uint.U256) -> Vec<u8> fails { rpc.Unavailable } { [] }
+    fn prove(_at: uint.U256, _address: uint.U256, _keys: Vec<uint.U256>) -> rpc.Proof fails { rpc.Unavailable } { fail rpc.Unavailable { why: "" } }
+    fn build(_parent: uint.U256, _attributes: rpc.Attributes) -> rpc.Built fails { rpc.Unavailable } { fail rpc.Unavailable { why: "" } }
+    fn send(_transaction: [u8]) -> uint.U256 fails { rpc.Unavailable, rpc.Refused } { uint.U256.ZERO }
+    fn waiting(_hash: uint.U256) -> Option<Vec<u8>> { .None }
+    fn whole(_hash: uint.U256) -> Option<Vec<u8>> { .None }
+    fn waits() -> Vec<rpc.Waits> { [] }
+    fn next_nonce(_address: uint.U256) -> Option<u64> { .None }
+    fn blobs(_hashes: Vec<uint.U256>) -> Vec<Option<rpc.BlobAndProofs>> { [] }
+}
+
+priv layer Nothing: rpc.Runner {
+    fn run(_at: rpc.Point, _message: rpc.Call, _over: rpc.Over, _wish: rpc.Wish) -> rpc.Ran fails { rpc.Unavailable, rpc.Refused } { fail rpc.Unavailable { why: "" } }
+    fn estimate(_at: uint.U256, _message: rpc.Call, _over: rpc.Over) -> rpc.Estimate fails { rpc.Unavailable, rpc.Refused } { fail rpc.Unavailable { why: "" } }
+    fn again(_block: uint.U256, _which: Option<u64>, _wish: rpc.Wish) -> Vec<rpc.Ran> fails { rpc.Unavailable } { [] }
+    fn simulate(_at: uint.U256, _plan: rpc.Plan) -> Vec<rpc.TriedBlock> fails { rpc.Unavailable, rpc.Refused } { [] }
+}
+
+/// Sends a body to a port, and leaves the connection open.
+priv fn send_to(port: u16, body: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    fd
+}
+
+/// What comes back on such a connection, up to the end of the JSON in it. It gets closed.
+priv fn hear(move fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let all = std.bytes.Bytes.new()
+    while !(all.len() > 0 && (all.view_of()[all.len() - 1] == '}' || all.view_of()[all.len() - 1] == ']')) {
+        if std.sys.Net.recv_upto(fd, mut all, 65536)? == 0 { break }
+    }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+/// The answer to a body, or nothing if the connection fails
+priv fn ask(port: u16, body: str) -> str needs { std.sys.Net } { try { hear(send_to(port, body)?)? } catch { std.sys.IoError { .. } => "" } }
+
+/// The answers to so many long requests at once
+priv fn ask_all(port: u16, many: u64) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } { std.tasks.for_n_bounded(many, many) { _ => ask(port, LONG) } }
+
+const LONG: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getLogs\",\"params\":[{\"fromBlock\":\"0x0\",\"toBlock\":\"0x3e8\",\"address\":\"0x${"11".repeat(20)}\"}]}"
+
+const SHORT: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_chainId\"}"
+const SHORT_ANSWER: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x7\"}"
+
+/// Runs both ports on the slow chain while `run` calls them. It gets their numbers: the public one first, and then the engine's.
+@inline
+priv fn with_server(
+    work: std.sync.Shared<Work>, times: Times, run: |u16, u16| -> () fails E,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { E, std.sys.IoError, http.RouteConflict } {
+    let first = http.listen(0)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = http.listen(0)?
+    defer std.sys.Net.close_quiet(move second)
+    let numbers = (std.sys.Net.local_port(first)?, std.sys.Net.local_port(second)?)
+    provide { Slow(work), Nothing, rpc.Desk.Live } {
+        scope {
+            let public = fork { try { serve_on(first, Port { times, ..Port.public(0) })? } catch { _ => {} } }
+            // Without a key, so that the test needs no tokens
+            let engine = fork { try { serve_on(second, Port { key: .None, times, ..Port.engine(0, [0; 32]) })? } catch { _ => {} } }
+            defer { public.cancel(); engine.cancel() }
+            run(numbers.0, numbers.1)?
+        }
+    }
+}
+
+priv fn new_work() -> std.sync.Shared<Work> { std.sync.Shared.new(Work { asked: std.sync.Atomic.new(0u64), is_slow: std.sync.Atomic.new(true) }) }
+
+priv fn asked(work: std.sync.Shared<Work>) -> u64 { std.sync.Shared.with(work) { w => w.asked.load(.Acquire) } }
+
+test "work ends when its caller has gone" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let work = new_work()
+        defer std.sync.Shared.release(move work)
+        with_server(work, Times { }) { public, _ =>
+            for body in [LONG, "[$LONG,$LONG]"] {
+                let before = asked(work)
+                let fd = send_to(public, body)?
+                std.sys.Clock.sleep(std.time.millis(100))
+                std.sys.Net.close_quiet(move fd)
+                std.sys.Clock.sleep(std.time.millis(200))
+                // All of it would take 5 seconds.
+                let then = asked(work)
+                assert then > before && then - before < 100
+                std.sys.Clock.sleep(std.time.millis(200))
+                assert asked(work) == then
+            }
+        }?
+    }
+}
+
+test "a request has a time limit, and so has a batch" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let work = new_work()
+        defer std.sync.Shared.release(move work)
+        with_server(work, Times { most_ms: 300 }) { public, _ =>
+            let late = "\"error\":{\"code\":-32002,\"message\":\"request timed out\"}"
+            assert ask(public, LONG).contains(late)
+            let all = ask(public, "[$SHORT,$LONG,$LONG,$SHORT]")
+            assert all.contains(SHORT_ANSWER) && all.replace(late, "").len() == all.len() - 3 * late.len()
+            assert asked(work) < 150
+        }?
+    }
+}
+
+test "those who ask little find a task beside those who ask much" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let work = new_work()
+        defer std.sync.Shared.release(move work)
+        let many = places_for(.Public, std.tasks.Tasks.width()) + 20
+        with_server(work, Times { }) { public, _ =>
+            scope {
+                let others = fork { ask_all(public, many) }
+                std.sys.Clock.sleep(std.time.millis(200))
+                let start = std.sys.Clock.now()
+                for _ in 0..20 { assert ask(public, SHORT).contains(SHORT_ANSWER) }
+                assert std.sys.Clock.now() - start < 500_000_000
+                // Only those who have a place are at work.
+                let before = asked(work)
+                std.sys.Clock.sleep(std.time.millis(100))
+                assert asked(work) - before <= 21 * (many - 20)
+                // From here on nothing takes long, and each of them gets his answer in turn.
+                std.sync.Shared.with(work) { w => w.is_slow.store(false, .Release) }
+                let answered: u64 = 0
+                for text in others.join_ok() { if text.contains("\"result\":[]") { answered += 1 } }
+                assert answered == many
+            }
+        }?
+    }
+}
+
+test "the consensus client doesn't wait for the public port" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let work = new_work()
+        defer std.sync.Shared.release(move work)
+        // Nobody counts as slow here, so that all public tasks are busy, one for each connection but one.
+        let many = std.num.min(Port.public(0).connections, http.WorkerPool.max_workers()) - 1
+        with_server(work, Times { short_ms: 60_000, most_ms: 2_000 }) { public, engine =>
+            scope {
+                let others = fork { ask_all(public, many) }
+                std.sys.Clock.sleep(std.time.millis(300))
+                let start = std.sys.Clock.now()
+                for _ in 0..20 { assert ask(engine, SHORT).contains(SHORT_ANSWER) }
+                assert std.sys.Clock.now() - start < 500_000_000
+                // The others were at work all the time, and were stopped.
+                let stopped: u64 = 0
+                for text in others.join_ok() { if text.contains("request timed out") { stopped += 1 } }
+                assert stopped == many && std.sys.Clock.now() - start > 1_000_000_000
+            }
+        }?
+    }
+}

@@ -1,0 +1,93 @@
+/// Who still waits for an answer, and how long the work for one may take
+namespace rpc_server
+
+/// How long the work for a request may take, a batch as a whole
+@derive(Copy)
+pub struct Times {
+    pub most_ms: u64 = 20_000
+    /// Whatever takes longer than this needs one of the places for long work.
+    pub short_ms: u64 = 50
+}
+
+/// All callers of a port
+pub struct Waits {
+    /// For each place that a connection can have: the number of the last request there whose caller has gone, or that was answered
+    priv over: Vec<std.sync.Atomic<u64>>
+    /// The places for long work that are free
+    priv places: std.sync.Semaphore
+    /// How many have such a place or wait for one, and how many may, so that the others always find a task
+    priv long: std.sync.Atomic<u64>
+    priv most_long: u64
+}
+
+pub fn Waits.new(connections: u64, places: u64, most_long: u64) -> Waits {
+    let over: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..connections { over.push(std.sync.Atomic.new(0u64)) }
+    Waits { over: move over, places: std.sync.Semaphore.new(places), long: std.sync.Atomic.new(0u64), most_long }
+}
+
+/// HTTP says here that nobody waits for this request anymore.
+fn Waits.end(w: Waits, meta: http.RequestMeta) {
+    let at = meta.conn_id.slot.to_u64()
+    if at < w.over.len() { w.over[at].store(meta.request_id, .Release) }
+}
+
+fn Waits.has_gone(w: Waits, meta: http.RequestMeta) -> bool {
+    let at = meta.conn_id.slot.to_u64()
+    at < w.over.len() && w.over[at].load(.Acquire) == meta.request_id
+}
+
+/// Gets into the line for long work, if it isn't full.
+fn Waits.stand_in_line(w: Waits) -> bool {
+    if w.long.fetch_add(1, .AcqRel) < w.most_long { return true }
+    let _ = w.long.fetch_sub(1, .AcqRel)
+    false
+}
+
+const NO_PLACE: u64 = 0
+const HAS_PLACE: u64 = 1
+const REFUSED: u64 = 2
+
+priv fn leave(waits: std.sync.Shared<Waits>, place: std.sync.Atomic<u64>) {
+    if place.load(.Relaxed) != HAS_PLACE { return }
+    std.sync.Shared.with(waits) { w =>
+        w.places.release(1)
+        let _ = w.long.fetch_sub(1, .AcqRel)
+    }
+}
+
+/// Whoever has sent this request, whose work has begun at this time
+priv layer Client(waits: std.sync.Shared<Waits>, meta: http.RequestMeta, begun: u64, times: Times): rpc.Caller needs { std.sys.Clock } {
+    let place: std.sync.Atomic<u64> = std.sync.Atomic.new(NO_PLACE)
+    defer leave(waits, place)
+
+    fn check() fails { jsonrpc.RpcError } { if still_waits(waits, meta, begun, times)? >= times.short_ms { get_place(waits, meta, begun, times, place)? } }
+
+    fn begin_long() fails { jsonrpc.RpcError } {
+        let _ = still_waits(waits, meta, begun, times)?
+        get_place(waits, meta, begun, times, place)?
+    }
+}
+
+/// Fails if nobody waits, or not any longer. Otherwise gives the milliseconds since the beginning.
+priv fn still_waits(waits: std.sync.Shared<Waits>, meta: http.RequestMeta, begun: u64, times: Times) -> u64 needs { std.sys.Clock } fails { jsonrpc.RpcError } {
+    // Nobody reads this answer. A server that ends has no time for it either.
+    if std.tasks.scope_cancelled() || std.sync.Shared.with(waits, { w => w.has_gone(meta) }) { fail jsonrpc.RpcError.new(-32002, "nobody waits for this") }
+    let ms = (std.sys.Clock.now() - begun) / 1_000_000
+    if ms >= times.most_ms { fail jsonrpc.RpcError.new(-32002, "request timed out") }
+    ms
+}
+
+/// Waits for a place for long work, unless this request has one already.
+priv fn get_place(waits: std.sync.Shared<Waits>, meta: http.RequestMeta, begun: u64, times: Times, place: std.sync.Atomic<u64>)
+    needs { std.sys.Clock } fails { jsonrpc.RpcError } {
+    if place.load(.Relaxed) == HAS_PLACE { return }
+    if place.load(.Relaxed) == REFUSED || !std.sync.Shared.with(waits, { w => w.stand_in_line() }) {
+        place.store(REFUSED, .Relaxed)
+        fail jsonrpc.RpcError.new(-32005, "too many requests that take long, try again later")
+    }
+    errdefer { std.sync.Shared.with(waits) { w => let _ = w.long.fetch_sub(1, .AcqRel) } }
+    // In short steps, since a caller can go while he stands in line
+    while !std.sync.Shared.with(waits, { w => w.places.acquire_timeout(1, std.time.millis(50)) }) { let _ = still_waits(waits, meta, begun, times)? }
+    place.store(HAS_PLACE, .Relaxed)
+}

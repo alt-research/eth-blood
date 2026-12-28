@@ -53,11 +53,11 @@ priv fn blob_price_in(h: Header) -> uint.U256 needs { Chain } {
     evm.blob_price(schedule, h.excess_blob_gas ?? 0) ?? uint.U256.MAX
 }
 
-/// The receipts of a block with their transactions: `each` gets the receipt, the transaction, its place, the gas that the
+/// The receipts of a block with their transactions: `each` gets the receipt, the bytes of the transaction, its place, the gas that the
 /// ones before used, and how many logs they have.
 priv fn each_receipt(
-    hash: uint.U256, block: [u8], each: |Receipt, Sent, u64, u64, u64| -> (),
-) needs { Chain } fails { Unavailable, evm.NotRlp } {
+    hash: uint.U256, block: [u8], each: |Receipt, [u8], u64, u64, u64| -> () fails E,
+) needs { Chain } fails { E, Unavailable, evm.NotRlp } {
     let all = Chain.receipts(hash)? ?? fail Unavailable { why: "the receipts of block ${word(hash)} aren't here" }
     let parts = read_parts(block)?
     if all.len() != parts.transactions.len() { fail Unavailable { why: "the receipts of block ${word(hash)} are broken" } }
@@ -65,8 +65,7 @@ priv fn each_receipt(
     let logs: u64 = 0
     for i in 0..all.len() {
         let r = read_receipt(all[i])?
-        let tx = read_sent(transaction_bytes(block, parts.transactions[i]))?
-        each(r, tx, i, gas, logs)
+        each(r, transaction_bytes(block, parts.transactions[i]), i, gas, logs)?
         gas = r.gas_so_far
         logs += r.logs.len()
     }
@@ -74,12 +73,14 @@ priv fn each_receipt(
 
 priv fn show_receipts(
     mut w: std.json.Writer, hash: uint.U256, only: Option<u64>,
-) needs { Chain } fails { Unavailable, evm.NotRlp } {
+) needs { Chain, Caller } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
     let block = block_of(hash)?
     let at = setting_of(hash, block)?
     let price = blob_price_in(at.header)
-    each_receipt(hash, block) { r, tx, i, gas, logs =>
-        if (only ?? i) == i { show_receipt(mut w, r, tx, at, i, gas, logs, price) }
+    each_receipt(hash, block) { r, bytes, i, gas, logs =>
+        if (only ?? i) != i { return }
+        Caller.check()?
+        show_receipt(mut w, r, read_sent(bytes)?, sender_of(bytes)?, at, i, gas, logs, price)
     }?
 }
 
@@ -97,7 +98,8 @@ priv fn show_transaction_at(
         return
     }
     let at = setting_of(hash, block)?
-    show_transaction(mut w, read_sent(transaction_bytes(block, parts.transactions[index]))?, .Some(at), index)
+    let bytes: [u8] = transaction_bytes(block, parts.transactions[index])
+    show_transaction(mut w, read_sent(bytes)?, sender_of(bytes)?, .Some(at), index)
 }
 
 /// The base fee of the next block
@@ -127,7 +129,7 @@ priv fn read_slot_key(v: std.json.Value) -> (uint.U256, bool) fails { jsonrpc.Rp
 /// How many slots one request may ask for
 const MOST_SLOTS: u64 = 1024
 
-priv fn show_proof(mut w: std.json.Writer, p: Params) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+priv fn show_proof(mut w: std.json.Writer, p: Params) needs { Chain, Caller } fails { jsonrpc.RpcError, Unavailable } {
     p.check(2, 3)?
     let owner = read_address(p.need(0)?, "address")?
     let list = p.need(1)?
@@ -138,6 +140,8 @@ priv fn show_proof(mut w: std.json.Writer, p: Params) needs { Chain } fails { js
         keys.push(key)
         names.push(if is_whole { word(key) } else { quantity(key) })
     }
+    // In an older state its nodes have to be made first.
+    Caller.begin_long()?
     let proof = Chain.prove(find_state(p.get(2))?, owner, keys)?
     // An account that isn't there has no hashes either.
     let nobody = Account { nonce: 0, balance: uint.U256.ZERO, root: uint.U256.ZERO, code: uint.U256.ZERO }
@@ -230,7 +234,7 @@ priv fn which_block(p: Params, by_hash: bool) -> Option<uint.U256> needs { Chain
 /// Answers a method of the public port, or says that there is none with this name.
 pub fn answer_eth(
     mut w: std.json.Writer, method: str, p: Params,
-) -> bool needs { Chain, Runner } fails { jsonrpc.RpcError, Unavailable, Refused, evm.NotRlp } {
+) -> bool needs { Chain, Runner, Caller } fails { jsonrpc.RpcError, Unavailable, Refused, evm.NotRlp } {
     match method {
         "web3_clientVersion" => w.str(CLIENT)
         "web3_sha3" => {
@@ -289,7 +293,7 @@ pub fn answer_eth(
             if Chain.find(hash)? is .Some(found) {
                 show_transaction_at(mut w, .Some(found.block), found.index)?
             } else if Chain.waiting(hash) is .Some(bytes) {
-                show_transaction(mut w, read_sent(bytes)?, .None, 0)
+                show_transaction(mut w, read_sent(bytes)?, sender_of(bytes)?, .None, 0)
             } else {
                 w.null()
             }

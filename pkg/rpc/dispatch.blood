@@ -8,7 +8,7 @@ pub struct Limits {
     pub body: u64 = 0x50_0000
     /// How many requests a batch may have
     pub batch: u64 = 100
-    /// Beyond this many bytes of answers, the other requests of a batch get an error.
+    /// How long an answer may be, in bytes. Beyond that many bytes of answers, the other requests of a batch get an error.
     pub answer: u64 = 0x800_0000
     /// How many numbers, strings, lists and objects a request may have. Each takes about 60 bytes of memory once it is read, so
     /// 5 MiB full of zeros would take 160 MB.
@@ -33,8 +33,9 @@ priv fn is_also_engine(method: str) -> bool {
 }
 
 priv fn run_method(
-    mut w: std.json.Writer, port: Port, method: str, params: str,
-) needs { Chain, Desk, Runner } fails { jsonrpc.RpcError } {
+    mut w: std.json.Writer, port: Port, limits: Limits, method: str, params: str,
+) needs { Chain, Desk, Runner, Caller } fails { jsonrpc.RpcError } {
+    Caller.check()?
     let p = read_params(params)?
     let is_known = try {
         if port == .Engine {
@@ -51,10 +52,13 @@ priv fn run_method(
         it => fail it
     }
     if !is_known { fail jsonrpc.RpcError.new(-32601, "the method ${shown(method)} does not exist/is not available") }
+    if w.len() > limits.answer { fail too_long() }
 }
 
+priv fn too_long() -> jsonrpc.RpcError { jsonrpc.RpcError.new(-32003, "response too large") }
+
 /// Writes the answer to one request. A notification is run, but gets none.
-priv fn answer_item(mut out: std.bytes.Bytes, port: Port, it: jsonrpc.IncomingItem) -> bool needs { Chain, Desk, Runner } {
+priv fn answer_item(mut out: std.bytes.Bytes, port: Port, limits: Limits, it: jsonrpc.IncomingItem) -> bool needs { Chain, Desk, Runner, Caller } {
     match it {
         .Invalid { id, error } => {
             jsonrpc.encode_error_into(id, error, mut out)
@@ -62,7 +66,7 @@ priv fn answer_item(mut out: std.bytes.Bytes, port: Port, it: jsonrpc.IncomingIt
         }
         .Notification { notification } => {
             let w = std.json.Writer.new()
-            try { run_method(mut w, port, notification.method, notification.params ?? "")? } catch { jsonrpc.RpcError { .. } => {} }
+            try { run_method(mut w, port, limits, notification.method, notification.params ?? "")? } catch { jsonrpc.RpcError { .. } => {} }
             false
         }
         .Request { request } => {
@@ -72,7 +76,7 @@ priv fn answer_item(mut out: std.bytes.Bytes, port: Port, it: jsonrpc.IncomingIt
             out.push_str(",\"result\":")
             let w = std.json.Writer.new()
             try {
-                run_method(mut w, port, request.method, request.params ?? "")?
+                run_method(mut w, port, limits, request.method, request.params ?? "")?
                 out.push_bytes(w.view_of())
                 out.push_byte('}')
             } catch {
@@ -93,7 +97,7 @@ priv fn has_more_values(body: [u8], most: u64) -> bool {
 }
 
 /// Answers a request or a batch. Nothing comes back if there were only notifications.
-pub fn answer(body: [u8], port: Port, limits: Limits) -> std.bytes.Bytes needs { Chain, Desk, Runner } {
+pub fn answer(body: [u8], port: Port, limits: Limits) -> std.bytes.Bytes needs { Chain, Desk, Runner, Caller } {
     let out = std.bytes.Bytes.new()
     if has_more_values(body, limits.values) {
         jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(-32600, "the request has more than ${limits.values} values"), mut out)
@@ -109,14 +113,14 @@ pub fn answer(body: [u8], port: Port, limits: Limits) -> std.bytes.Bytes needs {
     }
     match incoming {
         .Single(it) => {
-            let _ = answer_item(mut out, port, it)
+            let _ = answer_item(mut out, port, limits, it)
         }
         .Batch(items) => {
             let is_first = true
             for it in items {
                 let start = out.len()
                 out.push_byte(if is_first { '[' } else { ',' })
-                let has_answer = if start > limits.answer { refuse_item(mut out, it) } else { answer_item(mut out, port, it) }
+                let has_answer = if start > limits.answer { refuse_item(mut out, it) } else { answer_item(mut out, port, limits, it) }
                 if has_answer { is_first = false } else { out.truncate(start) }
             }
             if !is_first { out.push_byte(']') }
@@ -128,7 +132,7 @@ pub fn answer(body: [u8], port: Port, limits: Limits) -> std.bytes.Bytes needs {
 /// The answer to a request for which there is no room anymore
 priv fn refuse_item(mut out: std.bytes.Bytes, it: jsonrpc.IncomingItem) -> bool {
     if it is .Request(request) {
-        jsonrpc.encode_error_into(request.id, jsonrpc.RpcError.new(-32003, "response too large"), mut out)
+        jsonrpc.encode_error_into(request.id, too_long(), mut out)
         return true
     }
     if it is .Invalid { id, error } {

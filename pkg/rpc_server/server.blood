@@ -9,6 +9,7 @@ pub struct Port {
     /// The key for the tokens, or nothing if anyone on this machine may ask
     pub key: Option<[u8; 32]>
     pub connections: u64
+    pub times: Times = Times { }
     /// Where to listen. Whoever reaches the public port can ask anything there.
     pub address: u32 = http.LOOPBACK
 }
@@ -21,8 +22,11 @@ pub fn Port.public(number: u16) -> Port {
     Port { number, kind: .Public, limits: rpc.Limits { }, key: .None, connections: 128 }
 }
 
-/// How many requests a port answers at once
-const WORKERS: u64 = 4
+/// The consensus client asks for a few things at once at most.
+const ENGINE_TASKS: u64 = 8
+
+/// How many requests that take long run at once. Those of the public port get no more than half of the processors, as blocks need them too.
+fn places_for(kind: rpc.Port, processors: u64) -> u64 { if kind == .Engine { 2 } else { std.num.clamp(processors / 2, 1, 8) } }
 
 /// Whether the name in `Host` is this machine's. A page in a browser could name another one to get past the browser's own
 /// rules, so only numbers and `localhost` are taken.
@@ -44,9 +48,8 @@ pub fn is_json(content_type: str) -> bool {
     false
 }
 
-/// Looks at the head of a request, before any of its body is read.
 /// Takes requests, and refuses the wrong ones before their bodies are read. `Methods` answers them, in other tasks.
-pub layer Gate(key: Option<[u8; 32]>): http.Exchange needs { std.sys.Clock } {
+pub layer Gate(key: Option<[u8; 32]>, waits: std.sync.Shared<Waits>): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add_with_plan(.Post, "/", 1, .Worker { })? }
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if req.header("Host") is .Some(host) && !is_own_host(host) { return .Reply(http.Response.text(403, "invalid host specified\n")) }
@@ -72,6 +75,7 @@ pub layer Gate(key: Option<[u8; 32]>): http.Exchange needs { std.sys.Clock } {
         // Only the tasks answer.
         .Reply(http.Response.status(500))
     }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { std.sync.Shared.with(waits) { w => w.end(meta) } }
 }
 
 /// Whether something in this request changes the chain or depends on what the calls before it have changed
@@ -82,16 +86,18 @@ priv fn needs_order(body: [u8]) -> bool {
     false
 }
 
-/// Answers requests, several at once. Those of the consensus client that need an order come one after the other.
-pub layer Methods(kind: rpc.Port, limits: rpc.Limits): http.WorkerHandler needs { rpc.Chain, rpc.Desk, rpc.Runner } {
+/// Answers requests, several at once. Those of the consensus client that need an order come one after the other. They also have all the
+/// time that they take, since a block has to be run to its end, and the head is wanted even by one who has given up on the answer.
+pub layer Methods(kind: rpc.Port, limits: rpc.Limits, waits: std.sync.Shared<Waits>, times: Times): http.WorkerHandler
+    needs { rpc.Chain, rpc.Desk, rpc.Runner, std.sys.Clock } {
     let line: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
 
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let body: [u8] = req.body_bytes()
         let out = if kind == .Engine && needs_order(body) {
-            std.sync.Shared.with_mutex(line) { mut count => { count += 1; rpc.answer(body, kind, limits) } }
+            provide { rpc.Patient } { std.sync.Shared.with_mutex(line) { mut count => { count += 1; rpc.answer(body, kind, limits) } } }
         } else {
-            rpc.answer(body, kind, limits)
+            provide { Client(waits, meta, std.sys.Clock.now(), times) } { rpc.answer(body, kind, limits) }
         }
         if out.is_empty() { return .Reply(http.Response.no_content()) }
         .Reply(http.Response.bytes(200, (move out).into_vec()).with_content_type("application/json"))
@@ -119,14 +125,20 @@ pub fn serve_on(listener: std.os.Fd, port: Port) needs { rpc.Chain, rpc.Desk, rp
         // Wakes up now and then to see whether it should stop.
         tick_ms: .Some(500),
     }
+    // A task for each connection, so that a small question never waits for a task behind large ones. Most of these tasks sleep.
+    let workers = std.num.min(if port.kind == .Engine { ENGINE_TASKS } else { port.connections }, most)
+    // If the system allows fewer, the line for long work has to leave some of them free.
+    let line = if workers < port.connections { std.num.max(workers * 3 / 4, 1) } else { workers }
+    let waits = std.sync.Shared.new(Waits.new(port.connections, places_for(port.kind, std.tasks.Tasks.width()), line))
+    defer std.sync.Shared.release(move waits)
     let pool = http.WorkerPool.new(http.WorkerConfig {
         // A connection has one request at a time, so nobody is ever turned away here.
-        offload: http.OffloadOptions { max_in_flight: port.connections }, workers: if WORKERS < most { WORKERS } else { most },
+        offload: http.OffloadOptions { max_in_flight: port.connections }, workers,
         // What `rpc.answer` lets through, and one large answer on top
         max_response_bytes: port.limits.answer * 4,
     }) ?? fail std.sys.io(.Invalid, "the pool of tasks")
     defer pool.release()
-    provide { Methods(port.kind, port.limits), Gate(port.key), http.SseHub.None } {
+    provide { Methods(port.kind, port.limits, waits, port.times), Gate(port.key, waits), http.SseHub.None } {
         // If one of them ends, the other one is cancelled.
         let _ = all { pool.run(), listen(listener, pool, options)? }
     }

@@ -1,9 +1,11 @@
 /// Logs, by who wrote them and by their topics
 namespace rpc
 
-/// How many blocks one request may go through, and how many logs it may give
+/// How many blocks one request may go through
 const MOST_LOG_BLOCKS: u64 = 20_000
-const MOST_LOGS: u64 = 100_000
+/// How long the list may get if it is of more than one block. That is room for some 70,000 logs, but one alone can have a megabyte, so to
+/// count them says little.
+const MOST_LOG_BYTES: u64 = 0x200_0000
 /// How many addresses, or values of one topic, a filter may have
 const MOST_VALUES: u64 = 1000
 
@@ -69,20 +71,27 @@ pub fn Filter.may_fit(f: Filter, bloom: Vec<u8>) -> bool {
 }
 
 priv fn show_logs_of(
-    mut w: std.json.Writer, hash: uint.U256, f: Filter, mut many: u64,
-) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    mut w: std.json.Writer, hash: uint.U256, f: Filter, most: u64,
+) needs { Chain, Caller } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    Caller.check()?
     let h = header_of(hash)?
     if !f.may_fit(h.bloom) { return }
     let block = block_of(hash)?
     let at = Setting { hash, header: move h }
-    each_receipt(hash, block) { r, tx, i, _, logs_before =>
+    each_receipt(hash, block) { r, bytes, i, _, logs_before =>
+        let own: Option<uint.U256> = .None
         for n in 0..r.logs.len() {
-            if !f.fits(r.logs[n]) { continue }
-            many += 1
-            if many <= MOST_LOGS { show_log(mut w, r.logs[n], at, tx.hash, i, logs_before + n) }
+            let log: view evm.Log = r.logs[n]
+            if !f.fits(log) { continue }
+            // Two digits a byte
+            if w.len() + 2 * log.data.len() > most {
+                fail plain("the answer would be longer than ${MOST_LOG_BYTES >> 20} MiB, so ask for fewer blocks, or for logs of certain addresses or topics")
+            }
+            let transaction = own ?? evm.keccak(bytes)
+            own = .Some(transaction)
+            show_log(mut w, log, at, transaction, i, logs_before + n)
         }
     }?
-    if many > MOST_LOGS { fail plain("the answer would have more than $MOST_LOGS logs") }
 }
 
 /// The number of a block that a range may end with. Later blocks than the head are no error here.
@@ -98,12 +107,11 @@ priv fn number_of(which: Which) -> u64 needs { Chain } fails { jsonrpc.RpcError,
     }
 }
 
-pub fn show_logs(mut w: std.json.Writer, v: std.json.Value) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+pub fn show_logs(mut w: std.json.Writer, v: std.json.Value) needs { Chain, Caller } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
     if !v.is_object() { fail wrong("the filter has to be an object") }
     let f = read_filter(v)?
     let from = member(v, "fromBlock")
     let to = member(v, "toBlock")
-    let many: u64 = 0
     if member(v, "blockHash") is .Some(it) {
         if from is .Some(_) || to is .Some(_) {
             fail wrong("cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other")
@@ -111,7 +119,7 @@ pub fn show_logs(mut w: std.json.Writer, v: std.json.Value) needs { Chain } fail
         let hash = read_word(it, "blockHash")?
         if !(Chain.known(hash)? is .Valid) { fail plain("unknown block") }
         w.begin_array()
-        show_logs_of(mut w, hash, f, mut many)?
+        show_logs_of(mut w, hash, f, std.u64.MAX)?
         w.end_array()
         return
     }
@@ -123,7 +131,7 @@ pub fn show_logs(mut w: std.json.Writer, v: std.json.Value) needs { Chain } fail
     if last - first >= MOST_LOG_BLOCKS { fail wrong("a range may have at most $MOST_LOG_BLOCKS blocks") }
     w.begin_array()
     for at in first..=last {
-        if Chain.hash_at(at)? is .Some(hash) { show_logs_of(mut w, hash, f, mut many)? }
+        if Chain.hash_at(at)? is .Some(hash) { show_logs_of(mut w, hash, f, if first == last { std.u64.MAX } else { MOST_LOG_BYTES })? }
     }
     w.end_array()
 }
