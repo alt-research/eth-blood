@@ -36,6 +36,7 @@ priv fn run_method(
     mut w: std.json.Writer, port: Port, limits: Limits, method: str, params: str,
 ) needs { Chain, Desk, Runner, Caller } fails { jsonrpc.RpcError } {
     Caller.check()?
+    let start = w.len()
     let p = read_params(params)?
     let is_known = try {
         if port == .Engine {
@@ -53,7 +54,8 @@ priv fn run_method(
         it => fail it
     }
     if !is_known { fail jsonrpc.RpcError.new(-32601, "the method ${shown(method)} does not exist/is not available") }
-    if w.len() > limits.answer { fail too_long() }
+    if w.len() - start > limits.answer { fail too_long() }
+    Caller.holds(w.len())?
 }
 
 priv fn too_long() -> jsonrpc.RpcError { jsonrpc.RpcError.new(-32003, "response too large") }
@@ -71,21 +73,18 @@ priv fn answer_item(mut out: std.bytes.Bytes, port: Port, limits: Limits, it: js
             false
         }
         .Request { request } => {
-            let start = out.len()
-            out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-            jsonrpc.encode_id_into(request.id, mut out)
-            out.push_str(",\"result\":")
-            let w = std.json.Writer.new()
+            // The result is written behind this, so that a long one is there only once.
+            let own = std.bytes.Bytes.new()
+            own.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            jsonrpc.encode_id_into(request.id, mut own)
+            own.push_str(",\"result\":")
+            let w = std.json.Writer.from_bytes(move own)
             try {
                 run_method(mut w, port, limits, request.method, request.params ?? "")?
-                out.push_bytes(w.view_of())
-                out.push_byte('}')
-            } catch {
-                error => {
-                    out.truncate(start)
-                    jsonrpc.encode_error_into(request.id, error, mut out)
-                }
-            }
+                let text = (move w).finish_bytes()
+                text.push_byte('}')
+                if out.is_empty() { out = move text } else { out.push_bytes(text.view_of()) }
+            } catch { error => jsonrpc.encode_error_into(request.id, error, mut out) }
             true
         }
     }
@@ -115,6 +114,7 @@ pub fn answer(body: [u8], port: Port, limits: Limits) -> std.bytes.Bytes needs {
     match incoming {
         .Single(it) => {
             let _ = answer_item(mut out, port, limits, it)
+            Caller.holds_before(out.len())
         }
         .Batch(items) => {
             let is_first = true
@@ -123,6 +123,7 @@ pub fn answer(body: [u8], port: Port, limits: Limits) -> std.bytes.Bytes needs {
                 out.push_byte(if is_first { '[' } else { ',' })
                 let has_answer = if start > limits.answer { refuse_item(mut out, it) } else { answer_item(mut out, port, limits, it) }
                 if has_answer { is_first = false } else { out.truncate(start) }
+                Caller.holds_before(out.len())
             }
             if !is_first { out.push_byte(']') }
         }

@@ -1,0 +1,83 @@
+/// Long answers on their way. The HTTP package copies a usual answer twice and forgets it before it is sent. A long one stays here instead,
+/// and the connection fetches a piece whenever it has room for one.
+namespace rpc_server
+
+/// Answers of the public port that are longer than this go out in pieces. HTTP closes the connection after such a one.
+const MOST_AT_ONCE: u64 = 0x10_0000
+
+/// How long a piece is
+const PIECE: u64 = 0x1_0000
+
+/// How long it may take to send one. Who takes nothing at all is cut off earlier.
+const MOST_SENDING: u64 = 120_000_000_000
+
+priv struct Text { number: u64, bytes: std.bytes.Bytes, sent: u64, until: u64 }
+
+/// By the place of the connection, which has one answer at a time
+pub struct Texts { priv all: std.Map<u64, Text> }
+
+fn Texts.new() -> Texts { Texts { all: std.Map.new() } }
+
+/// Keeps an answer until it is sent. If its caller has gone by now, nobody would ever fetch it.
+fn keep_text(texts: std.sync.Shared<std.sync.Mutex<Texts>>, board: std.sync.Shared<rpc.Board>, who: rpc.Ticket, move bytes: std.bytes.Bytes, now: u64) -> bool {
+    std.sync.Shared.with_mutex(texts) { mut t =>
+        if std.sync.Shared.with(board, { b => b.has(who) }) { return false }
+        // Moved, not copied
+        let own = std.mem.replace(mut bytes, std.bytes.Bytes.new())
+        let _ = t.all.put(who.place, Text { number: who.number, bytes: move own, sent: 0, until: now + MOST_SENDING })
+        true
+    }
+}
+
+/// Gives the next piece.
+fn Texts.fetch(mut t: Texts, who: rpc.Ticket, now: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let i = try { t.all.index_of(who.place)? } catch { std.NotFound => return .Abort }
+    let step: http.PullStep = .Abort
+    t.all.with_value_mut(i) { mut it =>
+        if it.number != who.number || now > it.until { return }
+        let to = std.num.min(it.sent + PIECE, it.bytes.len())
+        out.push_bytes(it.bytes.view_of()[it.sent..to])
+        it.sent = to
+        step = if to == it.bytes.len() { .Done } else { .More }
+    }
+    step
+}
+
+/// This request is over.
+fn Texts.end(mut t: Texts, who: rpc.Ticket) {
+    if t.all.get_view(who.place) is .Some(it) { if it.number != who.number { return } } else { return }
+    let _ = t.all.remove(who.place)
+}
+
+/// How many are on their way
+fn Texts.len(t: Texts) -> u64 { t.all.len() }
+
+test "a long answer goes out in pieces" {
+    let board = std.sync.Shared.new(rpc.Board.new(2))
+    defer std.sync.Shared.release(move board)
+    let texts = std.sync.Shared.new_mutex(Texts.new())
+    defer std.sync.Shared.release_mutex(move texts)
+    let who = rpc.Ticket { place: 1, number: 4 }
+    let text = std.bytes.Bytes.new()
+    for i in 0..3 * PIECE + 5 { text.push_byte((i % 251).to_u8()) }
+    assert keep_text(texts, board, who, text.clone(), 10)
+    let got = std.bytes.Bytes.new()
+    std.sync.Shared.with_mutex(texts) { mut t =>
+        let other = std.bytes.Bytes.new()
+        assert t.fetch(rpc.Ticket { place: 1, number: 3 }, 10, mut other) is .Abort && t.fetch(rpc.Ticket { place: 0, number: 4 }, 10, mut other) is .Abort
+        for i in 0..4 { assert t.fetch(who, 10 + i, mut got) is .More == (i < 3) }
+        // Too late
+        assert t.fetch(who, 11 + MOST_SENDING, mut other) is .Abort && other.is_empty()
+        // One that has ended before takes nothing away.
+        t.end(rpc.Ticket { place: 1, number: 3 })
+        assert t.len() == 1
+        t.end(who)
+        t.end(who)
+        assert t.len() == 0
+    }
+    assert std.slice.eq(got.view_of(), text.view_of())
+    // The caller has gone while the answer was written.
+    std.sync.Shared.with(board) { b => b.close(who) }
+    assert !keep_text(texts, board, who, text.clone(), 10)
+    std.sync.Shared.with_mutex(texts) { mut t => assert t.len() == 0 }
+}

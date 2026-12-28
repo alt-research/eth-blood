@@ -63,9 +63,11 @@ A frame can't nest: every message has a fixed form, and `pkg/wire` reads it with
 | Requests in a batch | 100 | 100 | `pkg/rpc/dispatch.blood` | Geth 1,000 |
 | Answers of a batch | 128 MiB | 256 MiB | `pkg/rpc/dispatch.blood` | Geth 25 MB, eth-rattle 128 MiB |
 | Time for the head and the body, and between two pieces | 60 s, 10 s | the same | `pkg/rpc_server/server.blood` | Geth 30 s |
-| Time to take the answer | 30 s | 30 s | `pkg/rpc_server/server.blood` | Geth 30 s |
+| Time to take the answer | 30 s. For more than 1 MiB 120 s, and 30 s without a byte | 30 s | `pkg/rpc_server/server.blood`, `texts.blood` | Geth 30 s |
+| Bytes of all answers longer than 64 KiB, until they are sent | 512 MiB | - | `pkg/rpc/caller.blood` | eth-rattle 1 GiB |
 | Time for the work | 20 s | None: a block runs to its end | `pkg/rpc_server/waits.blood` | Geth 5 s for a call |
-| Long work at once | Half of the processors, at most 8 | 2 | `pkg/rpc_server/server.blood` | - |
+| Long work at once | Half of the processors, at most 8. Proofs of older states 2 | 2 | `pkg/rpc_server/server.blood`, `pkg/rpc/caller.blood` | Reth 25 proofs |
+| Rest of a long request while blocks are at work | 2 s in all | - | `pkg/rpc/caller.blood` | - |
 | Age of a token, either way | - | 60 s | `pkg/rpc_server/token.blood` | 60 s |
 
 The token has to be HS256, and its signature is compared in constant time. The path, the method, `Host`, the type and the token are looked at before the body is read.

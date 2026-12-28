@@ -129,6 +129,9 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 | Blocks that a call, balance, slot or proof may lie before the head | 128 |
 | Time for the work on a request, or on a whole batch | 20 s |
 | Requests of the public port that take long and run at once | half of the processors, at most 8 |
+| Proofs of states before the last three (or 128), at once | 2 |
+| Answers of the public port longer than 64 KiB, all together, until they are sent | 512 MiB |
+| Time to send an answer longer than 1 MiB | 120 s, and 30 s without a byte |
 | Slots in one proof | 1,024 |
 | Blocks for `eth_getLogs`, and bytes of the answer if it is for more than one block | 20,000 and 32 MiB |
 | Blocks in `eth_feeHistory`, and of bodies in one answer | 1,024 |
@@ -147,7 +150,7 @@ The gate looks at the head of a request before its body is read. It wants the pa
 
 | Need | Used | Written here, and why |
 |---|---|---|
-| HTTP | `pkg/http`: `serve_exchange_on` with its limits, and a `WorkerPool` for the answers | What the gate refuses before a body is read: `check_head` of an `Exchange` |
+| HTTP | `pkg/http`: `serve_exchange_on` with its limits, and a `WorkerPool` for the answers | What the gate refuses before a body is read: `check_head` of an `Exchange`. Long answers in pieces: `pkg/rpc_server/texts.blood` |
 | Paths and methods | | In the gate. A reactor with a single route hands on every path and every method |
 | JSON | `std.json`: views to read, `Writer` to write | Reading of quantities, hashes and byte strings, with the exact rules of the Ethereum APIs |
 | JSON-RPC 2.0 | `pkg/jsonrpc`: requests, batches and errors | The loop over a batch. Its `Server` takes a handler without access to services, and has no limit on the answers |
@@ -205,6 +208,15 @@ A block takes 2.0 to 2.1 ms with all three on the laptop, and 7.9 to 8.6 ms on t
 The ideas come from others: Geth finds a state by its root and lets readers of an old layer start again, Reth reads in one transaction of its database, and Nethermind lends out snapshots until the last reader has given them back.
 
 A block that arrives is read, and its signatures are checked on all cores, before the node is locked. A moment after the head has moved, the database does its housekeeping, so that no block has to wait for that. It needs only the database's lock, and gives that up between its steps.
+
+## Memory
+
+What callers can ask for at once has a limit in bytes too, since a few logs can have more than thousands of others.
+
+- **All long answers together** have 512 MiB (`rpc.MOST_HELD`). An answer is counted while it grows, and until it has been sent or its caller has gone. If there is no room, the request gets -32005 "too many long answers are on their way, try again later". Answers up to 64 KiB always find room.
+- **An answer is there once.** It is written straight into the bytes that go out. Blood's HTTP server copies a usual answer twice, and forgets it as soon as it has copied it. So an answer of more than 1 MiB of the public port stays here, and the connection fetches 64 KiB whenever it has room. HTTP then sends it in chunks and closes the connection after it.
+- **Proofs of older states** come two at a time. Their nodes are made in memory, which can take 250 MB for one.
+- **Freed memory goes back** (`pkg/heap`). Blood tells glibc to keep all buffers up to 32 MiB in its heaps, and glibc has one for each thread. With 150 threads that had each written a long answer now and then, 5 GB stayed. Now there are 4 heaps, and buffers from 1 MiB on come straight from the system.
 
 ## Known gaps
 

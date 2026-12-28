@@ -9,6 +9,10 @@ pub shareable service Caller {
     /// Says that what comes now can take long without a `check`. It waits here while enough of that kind runs for others, and fails as `check` does.
     fn begin_long() fails { jsonrpc.RpcError }
     fn ticket() -> Ticket
+    /// Says how many bytes the answer to this call has by now. Fails if there is no room for that, since too many long answers are on their way.
+    fn holds(_bytes: u64) fails { jsonrpc.RpcError } {}
+    /// Says how many bytes the answers to the calls before the next one have, in a batch.
+    fn holds_before(_bytes: u64) {}
 }
 
 /// For which request somebody works: the place of its connection, and its number. The numbers of a connection only grow.
@@ -34,15 +38,94 @@ pub struct Board {
     priv rested: Vec<std.sync.Atomic<u64>>
     /// How many blocks are at work
     priv blocks: std.sync.Atomic<u64>
+    /// The bytes of all long answers together, and for each connection the number of the last request with one and its bytes
+    priv held: std.sync.Atomic<u64>
+    priv answers: Vec<std.sync.Atomic<u64>>
+    /// The places for work that takes much memory
+    priv deep: std.sync.Semaphore
 }
 
+/// How many proofs of states whose nodes have to be made are at work at once. Each can take 250 MB.
+const MOST_DEEP: u64 = 2
+
+/// Waits for one of those places. Says no if this request is over before there is one.
+pub fn enter_deep(board: std.sync.Shared<Board>, it: Ticket) -> bool {
+    while !std.sync.Shared.with(board, { b => b.deep.acquire_timeout(1, std.time.millis(20)) }) {
+        if std.sync.Shared.with(board, { b => b.has(it) }) { return false }
+    }
+    true
+}
+
+pub fn leave_deep(board: std.sync.Shared<Board>) { std.sync.Shared.with(board) { b => b.deep.release(1) } }
+
+/// How many bytes the long answers may have together, from when they are written until they are sent
+pub const MOST_HELD: u64 = 0x2000_0000
+/// An answer up to this length isn't counted and always finds room.
+pub const SHORT_ANSWER: u64 = 0x1_0000
+
 pub fn Board.new(places: u64) -> Board {
-    let (last, rested): (Vec<std.sync.Atomic<u64>>, Vec<std.sync.Atomic<u64>>) = ([], [])
+    let (last, rested, answers): (Vec<std.sync.Atomic<u64>>, Vec<std.sync.Atomic<u64>>, Vec<std.sync.Atomic<u64>>) = ([], [], [])
     for _ in 0..places {
         last.push(std.sync.Atomic.new(0u64))
         rested.push(std.sync.Atomic.new(0u64))
+        answers.push(std.sync.Atomic.new(0u64))
     }
-    Board { last: move last, rested: move rested, blocks: std.sync.Atomic.new(0u64) }
+    Board { last: move last, rested: move rested, blocks: std.sync.Atomic.new(0u64), held: std.sync.Atomic.new(0u64), answers: move answers, deep: std.sync.Semaphore.new(MOST_DEEP) }
+}
+
+/// A request's number and the size of its answer in one word, so that both change at once. The number loses all beyond 2^40, but it is only
+/// compared with others of the same connection. The size is in KiB.
+priv fn pack(it: Ticket, bytes: u64) -> u64 { (it.number & 0xff_ffff_ffff) << 24 | std.num.min((bytes + 1023) / 1024, 0xff_ffff) }
+
+priv fn bytes_in(answer: u64) -> u64 { (answer & 0xff_ffff) * 1024 }
+
+/// Notes how many bytes the answer to this request has now. Says whether there is room for that. Only the one who works on it calls this.
+pub fn Board.hold(b: Board, it: Ticket, bytes: u64) -> bool {
+    if it.place >= b.last.len() { return true }
+    let new = pack(it, if bytes > SHORT_ANSWER { bytes } else { 0 })
+    loop {
+        // Once a request is over, its bytes have been given back, and nobody would do that again.
+        if b.has(it) { return false }
+        let old = b.answers[it.place].load(.Acquire)
+        if bytes_in(new) > bytes_in(old) {
+            let more = bytes_in(new) - bytes_in(old)
+            if b.held.fetch_add(more, .AcqRel) + more > MOST_HELD {
+                let _ = b.held.fetch_sub(more, .AcqRel)
+                return false
+            }
+            if !b.answers[it.place].compare_exchange(old, new, .AcqRel, .Acquire).1 {
+                let _ = b.held.fetch_sub(more, .AcqRel)
+                continue
+            }
+        } else {
+            if !b.answers[it.place].compare_exchange(old, new, .AcqRel, .Acquire).1 { continue }
+            let _ = b.held.fetch_sub(bytes_in(old) - bytes_in(new), .AcqRel)
+        }
+        // If it has ended in the meantime, it may not have found these bytes.
+        if !b.has(it) { return true }
+        b.give_back(it)
+        return false
+    }
+}
+
+/// The bytes of all long answers together
+pub fn Board.held_bytes(b: Board) -> u64 { b.held.load(.Acquire) }
+
+priv fn Board.give_back(b: Board, it: Ticket) {
+    loop {
+        let old = b.answers[it.place].load(.Acquire)
+        if old >> 24 != it.number & 0xff_ffff_ffff || bytes_in(old) == 0 { return }
+        if b.answers[it.place].compare_exchange(old, pack(it, 0), .AcqRel, .Acquire).1 {
+            let _ = b.held.fetch_sub(bytes_in(old), .AcqRel)
+            return
+        }
+    }
+}
+
+/// This request is over: its answer has been sent, or its caller has gone.
+pub fn Board.close(b: Board, it: Ticket) {
+    b.add(it)
+    if it.place < b.last.len() { b.give_back(it) }
 }
 
 /// Somebody works on this request now. The one before it on the connection is over.
@@ -74,6 +157,7 @@ pub fn rest(board: std.sync.Shared<Board>, it: Ticket) needs { std.sys.Clock } {
     }
 }
 
+/// Nobody needs an answer to this request anymore, nor to those before it on the connection.
 pub fn Board.add(b: Board, it: Ticket) {
     if it.place >= b.last.len() { return }
     // A later one may be over already.
@@ -90,4 +174,34 @@ pub layer Patient: Caller {
     fn check() fails { jsonrpc.RpcError } {}
     fn begin_long() fails { jsonrpc.RpcError } {}
     fn ticket() -> Ticket { PATIENT }
+}
+
+test "the bytes of long answers are given back" {
+    let b = Board.new(3)
+    let (one, two) = (Ticket { place: 0, number: 7 }, Ticket { place: 2, number: 1 })
+    let half = MOST_HELD / 2
+    // Short ones aren't counted.
+    assert b.hold(one, SHORT_ANSWER) && b.held_bytes() == 0
+    assert b.hold(one, half) && b.held_bytes() == half
+    assert b.hold(two, half) && b.held_bytes() == MOST_HELD
+    // There is no more room, but always some for short ones, and one that gets shorter leaves some.
+    assert !b.hold(two, half + 1024) && b.held_bytes() == MOST_HELD
+    assert b.hold(Ticket { place: 1, number: 1 }, 100)
+    assert b.hold(two, 0) && b.held_bytes() == half
+    assert b.hold(two, half) && b.held_bytes() == MOST_HELD
+    b.close(one)
+    assert b.held_bytes() == half
+    // One whose caller has gone gets nothing more, and it can't end twice.
+    assert !b.hold(one, half) && !b.hold(one, 10)
+    b.close(one)
+    assert b.held_bytes() == half
+    // The next one on the connection
+    let next = Ticket { place: 0, number: 8 }
+    assert b.hold(next, half) && b.held_bytes() == MOST_HELD
+    b.close(one)
+    assert b.held_bytes() == MOST_HELD
+    b.close(next)
+    b.close(two)
+    assert b.held_bytes() == 0
+    assert b.hold(PATIENT, 2 * MOST_HELD) && b.held_bytes() == 0
 }

@@ -54,6 +54,9 @@ test "names of this machine, and types of content" {
     for kind in ["", "text/plain", "application/x-www-form-urlencoded", "application/jsonx", "text/plain; application/json"] { assert !is_json(kind) }
 }
 
+/// Its answer is longer than what the system takes for one who doesn't read.
+const LONG_CODE: u64 = 0x100_0000
+
 /// How a chain is asked by a request that takes long: how many blocks were looked at so far, and whether each takes a while
 priv struct Asked { asked: std.sync.Atomic<u64>, is_slow: std.sync.Atomic<bool> }
 
@@ -89,8 +92,9 @@ priv layer Slow(work: std.sync.Shared<Asked>): rpc.Chain needs { std.sys.Clock }
     fn seek(_named: rpc.Named) -> bool fails { rpc.Unavailable } { false }
     fn account(_at: uint.U256, _address: uint.U256) -> Option<rpc.Account> fails { rpc.Unavailable } { .None }
     fn slot(_at: uint.U256, _address: uint.U256, _key: uint.U256) -> uint.U256 fails { rpc.Unavailable } { uint.U256.ZERO }
-    fn code(_at: uint.U256, _address: uint.U256) -> Vec<u8> fails { rpc.Unavailable } { [] }
-    fn prove(_at: uint.U256, _address: uint.U256, _keys: Vec<uint.U256>) -> rpc.Proof fails { rpc.Unavailable } { fail rpc.Unavailable { why: "" } }
+    /// A long code for one address
+    fn code(_at: uint.U256, address: uint.U256) -> Vec<u8> fails { rpc.Unavailable } { if address == uint.U256.ONE { Vec.zeroed_u8(LONG_CODE) } else { [] } }
+    fn prove(_at: uint.U256, _address: uint.U256, _keys: Vec<uint.U256>, _who: rpc.Ticket) -> rpc.Proof fails { rpc.Unavailable } { fail rpc.Unavailable { why: "" } }
     fn build(_parent: uint.U256, _attributes: rpc.Attributes) -> rpc.Built fails { rpc.Unavailable } { fail rpc.Unavailable { why: "" } }
     fn send(_transaction: [u8]) -> uint.U256 fails { rpc.Unavailable, rpc.Refused } { uint.U256.ZERO }
     fn waiting(_hash: uint.U256) -> Option<Vec<u8>> { .None }
@@ -124,11 +128,11 @@ priv fn send_to(port: u16, body: str) -> std.os.Fd needs { std.sys.Net } fails {
     fd
 }
 
-/// What comes back on such a connection, up to the end of the JSON in it. It gets closed.
+/// What comes back on such a connection, up to the end of the JSON in it, or all of it if it comes in pieces. It gets closed.
 priv fn hear(move fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move fd)
     let all = std.bytes.Bytes.new()
-    while !(all.len() > 0 && (all.view_of()[all.len() - 1] == '}' || all.view_of()[all.len() - 1] == ']')) {
+    while !(all.len() > 0 && all.len() <= MOST_AT_ONCE && (all.view_of()[all.len() - 1] == '}' || all.view_of()[all.len() - 1] == ']')) {
         if std.sys.Net.recv_upto(fd, mut all, 65536)? == 0 { break }
     }
     std.text.from_utf8_lossy(all.view_of())
@@ -246,6 +250,37 @@ test "long requests rest while a block is at work, and short ones go on" {
             assert ask(public, LONG).contains("request timed out")
             let took = std.sys.Clock.now() - start
             assert took > 2_900_000_000 && took < 3_500_000_000 && asked(work) > before + 50
+        }?
+    }
+}
+
+priv fn held(board: std.sync.Shared<rpc.Board>) -> u64 { std.sync.Shared.with(board, { b => b.held_bytes() }) }
+
+test "the long answers together have a limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let work = new_work()
+        defer std.sync.Shared.release(move work)
+        with_server(work, Times { }) { public, _, board =>
+            let code = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getCode\",\"params\":[\"0x${"00".repeat(19)}01\",\"latest\"]}"
+            // One is counted until its caller has read it, and also until he has gone without that.
+            for reads in [true, false] {
+                let fd = send_to(public, code)?
+                std.sys.Clock.sleep(std.time.millis(500))
+                assert held(board) > 2 * LONG_CODE && held(board) < 2 * LONG_CODE + 4096
+                if reads { assert hear(move fd)?.len() > 2 * LONG_CODE } else { std.sys.Net.close_quiet(move fd) }
+                std.sys.Clock.sleep(std.time.millis(300))
+                assert held(board) == 0
+            }
+            // While others take almost all, short ones and those that fit get their answers. The last connection stands for the others.
+            let others = rpc.Ticket { place: MOST_CONNECTIONS - 1, number: 1 }
+            assert std.sync.Shared.with(board, { b => b.hold(others, rpc.MOST_HELD - 3 * LONG_CODE) })
+            assert ask(public, code).len() > 2 * LONG_CODE
+            let two = ask(public, "[$code,$code,$SHORT]")
+            assert two.contains("too many long answers are on their way") && two.contains(SHORT_ANSWER) && two.len() > 2 * LONG_CODE && two.len() < 3 * LONG_CODE
+            std.sys.Clock.sleep(std.time.millis(300))
+            assert held(board) == rpc.MOST_HELD - 3 * LONG_CODE
+            std.sync.Shared.with(board) { b => b.close(others) }
+            assert ask(public, "[$code,$code]").len() > 4 * LONG_CODE
         }?
     }
 }

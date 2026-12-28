@@ -114,3 +114,66 @@ test "a call that was stopped says nothing, even if the contract ends well, and 
         assert failed == ""
     }
 }
+
+/// There are no blobs here.
+priv layer NoBlobs: BlobCheck { fn check(_blobs: Vec<Blob>) -> Option<bool> { .None } }
+
+/// Proofs of a state whose nodes have to be made: they end when nobody needs them, and only two are made at once.
+priv fn check_old_proofs(node: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, evm.Curves, BlobCheck } fails { rpc.Unavailable, evm.NotRlp } {
+    let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move asked)
+    let board = std.sync.Shared.new(rpc.Board.new(3))
+    defer std.sync.Shared.release(move board)
+    let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+    let all: Vec<uint.U256> = []
+    let paid = uint.U256.from_u64(0x1234)
+    for i in 1..=6 {
+        head = std.sync.Shared.with_mutex(node) { mut n =>
+            let gifts: Vec<evm.Withdrawal> = [evm.Withdrawal { index: i, validator: 1, address: paid, amount: 10 }]
+            let built = n.build(head, rpc.Attributes { timestamp: 12 * i + 1, random: uint.U256.ZERO, coinbase: uint.U256.ZERO, withdrawals: .Some(gifts), beacon_root: .Some(uint.U256.from_u64(5)) })?
+            assert n.import(read_arrived(built.block)?)? is .Valid
+            let hash = evm.keccak(rpc.header_bytes(built.block)?)
+            n.set_heads(rpc.Heads { head: rpc.Place { hash, number: i }, safe: .None, finalized: .None })?
+            hash
+        }
+        all.push(head)
+    }
+    let gwei = uint.U256.from_u64(1_000_000_000)
+    let gone = rpc.Ticket { place: 1, number: 1 }
+    std.sync.Shared.with(board) { b => b.add(gone) }
+    let other = rpc.Ticket { place: 1, number: 2 }
+    for i in 0..6 {
+        let proof = prove_at(states, all[i], paid, [], board, other)?
+        assert proof.account is .Some(it) && it.balance == gwei.wrapping_mul(uint.U256.from_u64(10 * (i + 1)))
+        assert evm.keccak(proof.nodes[0]) == rpc.read_header(std.sync.Shared.with_mutex(node) { mut n => n.header(all[i])? } ?? [])?.state_root
+        // The last three states have their own nodes, so nothing takes long there.
+        let is_refused = try { prove_at(states, all[i], paid, [], board, gone)?; false } catch { rpc.Unavailable { .. } => true }
+        let is_stopped = provide { Impatient(asked, 0) } { try { prove_at(states, all[i], paid, [], board, other)?; false } catch { rpc.Unavailable { .. } => true } }
+        assert is_stopped == (i < 3)
+        assert !is_refused
+    }
+    // While two are at work, a third one waits, until it is over itself.
+    assert rpc.enter_deep(board, other) && rpc.enter_deep(board, other)
+    assert (try { prove_at(states, all[0], paid, [], board, gone)?; false } catch { rpc.Unavailable { .. } => true })
+    assert prove_at(states, all[5], paid, [], board, gone)?.account is .Some(_)
+    rpc.leave_deep(board)
+    assert prove_at(states, all[0], paid, [], board, gone)?.account is .Some(_)
+    assert prove_at(states, all[0], paid, [], board, gone)?.account is .Some(_)
+    rpc.leave_deep(board)
+}
+
+test "proofs of older states can be stopped and wait for each other" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, evm.NoCurves, NoBlobs } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+        let (node, front, states) = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?.share()
+        let failed = try { check_old_proofs(node, front, states)?; "" } catch {
+            rpc.Unavailable { why } => why.clone()
+            evm.NotRlp { } => "a block that can't be read"
+        }
+        std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        assert failed == ""
+    }
+}
