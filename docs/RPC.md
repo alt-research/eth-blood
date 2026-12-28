@@ -13,8 +13,8 @@ A block whose parent isn't here gets `SYNCING`. Once `forkchoiceUpdated` names i
 
 | Package | What it does | Access to the host |
 |---|---|---|
-| `pkg/rpc` | Requests, answers and all methods. Reads a chain only through the service `rpc.Chain` | none |
-| `pkg/live` | `rpc.Chain` on `pkg/chain` and `pkg/store`: the head, an index of transactions, calls, proofs, the pool | files |
+| `pkg/rpc` | Requests, answers and all methods. Reads a chain only through the service `rpc.Chain`, and has calls run by `rpc.Runner` | none |
+| `pkg/live` | `rpc.Chain` and `rpc.Runner` on `pkg/chain` and `pkg/store`: the head, an index of transactions, calls, traces, simulated blocks, proofs, the pool | files |
 | `pkg/blob_proofs` | Checks the proofs of blobs for the pool, with c-kzg-4844 | files, native code |
 | `pkg/rpc_server` | The two ports: tokens, limits, HTTP | network, clock |
 | `apps/ethblood` | The program | all of these |
@@ -35,10 +35,10 @@ Each version takes only the forks that the specification gives it, and answers -
 
 Public port, without a token:
 
-- `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `chainId`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionCount`, `getTransactionReceipt`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `syncing`
+- `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `chainId`, `createAccessList`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionCount`, `getTransactionReceipt`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `simulateV1`, `syncing`
 - `net_`: `listening`, `peerCount`, `version`
 - `web3_`: `clientVersion`, `sha3`
-- `debug_`: `getRawBlock`, `getRawHeader`, `getRawReceipts`, `getRawTransaction`
+- `debug_`: `getRawBlock`, `getRawHeader`, `getRawReceipts`, `getRawTransaction`, `traceBlock`, `traceBlockByHash`, `traceBlockByNumber`, `traceCall`, `traceTransaction`
 
 The newest version of each is for Amsterdam, which this client can't run yet ([AMSTERDAM.md](AMSTERDAM.md)):
 
@@ -47,7 +47,39 @@ The newest version of each is for Amsterdam, which this client can't run yet ([A
 - `engine_getPayloadBodiesBy…V2` always has null as `blockAccessList`.
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
-Not there: `eth_config`, `eth_createAccessList`, `eth_simulateV1`, `eth_capabilities`, filters and subscriptions, `debug_trace*`, `txpool_*`, `testing_*`, WebSocket.
+Not there: `eth_config`, `eth_capabilities`, filters and subscriptions, `txpool_*`, `testing_*`, WebSocket.
+
+## Traces, access lists and simulated blocks
+
+`debug_traceCall`, `debug_traceTransaction` and `debug_traceBlock…` know three tracers: the plain log of steps (none named), `callTracer` and `prestateTracer`, with all of their settings. Others get an error, also those in JavaScript. `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `debug_traceCall` take changes of the state (`balance`, `nonce`, `code`, `state`, `stateDiff`, `movePrecompileToAddress`) and of the block.
+
+The specifications say little about these answers, so Geth 1.17.12 is the measure. `tools/beside-geth.py` starts it beside ethblood, gives both the same random blocks and asks both the same questions: it traces each block with 11 settings, then asks random calls, estimates, access lists, traced calls and simulations, with and without changes. It compares each field, and in errors also the words. What differs is made smaller until the cause shows. On 28 December 2026:
+
+| Seed | Blocks | Transactions | Questions | Different | Errors in other words |
+|---:|---:|---:|---:|---:|---:|
+| 5 | 40 | 249 | 3,522 | 0 | 2 |
+| 6 | 40 | 227 | 3,520 | 0 | 2 |
+| 7 | 40 | 228 | 3,521 | 1 | 2 |
+| 8 | 40 | 222 | 3,525 | 0 | 2 |
+
+The one that differs is `BLOCKHASH`, see below. The errors in other words are access lists that never settle: Geth goes on until its 30 s are over, ethblood stops after 32 rounds. Not compared are Geth's entries in `diffMode` for accounts that exist neither before nor after, which have only `codeHash` 0. ethblood leaves them out.
+
+The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode, looks at what that did, and goes on, so the rules are the same code as without a watcher. All official tests give the same results with every message watched: 50,476 passed, 0 failed, 0 skipped. Of six deliberate faults in the watcher, its own tests find five. Only the comparison with Geth would find the sixth, a wrong reason for a SELFDESTRUCT that lacks gas. If nobody watches, the EVM looks once at the start of a message whether somebody does. The number of instructions in its main loop stays the same.
+
+| | Limit |
+|---|---|
+| Gas | 50 million, as for calls |
+| Memory of one trace | 64 MiB, then an error. A log of steps gets there after a few hundred thousand steps |
+| Bytes of the answer | 128 MiB |
+| Time | None of its own. A watched step takes about 80 ns on a laptop, so 50 million gas took 2 s at most |
+
+Deliberate differences and limits:
+
+- Transactions of a block can be traced if the state before it is here: the last 128 blocks. For `eth_simulateV1` the new state roots need the nodes of the tries, so it works on the last 3 blocks, or 128 with other nodes, and older ones get "missing trie node". The one example of execution-apis that fails is of that kind.
+- Traces need the rules of Osaka, as does all in this client.
+- If a call changes the number of its block to a later one, `BLOCKHASH` still gives the hash of the block that the call names. In Geth it is 0 then.
+- If the changes replace a precompiled contract or move it, all methods follow that. In Geth, `eth_estimateGas` and `eth_createAccessList` ignore it, and `eth_call` doesn't.
+- For a point that isn't in the right subgroup of BLS12-381, the reason in the trace has the same words as for one that isn't on the curve.
 
 ## What the client says about a block
 
@@ -104,7 +136,6 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 
 The gate looks at the head of a request before its body is read. It wants the path `/`, the method `POST`, a JSON type, and a `Host` that is an address or `localhost`. The last two keep out pages in a browser on the same machine, also if they give their own name the address 127.0.0.1.
 
-The limit on runs is there because the EVM can't ask for state while it runs, so a call runs again for each thing that it finds on its way ([DESIGN.md](DESIGN.md)). Once that is solved, the limit can go.
 
 ## What comes from Blood and what doesn't
 
@@ -161,6 +192,7 @@ A block that arrives is read, and its signatures are checked on all cores, befor
 
 ## Known gaps
 
+- A call that ends with an error other than a revert runs a second time, watched, so that the answer can say why. With 50 million gas of cheap opcodes that takes up to 2 s on a laptop, where the first run takes 0.07 s.
 - Reads and blocks wait for each single step of the housekeeping. With 400 blocks in a row that write about 2,200 new slots each, on a server with 128 snapshots, one `eth_getBalance` of 100 took longer than 12 ms, one of 1,000 longer than 27 ms, and the longest one 2.2 s. On a laptop with 3 snapshots the longest one took 0.4 s. With usual blocks nobody noticed it.
 - The search for blocks and transactions that aren't among the last ones, or nowhere at all, waits for the node. So does a proof for a block before the kept ones: 0.3 s for one that lies 127 blocks back.
 - The trusted setup is there 2.6 s after the start. Until then, a block with a point evaluation and a transaction with blobs wait for it. The proofs of six blobs take 0.03 s then.
@@ -180,6 +212,7 @@ python apps/enginetest/example_states.py execution-apis/tests states.json
 ./enginetest --examples execution-apis/tests states.json
 
 tools/drive.py ./ethblood                                           # about a minute
+tools/beside-geth.py ./ethblood --seed 1 --blocks 40 --questions 300  # with Docker, some minutes
 ```
 
 - The packages' own tests have round trips of headers, blocks and hex over random values, wrong requests of each kind, and 6,000 random requests over all methods, which may fail only with the codes that the specifications have.

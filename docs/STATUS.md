@@ -78,9 +78,11 @@ Lighthouse and Teku drive ethblood on a private network that begins with Osaka, 
 |---|---|
 | Official Engine tests through the handlers and the database (tests@v21.0.3) for Osaka, BPO1, BPO2 and the changes between them | 17,911 passed, 0 failed, 0 skipped |
 | The same for reorganizations, Osaka | 83 passed, 0 failed, 0 skipped |
-| Examples of execution-apis (commit 074c220c), 470 files | 169 passed, 0 failed, 301 skipped: 283 want methods that this client doesn't have (148 `debug_trace*`, 107 `eth_simulateV1`, 14 `eth_createAccessList`, 14 others), 14 call in blocks of older forks, and 4 have Amsterdam's gas |
+| Examples of execution-apis (commit 074c220c), 470 files | 238 passed, 1 failed, 231 skipped. The one that fails simulates on a block whose state is too old. Of the others, 131 call or trace in blocks of older forks, 86 have Amsterdam's rules (in 80 of them all is the same but what comes from those), and 14 want methods that this client doesn't have: `testing_*`, `txpool_*`, `eth_config`, `eth_capabilities` |
+| `eth_createAccessList`, `eth_simulateV1`, the traces, and calls and estimates with changes, against Geth 1.17.12 on random blocks (`tools/beside-geth.py`) | 14,088 answers for 160 blocks with 926 transactions: 14,079 the same, 8 errors in other words, 1 different, which is on purpose ([RPC.md](RPC.md#traces-access-lists-and-simulated-blocks)) |
+| Official tests with every message watched as for a trace | 50,476 passed, 0 failed, 0 skipped. With a fault put into the watcher on purpose, 2,545 failed |
 | The real program over its two ports (`tools/drive.py`), on macOS and Linux, also with 2 and 4 cores | 80 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, 5 kills with SIGKILL, and a state that has lost its last blocks |
-| Tests of the packages | 27 passed, 0 failed |
+| Tests of the packages `rpc`, `live`, `chain`, `store`, `peers` and `evm` | 87 passed, 0 failed |
 | ethblood behind Lighthouse 9.0.0 with all validators, alone on its network | It built every block. After SIGKILL it went on, and the chain was finalized |
 | Three nodes on one network, with transactions to each: ethblood behind Lighthouse, ethblood behind Teku 26.12.1, and Geth 1.17.12 behind Lighthouse | 271 blocks, of which the two ethblood have built 131, with 5,386 transactions of all five types, 854 blobs and 7,118 logs. Blocks, headers and receipts as JSON and as bytes, logs, 549 transactions, 260 proofs, balances and codes, 15 calls and estimates: no difference between either ethblood and Geth |
 | Two nodes before that: ethblood behind Lighthouse, and behind Teku, beside Geth | 243 blocks with 3,625 transactions, and 186 with 2,104. No difference, but 4 calls and 4 estimates in the first run asked ethblood for a state more than 128 blocks back, which it doesn't have |
@@ -93,7 +95,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 ### Next
 
-1. `eth_createAccessList`, `eth_simulateV1` and `debug_trace*`
+1. Housekeeping of the database that nobody has to wait for
 2. Hours on the private network, with kills and branches
 3. Prysm, Nimbus and Lodestar
 
