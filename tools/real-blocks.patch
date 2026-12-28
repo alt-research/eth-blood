@@ -1,0 +1,335 @@
+--- a/crates/evm/src/state.rs
++++ b/crates/evm/src/state.rs
+@@ -1590,9 +1590,7 @@
+ 
+     /// Drops what was noted so far, if anything is.
+     pub fn restart_uses(&mut self) {
+-        if self.uses.is_some() {
+-            self.uses = Some(Uses::default());
+-        }
++        // Here, what all transactions of a block have used counts.
+     }
+ 
+     pub fn take_uses(&mut self) -> Uses {
+--- a/tools/random_blocks/src/again.rs
++++ b/tools/random_blocks/src/again.rs
+@@ -0,0 +1,299 @@
++//! Makes blocks of mainnet once more, with the same transactions, on a first state that is whole: it has just the accounts and
++//! slots that these blocks need, and MORE others. So clients that can't work with a part of a state can run them too.
++//!
++//!     random_blocks --again FOLDER FILE...
++//!
++//! The files are those that bin/stateless takes, for blocks that follow each other. In the folder there are then `genesis.json`
++//! and `blocks.jsonl`. Each of its lines has a block, its requests, and whether its receipts are those of the real one.
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::fmt::Write as _;
++use std::io::Write as _;
++
++use chain::{
++    Attributes, Choosing, Config, Extras, Head, Header, Rules, Transaction, decode_block, encode_block, execute_block, system_contracts,
++};
++use evm::{Address, Fork, State};
++use hashes::keccak256;
++use json::{Json, to_hex};
++use u256::U256;
++
++struct Known {
++    nonce: u64,
++    balance: U256,
++    code: Vec<u8>,
++    storage: BTreeMap<U256, U256>,
++}
++
++fn quantity(value: &U256) -> String {
++    let digits = to_hex(&value.to_be_bytes());
++    let digits = digits[2..].trim_start_matches('0');
++    format!("0x{}", if digits.is_empty() { "0" } else { digits })
++}
++
++fn bytes(object: &Json, name: &str) -> Vec<u8> {
++    object.get(name).and_then(Json::bytes).unwrap_or_else(|| panic!("no {name}"))
++}
++
++fn number(object: &Json, name: &str) -> U256 {
++    match object.get(name) {
++        None | Some(Json::Null) => u256::ZERO,
++        Some(_) => U256::from_be_slice(&bytes(object, name)),
++    }
++}
++
++/// A header as `eth_getBlockByNumber` gives it, or an encoded one
++fn header(value: &Json, config: &Config) -> Header {
++    if let Some(raw) = value.bytes() {
++        return Header::decode(&raw, config).expect("a header").0;
++    }
++    let hash = |name: &str| number(value, name).to_be_bytes();
++    let small = |name: &str| number(value, name).to_u64().expect("a small number");
++    let header = Header {
++        hash: [0; 32],
++        parent_hash: hash("parentHash"),
++        ommers_hash: hash("sha3Uncles"),
++        coinbase: number(value, "miner").to_address(),
++        state_root: hash("stateRoot"),
++        transactions_root: hash("transactionsRoot"),
++        receipts_root: hash("receiptsRoot"),
++        logs_bloom: bytes(value, "logsBloom"),
++        difficulty: number(value, "difficulty"),
++        number: small("number"),
++        gas_limit: small("gasLimit"),
++        gas_used: small("gasUsed"),
++        timestamp: small("timestamp"),
++        extra_data: bytes(value, "extraData"),
++        prev_randao: hash("mixHash"),
++        nonce: bytes(value, "nonce"),
++        base_fee: number(value, "baseFeePerGas"),
++        withdrawals_root: hash("withdrawalsRoot"),
++        blob_gas_used: small("blobGasUsed"),
++        excess_blob_gas: small("excessBlobGas"),
++        parent_beacon_root: hash("parentBeaconBlockRoot"),
++        requests_hash: hash("requestsHash"),
++        access_list_hash: [0; 32],
++        slot_number: 0,
++    };
++    Header::decode(&header.encode(Fork::Osaka), config).expect("a header").0
++}
++
++fn list(witness: &Json, name: &str) -> Vec<Vec<u8>> {
++    witness.get(name).expect("a list").items().iter().map(|item| item.bytes().expect("bytes")).collect()
++}
++
++/// Whom this account's code is
++fn delegate(code: &[u8]) -> Option<Address> {
++    let rest = code.strip_prefix(&[0xef, 1, 0])?;
++    rest.try_into().ok()
++}
++
++struct Needs {
++    known: BTreeMap<Address, Known>,
++}
++
++impl Needs {
++    /// Notes an account as it is in this state, unless an earlier block has needed it. What the witness lacks, no block has read:
++    /// then this says no, and the state is of no use any more.
++    fn account(&mut self, state: &mut State, address: &Address) -> bool {
++        if self.known.contains_key(address) {
++            return true;
++        }
++        let place = state.code_of(address);
++        let code = state.code(place).bytes.to_vec();
++        let one = Known { nonce: state.nonce(address), balance: state.balance(address), code, storage: BTreeMap::new() };
++        if state.problem().is_some() {
++            return false;
++        }
++        let other = delegate(&one.code);
++        self.known.insert(*address, one);
++        other.is_none_or(|other| self.account(state, &other))
++    }
++}
++
++/// The accounts and slots that a block needs, from the state before it
++fn note(config: &Config, parent: &Head, block: &[u8], needs: &mut Needs) -> Header {
++    let mut next = parent.clone();
++    next.state.start_uses();
++    next.advance(config, block, Extras::default()).expect("a valid block");
++    let mut uses = next.state.take_uses();
++    let parts = decode_block(block).expect("a block");
++    let mut others: BTreeSet<Address> = system_contracts(config, &Rules::BPO2).into_iter().map(|(_, address)| address).collect();
++    others.insert(next.header.coinbase);
++    for raw in &parts.transactions {
++        let one = Transaction::decode(raw, Fork::Osaka).expect("a transaction");
++        others.insert(one.sender);
++        others.extend(one.to);
++        for access in &one.access_list {
++            others.insert(access.address);
++            uses.slots.extend(access.slots.iter().map(|key| (access.address, *key)));
++        }
++        for authorization in &one.authorizations {
++            others.extend(authorization.signer());
++            others.insert(authorization.address);
++        }
++    }
++    let state = &mut parent.state.clone();
++    others.extend(withdrawals_of(block));
++    others.extend(&uses.addresses);
++    for address in &others {
++        if !needs.account(state, address) {
++            *state = parent.state.clone();
++        }
++    }
++    for (address, key) in &uses.slots {
++        let has_account = needs.account(state, address);
++        let value = state.slot(address, key);
++        if !has_account || state.problem().is_some() {
++            *state = parent.state.clone();
++            continue;
++        }
++        needs.known.get_mut(address).expect("it was just noted").storage.entry(*key).or_insert(value);
++    }
++    next.header
++}
++
++fn withdrawal_items(block: &[u8]) -> Vec<Vec<u8>> {
++    decode_block(block).expect("a block").withdrawals.unwrap_or_default().iter().map(|raw| raw.to_vec()).collect()
++}
++
++fn withdrawals_of(block: &[u8]) -> Vec<Address> {
++    let mut out = Vec::new();
++    for raw in withdrawal_items(block) {
++        let mut reader = rlp::Reader::of_list(&raw).expect("a withdrawal");
++        reader.bytes().expect("an index");
++        reader.bytes().expect("a validator");
++        out.push(reader.bytes().expect("an address").try_into().expect("20 bytes"));
++    }
++    out
++}
++
++fn genesis(parent: &Header, known: &BTreeMap<Address, Known>, more: [u64; 2]) -> String {
++    let mut out = String::from("{\"config\":{\"chainId\":1,\"terminalTotalDifficulty\":0,\"terminalTotalDifficultyPassed\":true");
++    for name in ["homestead", "eip150", "eip155", "eip158", "byzantium", "constantinople", "petersburg", "istanbul", "berlin", "london"] {
++        write!(out, ",\"{name}Block\":0").unwrap();
++    }
++    for name in ["shanghai", "cancun", "prague", "osaka", "bpo1", "bpo2"] {
++        write!(out, ",\"{name}Time\":0").unwrap();
++    }
++    out.push_str(",\"depositContractAddress\":\"0x00000000219ab540356cbb839cbe05303d7705fa\",\"blobSchedule\":{");
++    for (i, (name, target, max, fraction)) in
++        [("cancun", 3, 6, 3338477), ("prague", 6, 9, 5007716), ("osaka", 6, 9, 5007716), ("bpo1", 10, 15, 8346193), ("bpo2", 14, 21, 11684671)].iter().enumerate()
++    {
++        let comma = if i > 0 { "," } else { "" };
++        write!(out, "{comma}\"{name}\":{{\"target\":{target},\"max\":{max},\"baseFeeUpdateFraction\":{fraction}}}").unwrap();
++    }
++    write!(
++        out,
++        "}}}},\"number\":\"{:#x}\",\"timestamp\":\"{:#x}\",\"gasLimit\":\"{:#x}\",\"gasUsed\":\"{:#x}\",\"difficulty\":\"0x0\",\"nonce\":\"0x0\",\
++         \"baseFeePerGas\":\"{}\",\"blobGasUsed\":\"{:#x}\",\"excessBlobGas\":\"{:#x}\",\"coinbase\":\"{}\",\"mixHash\":\"{}\",\
++         \"parentHash\":\"{}\",\"extraData\":\"0x\",\"alloc\":{{",
++        parent.number, parent.timestamp, parent.gas_limit, parent.gas_used, quantity(&parent.base_fee), parent.blob_gas_used,
++        parent.excess_blob_gas, to_hex(&parent.coinbase), to_hex(&parent.prev_randao), to_hex(&parent.parent_hash)
++    ).unwrap();
++    let mut is_first = true;
++    for (address, one) in known {
++        let is_empty = one.nonce == 0 && one.balance.is_zero() && one.code.is_empty();
++        if is_empty {
++            continue;
++        }
++        if !std::mem::take(&mut is_first) {
++            out.push(',');
++        }
++        write!(out, "\n\"{}\":{{\"nonce\":\"{:#x}\",\"balance\":\"{}\"", to_hex(address), one.nonce, quantity(&one.balance)).unwrap();
++        if !one.code.is_empty() {
++            write!(out, ",\"code\":\"{}\"", to_hex(&one.code)).unwrap();
++        }
++        let slots: Vec<String> = one.storage.iter().filter(|(_, value)| !value.is_zero())
++            .map(|(key, value)| format!("\"{}\":\"{}\"", to_hex(&key.to_be_bytes()), to_hex(&value.to_be_bytes()))).collect();
++        if !slots.is_empty() {
++            write!(out, ",\"storage\":{{{}}}", slots.join(",")).unwrap();
++        }
++        out.push('}');
++    }
++    // Others that no block needs, a hundredth of them with all the slots
++    let [accounts, slots] = more;
++    let name = |kind: u8, i: u64| keccak256(&[&[kind][..], &i.to_be_bytes()].concat());
++    for i in 0..accounts {
++        write!(out, ",\n\"{}\":{{\"nonce\":\"0x1\",\"balance\":\"{:#x}\"", to_hex(&name(1, i)[..20]), 1_000_000_007 * (i + 1)).unwrap();
++        if i % 100 == 0 {
++            let each = slots * 100 / accounts;
++            let slots: Vec<String> = (0..each).map(|j| format!("\"{}\":\"{:#x}\"", to_hex(&name(2, i / 100 * each + j)), 1_000_003 * (j + 1))).collect();
++            write!(out, ",\"code\":\"0x00\",\"storage\":{{{}}}", slots.join(",")).unwrap();
++        }
++        out.push('}');
++    }
++    out.push_str("\n}}\n");
++    out
++}
++
++pub fn run(words: &[String]) {
++    let config = Config::mainnet();
++    let folder = &words[0];
++    let mut needs = Needs { known: BTreeMap::new() };
++    let mut first: Option<Header> = None;
++    let mut last = [0; 32];
++    let mut all = Vec::new();
++    for path in &words[1..] {
++        let file = json::parse(&std::fs::read(path).expect("a file")).unwrap_or_else(|_| panic!("{path} isn't JSON"));
++        let witness = file.get("witness").expect("a witness");
++        let headers: Vec<Header> = witness.get("headers").expect("headers").items().iter().map(|one| header(one, &config)).collect();
++        let parent = Head::from_witness(headers, list(witness, "state"), list(witness, "codes")).expect("headers in a row");
++        assert!(first.is_none() || parent.header.hash == last, "{path} isn't the next block");
++        let block = bytes(&file, "block");
++        first.get_or_insert_with(|| parent.header.clone());
++        let done = note(&config, &parent, &block, &mut needs);
++        last = done.hash;
++        all.push((block, done));
++    }
++    let number = |name: &str| std::env::var(name).map_or(0, |text| text.parse().expect("a number"));
++    let text = genesis(&first.expect("a block"), &needs.known, [number("ACCOUNTS"), number("SLOTS")]);
++    std::fs::create_dir_all(folder).expect("a folder");
++    std::fs::write(format!("{folder}/genesis.json"), &text).expect("room on the disk");
++    let slots: usize = needs.known.values().map(|one| one.storage.len()).sum();
++    println!("{} accounts and {slots} slots, {} MB", needs.known.len(), text.len() / 1_000_000);
++    let (config, mut head) = genesis::read(&json::parse(text.as_bytes()).ok().expect("JSON")).expect("a genesis");
++    let mut out = std::io::BufWriter::new(std::fs::File::create(format!("{folder}/blocks.jsonl")).expect("a file"));
++    let (mut same, mut count, mut left_out) = (0, 0, 0);
++    for (block, was) in &all {
++        let parts = decode_block(block).expect("a block");
++        let transactions: Vec<Vec<u8>> = parts.transactions.iter().map(|raw| raw.to_vec()).collect();
++        let wanted = Attributes {
++            timestamp: was.timestamp, prev_randao: was.prev_randao, coinbase: was.coinbase, withdrawals: withdrawal_items(block),
++            parent_beacon_root: was.parent_beacon_root, slot_number: 0, gas_limit: was.gas_limit, listed: Vec::new(),
++        };
++        let mut choosing = Choosing::most(u64::MAX);
++        choosing.extra_data = was.extra_data.clone();
++        // Nobody knows the hashes of blocks before the first one, so whoever asks for them has no place.
++        let mut try_first = |count: usize, all: &[Vec<u8>]| match head.build(&config, &wanted, &all[..count], choosing.clone()) {
++            Ok(built) => Some(built),
++            Err(chain::Error::Unknown(evm::Unknown::BlockHash(_))) => None,
++            Err(error) => panic!("{}: {error:?}", was.number),
++        };
++        let mut fitting = transactions.clone();
++        let built = loop {
++            if let Some(built) = try_first(fitting.len(), &fitting) {
++                break built;
++            }
++            let (mut good, mut bad) = (0, fitting.len());
++            while bad - good > 1 {
++                let middle = (good + bad) / 2;
++                if try_first(middle, &fitting).is_some() { good = middle } else { bad = middle }
++            }
++            fitting.remove(bad - 1);
++        };
++        let raw = encode_block(&built.header.encode(Fork::Osaka), &built.transactions, Some(&built.withdrawals));
++        head = execute_block(&config, &head, &raw).expect("a valid block");
++        let is_same = head.header.receipts_root == was.receipts_root && head.header.gas_used == was.gas_used;
++        same += is_same as usize;
++        count += built.transactions.len();
++        left_out += transactions.len() - built.transactions.len();
++        if !is_same {
++            println!("{}: {} transactions of {}, {} gas instead of {}", was.number, built.transactions.len(), transactions.len(), head.header.gas_used, was.gas_used);
++        }
++        let requests: Vec<String> = built.requests.iter().map(|one| format!("\"{}\"", to_hex(one))).collect();
++        writeln!(out, "{{\"number\":{},\"hash\":\"{}\",\"same\":{is_same},\"gas\":{},\"requests\":[{}],\"block\":\"{}\"}}",
++            was.number, to_hex(&head.header.hash), head.header.gas_used, requests.join(","), to_hex(&raw)).expect("room on the disk");
++    }
++    println!("{} blocks with {count} transactions, {same} with the same receipts, {left_out} transactions left out", all.len());
++}
+--- a/tools/random_blocks/src/main.rs
++++ b/tools/random_blocks/src/main.rs
+@@ -25,6 +25,7 @@
+ //! Changes such blocks, their access lists, the states before them and messages for the guest.
+ 
+ mod accounts;
++mod again;
+ mod chains;
+ mod code;
+ mod conflicts;
+@@ -139,6 +140,9 @@
+     }
+     if words.len() >= 4 && words[1] == "--hostile" {
+         return hostile::run(&words[2..]);
++    }
++    if words.len() >= 4 && words[1] == "--again" {
++        return again::run(&words[2..]);
+     }
+     if words.len() >= 5 && words[1] == "--tests" {
+         return fixtures::write(&words[2..]);

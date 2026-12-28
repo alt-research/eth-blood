@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""How long clients take for the same blocks, asked over the Engine API as a consensus client would, in turns on the same machine.
+
+    tools/race.py FOLDER ROUNDS NAME=KIND:PROGRAM... [settings]
+
+    settings: --cpus FIRST-LAST (all), --pause MS (0), --cold, --blocks N (all), --wait S (5) after the start, --work FOLDER,
+              --more "NAME=OPTIONS"
+
+FOLDER has `genesis.json` and `blocks.jsonl`, as `tools/real-blocks.sh` makes them. KIND is ethblood or rattle. Each program first makes
+its files from the genesis, once. Each turn then starts from a copy of these: either the system has just read all of it (the usual way),
+or it has forgotten it (`--cold`). The program gets each block with `engine_newPayloadV4`, which has to say VALID, and is then told that
+this is the head. After each block there is a pause, in which it can do what it has put off.
+
+What it says is the time until the answer, as the one who asks sees it: for the block alone, and with the choice of the head. For each
+block the middle one of its turns counts.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import statistics
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+spec = importlib.util.spec_from_file_location("chains", HERE + "/random-chains.py")
+chains = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(chains)
+from drive import token
+
+NAMES = "parentHash _ feeRecipient stateRoot _ receiptsRoot logsBloom _ blockNumber gasLimit gasUsed timestamp extraData prevRandao _ baseFeePerGas _ blobGasUsed excessBlobGas parentBeaconBlockRoot _".split()
+NUMBERS = {"blockNumber", "gasLimit", "gasUsed", "timestamp", "baseFeePerGas", "blobGasUsed", "excessBlobGas"}
+
+
+def items(data, at):
+    """What a list has inside, each as its bytes in there and whether it is a list"""
+    begin, end, _ = chains.split_rlp(data, at)
+    out = []
+    while begin < end:
+        inside, after, is_list = chains.split_rlp(data, begin)
+        out.append((data[begin:after] if is_list else data[inside:after], is_list))
+        begin = after
+    return out
+
+
+def quantity(raw):
+    return hex(int.from_bytes(raw, "big"))
+
+
+def call_of(line):
+    """The parameters of `engine_newPayloadV4` for a block"""
+    block = bytes.fromhex(line["block"][2:])
+    head, transactions, _, withdrawals = (raw for raw, _ in items(block, 0))
+    payload = {"blockHash": line["hash"]}
+    for name, (raw, _) in zip(NAMES, items(head, 0)):
+        if name != "_":
+            payload[name] = quantity(raw) if name in NUMBERS else "0x" + raw.hex()
+    root = payload.pop("parentBeaconBlockRoot")
+    all_of_them = [raw for raw, _ in items(transactions, 0)]
+    payload["transactions"] = ["0x" + raw.hex() for raw in all_of_them]
+    fields = [[raw for raw, _ in items(raw, 0)] for raw, _ in items(withdrawals, 0)]
+    names = ["index", "validatorIndex", "address", "amount"]
+    payload["withdrawals"] = [{n: "0x" + raw.hex() if n == "address" else quantity(raw) for n, raw in zip(names, one)} for one in fields]
+    hashes = []
+    for raw in all_of_them:
+        if raw[0] == 3:
+            hashes += ["0x" + one.hex() for one, _ in items(items(raw, 1)[10][0], 0)]
+    return [payload, hashes, root, line["requests"]]
+
+
+def files(folder):
+    return [os.path.join(where, name) for where, _, names in os.walk(folder) for name in names]
+
+
+def get_ready(folder, is_cold):
+    for path in files(folder):
+        fd = os.open(path, os.O_RDONLY)
+        if is_cold:
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        else:
+            while os.read(fd, 1 << 24):
+                pass
+        os.close(fd)
+
+
+def of_process(pid, name):
+    for part in ("io", "status"):
+        with open("/proc/%d/%s" % (pid, part)) as f:
+            for line in f:
+                if line.startswith(name):
+                    return int(line.split()[1])
+
+
+def run(client, bodies, pause):
+    """The times of all blocks in milliseconds, for the block and for the head"""
+    port, out = client.engine, []
+    for number, body, choice in bodies:
+        head = {"Authorization": "Bearer " + token(client.secret)}
+        begin = time.perf_counter()
+        status, answer = port.post(body)
+        middle = time.perf_counter()
+        said = json.loads(answer)
+        assert status == 200 and said.get("result", {}).get("status") == "VALID", (number, answer[:400])
+        again = time.perf_counter()
+        status, answer = port.post(choice)
+        end = time.perf_counter()
+        assert status == 200 and json.loads(answer)["result"]["payloadStatus"]["status"] == "VALID", (number, answer[:400])
+        out.append(((middle - begin) * 1000, (end - again) * 1000))
+        time.sleep(pause)
+    return out
+
+
+def say(name, times):
+    whole = sorted(a for a, _ in times)
+    both = [a + b for a, b in times]
+    print(
+        "%-12s block: mean %.1f ms, half under %.1f, 95 of 100 under %.1f, longest %.1f; with the head: mean %.1f"
+        % (name, statistics.mean(whole), statistics.median(whole), whole[len(whole) * 95 // 100], whole[-1], statistics.mean(both)),
+        flush=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("folder")
+    parser.add_argument("rounds", type=int)
+    parser.add_argument("programs", nargs="+")
+    parser.add_argument("--cpus")
+    parser.add_argument("--pause", type=float, default=0)
+    parser.add_argument("--cold", action="store_true")
+    parser.add_argument("--blocks", type=int)
+    parser.add_argument("--wait", type=float, default=5)
+    parser.add_argument("--work", default="race")
+    parser.add_argument("--more", action="append", default=[])
+    s = parser.parse_args()
+    if s.cpus:
+        first, _, last = s.cpus.partition("-")
+        os.sched_setaffinity(0, range(int(first), int(last or first) + 1))
+        os.environ["BLOOD_THREADS"] = str(len(os.sched_getaffinity(0)))
+    more = {one.split("=", 1)[0]: one.split("=", 1)[1].split() for one in s.more}
+    genesis = s.folder + "/genesis.json"
+    with open(s.folder + "/blocks.jsonl") as f:
+        lines = [json.loads(line) for line in f][: s.blocks]
+    bodies = []
+    for line in lines:
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "engine_newPayloadV4", "params": call_of(line)})
+        state = {"headBlockHash": line["hash"], "safeBlockHash": "0x" + 64 * "0", "finalizedBlockHash": "0x" + 64 * "0"}
+        bodies.append((line["number"], body, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "engine_forkchoiceUpdatedV3", "params": [state, None]})))
+    print("%d blocks with %.1f million gas each" % (len(lines), sum(line["gas"] for line in lines) / len(lines) / 1e6), flush=True)
+    os.makedirs(s.work, exist_ok=True)
+    programs = []
+    for one in s.programs:
+        name, rest = one.split("=", 1)
+        kind, program = rest.split(":", 1)
+        base = "%s/%s-first" % (s.work, name)
+        shutil.rmtree(base, ignore_errors=True)
+        client = chains.Client(kind, program, genesis, base, more.get(name, ()))
+        begin = time.time()
+        assert client.start(1800), client.said
+        took = time.time() - begin
+        assert client.end(signal.SIGTERM) in (0, -signal.SIGTERM), client.tail()
+        size = sum(os.path.getsize(path) for path in files(base))
+        print("%s: its first files have %d MB, after %.1f s" % (name, size // 1_000_000, took), flush=True)
+        programs.append((name, kind, program, base))
+    times = {name: [] for name, *_ in programs}
+    for turn in range(s.rounds):
+        for k in range(len(programs)):
+            name, kind, program, base = programs[(turn + k) % len(programs)]
+            folder = "%s/%s-now" % (s.work, name)
+            shutil.rmtree(folder, ignore_errors=True)
+            shutil.copytree(base, folder)
+            client = chains.Client(kind, program, genesis, folder, more.get(name, ()))
+            get_ready(folder, s.cold)
+            assert client.start(1800), client.said
+            time.sleep(s.wait)
+            if s.cold:
+                get_ready(folder, True)
+            pid = client.process.pid
+            before = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
+            try:
+                times[name].append(run(client, bodies, s.pause / 1000))
+                after = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
+                peak = of_process(pid, "VmHWM:")
+            finally:
+                client.end(signal.SIGTERM)
+            say(name, times[name][-1])
+            print("%13s%d MB read, %d MB written, at most %d MB of memory" % ("", *((b - a) // 1_000_000 for a, b in zip(before, after)), peak // 1000), flush=True)
+            shutil.rmtree(folder)
+    print("The middle one of the turns for each block:")
+    for name, *_ in programs:
+        turns = times[name]
+        say(name, [tuple(statistics.median(turn[i][part] for turn in turns) for part in (0, 1)) for i in range(len(bodies))])
+
+
+if __name__ == "__main__":
+    main()
