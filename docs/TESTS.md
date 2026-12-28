@@ -292,36 +292,39 @@ tools/torn-store.py logs ETHBLOOD COUNT [SEED]
 tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
 ```
 
-`cuts` has strace write down every call of a client that changes a file: its first start, 64 blocks, a kill, stops and more starts, with small tables, so that the database saves and merges its files all the time. That is about 10,000 calls, 180 of them in the first start. Then it picks a call, and makes the folder as a disk could have it if the power went away right there: what was synced is there, and of all else any part, by pages of 4 KiB or sectors of 512 bytes. Of the changes of names in a folder that weren't synced any number of the last ones may be missing. Every fourth cut is in the first start, and another fourth right before or after a call that makes, renames or removes a file. After it, a client has to start, have every block that it had been told to take as its head, know the right state, go on with six blocks, and look at everything with `--examine on`. Before that, the tool checks itself: all calls, one after the other, have to give the folder that the real client left.
+`cuts` has strace write down every call of a client that changes a file: its first start, 64 blocks, a kill, stops and more starts, with small tables, so that the database saves and merges its files all the time. That is about 10,000 calls, 180 of them in the first start. Then it picks a call, and makes the folder as a disk could have it if the power went away right there: what was synced is there, and of all else any part, by pages of 4 KiB or sectors of 512 bytes. Of the changes of names in a folder that weren't synced any number of the last ones may be missing. Every fourth cut is in the first start, and another fourth right before or after a call that makes, renames or removes a file. After it, a client has to start, know the right state, go on with six blocks, and look at everything with `--examine on`. A block has to be there if a sync of the log that began after its choice as the head had ended before the cut. The tool sees that in the calls and doesn't ask the client. Others may be missing, but never more than 16 ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)). A fifth of the cuts leaves out one write in the middle of what wasn't synced and keeps all after it (`hole`), and then the client also has to say that something is lost. Most disks sync faster than blocks come here, so nearly nothing would be waiting: strace holds each sync of the log back by 0, 0.1, 0.7 and 3 seconds, one of these for each start, and every fourth cut is where blocks wait. Before that, the tool checks itself: all calls, one after the other, have to give the folder that the real client left.
 
 `logs` cuts the end off one of the database's logs, at any byte that was synced, too. A power cut can't do that. The client may start with an older head if it says so, or refuse.
 
 `mixed` puts files of two moments into one folder, all of them or just one, or changes two files. The client may refuse to start if it says why, and it may come back with an older head.
 
-29 December 2026:
+29 December 2026, 1,200 cuts with seeds 11 to 13, of a client whose blocks have their answer before they are synced:
 
-| Cuts: what was there of what wasn't synced | Times | All right | Wrong |
-|---|---:|---:|---:|
-| Nothing | 364 | 364 | 0 |
-| Some of the calls | 382 | 382 | 0 |
-| Some of the pages | 348 | 348 | 0 |
-| Some of the sectors | 396 | 396 | 0 |
-| One of these for each file by itself | 1,108 | 1,108 | 0 |
-| Everything | 402 | 402 | 0 |
+| Cuts: what was there of what wasn't synced | Times | Without the last blocks, and it said so | The same without a word | Wrong |
+|---|---:|---:|---:|---:|
+| Nothing | 109 | 0 | 31 | 0 |
+| Some of the calls | 125 | 0 | 26 | 0 |
+| Some of the pages | 118 | 16 | 18 | 0 |
+| Some of the sectors | 104 | 15 | 8 | 0 |
+| All but one write in the middle | 249 | 61 | 0 | 0 |
+| One of these for each file by itself | 360 | 41 | 53 | 0 |
+| Everything | 135 | 0 | 0 | 0 |
 
-"All right" means that no chosen block was lost either. These cuts were made before the fourth near changed names was added. With it, and with the storage that flushes and merges beside the database, 3,000 more cuts were all right too.
+One block was gone 136 times, 2 to 4 were 43 times, and 5 to 16 were 90 times. "Without a word" is a log that ends exactly between two batches, which nobody can see: "nothing" and "some of the calls" always leave one like that, if they leave less than all.
 
-600 cut or missing logs of that same program gave no wrong answer. 131 were refused, 321 came back with an older head and said so, and 113 had lost nothing. The other 35 came back with an older choice of the head without a word: the cut was exactly between two choices, and nobody can see that.
+With blocks that also run ahead on several cores, 900 more with seeds 41 to 43 were right too, 203 of them without the last blocks. Before all that, 6,000 cuts of clients that synced each block before its answer lost nothing at all.
 
-| Mixed: the client | Times |
-|---|---:|
-| didn't start, and said why | 671 |
-| came back with an older head | 162 |
-| wasn't affected | 141 |
-| went on, and only a look at everything (`--examine on`) found the fault | 20 |
-| gave an error for a block that it couldn't read | 5 |
-| wasn't tried, since a port was taken | 1 |
-| answered wrongly | 0 |
+400 cut or missing logs gave no wrong answer. 170 were refused, 116 came back with an older head and said so, 30 did without a word, since the cut was exactly between two batches, and 84 had lost nothing.
+
+| Mixed: the client | One that synced each block first | This one |
+|---|---:|---:|
+| didn't start, and said why | 671 | 307 |
+| came back with an older head | 162 | 35 |
+| wasn't affected | 141 | 51 |
+| went on, and only a look at everything (`--examine on`) found the fault | 20 | 5 |
+| gave an error for a block that it couldn't read | 5 | 2 |
+| wasn't tried, since a port was taken | 1 | 0 |
+| answered wrongly | 0 | 0 |
 
 ### Whole files that come in, and ranges that go
 
@@ -346,7 +349,7 @@ The last line is a fault that the tool can't see: it takes for granted that a fo
 ### What it found
 
 - `node.key` was written in place. A cut in the first start could leave a part of it, and then the client never started again. `jwt.hex` was the same, and it wasn't synced at all. Now both get their names once they are whole and on the disk (`peers.write_secret`).
-- The client made its own folder and didn't sync the one above it. Now the database makes it, and does.
+- The client made its own folder and didn't sync the one above it. Now the database makes it, and does. The same came back once: a secret that the store writes into its folder made that folder first, and 206 of 700 cuts lost everything. Now the store opens first.
 
 The list of known nodes isn't synced. A cut can take it, or a part of it, and then the client reads what is a node and starts to look for others. `pkg/peers` has a test of that.
 

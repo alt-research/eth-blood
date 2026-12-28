@@ -22,7 +22,7 @@
 
 ```
 let s = store.Store.open(folder, kv.Config { })?      // linear: ends with s.close()? or s.close_quiet()
-s.put_aside                                           // not 0 if a power cut left a batch in pieces: say so in the log
+s.put_aside                                           // not 0 if a power cut left the log with a gap: say so
 s.is_new()  s.head()                                  // no state yet; {hash, number, root} of the block whose state is here
 chain.begin(mut s, state.first_changes(world, codes), header)?        // the first state of a network, once
 
@@ -177,13 +177,25 @@ A leaf has its whole key and an extension a key that leads through it, not only 
 
 `kv` of Blood's own packages, an LSM tree. `vendor/kv` is a copy of it, since a client needs a few things that it doesn't have: `vendor/kv*.patch` are the changes, and `tools/kv.sh` makes the copy anew. The tables are at the top of `pkg/store/keys.blood`. The accounts and slots are there twice: flat, so that reading one takes one lookup, and as nodes of the tries, by their places, so that a changed node takes the old one's room.
 
-A block is one batch: accounts, slots, codes, nodes, the block, what it changed, and which block the state now belongs to. `kv` writes a batch with a checksum and syncs it, so either all of it is there afterwards or nothing. The root is compared before anything is written.
+A block is one batch: accounts, slots, codes, nodes, the block, what it changed, and which block the state now belongs to. `kv` writes a batch with a checksum, so either all of it counts afterwards or nothing. The root is compared before anything is written.
 
 The file `FORMAT` beside the database has the number of the format. `pkg/store/format.blood` reads it before anything else, and writes it into a new folder before the database is there. A folder with a higher number, or one below the oldest that the program knows, doesn't open: the client says which version it needs, and changes nothing. A folder without the file is from before there was a number. Whoever makes a change that an older program can't read raises `FORMAT`, and also `OLDEST_FORMAT` if the new program can't go on with older folders.
 
-`kv` refuses to open if a sector of its log is missing and a later one is there, since it takes that for damage. A power cut can do this to the batch that was being written. `pkg/store/repair.blood` then keeps all whole batches and puts the rest into a file `lost-N`. If a whole batch comes after the bad place, it is real damage, and the store doesn't open.
+### What is on the disk when
 
-`store.settings()` are the settings for a client: a large table in memory, and a sync that keeps the order of the writes but doesn't wait for the disk's own cache. So a power cut may cost the last blocks, which the consensus client then sends again, but never leaves a state between two blocks. A file has up to 64 MB, so a state of 350 GB has about 5,500 of them.
+A block has its answer once its batch is in the log's file, before it is synced (`pkg/store/sync.blood`). From then on it outlives the client, however that ends. A loss of power can still take it, until the client has synced the log, which it does right after the answer and beside everything else. Then the client starts with an older head, and gets the lost blocks from the consensus client again. These rules hold:
+
+- **One log.** Blocks, moves of the state, the choice of the head and the index of transactions are batches in the same log. What comes later never counts without what came before, so a choice of the head is never there without its block.
+- **At most 16 blocks or 64 MB wait for their sync.** Then the next batch waits for the sync that is under way, and begins one itself only if that wasn't enough. So if the disk is slower than the blocks, the blocks wait for it, and the client says so once. 16 blocks are three minutes of the main network, which a consensus client gives again in seconds, and 64 MB are about three of the largest: a block has up to 8 MB, its receipts can have as much again, and what it changes is a few MB.
+- **Nothing old goes before the new is safe.** The old log is synced in full before the first batch goes into a new one, and a table counts only after that. What a block replaces, such as old records of changes, is deleted in the block's own batch.
+- **A sync that fails ends all writes.** The next block gets an error and not `VALID`, and the client says that it has to start again. A second sync proves nothing: Linux tells of a failed write only once to each open file, and may have dropped the bytes. So nobody opens the log anew to sync it while another sync is under way, and the one who syncs beside the answers keeps it open from one sync to the next.
+- **Whoever has no such syncer syncs each batch**, as `apps/replay` and the tests do.
+
+After a loss of power any sector that wasn't synced can be missing, also one of an earlier batch while a later batch is whole. `kv` refuses to open such a log, since it can't tell it from a damaged disk. So each batch says up to which entry the log was synced when it was written. `pkg/store/repair.blood` keeps all batches before the first gap and puts the rest into a file `lost-N`. But if a later batch says that the place of the gap had been synced, it wasn't the power, and the store doesn't open. Each batch also has a secret number of this store in it, since otherwise somebody could send a transaction whose bytes look like such a batch.
+
+What this can't see: a log that ends exactly between two batches looks whole, so the client has an older head then without a word about it. And if the system drops bytes after a failed write, a client that starts again may read them from memory and take them for written.
+
+`store.settings()` are the settings for a client: a large table in memory, and syncs that keep the order of the writes but don't wait for the disk's own cache. A file has up to 64 MB, so a state of 350 GB has about 5,500 of them.
 
 **Nobody waits for the housekeeping.** Two tasks do it beside the blocks (`live.keep_house` and `live.keep_files`): one writes the table in memory to a file when it is full enough, the other merges files. Each has the lock of the database only for moments: to put the full table aside and begin a new log, and to change the list of files (`vendor/kv/beside.blood`). Everything else happens without it. If the housekeeping is far behind, batches wait a little longer each, up to 40 ms, and only at 40 files for a merge.
 
