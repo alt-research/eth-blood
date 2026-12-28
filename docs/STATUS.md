@@ -77,7 +77,7 @@ Lighthouse and Teku drive ethblood on a private network that begins with Osaka, 
 | Three nodes on one network, with transactions to each: ethblood behind Lighthouse, ethblood behind Teku 26.12.1, and Geth 1.17.12 behind Lighthouse | 271 blocks, of which the two ethblood have built 131, with 5,386 transactions of all five types, 854 blobs and 7,118 logs. Blocks, headers and receipts as JSON and as bytes, logs, 549 transactions, 260 proofs, balances and codes, 15 calls and estimates: no difference between either ethblood and Geth |
 | Two nodes before that: ethblood behind Lighthouse, and behind Teku, beside Geth | 243 blocks with 3,625 transactions, and 186 with 2,104. No difference, but 4 calls and 4 estimates in the first run asked ethblood for a state more than 128 blocks back, which it doesn't have |
 | ethblood killed, both stopped, its folder lost, both folders lost | Comes back to the head by itself each time, in 5 to 30 seconds for up to 157 blocks. If a folder is lost, it needs another node to fetch from |
-| Reads while a block runs that takes 0.35 s on a laptop, and 0.7 to 1.3 s on a busy server | Blocks, receipts, logs, waiting transactions and `getBlobs` take 6 ms at most. What needs the state still waits |
+| Reads while a block runs that takes 0.35 s on a laptop, and 0.7 to 1.3 s on a busy server | Blocks, receipts, logs, waiting transactions and `getBlobs` take 6 ms at most, but in one run 63 ms once. What needs the state still waits |
 
 A block that needs something that this client lacks gets `SYNCING`, never `VALID`.
 
