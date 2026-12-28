@@ -135,7 +135,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 | Blocks of the main network with witnesses | 147 of 147 are valid |
 | Random blocks, against eth-rattle | 352,880 random blocks and 360,000 changed official tests: both clients say the same of each |
 | Random chains with branches (`tools/random-chains.py`), in a random order, with SIGTERM and SIGKILL, beside eth-rattle | 100 trees with 9,986 valid and 2,370 invalid blocks, 1,561 changes to another branch, 151 stops by SIGTERM and 844 by SIGKILL: 651,000 answers checked, none wrong |
-| Whole files that come in and ranges that go, as with a state from other nodes (`tools/crash.sh … fill`, `tools/torn-fill.py`) | 1,200 kills and 4,000 power cuts: every step that was done is there, and none is there in part |
+| Whole files that come in and ranges that go, as with a state from other nodes (`tools/crash.sh … fill`, `tools/torn-fill.py`) | 900 kills and 2,000 power cuts: every step that was done is there, and none is there in part. With blocks instead, 450 more kills were sound too |
 | Readers beside everything that changes the database (`pkg/store/many_tests.blood`) | 12 readers and 3,000 batches on real files, 8 seeds, with 32 buffers and with 2: each answer right |
 | One changed file of the database | 2,000 tries: never a wrong answer, and never a loss without a word |
 | Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed. Of 29 faults in the parts for branches and saving, the random chains find 28; the last one has no effect |

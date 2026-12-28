@@ -309,9 +309,9 @@ tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
 | One of these for each file by itself | 1,108 | 1,108 | 0 |
 | Everything | 402 | 402 | 0 |
 
-"All right" means that no chosen block was lost either. These cuts were made before the fourth near changed names was added. With it, 3,000 more cuts of a program with the storage that flushes and merges beside the database (not on main then) were all right too, 433 of its 6,000 databases with two logs.
+"All right" means that no chosen block was lost either. These cuts were made before the fourth near changed names was added. With it, and with the storage that flushes and merges beside the database, 3,000 more cuts were all right too.
 
-With that same program, 900 cut or missing logs gave no wrong answer. 190 were refused, 487 came back with an older head and said so, and 165 had lost nothing. The other 58 came back with an older choice of the head without a word: the cut was exactly between two choices, and nobody can see that.
+600 cut or missing logs of that same program gave no wrong answer. 131 were refused, 321 came back with an older head and said so, and 113 had lost nothing. The other 35 came back with an older choice of the head without a word: the cut was exactly between two choices, and nobody can see that.
 
 | Mixed: the client | Times |
 |---|---:|
@@ -336,8 +336,8 @@ The state of another node doesn't come in blocks. It comes in whole files with r
 
 | 28 December 2026 | Times | Wrong |
 |---|---:|---:|
-| Kills | 1,200 | 0 |
-| Power cuts | 4,000 | 0 |
+| Kills | 900 | 0 |
+| Power cuts | 2,000 | 0 |
 | Power cuts, if new files aren't synced | 300 | 252 |
 | Power cuts, if the folder isn't synced before the new list of files counts | 300 | 0 |
 
