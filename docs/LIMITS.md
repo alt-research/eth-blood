@@ -28,6 +28,7 @@ All in [`pkg/net/limits.blood`](../pkg/net/limits.blood), if no other file is na
 | Entries of any list of `eth` (`pkg/wire/eth.blood`) | 65,536 | - |
 | Transactions in a body | The gas of its block / 12,000 | - |
 | Entries of an answer of `snap`, nodes in a proof, bytes of a node and of a code (`pkg/wire/snap.blood`) | 131,072, 130, 1,024, 1 MiB | - |
+| While a state is fetched: what waits in memory or is on its way, nodes of earlier states, questions under way at one node and at all, the longest answer that is asked for (`pkg/snap`) | 128 MiB, 64 MiB, 4, 32, 512 KiB | - |
 | Answer that this node gives | Ends at 2 MiB, never above 10 MiB | 2 MiB |
 | Transactions that this node wants, and those of one node | 16,384, 4,096 | Geth 4,096 of one node |
 | Transactions that can't be right | 3, then the connection ends | - |
@@ -133,16 +134,13 @@ A cut or changed file ends in a clear error or an older head, never in a wrong a
 
 ## Which of these a test holds
 
-On 29 December 2026 each of 145 limits and times was taken away, one at a time, and the tests of its package ran. 141 make a test fail. Most of the tests have the plain number and not the constant's name, so a change of the limit fails as well.
+On 29 December 2026 each of 157 limits and times was taken away, one at a time, and the tests of its package ran. 156 make a test fail. Most of the tests have the plain number and not the constant's name, so a change of the limit fails as well.
 
-What no test holds:
+The one that is left is 1,000,000 entries in a list of a payload. It isn't needed: a request can't have more values than that. It is there since the function that reads a list wants a number.
 
-- `MOST_OLDER` and `MOST_MISSES` in `pkg/peers/gather.blood`: how many headers the search for older blocks holds, and how often a node may lack one.
-- The 1,000 sessions of discovery v5. The tests of `vendor/discv5` set fewer.
-- The connections of both ports and their times for slow callers. They are numbers that Blood's HTTP gets, and `tools/drive.py` tries the connections.
-- 1,000,000 entries in a list of a payload. It isn't needed: a request can't have more values than that. It is there since the function that reads a list wants a number.
+Two things aren't among the 157. The connections of both ports and their times for slow callers are numbers that Blood's HTTP gets, and `tools/drive.py` tries the connections. And some numbers in `pkg/snap` only make the sync quicker: how long it waits for a late answer, how large the first questions are, and how many rows pass in one step.
 
-The tests are in `limits_tests.blood` of `pkg/net`, `pkg/wire`, `pkg/peers`, `pkg/live` and `pkg/rpc`, in `pkg/net/table_limits_tests.blood`, `pkg/rpc/sizes_tests.blood`, `pkg/rpc_server/waits_tests.blood`, and beside what they are about.
+The tests are in `limits_tests.blood` of `pkg/net`, `pkg/wire`, `pkg/peers`, `pkg/snap`, `pkg/live` and `pkg/rpc`, in `pkg/net/table_limits_tests.blood`, `pkg/rpc/sizes_tests.blood`, `pkg/rpc_server/waits_tests.blood`, and beside what they are about.
 
 Some limits were also tried on a running client, on this machine only:
 
