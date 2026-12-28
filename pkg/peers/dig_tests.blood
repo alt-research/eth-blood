@@ -28,18 +28,33 @@ priv fn busy_chain(count: u64) -> net.Memory fails { wire.Bad } {
     m
 }
 
-/// What the task with the sockets would do for these nodes. It says how often it was asked while the office was behind.
+/// The highest block that a question is about
+priv fn highest_of(q: net.Question) -> u64 {
+    let blocks: Vec<net.Facts> = match q { .OldBodies(all) => all.clone(), .OldReceipts { blocks, .. } => blocks.clone(), _ => [] }
+    if blocks.is_empty() { std.u64.MAX } else { blocks[0].number }
+}
+
+/// What the task with the sockets would do for these nodes, and how often it was asked. Nobody gets a block below 48 before others can hear
+/// that those from 64 on are here.
 priv fn play_sockets(o: Office, others: Vec<past.Other>, is_over: std.sync.Shared<std.sync.Semaphore>, asked: std.sync.Shared<std.sync.Atomic<u64>>)
     needs { net.Chain, std.sys.Clock } fails { TooLate, wire.Bad }
 {
     let end = now_ms() + 5000
+    let waiting: Vec<past.Order> = []
     while !(is_over.with { s => s.try_acquire_one() }) {
         if now_ms() > end { fail TooLate { } }
-        let out: Vec<past.Order> = o.at_desk { d =>
+        let (out, oldest): (Vec<past.Order>, u64) = o.at_desk { d =>
             d.old.others = others.clone()
-            std.mem.take(mut d.old.out)
+            (std.mem.take(mut d.old.out), d.oldest)
         }
-        for order in move out {
+        waiting.append_move(move out)
+        let i: u64 = 0
+        while i < waiting.len() {
+            if highest_of(waiting[i].question) < 48 && oldest > 64 {
+                i += 1
+                continue
+            }
+            let order = waiting.remove(i) ?? break
             let _ = asked.with { a => a.fetch_add(1, .AcqRel) }
             let past.Order { conn, id, question } = move order
             // The node has numbers of its own for its questions.
@@ -55,6 +70,8 @@ priv fn play_sockets(o: Office, others: Vec<past.Other>, is_over: std.sync.Share
 
 test "old blocks are fetched beside the rest, and others hear of each stretch" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        // There is room for the bodies of a few blocks only.
+        let room: u64 = 4000
         let chain = busy_chain(100)?
         let first_block = chain.blocks[0].facts.hash
         let loft = std.sync.Shared.new_mutex<past.Loft>(past.Loft.new(90, chain.blocks[90].facts.parent, 0, 16, 2))
@@ -77,7 +94,7 @@ test "old blocks are fetched beside the rest, and others hear of each stretch" {
             provide { past.Attic.Loft(loft.share()), net.Chain.Memory(world.share()) } {
                 let _ = all {
                     {
-                        office.dig()
+                        office.dig(room)
                         is_over.with { s => s.release(1) }
                     }
                     play_sockets(office, others, is_over, asked)?
@@ -90,11 +107,13 @@ test "old blocks are fetched beside the rest, and others hear of each stretch" {
                     }
                 }
             }
-            assert (asked.with { a => a.load(.Acquire) }) > 3
+            // If what is written still counted, each block would be asked for by itself.
+            let count = asked.with { a => a.load(.Acquire) }
+            assert count > 10 && count < 80
             assert office.at_desk { d => !d.old.is_on && d.oldest == 0 }
         }?
         loft.with_mutex { l =>
-            assert l.lowest == 0 && l.blocks.len() == 89 && l.finished == 6
+            assert l.lowest == 0 && l.blocks.len() == 89 && l.finished == 6 && l.refused == 0
             assert l.places[0] is .None && l.places[1] is .None
         }
     }
@@ -102,6 +121,7 @@ test "old blocks are fetched beside the rest, and others hear of each stretch" {
 
 test "a store that doesn't take the old blocks isn't asked forever, and one that wants fewer by now is no fault" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let room = past.MOST_HELD
         for (refuses, later, lowest) in [(false, 50u64, 48u64), (false, 96, 90), (true, 0, 90)] {
             let chain = busy_chain(100)?
             let first_block = chain.blocks[0].facts.hash
@@ -121,7 +141,7 @@ test "a store that doesn't take the old blocks isn't asked forever, and one that
                 provide { past.Attic.Loft(loft.share()), net.Chain.Memory(world.share()) } {
                     let _ = all {
                         {
-                            office.dig()
+                            office.dig(room)
                             is_over.with { s => s.release(1) }
                         }
                         play_sockets(office, [past.Other { conn: 1, earliest: 0, latest: 100 }], is_over, asked)?
@@ -137,7 +157,21 @@ test "a store that doesn't take the old blocks isn't asked forever, and one that
                 }
                 assert office.at_desk { d => !d.old.is_on && d.oldest == lowest }
             }?
-            assert loft.with_mutex { l => l.lowest == lowest && l.places[0] is .None && l.places[1] is .None }
+            assert loft.with_mutex { l => l.lowest == lowest && l.refused <= 1 && l.places[0] is .None && l.places[1] is .None }
         }
     }
+}
+
+test "each answer goes to whoever has asked" {
+    with_tale { office, _tale, _first =>
+        office.at_desk { d =>
+            d.mail.under_way = [(1, 10, 100)]
+            d.old.under_way = [(1, 11, 5), (2, 10, 6)]
+            d.took(1, 10, .Some(.Headers([])))
+            d.took(1, 11, .None)
+            d.took(3, 10, .None)
+        }
+        assert office.at_desk { d => d.mail.letters.len() == 1 && d.mail.letters[0] is .Reply { id: 100, reply: .Some(_) } }
+        assert office.at_desk { d => d.old.letters.len() == 1 && d.old.letters[0].0 == 5 && d.old.under_way == [(2, 10, 6)] }
+    }?
 }

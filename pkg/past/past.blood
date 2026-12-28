@@ -30,8 +30,8 @@ priv const ASKED_OF_ALL: u64 = 32
 priv const ANSWER_SIZE: u64 = 0x10_0000
 priv const BLOCKS_AT_ONCE: u64 = 128
 priv const HEADERS_AT_ONCE: u64 = 512
-/// Bytes of bodies and receipts that are here and not written yet
-priv const MOST_HELD: u64 = 0x400_0000
+/// How many bytes of bodies and receipts may be here and not written yet, or on the way
+pub const MOST_HELD: u64 = 0x400_0000
 /// How long a node isn't asked again that didn't give anything, in milliseconds, and how often that may happen in a row. It has said that it
 /// has the blocks.
 priv const REST_TIME: u64 = 10_000
@@ -86,20 +86,24 @@ priv enum Asked { Headers, Side { side: Side, numbers: Vec<u64> } }
 /// `goes_on` if it is for the rest of a block's receipts
 priv struct Ticket { id: u64, conn: u64, asked: Asked, goes_on: bool }
 
+/// How the blocks are kept: how many stretches may be under way, how many blocks each has, and how many bytes may be here or on the way
+@derive(Copy)
+pub struct Frame { pub places: u64, pub size: u64, pub room: u64 = MOST_HELD }
+
+/// Where the stretch with a block begins. The first block of a chain belongs to none, since it is always here.
+pub fn begin_of(number: u64, size: u64) -> u64 { std.num.max(number / size * size, 1) }
+
 pub struct Past {
     /// The block whose header comes next, and its hash. After the first block there is none.
     next: Option<(u64, [u8; 32])>
     first_block: [u8; 32]
-    /// How many stretches may be under way
-    most: u64
+    frame: Frame
     stretches: Vec<Stretch>
     hands: Vec<Hand>
     tickets: Vec<Ticket>
     last_id: u64
     turn: u64
     held: u64
-    /// How much may be here or on the way
-    room: u64
     /// How long bodies and receipts of a block mostly are
     guess: [u64; 2]
     /// Nodes that say they have these blocks and don't give them
@@ -109,15 +113,15 @@ pub struct Past {
 priv fn index_of(s: Side) -> u64 { match s { .Body => 0, .Receipts => 1 } }
 
 /// Begins with the block before the lowest one that is here. `first_block` is the hash of the chain's first block.
-pub fn Past.new(lowest: u64, parent: [u8; 32], first_block: [u8; 32], places: u64) -> Past requires places > 0 {
+pub fn Past.new(lowest: u64, parent: [u8; 32], first_block: [u8; 32], frame: Frame) -> Past requires frame.places > 0 && frame.size > 0 {
     Past {
-        next: if lowest <= 1 { .None } else { .Some((lowest - 1, parent)) }, first_block, most: places, stretches: [], hands: [], tickets: [],
-        last_id: 0, turn: 0, held: 0, room: MOST_HELD, guess: [FIRST_GUESS, FIRST_GUESS], useless: [],
+        next: if lowest <= 1 { .None } else { .Some((lowest - 1, parent)) }, first_block, frame, stretches: [], hands: [], tickets: [],
+        last_id: 0, turn: 0, held: 0, guess: [FIRST_GUESS, FIRST_GUESS], useless: [],
     }
 }
 
-/// Whether nothing is under way and nothing more is wanted. `bottom` is where the last wanted stretch begins.
-pub fn Past.is_over(p: Past, bottom: u64) -> bool { p.stretches.is_empty() && !p.wants_headers(bottom) }
+/// Whether nothing is under way and nothing more is wanted. `wanted` is the oldest wanted block.
+pub fn Past.is_over(p: Past, wanted: u64) -> bool { p.stretches.is_empty() && !p.wants_headers(wanted) }
 
 /// The next header that is missing, for people
 pub fn Past.at(p: Past) -> u64 { if p.next is .Some(it) { it.0 } else { 0 } }
@@ -181,12 +185,12 @@ priv fn Stretch.seek(mut s: Stretch, k: u64) -> Option<u64> {
 }
 
 /// All that can be asked now
-pub fn Past.ask(mut p: Past, bottom: u64, now: u64) -> Vec<Order> {
+pub fn Past.ask(mut p: Past, wanted: u64, now: u64) -> Vec<Order> {
     let out: Vec<Order> = []
-    if p.wants_headers(bottom) && !p.tickets.any({ it => it.asked is .Headers }) && p.next is .Some((number, hash)) {
+    if p.wants_headers(wanted) && !p.tickets.any({ it => it.asked is .Headers }) && p.next is .Some((number, hash)) {
         if p.choose(number, now) is .Some(i) {
             let start = wire.Start.Hash(hash)
-            let limit = std.num.min(HEADERS_AT_ONCE, number + 1 - std.num.max(std.num.min(bottom, number), 1))
+            let limit = std.num.min(HEADERS_AT_ONCE, number + 1 - begin_of(number, p.frame.size))
             let question = net.Question.Headers(wire.GetHeaders { id: 0, start, limit, skip: 0, is_reverse: true })
             out.push(p.order(i, move question, Asked.Headers, false))
         }
@@ -215,7 +219,7 @@ priv fn Past.ask_side(mut p: Past, mut out: Vec<Order>, now: u64) -> bool {
         // The first block that is missing may always be asked for, or else all others could wait for it forever.
         let is_next = is_first && from == p.stretches[j].given
         is_first = false
-        let is_full = p.held + p.tickets.len() * ANSWER_SIZE >= p.room
+        let is_full = p.held + p.tickets.len() * ANSWER_SIZE >= p.frame.room
         if is_full && !is_next { return false }
         let i = p.choose(p.stretches[j].last - from, now) ?? return false
         let most = if is_full { 1 } else { std.num.clamp(ANSWER_SIZE / p.guess[k], 1, BLOCKS_AT_ONCE) }
@@ -265,13 +269,13 @@ priv fn Past.choose(mut p: Past, number: u64, now: u64) -> Option<u64> {
 }
 
 /// Whether there is room for more headers, and any are wanted
-priv fn Past.wants_headers(p: Past, bottom: u64) -> bool {
+priv fn Past.wants_headers(p: Past, wanted: u64) -> bool {
     let .Some((number, _)) = p.next else { return false }
     if !p.stretches.is_empty() {
         let s: view Stretch = p.stretches[p.stretches.len() - 1]
         if s.steps.len() < s.last + 1 - s.first { return true }
     }
-    p.stretches.len() < p.most && number >= bottom
+    p.stretches.len() < p.frame.places && number >= begin_of(wanted, p.frame.size)
 }
 
 priv fn Past.facts_of(p: Past, number: u64) -> Option<net.Facts> {
@@ -312,13 +316,13 @@ priv fn Past.free(mut p: Past, number: u64, k: u64, conn: u64) {
     if p.stretches[j].steps[i].asked[k] == conn { p.stretches[j].free(i, k) }
 }
 
-/// Takes an answer. `net` has checked it against the headers. `begins_at` says where the stretch with a number begins.
-pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64, begins_at: (u64) -> u64) fails { NoAttic } {
+/// Takes an answer. `net` has checked it against the headers.
+pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64) fails { NoAttic } {
     let .Some(t) = move p.end_ticket(id) else { return }
     let given: u64 = 0
     match move reply {
         .Headers(headers) => {
-            for it in headers { p.take_header(it, begins_at)? }
+            for it in headers { p.take_header(it)? }
             given = headers.len()
         }
         .OldBodies(all) => given = p.take_sides(t, .Body, all)
@@ -357,7 +361,7 @@ pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64, begins_a
 }
 
 /// The header that was wanted next
-priv fn Past.take_header(mut p: Past, header: Vec<u8>, begins_at: (u64) -> u64) fails { NoAttic } {
+priv fn Past.take_header(mut p: Past, header: Vec<u8>) fails { NoAttic } {
     let (number, hash) = p.next ?? return
     let facts = net.read_facts(header) ?? return
     // An answer to an older question
@@ -367,7 +371,7 @@ priv fn Past.take_header(mut p: Past, header: Vec<u8>, begins_at: (u64) -> u64) 
         let s: view Stretch = p.stretches[p.stretches.len() - 1]
         s.steps.len() == s.last + 1 - s.first
     }
-    if is_new { p.stretches.push(Stretch { first: std.num.max(begins_at(number), 1), last: number, steps: [], from: [0, 0], given: 0, is_closed: false }) }
+    if is_new { p.stretches.push(Stretch { first: begin_of(number, p.frame.size), last: number, steps: [], from: [0, 0], given: 0, is_closed: false }) }
     let step = Step { facts, header: header.clone(), sides: [[], []], asked: [0, 0] }
     // Nobody has to be asked for nothing.
     let has_withdrawals = facts.withdrawals is .Some(root) && root != NO_TRIE
@@ -395,7 +399,6 @@ priv fn Past.take_sides(mut p: Past, t: Ticket, side: Side, all: Vec<Option<Vec<
         count += 1
         size += bytes.len()
         let (j, i) = p.find(numbers[n]) ?? continue
-        if !p.stretches[j].steps[i].sides[k].is_empty() { continue }
         p.held += bytes.len()
         p.stretches[j].steps[i].sides[k] = bytes.clone()
     }
@@ -429,16 +432,18 @@ pub fn Past.give(mut p: Past, first: u64) -> Option<Whole> {
 /// A block of this size that `give` gave isn't in memory any more.
 pub fn Past.wrote(mut p: Past, size: u64) { p.held -= std.num.min(size, p.held) }
 
-/// Whether all blocks of a stretch have been given away. This says so only once.
-pub fn Past.close(mut p: Past, first: u64) -> bool {
-    let j = p.stretches.find_index({ s => s.first == first }) ?? return false
-    let s: view Stretch = p.stretches[j]
-    if s.is_closed || s.given < s.last + 1 - s.first { return false }
-    p.stretches[j].is_closed = true
-    true
+/// The stretch in front, once all its blocks have been given away. This says so only once. Those after it have to wait for
+/// `Past.finished`.
+pub fn Past.close(mut p: Past) -> Option<u64> {
+    if p.stretches.is_empty() { return .None }
+    let s: view Stretch = p.stretches[0]
+    if s.is_closed || s.given < s.last + 1 - s.first { return .None }
+    let first = s.first
+    p.stretches[0].is_closed = true
+    .Some(first)
 }
 
-/// The first stretch is written.
+/// This stretch is written.
 pub fn Past.finished(mut p: Past, first: u64) {
     p.stretches.retain { s => s.first != first }
 }

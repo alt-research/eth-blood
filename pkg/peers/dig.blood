@@ -100,17 +100,15 @@ priv fn do_work(place: u64, move work: Work, bench: std.sync.Shared<std.sync.Mut
     }
 }
 
-/// Where the last wanted stretch begins
-priv fn bottom_now() -> u64 needs { past.Attic } { std.num.max(past.Attic.begins_at(past.Attic.wanted()), 1) }
-
 /// Fetches all old blocks that are wanted and missing, and returns when they are here. If the disk or the chain doesn't let it go on, it says
-/// so and stops until the client starts again. No state may be on its way from others then.
-pub fn Office.dig(o: Office) needs { past.Attic, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+/// so and stops until the client starts again. No state may be on its way from others then. `room` says how many bytes may be in memory.
+pub fn Office.dig(o: Office, room: u64) needs { past.Attic, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     try {
         let has_begun = false
         while !std.tasks.scope_cancelled() {
             let (lowest, parent) = past.Attic.lowest()?
-            let bottom = bottom_now()
+            let wanted = past.Attic.wanted()
+            let bottom = past.begin_of(wanted, past.Attic.size())
             o.at_desk { d => d.oldest = lowest }
             if lowest <= bottom {
                 if has_begun { std.sys.Stdio.eprintln("all old blocks that are wanted are here, from $lowest on") }
@@ -118,10 +116,11 @@ pub fn Office.dig(o: Office) needs { past.Attic, std.sys.Clock, std.sys.Stdio, s
             }
             if !has_begun { std.sys.Stdio.eprintln("fetching the blocks from ${lowest - 1} back to $bottom from other nodes") }
             has_begun = true
-            let p = past.Past.new(lowest, parent, o.at_desk { d => d.first_block }, past.Attic.places())
+            let frame = past.Frame { places: past.Attic.places(), size: past.Attic.size(), room }
+            let p = past.Past.new(lowest, parent, o.at_desk { d => d.first_block }, frame)
             o.dig_and_write(mut p)?
             // A stretch may not count because fewer blocks are wanted by now. If nothing has changed, it would go on like this forever.
-            if past.Attic.lowest()?.0 == lowest && bottom_now() == bottom && !std.tasks.scope_cancelled() {
+            if past.Attic.lowest()?.0 == lowest && past.Attic.wanted() == wanted && !std.tasks.scope_cancelled() {
                 fail past.NoAttic { why: "the store doesn't take them" }
             }
         }
@@ -159,7 +158,7 @@ priv fn Office.dig_with(o: Office, mut p: past.Past, count: u64, bench: std.sync
     // Which stretch each place has
     let places: Vec<Option<u64>> = Vec.filled(count, .None)
     let (said, helped) = (now_ms(), now_ms())
-    let bottom = bottom_now()
+    let wanted = past.Attic.wanted()
     while !std.tasks.scope_cancelled() {
         let now = now_ms()
         let (others, letters, is_behind): (Vec<past.Other>, Vec<(u64, Option<net.Reply>)>, bool) = o.at_desk { d =>
@@ -169,7 +168,7 @@ priv fn Office.dig_with(o: Office, mut p: past.Past, count: u64, bench: std.sync
         let is_idle = letters.is_empty()
         for it in move letters {
             let (id, reply) = move it
-            if move reply is .Some(it) { p.take(id, move it, now) { number => past.Attic.begins_at(number) }? } else { p.miss(id, now) }
+            if move reply is .Some(it) { p.take(id, move it, now)? } else { p.miss(id, now) }
         }
         let (written, finished, fault): (u64, Vec<(u64, bool)>, Option<str>) = bench.with_mutex { b =>
             (std.mem.replace(mut b.written, 0), std.mem.take(mut b.finished), b.fault.clone())
@@ -182,12 +181,12 @@ priv fn Office.dig_with(o: Office, mut p: past.Past, count: u64, bench: std.sync
             places[place] = .None
             let lowest = past.Attic.lowest()?.0
             o.at_desk { d => d.oldest = lowest }
-            bottom = bottom_now()
+            wanted = past.Attic.wanted()
         }
         pass_work(mut p, mut places, bench)
-        if p.is_over(bottom) { return }
+        if p.is_over(wanted) { return }
         // The blocks after the head go first.
-        let orders = if is_behind { [] } else { p.ask(bottom, now) }
+        let orders = if is_behind { [] } else { p.ask(wanted, now) }
         let useless = p.take_useless()
         if !orders.is_empty() || !useless.is_empty() {
             o.desk.with_mutex { d =>
@@ -218,8 +217,7 @@ priv fn pass_work(mut p: past.Past, mut places: Vec<Option<u64>>, bench: std.syn
         let first = places[i] ?? continue
         let out: Vec<Work> = []
         while move p.give(first) is .Some(it) { out.push(.Add(move it)) }
-        // A stretch can be finished only after those above it.
-        if first == all[0] && p.close(first) { out.push(.Finish) }
+        if first == all[0] && p.close() is .Some(_) { out.push(.Finish) }
         if !out.is_empty() { bench.with_mutex { b => b.queues[i].append_move(move out) } }
     }
 }
