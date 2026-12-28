@@ -112,6 +112,31 @@ priv fn Sync.go_on(mut s: Sync, to: Side, most: u64, is_end: bool, mut now: u64)
     left
 }
 
+/// Starts, and stops after so many steps. Whether there was anything left to do
+priv fn begin(old: Side, steps: u64, mut now: u64) -> bool needs { Stock } fails { Trouble, wire.Bad } {
+    let s = open_small()?
+    s.go_on(old, steps, true, mut now)? == 0
+}
+
+/// Goes on where the stop was, with the other state. Whether that is what is here in the end
+priv fn go_on_with(new: Side, mut now: u64) -> bool needs { Stock } fails { Trouble, wire.Bad } {
+    let s = open_small()?
+    let _ = s.go_on(new, 100_000, true, mut now)?
+    copy_of_stock()?.fits(new.ideal)
+}
+
+/// `begin`, or without a number of steps `go_on_with`, in the database of this folder. It is opened for that, with small tables, and closed
+/// afterwards.
+priv fn in_store(dir: str, to: Side, steps: Option<u64>, mut now: u64) -> bool needs { std.sys.Fs }
+    fails { Trouble, wire.Bad, kv.Error, store.Broken } {
+    let s = store.Store.open(dir, kv.Config { memtable_bytes: 0x1_0000 })?
+    defer s.close_quiet()
+    s.begin_fill()?
+    let f = s.filler()
+    defer f.close_quiet()
+    provide { Stock.Table(f) } { if steps is .Some(it) { begin(to, it, mut now)? } else { go_on_with(to, mut now)? } }
+}
+
 /// Each stop is a new number of steps, until the first state is whole before that.
 test "a stop at any step, and then a state that lacks something" {
     let old = side(.None)?
@@ -121,21 +146,42 @@ test "a stop at any step, and then a state that lacks something" {
         for steps in 0..400 {
             let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
             defer std.sync.Shared.release_mutex(move shelf)
-            let is_through = provide { Stock.Shelf(shelf.share()) } {
-                let now: u64 = 0
-                let first = open_small()?
-                let left = first.go_on(old, steps, true, mut now)?
+            let now: u64 = 0
+            let is_stopped = provide { Stock.Shelf(shelf.share()) } {
+                let is_stopped = begin(old, steps, mut now)?
                 assert shelf.with_mutex { s => s.keeps_rule() }
-                let second = open_small()?
-                let _ = second.go_on(new, 100_000, true, mut now)?
-                assert copy_of_stock()?.fits(new.ideal)
-                left > 0
+                assert go_on_with(new, mut now)?
+                is_stopped
             }
-            if is_through { break }
+            if !is_stopped { break }
             stops += 1
         }
     }
     assert stops > 150
+}
+
+/// This takes a second for each stop. With 1 here and more time, all of them come.
+priv const EVERY: u64 = 13
+
+test "some of these stops in the client's own database" {
+    provide { std.sys.MemFs } {
+        let old = side(.None)?
+        let stops: u64 = 0
+        for i in 0..LOSSES.len {
+            let what = LOSSES[i]
+            let new = side(.Some(what))?
+            for k in 0..400 {
+                let steps = i * 5 % EVERY + k * EVERY
+                let dir = "/$what-$steps"
+                let now: u64 = 0
+                let is_stopped = in_store(dir, old, .Some(steps), mut now)?
+                assert in_store(dir, new, .None, mut now)?
+                if !is_stopped { break }
+                stops += 1
+            }
+        }
+        assert stops > 10
+    }
 }
 
 /// The same without a stop: the other state comes while the program runs.

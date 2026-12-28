@@ -33,17 +33,29 @@ pub enum Table { Accounts, Slots, Nodes, SlotNodes }
 
 priv fn Table.letter(t: Table) -> u8 { match t { .Accounts => 0x61, .Slots => 0x73, .Nodes => 0x41, .SlotNodes => 0x53 } }
 
-/// Rows of one table. A key is what comes after the letter of the table in `keys.blood`.
-pub struct RowBatch { priv table: Table, priv batch: kv.WriteBatch, pub size: u64 }
+/// A file with rows of one table, for `Filler.add_files`. A key is what comes after the letter of the table in `keys.blood`, and each
+/// comes after the one before.
+pub linear struct RowFile { priv file: kv.FileMaker, priv key: Vec<u8> }
 
-pub fn RowBatch.new(table: Table) -> RowBatch { RowBatch { table, batch: kv.WriteBatch.new(), size: 0 } }
+pub fn Filler.new_file(f: Filler, t: Table) -> RowFile needs { std.sys.Fs } fails { kv.Error } {
+    RowFile { file: f.db.new_file()?, key: [t.letter()] }
+}
 
-pub fn RowBatch.add(mut b: RowBatch, key: [u8], value: [u8]) {
-    let whole: Vec<u8> = Vec.with_capacity(key.len + 1)
-    whole.push(b.table.letter())
-    whole.push_bytes(key)
-    b.batch.put(whole, value)
-    b.size += whole.len() + value.len
+pub fn RowFile.add(mut r: RowFile, key: [u8], value: [u8]) needs { std.sys.Fs } fails { kv.Error } {
+    r.key.truncate(1)
+    r.key.push_bytes(key)
+    r.file.add(r.key, value)?
+}
+
+/// Brings it to the disk. None if it has no rows.
+pub fn RowFile.finish(move r: RowFile) -> Option<kv.NewFile> needs { std.sys.Fs } fails { kv.Error } {
+    let RowFile { file, .. } = move r
+    file.finish()?
+}
+
+pub fn RowFile.leave(move r: RowFile) needs { std.sys.Fs } {
+    let RowFile { file, .. } = move r
+    file.leave()
 }
 
 /// Beside the head's record
@@ -123,52 +135,45 @@ pub fn Filler.write(f: Filler, b: FillBatch) needs { std.sys.Fs } fails { kv.Err
 
 pub fn Filler.note(f: Filler) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } { f.db.get(note_key())? }
 
-pub fn Filler.write_rows(f: Filler, b: RowBatch) needs { std.sys.Fs } fails { kv.Error } { if b.size > 0 { f.db.write_batch(b.batch)? } }
+/// Takes all of these files, or none. When it returns they are on the disk, and so is all that was written before. False if something
+/// lies between the first and the last key of one of them already.
+pub fn Filler.add_files(f: Filler, move files: Vec<kv.NewFile>) -> bool needs { std.sys.Fs } fails { kv.Error } { f.db.add_files(move files)? }
+
+priv fn range_of(move first: Vec<u8>, table: u8) -> kv.KeyRange {
+    // Longer than any key
+    let last: Vec<u8> = Vec.filled(80, 0xffu8)
+    last[0] = table
+    kv.KeyRange { first: move first, last: move last }
+}
 
 /// Takes out every leaf from this slot of this account on, that account itself, and all after it. Every node goes that has a key from
 /// there on below it.
 pub fn Filler.clear_from(f: Filler, account: uint.U256, slot: uint.U256) needs { std.sys.Fs } fails { kv.Error } {
-    let batch = kv.WriteBatch.new()
-    if !account.is_zero() { for depth in 0..65 { batch.delete(node_key(.None, mpt.Place.new(account, depth))) } }
-    if !slot.is_zero() { for depth in 0..65 { batch.delete(node_key(.Some(account), mpt.Place.new(slot, depth))) } }
-    f.db.write_batch(batch)?
-    f.clear_rows(account_key(account), [0x62])?
-    f.clear_rows(slot_key(account, slot), [0x74])?
-    // The places on the way to the mark are gone. All others that have something after it come after its bytes as well.
-    let first: Vec<u8> = if account.is_zero() { [0x41] } else { word_key(0x41, account) }
-    f.clear_rows(first, [0x42])?
+    // The places on the way to the mark come before it or after it. All others that have something after it come after its bytes.
+    let ranges: Vec<kv.KeyRange> = []
+    for depth in 0..65 {
+        let keys: Vec<Vec<u8>> = [node_key(.None, mpt.Place.new(account, depth))]
+        if !slot.is_zero() { keys.push(node_key(.Some(account), mpt.Place.new(slot, depth))) }
+        for key in move keys { if f.db.get(key)? is .Some(_) { ranges.push(kv.KeyRange { first: key.clone(), last: move key }) } }
+    }
+    ranges.push(range_of(account_key(account), 0x61))
+    ranges.push(range_of(slot_key(account, slot), 0x73))
+    ranges.push(range_of(if account.is_zero() { [0x41] } else { word_key(0x41, account) }, 0x41))
     let begin = word_key(0x53, account)
     if !slot.is_zero() { begin.push_bytes(slot.to_be_bytes()) }
-    f.clear_rows(begin, [0x54])?
+    ranges.push(range_of(begin, 0x53))
+    f.db.clear_ranges(ranges)?
 }
 
 /// Takes out all slots of an account and their nodes.
 pub fn Filler.clear_slots(f: Filler, account: uint.U256) needs { std.sys.Fs } fails { kv.Error } {
+    let ranges: Vec<kv.KeyRange> = []
     for table in b"sS" {
-        let begin = word_key(table, account)
-        let end = begin.clone()
-        end.push_bytes([0xff; 33])
-        f.clear_rows(begin, end)?
+        let last = word_key(table, account)
+        last.push_bytes([0xff; 34])
+        ranges.push(kv.KeyRange { first: word_key(table, account), last })
     }
-}
-
-/// Takes out the rows from one key up to another, without the second one.
-priv fn Filler.clear_rows(f: Filler, from: [u8], to: [u8]) needs { std.sys.Fs } fails { kv.Error } {
-    let start = std.slice.to_vec(from)
-    loop {
-        let batch = kv.WriteBatch.new()
-        let (count, last): (u64, Vec<u8>) = (0, [])
-        f.scan(start, to) { key, _ =>
-            batch.delete(key)
-            count += 1
-            last = std.slice.to_vec(key)
-            count < 10_000
-        }?
-        if count == 0 { return }
-        f.db.write_batch(batch)?
-        last.push(0)
-        start = move last
-    }
+    f.db.clear_ranges(ranges)?
 }
 
 /// Lets the database do its housekeeping.

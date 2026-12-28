@@ -3,6 +3,34 @@ namespace snap
 
 priv fn trouble(e: kv.Error) -> Trouble { Trouble { why: "the database: $e" } }
 
+/// Writes the rows of one table to a file.
+priv fn make_file(f: store.Filler, t: store.Table, rows: Rows) -> Option<kv.NewFile> needs { std.sys.Fs } fails { kv.Error } {
+    let file = f.new_file(t)?
+    for i in rows.order() {
+        if (try file.add(rows.key(i.to_u64()), rows.value(i.to_u64()))) is .Err(e) {
+            file.leave()
+            fail e
+        }
+    }
+    file.finish()?
+}
+
+priv fn make_files(f: store.Filler, run: Run) -> Vec<kv.NewFile> needs { std.sys.Fs } fails { kv.Error } {
+    let out = Vec.new_linear<kv.NewFile>()
+    let tables: [store.Table; 4] = [.Accounts, .Slots, .Nodes, .SlotNodes]
+    for t in tables {
+        let rows: view Rows = match t { .Accounts => run.accounts, .Slots => run.slots, .Nodes => run.nodes, .SlotNodes => run.slot_nodes }
+        match move (try make_file(f, t, rows)) {
+            .Ok(made) => if move made is .Some(it) { out.push_linear(move it) }
+            .Err(e) => {
+                for it in move out { kv.NewFile.leave(move it) }
+                fail e
+            }
+        }
+    }
+    out
+}
+
 pub layer Stock.Table(f: store.Filler): Stock needs { std.sys.Fs } {
     fn note() -> Option<Vec<u8>> fails { Trouble } { try { f.note()? } catch { e => fail trouble(e) } }
 
@@ -25,23 +53,12 @@ pub layer Stock.Table(f: store.Filler): Stock needs { std.sys.Fs } {
         let b = store.FillBatch.new()
         for it in run.border { if it is .Node { owner, place, bytes } { b.node(owner, place, bytes) } }
         b.note(run.note)
-        let tables: [store.Table; 4] = [.Accounts, .Slots, .Nodes, .SlotNodes]
-        try {
+        let is_in = try {
             for owner in run.gone { f.clear_slots(owner)? }
-            for t in tables {
-                let rows: view Rows = match t { .Accounts => run.accounts, .Slots => run.slots, .Nodes => run.nodes, .SlotNodes => run.slot_nodes }
-                let some = store.RowBatch.new(t)
-                for i in rows.order() {
-                    some.add(rows.key(i.to_u64()), rows.value(i.to_u64()))
-                    if some.size >= WRITE_AT_ONCE {
-                        f.write_rows(some)?
-                        some = store.RowBatch.new(t)
-                    }
-                }
-                f.write_rows(some)?
-            }
-            f.write(b)?
+            f.add_files(make_files(f, run)?)?
         } catch { e => fail trouble(e) }
+        if !is_in { fail Trouble { why: "the database has rows where none should be" } }
+        try { f.write(b)? } catch { e => fail trouble(e) }
     }
 
     fn clear_from(mark: Mark) fails { Trouble } { try { f.clear_from(mark.account, mark.slot)? } catch { e => fail trouble(e) } }
