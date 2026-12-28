@@ -108,12 +108,56 @@ priv fn encode_receipts(receipts: Vec<Vec<u8>>) -> Vec<u8> {
     evm.as_list(items)
 }
 
+/// A block that was read, with the senders of its transactions
+pub struct Ready { pub block: evm.Block, priv raw: Raw, priv bytes: Vec<u8> }
+
+/// Reads a block. This finds out who sent its transactions, which takes a good part of the time that a block needs.
+pub fn read(move bytes: Vec<u8>) -> Ready fails { evm.TooLong, evm.NotRlp, evm.BadSignature } {
+    Ready { block: evm.read_block(bytes)?, raw: split(bytes)?, bytes: move bytes }
+}
+
+priv enum One { Is { it: evm.Transaction }, NotRlp, BadSignature }
+
+priv fn read_one(raw: Vec<u8>) -> One {
+    try {
+        let it = evm.read_transaction(raw)?
+        One.Is { it: move it }
+    } catch {
+        evm.NotRlp { } => One.NotRlp
+        evm.BadSignature { } => One.BadSignature
+    }
+}
+
+/// The same on all cores
+pub fn read_with_tasks(move bytes: Vec<u8>) -> Ready
+    needs { std.tasks.Tasks } fails { evm.TooLong, evm.NotRlp, evm.BadSignature } {
+    let block = evm.read_block_with(bytes) { sent =>
+        let found = std.tasks.par_map(sent, read_one)
+        let all: Vec<evm.Transaction> = []
+        for i in 0..found.len() {
+            match std.mem.replace(mut found[i], One.NotRlp) {
+                .Is(it) => all.push(move it)
+                .NotRlp => fail evm.NotRlp { }
+                .BadSignature => fail evm.BadSignature { }
+            }
+        }
+        all
+    }?
+    Ready { block: move block, raw: split(bytes)?, bytes: move bytes }
+}
+
 /// Puts a block onto the state after its parent. Whatever it fails with, the store has the state after some block that it
 /// knew before.
 pub fn Chain.put(mut c: Chain, mut s: store.Store, bytes: [u8]) -> evm.Header
     needs { std.sys.Fs, evm.Curves }
     fails { Invalid, NotChecked, evm.TooLong, evm.NotRlp, evm.BadSignature, kv.Error, store.Broken, store.OtherRoot } {
-    let block = evm.read_block(bytes)?
+    c.put_ready(mut s, read(std.slice.to_vec(bytes))?)?
+}
+
+/// The same with a block that was read before
+pub fn Chain.put_ready(mut c: Chain, mut s: store.Store, move ready: Ready) -> evm.Header
+    needs { std.sys.Fs, evm.Curves } fails { Invalid, NotChecked, evm.NotRlp, kv.Error, store.Broken, store.OtherRoot } {
+    let Ready { block, raw, bytes } = move ready
     let header: view evm.Header = block.header
     if s.knows(header.hash)? { return block.header.clone() }
     if !s.knows(header.parent_hash)? { fail NotChecked.Parent }
@@ -125,14 +169,13 @@ pub fn Chain.put(mut c: Chain, mut s: store.Store, bytes: [u8]) -> evm.Header
     c.load_hashes(mut s)?
 
     let rules = evm.Chain { chain_id: c.network.chain_id, schedule, hashes: c.hashes.clone() }
-    let raw = split(bytes)?
     let steps = state.Steps.new(state.Part.new(c.secret), wants_of(block)) { mut p, want => answer(mut p, mut s, want)? }?
     let out = run_block(mut c.machine, mut steps, rules, block, raw) { mut p, want => answer(mut p, mut s, want)? }?
     c.runs = steps.runs
     let changes = try { steps.changes()? } catch { state.NotLoaded { } => fail store.Broken { what: .Changes } }
     let next = store.Next {
         hash: header.hash, number: header.number, root: header.state_root,
-        header: std.mem.take(mut raw.header), block: std.slice.to_vec(bytes), receipts: encode_receipts(out.receipts),
+        header: std.mem.take(mut raw.header), block: move bytes, receipts: encode_receipts(out.receipts),
     }
     try { s.put(move changes, next)? } catch {
         store.OtherRoot { .. } => fail Invalid { why: .StateRoot }
