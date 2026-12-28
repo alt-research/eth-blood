@@ -11,6 +11,8 @@ files all the time.
 `cuts` has strace write down each call of the client that changes a file. From that it makes the folder as a disk could have it if
 the power went away at some moment: what was synced is there, and of the rest any part, by pages or sectors, or all but one write
 in the middle. The same goes for the names in a folder, of which any number of the last ones that weren't synced may be missing.
+With `names`, any of those may be missing, and not only the last ones. No usual file system is so bad, but only that shows whether a
+client leaves out the sync of a folder.
 
 A client answers before a block is synced, so a cut may cost the last blocks. After each cut the client has to start, know the right
 state, and go on with the next blocks. No block may be gone that was the head when a sync of the log began which ended before the cut:
@@ -320,6 +322,12 @@ class Disk:
     def torn(self, here, dice, how):
         """What the disk could have of a file or a folder"""
         count = len(here.later)
+        if how == "names" and here.is_folder:
+            some = File(True)
+            some.safe, some.later = here.safe, [it for it in here.later if dice.random() < 0.5]
+            return some.with_changes(len(some.later))
+        if how == "names":
+            how = dice.choice(("none", "all", "some"))
         if how == "hole" and not here.is_folder:
             # The bytes of one write are missing, though the file is as long as it was.
             gone = dice.randrange(count - 1) if count > 1 else count
@@ -541,7 +549,7 @@ def cuts(program, count, dice, top):
         for disk, seen, now, _ in replay(logs, first):
             sure = safe.look(disk, now)
             for _ in range(moments[seen]):
-                how = dice.choice(("none", "all", "some", "pages", "sectors", "hole", "hole", "any", "any", "any"))
+                how = dice.choice(("none", "all", "some", "pages", "sectors", "hole", "hole", "names", "names", "any", "any", "any"))
                 folder = top + "/cut%d" % number
                 disk.holes = 0
                 disk.write(folder, dice, how)
