@@ -49,6 +49,18 @@ All of this passes with programs built with and without `--lto full`, but for th
 
 Not done: nobody has audited `pkg/bn254`. eth-rattle's contracts and these share some ideas for bn254, though no code, so a mistake in such an idea could be in both. The official tests are the check against that.
 
+## Amsterdam
+
+The fork of 26 January 2027. Its blocks are "not checked" until the EVM has it. [AMSTERDAM.md](AMSTERDAM.md) says what changes and what is missing.
+
+| What | State |
+|---|---|
+| Block access lists (EIP-7928): read, write, hash, build, compare | Done, in `pkg/access_list`. In all blocks of the official tests each list comes back with the same bytes and the hash of the header, and leads from the state before to the state root |
+| Headers, transactions, room in a block, refunds, addresses for requests | Done, in `pkg/amsterdam` |
+| Official tests for Amsterdam with only these parts (tests@v21.0.3) | 12,696 passed, 0 failed, 58,439 not checked. Passed are only tests in which each bad block or transaction is refused for the right reason, and 94 of transactions alone. No valid block counts as passed |
+| Use in the client | None yet |
+| EVM, building of blocks, keeping of lists | Missing |
+
 ## Engine API and JSON-RPC
 
 A consensus client can drive eth-blood over the Engine API on a network that begins with Osaka, but no real one has done it yet. The client doesn't fetch blocks from other nodes. [RPC.md](RPC.md) has the methods, the limits and the gaps.

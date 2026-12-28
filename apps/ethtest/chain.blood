@@ -21,6 +21,8 @@ struct Step {
     code: Option<i64>
     /// The call has parameters that the Engine API doesn't allow.
     is_bad_call: bool
+    /// The list of accesses that comes with it, since Amsterdam
+    accesses: Option<Vec<u8>> = .None
 }
 
 /// A whole test
@@ -56,14 +58,20 @@ fn header_bytes(c: std.json.Cursor, names: [str; 7]) -> Vec<u8> fails { std.json
     push_field(mut out, c, "withdrawalsRoot")?
     for key in ["blobGasUsed", "excessBlobGas"] { push_number_field(mut out, c, key)? }
     for key in ["parentBeaconBlockRoot", "requestsHash"] { push_field(mut out, c, key)? }
+    if c.opt_field("blockAccessListHash")? is .Some(hash) {
+        evm.push_bytes(mut out, bytes(hash)?)
+        push_number_field(mut out, c, "slotNumber")?
+    }
     evm.as_list(out)
 }
 
 fn read_whole_header(raw: Vec<u8>) -> evm.Header fails { BadTest } {
     let at: u64 = 0
-    try { evm.read_header(raw, evm.read_item(raw, mut at, raw.len())?)? } catch {
-        evm.NotRlp { } => fail BadTest { what: "a header isn't one" }
-    }
+    try {
+        let list = evm.read_item(raw, mut at, raw.len())?
+        if evm.read_items(raw, list)?.len() > 21 { return amsterdam.read_header(raw, list)?.base }
+        evm.read_header(raw, list)?
+    } catch { evm.NotRlp { } => fail BadTest { what: "a header isn't one" } }
 }
 
 /// The versioned hashes of a transaction's blobs
@@ -136,6 +144,18 @@ priv fn read_payload(entry: std.json.Cursor) -> Step fails { std.json.Bad, BadTe
     for key in ["blobGasUsed", "excessBlobGas"] { push_number_field(mut out, payload, key)? }
     evm.push_bytes(mut out, bytes(params.index(2)?)?)
     evm.push_bytes(mut out, std.crypto.sha256(digests))
+    // The payloads of version 5 have two fields more, and the ones before may not have them.
+    let accesses: Option<Vec<u8>> = .None
+    let has_list = payload.opt_field("blockAccessList")? is .Some(_)
+    let has_slot = payload.opt_field("slotNumber")? is .Some(_)
+    let is_newer = entry.opt_str("newPayloadVersion")? is .Some(version) && version == "5"
+    if has_list != is_newer || has_slot != is_newer { is_bad_call = true }
+    if has_list && has_slot {
+        let raw = bytes_at(payload, "blockAccessList")?
+        evm.push_word(mut out, evm.keccak(raw))
+        push_number_field(mut out, payload, "slotNumber")?
+        accesses = .Some(move raw)
+    }
     let header = evm.as_list(out)
 
     // A transaction that can't be read comes before all else, since nobody knows its blobs.
@@ -157,6 +177,7 @@ priv fn read_payload(entry: std.json.Cursor) -> Step fails { std.json.Bad, BadTe
     Step {
         block: evm.as_list(block), expected: entry.opt_str("validationError")?, refused: move refused,
         code: if entry.opt_field("errorCode")? is .Some(code) { .Some(decimal(code)?) } else { .None }, is_bad_call,
+        accesses: move accesses,
     }
 }
 
@@ -168,7 +189,7 @@ fn load_case(it: std.json.Cursor, move network: Network) -> Case fails { std.jso
         while blocks.next_elem()? is .Some(block) {
             steps.push(Step {
                 block: bytes_at(block, "rlp")?, expected: block.opt_str("expectException")?, refused: .None, code: .None,
-                is_bad_call: false,
+                is_bad_call: false, accesses: accesses_of(block)?,
             })
         }
     } else {

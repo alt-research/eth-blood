@@ -21,13 +21,14 @@ tools/check.sh fixtures [mainnet]
 
 It checks and builds the workspace, then runs all tests with `evm` and with `client`, a part of them with `disk`, tests through the Engine API, and a part of the mainnet blocks. That takes about a minute and a half with 16 threads. Which part depends on the commit, so that over time all have their turn.
 
-## Three ways to run a test
+## Ways to run a test
 
 | `--through` | What runs | Database |
 |---|---|---|
 | `evm` | `vendor/evm` alone, with the whole state in memory | none |
 | `client` | `pkg/chain`, `pkg/state` and `pkg/store`, as in the client | files in memory |
 | `disk` | the same | files on the disk |
+| `parts` | no transaction: only what `pkg/access_list` and `pkg/amsterdam` can tell of a block of [Amsterdam](AMSTERDAM.md) without a run. See [below](#amsterdam-in-parts) for what that leaves out | the state's tries in memory |
 
 If a test passes with `evm` and fails with `client`, the fault is in the client's own packages.
 
@@ -52,7 +53,7 @@ A reason has to have the exact name that the test gives, or one of them if there
 
 A test counts as passed only if all of this was compared. These are skipped, each with its reason in the summary:
 
-- forks other than Osaka, BPO1, BPO2 and the changes between them
+- forks other than Osaka, BPO1, BPO2 and the changes between them. Amsterdam is always skipped, but for `--through parts`
 - tests that call a contract that the EVM lacks (now it has all those of Osaka)
 - three forms: the one with first states in other files (`engine_x`), the one with choices of the head (`reorg`), and the one with only a transaction
 
@@ -70,6 +71,33 @@ tests@v21.0.3, 28 December 2026, for Osaka, BPO1, BPO2 and the changes between t
 | The same, syncing | 9 | 0 | 0 |
 
 evm-blood's own runner had 12,907 state tests passed and 1,757 skipped, and 16,083 tests of blocks passed and 1,784 skipped, since contracts for pairings, KZG and BLS12-381 were missing. While they were, this one had the same for state tests, and 25 more tests of blocks passed. These 25 are the change from Osaka to BPO1, which the other runner leaves out.
+
+## Amsterdam, in parts
+
+The EVM doesn't have this fork yet, so `--through parts` runs no transaction. It looks at everything else, and never says that a block is valid:
+
+- **`passed`** means that the test has at least one bad block, and that each of its bad blocks was refused for the reason that the test names.
+- **`skipped`** are all tests with only valid blocks, and those with a bad block that only a run can tell from a good one. The summary says which reason was missed.
+- **`failed`** is a valid block that was refused, a wrong reason, or a list that doesn't fit.
+
+Each list is read, written again and compared, byte by byte. For a valid block the list, applied to the state before, has to give the state root in the header. If either goes wrong the test fails, so the skipped tests check that much, too.
+
+It can't tell:
+
+- what a transaction does or costs beyond its start, which receipts, logs and requests there are, and whether the gas in the header is right
+- whether a list has what the block really looks at. Only that it is well formed, belongs to the header, and leads to its state root
+- which of the two is wrong if a list and a state root don't fit together. It takes both names for that
+- which field of a transaction can't be read. The client only says that the bytes are wrong, so all names for such faults count as the same
+
+Blocks before the change in tests of a change of forks run on the EVM.
+
+| Form, tests@v21.0.3 for Amsterdam | Passed | Failed | Skipped, only valid blocks | Skipped, needs a run |
+|---|---:|---:|---:|---:|
+| State tests | 1,035 | 0 | 15,872 | 0 |
+| Blocks | 5,754 | 0 | 21,086 | 200 |
+| Payloads of the Engine API | 5,813 | 0 | 21,084 | 188 |
+| The same, syncing | 0 | 0 | 9 | 0 |
+| Transactions alone | 94 | 0 | 0 | 0 |
 
 ## Blocks of the main network
 

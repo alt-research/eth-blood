@@ -82,6 +82,7 @@ test "what a transaction needs in every state" {
 }
 
 test "the gas of one transaction" {
+    assert MOST_WORK == 16_777_216 && MOST_GAS == 4_294_967_295
     let tx = plain()
     tx.gas = MOST_GAS
     assert refusal(TERMS, tx) == .None
@@ -102,7 +103,7 @@ test "the gas of one transaction" {
     tx.input = Vec.zeroed_u8((MOST_WORK - 15000) / 64)
     assert refusal(TERMS, tx) == .None
     tx.input.push(0)
-    assert refusal(TERMS, tx) == .Some(.BelowFloor)
+    assert refusal(TERMS, tx) == .Some(.TooLittleGas)
     tx = plain()
     tx.gas = MOST_GAS
     let signed: Vec<evm.Authorization> = []
@@ -285,6 +286,108 @@ test "a list that the header means and that no block can have" {
     evm.push_number(mut fields, n(77))
     let .Some(block) = block_from(block_of(fields)) else { assert false }
     assert (try { let _ = read_accesses(block, [0xc1, 0xc0])?; false } catch { why => why == .List { why: .Encoding } })
+}
+
+/// A block that nothing is wrong with before it runs, and its parent
+priv fn right_block() -> (evm.Header, Block) fails { evm.NotRlp } {
+    let parent = evm.Header {
+        parent_hash: n(1), ommers_hash: evm.keccak([0xc0]), coinbase: n(2), state_root: n(3), transactions_root: n(4),
+        receipts_root: n(5), bloom: Vec.zeroed_u8(256), difficulty: n(0), number: 6, gas_limit: 60_000_000,
+        gas_used: 30_000_000, timestamp: 1000, extra: [], random: n(7), nonce: n(0), base_fee: n(100), withdrawals_root: n(8),
+        blob_gas_used: 0, excess_blob_gas: 0, beacon_root: n(9), requests_hash: n(10), hash: n(11),
+    }
+    let header = parent.clone()
+    header.parent_hash = n(11)
+    header.number = 7
+    header.timestamp = 1012
+    header.blob_gas_used = 2 * BLOB_GAS
+    let one = with_blobs(2)
+    let two = plain()
+    two.nonce = 6
+    let fields = header_fields(7)
+    evm.push_word(mut fields, n(0))
+    evm.push_number(mut fields, n(1))
+    let block = block_from(block_of(fields)) ?? fail evm.NotRlp { }
+    block.base.header = move header
+    block.base.transactions = [move one, move two]
+    block.transactions_root = n(4)
+    block.withdrawals_root = n(8)
+    (move parent, move block)
+}
+
+/// What is wrong with it, where the state before has a sender with the nonce 5 and `list` says how it goes on
+priv fn problem_of(parent: evm.Header, block: Block, list: Option<access_list.AccessList>) -> Option<evm.BadBlock> {
+    let before = Sender { nonce: 5, balance: n(10_000_000_000), has_code: false }
+    certain_problem(1, evm.OSAKA, parent, block) { i, address =>
+        if list is .Some(it) { .Some(before.at(it, address, i + 1)) } else if i == 0 { .Some(before) } else { .None }
+    }
+}
+
+test "what is wrong with a block before it runs" {
+    let (parent, block) = right_block()?
+    assert problem_of(parent, block, .None) == .None
+    let bad = right_block()?.1
+    bad.base.header.number = 8
+    assert problem_of(parent, bad, .None) == .Some(.Number)
+    bad = right_block()?.1
+    bad.base.header.blob_gas_used = BLOB_GAS
+    assert problem_of(parent, bad, .None) == .Some(.BlobGasUsed)
+    bad = right_block()?.1
+    bad.transactions_root = n(5)
+    assert problem_of(parent, bad, .None) == .Some(.TransactionsRoot)
+    bad = right_block()?.1
+    bad.withdrawals_root = n(5)
+    assert problem_of(parent, bad, .None) == .Some(.WithdrawalsRoot)
+    bad = right_block()?.1
+    bad.base.transactions[1].chain_id = .Some(n(2))
+    assert problem_of(parent, bad, .None) == .Some(.Transaction { why: .WrongChain })
+    // Blobs of both count.
+    bad = right_block()?.1
+    bad.base.transactions[1].blobs = with_blobs(8).blobs.clone()
+    bad.base.header.blob_gas_used = 10 * BLOB_GAS
+    assert problem_of(parent, bad, .None) == .Some(.Transaction { why: .TooManyBlobs })
+    bad.base.transactions = [with_blobs(4), with_blobs(6)]
+    assert problem_of(parent, bad, .None) == .Some(.Transaction { why: .TooManyBlobs })
+    // Three transactions that use nearly all the work they may leave room for a small one, and not for another of them.
+    let large = plain()
+    large.gas = MOST_WORK
+    large.input = Vec.zeroed_u8(261_000)
+    bad = right_block()?.1
+    bad.base.header.blob_gas_used = 0
+    bad.base.transactions = [large.clone(), large.clone(), large.clone(), plain()]
+    assert problem_of(parent, bad, .None) == .None
+    bad.base.transactions[3] = large.clone()
+    assert problem_of(parent, bad, .None) == .Some(.Transaction { why: .BlockFull })
+}
+
+test "the list says who has what when a transaction begins" {
+    let (parent, block) = right_block()?
+    let sender = bare(1)
+    let list = access_list.AccessList { accounts: [sender.clone()] }
+    // By this list the first transaction has left the nonce as it was, so the second one doesn't fit.
+    assert problem_of(parent, block, .Some(list.clone())) == .Some(.Transaction { why: .NonceTooHigh })
+    sender.nonces = [access_list.Nonce { at: 1, nonce: 6 }]
+    list = access_list.AccessList { accounts: [sender.clone()] }
+    assert problem_of(parent, block, .Some(list.clone())) == .None
+    sender.balances = [access_list.Value { at: 1, value: n(99_999_999) }]
+    list = access_list.AccessList { accounts: [sender.clone()] }
+    assert problem_of(parent, block, .Some(list.clone())) == .Some(.Transaction { why: .TooPoor })
+    // Another account may send while it names somebody's code, but not with a code of its own.
+    sender.balances = []
+    let name: Vec<u8> = [0xef, 1, 0]
+    name.append_copy(Vec.zeroed_u8(20))
+    sender.codes = [access_list.Code { at: 1, code: name.clone() }]
+    list = access_list.AccessList { accounts: [sender.clone()] }
+    assert problem_of(parent, block, .Some(list.clone())) == .None
+    sender.codes = [access_list.Code { at: 1, code: [0] }]
+    list = access_list.AccessList { accounts: [sender.clone()] }
+    assert problem_of(parent, block, .Some(list.clone())) == .Some(.Transaction { why: .SenderHasCode })
+    // Nobody else's changes count.
+    list = access_list.AccessList { accounts: [bare(2)] }
+    let before = Sender { nonce: 5, balance: n(8), has_code: true }
+    let same = before.at(list, n(1), 9)
+    assert same.nonce == 5 && same.balance == n(8) && same.has_code
+    assert !is_own_code([]) && !is_own_code(name) && is_own_code(name[0..22]) && is_own_code([0xef, 1, 0])
 }
 
 priv fn bare(address: u64) -> access_list.Account {
