@@ -55,7 +55,7 @@ All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work and 
 | Speed on mainnet's inputs, before and after | A multiple on bn254 187 and 34 µs, a sum 21 and 2.2 µs, a signature on P-256 499 and 59 µs. All three are faster than eth-rattle's |
 | Signers of transactions and authorizations | Each is found out once, and then taken from a table. All official tests above pass with the table and without it. If the table's key leaves out any one of its four values, a test fails |
 | A block of 2,857 transfers made here | 23 ms instead of 217 ms from one sender, 83 instead of 274 from as many as there are transfers; eth-rattle takes 26 and 89 ([the four steps](CRYPTO.md#where-the-time-of-a-block-goes)) |
-| Limits on what others can make the client hold or do | 141 of 145 make a test fail if they are taken away ([LIMITS.md](LIMITS.md#which-of-these-a-test-holds)) |
+| Limits on what others can make the client hold or do | 156 of 157 make a test fail if they are taken away ([LIMITS.md](LIMITS.md#which-of-these-a-test-holds)) |
 | Start of the client | One trusted setup instead of two, loaded beside the rest: the ports answer after 0.05 s instead of 5.4 s |
 
 Each case with an output ran with just enough gas, with less and with more. `contracts check` does that.

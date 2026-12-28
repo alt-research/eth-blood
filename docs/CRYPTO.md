@@ -100,7 +100,7 @@ No C library is needed. OpenSSL and AWS-LC have assembly for this curve and migh
 
 ## Who has signed what
 
-To find out who has signed a transaction takes about 60 µs, more than all else about a plain transfer. The same one comes by up to three times: when somebody sends it, in a block that is made here, and in a block that is checked. `pkg/senders` keeps the answers, so that it is found out once.
+To find out who has signed a transaction takes about 50 µs, more than all else about a plain transfer. The same one comes by up to three times: when somebody sends it, in a block that is made here, and in a block that is checked. `pkg/senders` keeps the answers, so that it is found out once.
 
 - **The key is all that the answer depends on**: the hash that was signed, and r, s and the parity. Two transactions with the same fields and different signatures have different entries, and so have authorizations (EIP-7702). The hash and all checks of the signature come before the table is asked, each time: the ranges of r and s, the lower half for s, the parity or v, and the chain.
 - **What the pool has refused isn't kept.** Otherwise anybody could fill the table for nothing, and what the next block needs would be gone. A signer comes into the table when the pool takes the transaction, or with a block that is checked.
