@@ -22,6 +22,8 @@ pub struct Machine {
     pub waits: [u64; 256] = [0; 256]
     /// If somebody watches the next message, what they want to know, and afterwards what they have seen
     pub trace: Option<Trace> = .None
+    /// How much gas the last transaction took that ran by itself, or all that it had if it didn't come to its end
+    pub gas_apart: u64 = 0
 }
 
 pub fn Machine.new() -> Machine { Machine { frames: [], stacks: [] } }
@@ -155,9 +157,24 @@ fn Machine.can_pay(mut m: Machine, codes: Vec<Code>, mut w: World) -> bool {
     let .Some(want) = w.wanted else { return false }
     // A call has looked at its gas itself, and SSTORE reads before it pays.
     if op == 0x55 || op >= 0xf0 && op != 0xff { return true }
-    if m.frames[depth].gas >= w.least_cost(want) { return true }
+    let least = w.least_cost(want)
+    // For SELFDESTRUCT a warm account costs nothing more. One can be warm that nobody has read, by an access list.
+    if op == 0xff && least == WARM { least = 0 }
+    if m.frames[depth].gas >= least.saturating_add(m.other_cost(op)) { return true }
     w.wanted = .None
     false
+}
+
+/// What an opcode costs at least besides the account that it uses: SELFDESTRUCT itself, or the memory and the copy of
+/// EXTCODECOPY. The frame has gone back, so what it takes off the stack is still there.
+priv fn Machine.other_cost(m: Machine, op: u8) -> u64 {
+    if op == 0xff { return 5000 }
+    if op != 0x3c { return 0 }
+    let depth = m.frames.len() - 1
+    let sp = m.frames[depth].sp
+    let to = m.stacks[depth].w[sp - 2].to_u64_saturating()
+    let many = m.stacks[depth].w[sp - 4].to_u64_saturating()
+    cost_to_reach(m.frames[depth].memory.len(), to, many).saturating_add(if many > MEMORY_LIMIT { std.u64.MAX } else { 3 * words(many) })
 }
 
 /// A frame that nothing runs. The list of frames is never empty where this is named.
@@ -180,7 +197,7 @@ fn Machine.start(
     m.frames[depth].ask.op = ask.op
     m.frames[depth].ask.out_at = ask.out_at
     m.frames[depth].ask.out_size = ask.out_size
-    let is_poor = is_below(w.accounts[me].balance, ask.value)
+    let is_poor = !w.can_spend(me, ask.value)
     if ask.op == 0xf0 || ask.op == 0xf5 {
         let nonce = w.accounts[me].nonce
         if is_poor || nonce == std.u64.MAX || m.frames.len() > DEPTH_LIMIT {
@@ -211,21 +228,31 @@ fn Machine.start(
     m.call(env, mut w, me, address, address, value, is_static, move ask)
 }
 
+/// How much gas a precompiled contract may take in a transaction that runs by itself
+const MOST_APART: u64 = 1_000_000
+
 /// Starts a call that `from` makes. The frame reads `caller` and `value`, which are other ones in a DELEGATECALL.
 fn Machine.call(
     mut m: Machine, env: Env, mut w: World, from: u64, from_address: uint.U256, caller: uint.U256, value: uint.U256,
     is_static: bool, move ask: Ask,
 ) -> Option<Ending> needs { Curves } {
+    if w.is_apart && w.must_stop() { return .Some(failed()) }
     let is_own = ask.op == 0xf2 || ask.op == 0xf4
     let me = if is_own { from } else { ask.to }
     let mark = w.mark()
     if !is_own { w.send(from, me, ask.value) }
     if ask.builtin != 0 {
-        let ending = m.run_builtin(ask.builtin, ask.input, ask.gas)
+        // One of these can't be stopped. So a transaction doesn't run by itself if one could take long.
+        let most = if w.is_apart { std.num.min(ask.gas, MOST_APART) } else { ask.gas }
+        let ending = m.run_builtin(ask.builtin, ask.input, most)
+        if most < ask.gas {
+            if ending.is_ok { ending.gas += ask.gas - most } else { m.missing |= 1 }
+        }
         if !ending.is_ok { w.undo(mark) }
         return .Some(ending)
     }
     let address = if is_own { from_address } else { w.accounts[me].address }
+    if !w.is_modest(ask.code) { w.look_at(me) }
     m.enter(Frame {
         code: ask.code, me, address, caller, value, input: std.mem.take(mut ask.input), is_static, creates: false, mark,
         gas: ask.gas, memory: [], returned: [], output: [], ask: Ask.none(),
@@ -236,7 +263,8 @@ fn Machine.call(
 /// Starts the creation of a contract. The creator's nonce went up already.
 fn Machine.create(
     mut m: Machine, mut codes: Vec<Code>, mut w: World, from: u64, creator: uint.U256, address: uint.U256, move ask: Ask,
-) -> Option<Ending> {
+) -> Option<Ending> needs { Curves } {
+    if w.is_apart && w.must_stop() { return .Some(failed()) }
     let me = w.find(address)
     w.warm_up(me)
     if !w.is_free(me) { return .Some(failed()) }
@@ -245,6 +273,7 @@ fn Machine.create(
     w.send(from, me, ask.value)
     let code = codes.len()
     codes.push(Code.new(std.mem.take(mut ask.input)))
+    w.look_at(me)
     m.enter(Frame {
         code, me, address, caller: creator, value: ask.value, input: [], is_static: false, creates: true, mark,
         gas: ask.gas, memory: [], returned: [], output: [], ask: Ask.none(),

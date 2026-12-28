@@ -80,6 +80,13 @@ pub struct Account {
     priv was_balance: uint.U256 = uint.U256.ZERO
     priv was_code: u64 = 0
     priv root: uint.U256 = NO_SLOTS
+    /// What a transaction depends on that has run by itself (`World.agrees`): whether something has looked at the balance
+    /// itself, how much the account had to have at the start, and whether its nonce was only assumed
+    priv is_looked_at: bool = false
+    priv least: uint.U256 = uint.U256.ZERO
+    priv is_assumed: bool = false
+    /// What was added to what the state has, since transactions before this one are likely to do that
+    priv guess: Option<AccountLeft> = .None
 }
 
 @derive(Copy)
@@ -96,6 +103,8 @@ pub struct Slot {
     priv is_here: bool
     /// What the state had
     priv was: uint.U256
+    /// Whether that is only what transactions before this one are likely to leave
+    priv is_guess: bool = false
 }
 
 /// A slot's key and its account, as one key of a map
@@ -160,6 +169,13 @@ pub struct World {
     /// Whether what isn't here is empty
     priv is_whole: bool
     priv wanted: Option<Want>
+    /// For a transaction that runs by itself: the account that was found last, if nothing says yet what for, and which
+    /// codes never ask for the balance of the account that they run for
+    priv is_apart: bool
+    /// Whether that transaction was stopped (`Curves.is_stopped`), so that this world says nothing
+    priv is_cut: bool
+    priv found: u64
+    priv modest: Vec<bool>
 }
 
 /// A world with nothing in it, which has to be given all that it wants. Its maps use `key`, so that nobody who doesn't
@@ -185,14 +201,32 @@ priv fn new_world(key: std.crypto.SipKey, is_whole: bool) -> World {
         turn: 1,
         is_whole,
         wanted: .None,
+        is_apart: false,
+        is_cut: false,
+        found: NOT_HERE,
+        modest: [],
     }
 }
 
 /// The place of an account in `accounts`, or NOT_HERE if it has to be read first. In a whole world one that isn't there
 /// yet is empty.
 pub fn World.find(mut w: World, address: uint.U256) -> u64 {
+    let at = w.seek(address)
+    if w.is_apart { w.note(at) }
+    at
+}
+
+/// The same for whoever doesn't look at the balance, or says so with `World.look_at`
+@inline
+fn World.seek(mut w: World, address: uint.U256) -> u64 {
     if w.account_at.get_cloned(Address { word: address }) is .Some(at) { if w.accounts[at].is_here { return at } }
     w.find_new(address)
+}
+
+/// Remembers which account an opcode has found. If it doesn't say what for, it may have been for the balance.
+fn World.note(mut w: World, at: u64) {
+    if w.found != NOT_HERE { w.look_at(w.found) }
+    w.found = at
 }
 
 /// The same for an account that isn't here
@@ -222,13 +256,14 @@ pub fn World.is_waiting(w: World) -> bool { w.wanted is .Some(_) }
 pub fn World.want_nothing(mut w: World) { w.wanted = .None }
 
 /// Whether an account has a code that isn't here yet. The list keeps a place for it, with nothing but its hash.
-priv fn World.is_stub(w: World, codes: Vec<Code>, at: u64) -> bool {
+fn World.is_stub(w: World, codes: Vec<Code>, at: u64) -> bool {
     let code = w.accounts[at].code
     code != 0 && codes[code].len == 0
 }
 
 /// The same, and if so, that code is wanted
 pub fn World.lacks_code(mut w: World, codes: Vec<Code>, at: u64) -> bool {
+    if w.found == at { w.found = NOT_HERE }
     if !w.is_stub(codes, at) { return false }
     let code = w.accounts[at].code
     w.wanted = .Some(Want.Code { address: w.accounts[at].address, hash: codes[code].hash })
@@ -256,7 +291,7 @@ pub fn World.is_callable(mut w: World, codes: Vec<Code>, address: uint.U256, at:
     // An account that names itself is warm by then.
     let more = if is_same(delegate, address) { WARM } else { w.cost_of(delegate) }
     if gas < cost + more { return false }
-    let other = w.find(delegate)
+    let other = w.seek(delegate)
     other != NOT_HERE && (is_builtin(delegate) || !w.lacks_code(codes, other))
 }
 
@@ -284,13 +319,13 @@ pub fn World.fetch(
     w.wanted = .None
     read(mut w, mut codes, want)?
     let is_here = match want {
-        .Account { address } => w.find(address) != NOT_HERE
+        .Account { address } => w.seek(address) != NOT_HERE
         .Slot { address, key } => {
-            let at = w.find(address)
+            let at = w.seek(address)
             at != NOT_HERE && w.find_slot(at, key) != NOT_HERE
         }
         .Code { address, .. } => {
-            let at = w.find(address)
+            let at = w.seek(address)
             at != NOT_HERE && !w.is_stub(codes, at)
         }
     }
@@ -302,10 +337,10 @@ pub fn World.fetch(
 pub fn World.get(
     mut w: World, mut codes: Vec<Code>, address: uint.U256, read: |mut World, mut Vec<Code>, Want| -> () fails E,
 ) -> u64 fails { E, NotGiven } {
-    let at = w.find(address)
+    let at = w.seek(address)
     if at != NOT_HERE { return at }
     w.fetch(mut codes, read)?
-    w.find(address)
+    w.seek(address)
 }
 
 /// The place of a slot of an account that is here
@@ -358,8 +393,36 @@ pub fn World.give_code(mut w: World, mut codes: Vec<Code>, address: uint.U256, m
 }
 
 @inline
-pub fn World.is_empty(w: World, at: u64) -> bool {
+pub fn World.is_empty(mut w: World, at: u64) -> bool {
+    if w.found == at { w.found = NOT_HERE }
+    if w.accounts[at].nonce != 0 || w.accounts[at].code != 0 { return false }
+    w.look_at(at)
+    w.accounts[at].balance.is_zero()
+}
+
+/// The same for somebody outside of transactions
+pub fn World.has_nothing(w: World, at: u64) -> bool {
     w.accounts[at].nonce == 0 && w.accounts[at].code == 0 && w.accounts[at].balance.is_zero()
+}
+
+/// Says that what happens next depends on an account's balance itself.
+@inline
+pub fn World.look_at(mut w: World, at: u64) { w.accounts[at].is_looked_at = true }
+
+/// Whether an account has this much. If it does, all that matters is that it had enough at the start.
+pub fn World.can_spend(mut w: World, at: u64, amount: uint.U256) -> bool {
+    let has = w.accounts[at].balance
+    if is_below(has, amount) {
+        w.look_at(at)
+        return false
+    }
+    // `amount` less what has come since the start, or more what has gone
+    let had = w.accounts[at].was_balance
+    if is_below(has, had) || is_below(has.wrapping_sub(had), amount) {
+        let least = amount.wrapping_add(had).wrapping_sub(has)
+        if is_below(w.accounts[at].least, least) { w.accounts[at].least = least }
+    }
+    true
 }
 
 /// Marks an account as used in this transaction. Says whether it wasn't before.
@@ -410,6 +473,7 @@ pub fn World.start_creation(mut w: World, at: u64) {
 
 /// Gives all ether of an account to its heir. If the account is as young as the transaction, it ends with it.
 pub fn World.destroy(mut w: World, at: u64, heir: u64) {
+    w.look_at(at)
     w.send(at, heir, w.accounts[at].balance)
     if w.accounts[at].created != w.turn { return }
     w.set_balance(at, ZERO)
@@ -466,7 +530,7 @@ pub fn World.warm_slot(mut w: World, at: u64) -> bool {
     true
 }
 
-priv fn World.put_slot(mut w: World, at: u64, value: uint.U256) {
+fn World.put_slot(mut w: World, at: u64, value: uint.U256) {
     let account = w.slots[at].account
     if !w.slots[at].value.is_zero() { w.accounts[account].filled -= 1 }
     if !value.is_zero() { w.accounts[account].filled += 1 }
@@ -622,6 +686,9 @@ pub fn World.changed(w: World, codes: Vec<Code>) -> Vec<AccountChange> {
     for at in 0..w.accounts.len() {
         let it = w.accounts[at]
         if !it.is_here { continue }
+        // One that was only read isn't in the list, whatever the state had.
+        let is_same_record = it.nonce == it.was_nonce && it.code == it.was_code && is_same(it.balance, it.was_balance)
+        if is_same_record && slots[at].is_empty() { continue }
         let after = record_of(codes, it.root, it.nonce, it.balance, it.code)
         let before: Option<Record> = .None
         if it.was_there {
@@ -642,7 +709,8 @@ priv struct Old { at: u64, nonce: u64, balance: uint.U256, code: u64, slots: Vec
 pub fn World.changed_by_transaction(w: World, codes: Vec<Code>) -> Vec<AccountChange> {
     let olds: Vec<Old> = []
     let old_at: std.Map<u64, u64> = std.Map.new()
-    let seen: std.Map<u64, bool> = std.Map.new()
+    // Where each slot is in the list of its account. The same one can be written many thousand times.
+    let seen: std.Map<u64, u64> = std.Map.new()
     // From the last change to the first, so that the first one has the last word.
     let many = w.settled.len() + w.changes.len()
     for i in 0..many {
@@ -654,11 +722,11 @@ pub fn World.changed_by_transaction(w: World, codes: Vec<Code>) -> Vec<AccountCh
             .Code { at, was } => { let i = w.old_place(mut olds, mut old_at, at); olds[i].code = was }
             .Slot { at, was } => {
                 let i = w.old_place(mut olds, mut old_at, w.slots[at].account)
-                if seen.get_cloned(at) is .None {
-                    let _ = seen.insert(at, true)
-                    olds[i].slots.push((at, was))
+                if seen.get_cloned(at) is .Some(j) {
+                    olds[i].slots[j].1 = was
                 } else {
-                    for j in 0..olds[i].slots.len() { if olds[i].slots[j].0 == at { olds[i].slots[j].1 = was } }
+                    let _ = seen.insert(at, olds[i].slots.len())
+                    olds[i].slots.push((at, was))
                 }
             }
             _ => { }
