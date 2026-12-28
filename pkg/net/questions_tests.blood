@@ -273,9 +273,11 @@ test "slots that aren't whole now and then are a mistake, and too often they are
         chain.states.push(some_state(mut seed, 60))
         let root = chain.states[0].root
         let (names, roots): (Vec<[u8; 32]>, Vec<[u8; 32]>) = ([], [])
+        let slots: Vec<Vec<wire.Leaf>> = []
         for it in chain.states[0].slots {
             names.push(it.account)
             roots.push(root_of(it.leaves))
+            slots.push(copy_leaves(it.leaves))
         }
         let count = names.len()
         assert count > 4
@@ -294,7 +296,9 @@ test "slots that aren't whole now and then are a mistake, and too often they are
         let only = Question.Slots { root, accounts: [names[3]], roots: [[7; 32]], from: [0; 32], to: [0xff; 32], size: 1_000_000 }
         for _ in 0..30 {
             let .Some(.Slots { accounts: got, has_more, is_torn }) = p.ask(a, b, torn.clone()) else { assert false }
+            // Nothing of the account in question comes through, and nothing after it.
             assert got.len() == 3 && !has_more && is_torn
+            for i in 0..3 { assert same_leaves(got[i], slots[i]) }
             for _ in 0..4 {
                 let .Some(.Slots { accounts: got, has_more, is_torn }) = p.ask(a, b, right.clone()) else { assert false }
                 assert got.len() == count && !has_more && !is_torn
@@ -307,5 +311,53 @@ test "slots that aren't whole now and then are a mistake, and too often they are
         assert p.a.ready().len() == 1
         let _ = p.ask(a, b, only.clone())
         assert p.a.ready().is_empty()
+    }
+}
+
+test "whoever gives a right and a wrong list by turns has to go" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let seed: u64 = 14
+        let chain = some_chain(14, 2, 1)?
+        let first = first_part(chain, 0)?
+        chain.states.push(some_state(mut seed, 60))
+        let root = chain.states[0].root
+        let (name, right) = (chain.states[0].slots[0].account, root_of(chain.states[0].slots[0].leaves))
+        let a = std.sync.Shared.new_mutex<Memory>(move first)
+        defer std.sync.Shared.release_mutex(move a)
+        let b = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move b)
+        let p = new_pair(4)?
+        p.pass(a, b, 2)
+        let _ = heard(mut p.a)
+        let wrong_ones: u64 = 0
+        for i in 0..100 {
+            let expected: [u8; 32] = if i % 2 == 0 { right } else { [7; 32] }
+            let q = Question.Slots { root, accounts: [name], roots: [expected], from: [0; 32], to: [0xff; 32], size: 1_000_000 }
+            if p.ask(a, b, move q) is .Some(.Slots { is_torn, .. }) && is_torn { wrong_ones += 1 }
+            if p.a.ready().is_empty() { break }
+        }
+        assert p.a.ready().is_empty() && wrong_ones <= 13
+    }
+}
+
+test "an account that is left out has no slots there, or the list is torn" {
+    let seed: u64 = 15
+    let chain = some_chain(15, 2, 1)?
+    chain.states.push(some_state(mut seed, 60))
+    let root = chain.states[0].root
+    let leaves = copy_leaves(chain.states[0].slots[0].leaves)
+    let (name, right) = (chain.states[0].slots[0].account, root_of(leaves))
+    let b = std.sync.Shared.new_mutex<Memory>(move chain)
+    defer std.sync.Shared.release_mutex(move b)
+    let end = leaves[leaves.len() - 1].key
+    assert leaves.len() > 1 && end[31] != 0xff
+    end[31] += 1
+    for from in [end, leaves[1].key] {
+        let q = Question.Slots { root, accounts: [name], roots: [right], from, to: [0xff; 32], size: 1_000_000 }
+        let was = wire.Slots.decode(provide { Chain.Memory(b.share()) } { answer_from_memory(q)? }.body)?
+        assert !was.proof.is_empty() && was.accounts.len() == 1
+        was.accounts = []
+        let .Slots { accounts, has_more, is_torn } = read_from_memory(q, was.encode())? else { assert false }
+        assert !has_more && is_torn == (from != end) && accounts.len() == (if is_torn { 0 } else { 1 })
     }
 }
