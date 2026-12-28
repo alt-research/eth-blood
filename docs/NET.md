@@ -126,7 +126,7 @@ The changes of each block are on the disk, so the client could go back 127 block
 
 1. *Clear.* What an earlier attempt or the first block left behind goes away.
 2. *Fill.* The accounts come in many ranges side by side, and with them their slots and codes. An account whose slots don't fit one answer gets ranges of its own. What has come waits until everything before it is here, at most 128 MiB in 512 ranges. Then it passes in one strict order: all slots of an account, the account, the slots of the next one. On the way the nodes of all tries are made from the leaves. When a table has 64 MiB, the run is full, and another task writes it to the disk as whole files, sorted, up to one for each of the four tables. The database only has to take them in: no log, no merging.
-3. *Heal.* While the client was filling, the chain went on, and the parts come from different states. So it walks down from the root of the newest one, asks for each node that is another than its own, and puts that and what belongs to it right.
+3. *Heal.* While the client was filling, the chain went on, and the parts come from different states. So it walks down from the root of the newest one, asks for each node that is another than its own, and puts that and what belongs to it right. Other tasks look at what is on the disk, many places at the same time. The old node says what has to go, so only a few ranges have to be read.
 4. *Look.* It reads all of the state once more, makes all tries anew from the leaves, and compares every node, every root and every code. The state counts only after that, and one batch makes the pivot the head. The keys are cut into 256 parts by their first byte, and all but one of the machine's threads read one part each.
 
 **The rule at all times**: if a node of a trie is in the database, all below its place is there and fits it. A node goes away before anything below it changes, and comes only when all below it is right. So healing can stop at every node that it has, and a kill between any two batches does no harm. One mark, an account and a slot, says how far the fill has come. It is written after the files of a run, and a new start clears everything behind the mark and goes on from there. So a kill costs at most what waited in memory and two runs.
@@ -143,10 +143,11 @@ Where a run begins, some nodes have leaves in the run before. They go into the b
 
 **`snap/2`** (EIP-8189), which comes with Amsterdam, gives the access lists of blocks instead of nodes of tries. Then the fourth phase would become the second: bring the leaves to one state with the access lists of the blocks in between, and only then make the tries. The other phases stay.
 
+@@SPEED@@
+
 What it doesn't do yet:
 
 - A state of mainnet's size was never tried. The largest one so far is in [How fast a large state comes](#how-fast-a-large-state-comes).
-- The database keeps each of its files open, 16 MB each. So with the usual limit of 1,024 open files, a state above about 15 GB ends with an error. Until that is different, start the client with a higher one (`ulimit -n`).
 - It doesn't fetch old blocks and receipts.
 - If the whole network has fewer than 65 blocks since Osaka, it waits.
 

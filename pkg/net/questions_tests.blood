@@ -125,11 +125,11 @@ test "a state, part by part" {
         let whole = Question.Slots {
             root, accounts: names.clone(), roots: roots.clone(), from: [0; 32], to: [0xff; 32], size: 1_000_000,
         }
-        let .Some(.Slots { accounts: got, has_more }) = p.ask(a, b, move whole) else { assert false }
+        let .Some(.Slots { accounts: got, has_more, .. }) = p.ask(a, b, move whole) else { assert false }
         assert got.len() == 5 && !has_more
         for i in 0..5 { assert same_leaves(got[i], slots[i].leaves) }
         let short = Question.Slots { root, accounts: move names, roots: move roots, from: [0; 32], to: [0xff; 32], size: 200 }
-        let .Some(.Slots { accounts: got, has_more }) = p.ask(a, b, move short) else { assert false }
+        let .Some(.Slots { accounts: got, has_more, .. }) = p.ask(a, b, move short) else { assert false }
         let last = got.len() - 1
         assert got[last].len() < slots[last].leaves.len() == has_more
 
@@ -263,4 +263,49 @@ test "bodies have to fit the blocks in their order" {
     assert fitting([24_000, 0, 12_000])? == 3 && fitting([0, 24_000, 0, 0, 12_000])? == 3
     assert fitting([24_000, 0, 11_999])? == 2 && fitting([12_000, 24_000, 12_000])? == 2 && fitting([24_000, 0])? == 2
     assert fitting([12_000, 0, 36_000])? == 1 && fitting([12_000, 12_000, 12_000])? == 0
+}
+
+test "slots that aren't whole now and then are a mistake, and too often they aren't" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let seed: u64 = 13
+        let chain = some_chain(13, 2, 1)?
+        let first = first_part(chain, 0)?
+        chain.states.push(some_state(mut seed, 60))
+        let root = chain.states[0].root
+        let (names, roots): (Vec<[u8; 32]>, Vec<[u8; 32]>) = ([], [])
+        for it in chain.states[0].slots {
+            names.push(it.account)
+            roots.push(root_of(it.leaves))
+        }
+        let count = names.len()
+        assert count > 4
+        let a = std.sync.Shared.new_mutex<Memory>(move first)
+        defer std.sync.Shared.release_mutex(move a)
+        let b = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move b)
+        let p = new_pair(4)?
+        p.pass(a, b, 2)
+        let _ = heard(mut p.a)
+
+        let right = Question.Slots { root, accounts: names.clone(), roots: roots.clone(), from: [0; 32], to: [0xff; 32], size: 1_000_000 }
+        // If this node expects another root, the slots look as if some were missing.
+        roots[3] = [7; 32]
+        let torn = Question.Slots { root, accounts: names.clone(), roots: roots.clone(), from: [0; 32], to: [0xff; 32], size: 1_000_000 }
+        let only = Question.Slots { root, accounts: [names[3]], roots: [[7; 32]], from: [0; 32], to: [0xff; 32], size: 1_000_000 }
+        for _ in 0..30 {
+            let .Some(.Slots { accounts: got, has_more, is_torn }) = p.ask(a, b, torn.clone()) else { assert false }
+            assert got.len() == 3 && !has_more && is_torn
+            for _ in 0..4 {
+                let .Some(.Slots { accounts: got, has_more, is_torn }) = p.ask(a, b, right.clone()) else { assert false }
+                assert got.len() == count && !has_more && !is_torn
+            }
+        }
+        for _ in 0..9 {
+            let .Some(.Slots { accounts: got, is_torn, .. }) = p.ask(a, b, only.clone()) else { assert false }
+            assert got.is_empty() && is_torn
+        }
+        assert p.a.ready().len() == 1
+        let _ = p.ask(a, b, only.clone())
+        assert p.a.ready().is_empty()
+    }
 }

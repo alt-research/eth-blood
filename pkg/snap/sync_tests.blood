@@ -15,6 +15,8 @@ priv enum Manner {
     Silent,
     /// Goes away with questions open, and comes back
     Fickle,
+    /// Leaves out some slots by mistake, as Geth does if a block comes in while it reads
+    Torn,
     /// Leaves out the last leaf of a range that isn't the end of the trie
     ShortEnd,
     /// Leaves out a leaf in the middle
@@ -58,6 +60,17 @@ priv fn lie(manner: Manner, id: u64, body: Vec<u8>) -> Vec<u8> fails { wire.Bad 
     let was = wire.Parts.decode(body, 1024, wire.MOST_CODE)?
     if was.parts.is_empty() || was.parts[0].is_empty() { return body.clone() }
     was.parts[0][0] ^= 1
+    was.encode()
+}
+
+/// Leaves out the end of the slots of one account, but only if the answer says of these that they are all.
+priv fn torn(id: u64, body: Vec<u8>, seed: u64) -> Vec<u8> fails { wire.Bad } {
+    if id != wire.GET_SLOTS + 1 || seed % 3 == 0 { return body.clone() }
+    let was = wire.Slots.decode(body)?
+    let count = was.accounts.len() - (if was.proof.is_empty() { 0 } else { std.num.min(1, was.accounts.len()) })
+    if count == 0 { return body.clone() }
+    let i = seed / 3 % count
+    was.accounts[i].truncate((was.accounts[i].len() + 1) / 2)
     was.encode()
 }
 
@@ -162,9 +175,12 @@ priv fn Town.deliver(
         } else {
             provide { net.Chain.Memory(right.share()) } { net.answer_from_memory(question)? }
         }
-        let body = lie(manner, answer.id, answer.body)?
-        has_lied = body != answer.body
-        .Some(net.read_from_memory(question, body)?)
+        let body = if manner == .Torn { torn(answer.id, answer.body, next(mut t.seed))? } else { lie(manner, answer.id, answer.body)? }
+        has_lied = body != answer.body && manner != .Torn
+        let it = net.read_from_memory(question, body)?
+        // `net` lets that pass a few times. Here a liar has to go at once.
+        if has_lied && it is .Slots { is_torn, .. } && is_torn { fail wire.Bad { why: "slots that aren't whole" } }
+        .Some(move it)
     } catch { wire.Bad { .. } => .None }
     let .Some(it) = move reply else {
         t.tally.lies += 1
@@ -181,7 +197,7 @@ priv fn Town.deliver(
 }
 
 priv fn is_honest(manner: Manner) -> bool {
-    match manner { .Honest => true, .Slow => true, .Stingy => true, .Empty => true, .Silent => true, .Fickle => true, _ => false }
+    match manner { .Honest => true, .Slow => true, .Stingy => true, .Empty => true, .Silent => true, .Fickle => true, .Torn => true, _ => false }
 }
 
 /// Lets some time go by.
@@ -447,6 +463,17 @@ test "nodes that are slow, give crumbs, have nothing or vanish" {
         p.blocks = seed % 3 * 8
         p.manners = [.Slow, .Stingy, .Empty, .Silent, .Fickle, .Honest]
         assert play(move p)?.stuck == ""
+    }
+}
+
+test "nodes that leave out slots by mistake" {
+    for seed in 91..103 {
+        let p = plan(seed)
+        p.blocks = seed % 3 * 8
+        p.kills = seed % 4
+        p.manners = [.Torn, .Torn, .Honest]
+        let tally = play(move p)?
+        assert tally.stuck == "" && tally.lies == 0
     }
 }
 
