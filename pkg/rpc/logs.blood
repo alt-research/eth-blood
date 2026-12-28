@@ -1,0 +1,129 @@
+/// Logs, by who wrote them and by their topics
+namespace rpc
+
+/// How many blocks one request may go through, and how many logs it may give
+const MOST_LOG_BLOCKS: u64 = 20_000
+const MOST_LOGS: u64 = 100_000
+/// How many addresses, or values of one topic, a filter may have
+const MOST_VALUES: u64 = 1000
+
+/// An empty list allows everything.
+pub struct Filter { pub addresses: Vec<uint.U256>, pub topics: Vec<Vec<uint.U256>> }
+
+priv fn read_values(v: std.json.Value, what: str, size: u64) -> Vec<uint.U256> fails { jsonrpc.RpcError } {
+    let all: Vec<uint.U256> = []
+    if v.is_array() {
+        for i in 0..read_list(v, what, MOST_VALUES)? {
+            let it = item(v, i)?
+            // A topic that is null allows everything, also among others.
+            if it.is_null() && size == 32 { return [] }
+            all.push(if size == 20 { read_address(it, what)? } else { read_word(it, what)? })
+        }
+        return all
+    }
+    all.push(if size == 20 { read_address(v, what)? } else { read_word(v, what)? })
+    all
+}
+
+pub fn read_filter(v: std.json.Value) -> Filter fails { jsonrpc.RpcError } {
+    let f = Filter { addresses: [], topics: [] }
+    if member(v, "address") is .Some(it) { f.addresses = read_values(it, "address", 20)? }
+    if member(v, "topics") is .Some(list) {
+        for i in 0..read_list(list, "topics", 4)? {
+            let it = item(list, i)?
+            f.topics.push(if it.is_null() { [] } else { read_values(it, "topic", 32)? })
+        }
+    }
+    f
+}
+
+pub fn Filter.fits(f: Filter, log: evm.Log) -> bool {
+    if !f.addresses.is_empty() && !f.addresses.contains(log.address) || f.topics.len() > log.topics.len() { return false }
+    for i in 0..f.topics.len() {
+        if !f.topics[i].is_empty() && !f.topics[i].contains(log.topics[i]) { return false }
+    }
+    true
+}
+
+priv fn bloom_has(bloom: Vec<u8>, bytes: [u8]) -> bool {
+    let hash = std.crypto.keccak256(bytes)
+    for i in 0..3 {
+        let bit = (hash[2 * i].to_u64() << 8 | hash[2 * i + 1].to_u64()) & 2047
+        if bloom[255 - bit / 8] >> (bit % 8).to_u8() & 1 == 0 { return false }
+    }
+    true
+}
+
+/// Whether a block with this bloom filter can have such a log
+pub fn Filter.may_fit(f: Filter, bloom: Vec<u8>) -> bool {
+    if bloom.len() != 256 { return true }
+    let has_one = f.addresses.is_empty()
+    for it in f.addresses { if bloom_has(bloom, evm.address_bytes(it)) { has_one = true } }
+    if !has_one { return false }
+    for values in f.topics {
+        has_one = values.is_empty()
+        for it in values { if bloom_has(bloom, it.to_be_bytes()) { has_one = true } }
+        if !has_one { return false }
+    }
+    true
+}
+
+priv fn show_logs_of(
+    mut w: std.json.Writer, hash: uint.U256, f: Filter, mut many: u64,
+) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    let h = header_of(hash)?
+    if !f.may_fit(h.bloom) { return }
+    let block = block_of(hash)?
+    let at = Setting { hash, header: move h }
+    each_receipt(hash, block) { r, tx, i, _, logs_before =>
+        for n in 0..r.logs.len() {
+            if !f.fits(r.logs[n]) { continue }
+            many += 1
+            if many <= MOST_LOGS { show_log(mut w, r.logs[n], at, tx.hash, i, logs_before + n) }
+        }
+    }?
+    if many > MOST_LOGS { fail plain("the answer would have more than $MOST_LOGS logs") }
+}
+
+/// The number of a block that a range may end with. Later blocks than the head are no error here.
+priv fn number_of(which: Which) -> u64 needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    let heads = Chain.heads()
+    match which {
+        .Latest | .Pending => heads.head.number
+        .Safe => if heads.safe is .Some(it) { it.number } else { fail plain("safe block not found") }
+        .Finalized => if heads.finalized is .Some(it) { it.number } else { fail plain("finalized block not found") }
+        .Earliest => 0
+        .Number(number) => number
+        .Hash { .. } => fail wrong("a range of blocks has numbers, not hashes")
+    }
+}
+
+pub fn show_logs(mut w: std.json.Writer, v: std.json.Value) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    if !v.is_object() { fail wrong("the filter has to be an object") }
+    let f = read_filter(v)?
+    let from = member(v, "fromBlock")
+    let to = member(v, "toBlock")
+    let many: u64 = 0
+    if member(v, "blockHash") is .Some(it) {
+        if from is .Some(_) || to is .Some(_) {
+            fail wrong("cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other")
+        }
+        let hash = read_word(it, "blockHash")?
+        if !(Chain.known(hash)? is .Valid) { fail plain("unknown block") }
+        w.begin_array()
+        show_logs_of(mut w, hash, f, mut many)?
+        w.end_array()
+        return
+    }
+    let head = Chain.heads().head.number
+    let first = number_of(read_which(from)?)?
+    let last = number_of(read_which(to)?)?
+    if first > last { fail wrong("invalid block range params") }
+    if last > head { fail wrong("block range extends beyond current head block") }
+    if last - first >= MOST_LOG_BLOCKS { fail wrong("a range may have at most $MOST_LOG_BLOCKS blocks") }
+    w.begin_array()
+    for at in first..=last {
+        if Chain.hash_at(at)? is .Some(hash) { show_logs_of(mut w, hash, f, mut many)? }
+    }
+    w.end_array()
+}

@@ -1,0 +1,141 @@
+/// What gas has cost, and what to offer for it
+namespace rpc
+
+const MOST_FEE_BLOCKS: u64 = 1024
+const MOST_PERCENTILES: u64 = 100
+
+/// The tip that each transaction of a block has paid for a unit of gas, with the gas that it used, the lowest first
+priv fn tips_of(hash: uint.U256, h: Header) -> Vec<(uint.U256, u64)> needs { Chain } fails { Unavailable, evm.NotRlp } {
+    let all: Vec<(uint.U256, u64)> = []
+    let fee = h.base_fee ?? uint.U256.ZERO
+    each_receipt(hash, block_of(hash)?) { r, tx, _, gas_before, _ =>
+        all.push((tx.price(h.base_fee).saturating_sub(fee), r.gas_so_far.saturating_sub(gas_before)))
+    }?
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    all
+}
+
+/// A tip that has got transactions into the last blocks: of the three lowest tips of each of 20 blocks, the one that is
+/// above 60 % of them. Geth offers the same.
+pub fn usual_tip() -> uint.U256 needs { Chain } fails { Unavailable, evm.NotRlp } {
+    let found: Vec<uint.U256> = []
+    let hash = Chain.heads().head.hash
+    for _ in 0..20 {
+        let h = header_of(hash)?
+        if h.number == 0 { break }
+        let many: u64 = 0
+        for it in tips_of(hash, h)? {
+            if it.0.low_u64() < 2 && it.0.bit_len() <= 64 { continue }
+            found.push(it.0)
+            many += 1
+            if many == 3 { break }
+        }
+        hash = h.parent_hash
+    }
+    if found.is_empty() { return uint.U256.from_u64(1_000_000) }
+    found.sort_by { a, b => a.cmp(b) }
+    found[(found.len() - 1) * 60 / 100].min(uint.U256.from_u64(500_000_000_000))
+}
+
+priv fn read_percentiles(v: Option<view std.json.Value>) -> Vec<f64> fails { jsonrpc.RpcError } {
+    let all: Vec<f64> = []
+    let .Some(list) = v else { return all }
+    let last = 0.0
+    for i in 0..read_list(list, "reward percentiles", MOST_PERCENTILES)? {
+        let x = item(list, i)?.as_f64() ?? fail wrong("a reward percentile has to be a number")
+        if !(x >= 0.0 && x <= 100.0) { fail wrong("invalid reward percentile: $x") }
+        if x < last { fail wrong("reward percentiles have to go up") }
+        last = x
+        all.push(x)
+    }
+    all
+}
+
+priv fn read_count(v: std.json.Value) -> u64 fails { jsonrpc.RpcError } {
+    // Some callers send a plain number.
+    if v.as_u64() is .Some(n) { return n }
+    read_u64(v, "block count")?
+}
+
+priv fn ratio(part: u64, all: u64) -> f64 { if all == 0 { 0.0 } else { part.to_f64() / all.to_f64() } }
+
+pub fn show_fees(mut w: std.json.Writer, p: Params) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    let count = read_count(p.need(0)?)?
+    let percentiles = read_percentiles(p.get(2))?
+    let last = find_state(.Some(p.need(1)?))?
+    if count == 0 {
+        w.begin_object()
+        w.field_str("oldestBlock", "0x0")
+        w.field_null("gasUsedRatio")
+        w.end_object()
+        return
+    }
+    let newest = header_of(last)?
+    let next_fee = evm.next_base_fee(newest.for_evm(last)) ?? uint.U256.MAX
+    let next_price = next_blob_price(newest, last)
+    if count > MOST_FEE_BLOCKS { count = MOST_FEE_BLOCKS }
+    if count > newest.number + 1 { count = newest.number + 1 }
+
+    // From the newest block back to the oldest
+    let hashes: Vec<uint.U256> = []
+    let headers: Vec<Header> = []
+    let hash = last
+    for _ in 0..count {
+        let h = header_of(hash)?
+        hashes.push(hash)
+        hash = h.parent_hash
+        headers.push(move h)
+    }
+    w.begin_object()
+    w.field_str("oldestBlock", number(newest.number + 1 - count))
+    if !percentiles.is_empty() {
+        w.key("reward")
+        w.begin_array()
+        for i in 0..count {
+            let at = count - 1 - i
+            let tips = tips_of(hashes[at], headers[at])?
+            w.begin_array()
+            for x in percentiles { w.str(quantity(tip_at(tips, headers[at].gas_used, x))) }
+            w.end_array()
+        }
+        w.end_array()
+    }
+    w.key("baseFeePerGas")
+    w.begin_array()
+    for i in 0..count { w.str(quantity(headers[count - 1 - i].base_fee ?? uint.U256.ZERO)) }
+    w.str(quantity(next_fee))
+    w.end_array()
+    w.key("gasUsedRatio")
+    w.begin_array()
+    for i in 0..count { w.f64(ratio(headers[count - 1 - i].gas_used, headers[count - 1 - i].gas_limit)) }
+    w.end_array()
+    w.key("baseFeePerBlobGas")
+    w.begin_array()
+    for i in 0..count {
+        let h: view Header = headers[count - 1 - i]
+        w.str(quantity(if h.excess_blob_gas is .Some(_) { blob_price_in(h) } else { uint.U256.ZERO }))
+    }
+    w.str(quantity(if newest.excess_blob_gas is .Some(_) { next_price } else { uint.U256.ZERO }))
+    w.end_array()
+    w.key("blobGasUsedRatio")
+    w.begin_array()
+    for i in 0..count {
+        let h: view Header = headers[count - 1 - i]
+        let schedule = Chain.network().schedule_at(h.timestamp) ?? evm.OSAKA
+        w.f64(ratio(h.blob_gas_used ?? 0, 0x2_0000 * schedule.most))
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// The tip below which this part of the block's gas is, in percent
+priv fn tip_at(tips: Vec<(uint.U256, u64)>, gas_used: u64, percent: f64) -> uint.U256 {
+    if tips.is_empty() { return uint.U256.ZERO }
+    let goal = gas_used.to_f64() * percent / 100.0
+    let sum: u64 = 0
+    for it in tips {
+        sum = sum.saturating_add(it.1)
+        if sum.to_f64() >= goal { return it.0 }
+    }
+    tips[tips.len() - 1].0
+}

@@ -1,0 +1,396 @@
+/// The methods that read the chain, for wallets, explorers and tests
+namespace rpc
+
+/// How the client names itself
+pub const CLIENT: str = "eth-blood/v0.1.0"
+
+priv fn plain(move why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(-32000, move why) }
+
+/// The hash of a block that a caller means, if it is here and was run
+priv fn find_block(which: Which) -> Option<uint.U256> needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    let heads = Chain.heads()
+    match which {
+        .Latest | .Pending => .Some(heads.head.hash)
+        .Safe => if heads.safe is .Some(it) { .Some(it.hash) } else { fail plain("safe block not found") }
+        .Finalized => if heads.finalized is .Some(it) { .Some(it.hash) } else { fail plain("finalized block not found") }
+        .Earliest => Chain.hash_at(0)?
+        .Number(number) => if number > heads.head.number { .None } else { Chain.hash_at(number)? }
+        .Hash { hash, is_canonical } => {
+            if !(Chain.known(hash)? is .Valid) { return .None }
+            if is_canonical {
+                let h = header_of(hash)?
+                if Chain.hash_at(h.number)? != .Some(hash) { fail plain("hash is not currently canonical") }
+            }
+            .Some(hash)
+        }
+    }
+}
+
+/// The block whose state a caller means
+priv fn find_state(v: Option<view std.json.Value>) -> uint.U256 needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    find_block(read_which(v)?)? ?? fail plain("header not found")
+}
+
+priv fn block_of(hash: uint.U256) -> Vec<u8> needs { Chain } fails { Unavailable } {
+    Chain.block(hash)? ?? fail Unavailable { why: "block ${word(hash)} isn't here" }
+}
+
+pub fn header_of(hash: uint.U256) -> Header needs { Chain } fails { Unavailable } {
+    let block = block_of(hash)?
+    try { read_header(header_bytes(block)?)? } catch {
+        evm.NotRlp { } => fail Unavailable { why: "block ${word(hash)} is broken" }
+    }
+}
+
+priv fn setting_of(hash: uint.U256, block: [u8]) -> Setting fails { evm.NotRlp } {
+    Setting { hash, header: read_header(header_bytes(block)?)? }
+}
+
+/// A block's price of blob gas
+priv fn blob_price_in(h: Header) -> uint.U256 needs { Chain } {
+    let schedule = Chain.network().schedule_at(h.timestamp) ?? evm.OSAKA
+    evm.blob_price(schedule, h.excess_blob_gas ?? 0) ?? uint.U256.MAX
+}
+
+/// The receipts of a block with their transactions: `each` gets the receipt, the transaction, its place, the gas that the
+/// ones before used, and how many logs they have.
+priv fn each_receipt(
+    hash: uint.U256, block: [u8], each: |Receipt, Sent, u64, u64, u64| -> (),
+) needs { Chain } fails { Unavailable, evm.NotRlp } {
+    let all = Chain.receipts(hash)? ?? fail Unavailable { why: "the receipts of block ${word(hash)} aren't here" }
+    let parts = read_parts(block)?
+    if all.len() != parts.transactions.len() { fail Unavailable { why: "the receipts of block ${word(hash)} are broken" } }
+    let gas: u64 = 0
+    let logs: u64 = 0
+    for i in 0..all.len() {
+        let r = read_receipt(all[i])?
+        let tx = read_sent(transaction_bytes(block, parts.transactions[i]))?
+        each(r, tx, i, gas, logs)
+        gas = r.gas_so_far
+        logs += r.logs.len()
+    }
+}
+
+priv fn show_receipts(
+    mut w: std.json.Writer, hash: uint.U256, only: Option<u64>,
+) needs { Chain } fails { Unavailable, evm.NotRlp } {
+    let block = block_of(hash)?
+    let at = setting_of(hash, block)?
+    let price = blob_price_in(at.header)
+    each_receipt(hash, block) { r, tx, i, gas, logs =>
+        if (only ?? i) == i { show_receipt(mut w, r, tx, at, i, gas, logs, price) }
+    }?
+}
+
+priv fn show_transaction_at(
+    mut w: std.json.Writer, block_hash: Option<uint.U256>, index: u64,
+) needs { Chain } fails { Unavailable, evm.NotRlp } {
+    let .Some(hash) = block_hash else {
+        w.null()
+        return
+    }
+    let block = block_of(hash)?
+    let parts = read_parts(block)?
+    if index >= parts.transactions.len() {
+        w.null()
+        return
+    }
+    let at = setting_of(hash, block)?
+    show_transaction(mut w, read_sent(transaction_bytes(block, parts.transactions[index]))?, .Some(at), index)
+}
+
+/// The base fee of the next block
+priv fn next_base_fee() -> uint.U256 needs { Chain } fails { Unavailable } {
+    let head = Chain.heads().head.hash
+    evm.next_base_fee(header_of(head)?.for_evm(head)) ?? uint.U256.MAX
+}
+
+/// The price of blob gas in the next block
+priv fn next_blob_price(h: Header, hash: uint.U256) -> uint.U256 needs { Chain } {
+    let schedule = Chain.network().schedule_at(h.timestamp) ?? evm.OSAKA
+    let excess = evm.next_excess(schedule, h.for_evm(hash)) ?? return uint.U256.MAX
+    evm.blob_price(schedule, excess) ?? uint.U256.MAX
+}
+
+/// The key of a slot, in any length up to 32 bytes, and whether the caller wrote all of it
+priv fn read_slot_key(v: std.json.Value) -> (uint.U256, bool) fails { jsonrpc.RpcError } {
+    let s = v.as_str() ?? fail wrong("storage key has to be a string")
+    let digits = if s.starts_with("0x") { s[2..].clone() } else { s.clone() }
+    if digits.len() > 64 { fail wrong("storage key too long (want at most 32 bytes): \"${shown(s)}\"") }
+    let is_whole = digits.len() > 62
+    if digits.len() % 2 == 1 { digits = "0$digits" }
+    let bytes = std.enc.hex_decode_vec(digits) ?? fail wrong("invalid hex in storage key: \"${shown(s)}\"")
+    (uint.U256.from_be_slice(bytes) ?? uint.U256.ZERO, is_whole)
+}
+
+/// How many slots one request may ask for
+const MOST_SLOTS: u64 = 1024
+
+priv fn show_proof(mut w: std.json.Writer, p: Params) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    p.check(2, 3)?
+    let owner = read_address(p.need(0)?, "address")?
+    let list = p.need(1)?
+    let keys: Vec<uint.U256> = []
+    let names: Vec<str> = []
+    for i in 0..read_list(list, "storage keys", MOST_SLOTS)? {
+        let (key, is_whole) = read_slot_key(item(list, i)?)?
+        keys.push(key)
+        names.push(if is_whole { word(key) } else { quantity(key) })
+    }
+    let proof = Chain.prove(find_state(p.get(2))?, owner, keys)?
+    // An account that isn't there has no hashes either.
+    let nobody = Account { nonce: 0, balance: uint.U256.ZERO, root: uint.U256.ZERO, code: uint.U256.ZERO }
+    let it = proof.account ?? nobody
+    w.begin_object()
+    w.field_str("address", address(owner))
+    show_nodes(mut w, "accountProof", proof.nodes)
+    w.field_str("balance", quantity(it.balance))
+    w.field_str("codeHash", word(it.code))
+    w.field_str("nonce", number(it.nonce))
+    w.field_str("storageHash", word(it.root))
+    w.key("storageProof")
+    w.begin_array()
+    for i in 0..proof.slots.len() {
+        w.begin_object()
+        w.field_str("key", names[i])
+        w.field_str("value", quantity(proof.slots[i].value))
+        show_nodes(mut w, "proof", proof.slots[i].nodes)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn show_nodes(mut w: std.json.Writer, name: str, nodes: Vec<Vec<u8>>) {
+    w.key(name)
+    w.begin_array()
+    for node in nodes { w.str(data(node)) }
+    w.end_array()
+}
+
+priv fn show_slots(mut w: std.json.Writer, p: Params) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    p.check(1, 2)?
+    let owners = match p.need(0)? {
+        .Object { keys, .. } => keys.clone()
+        _ => fail wrong("the first argument has to be an object of addresses and storage keys")
+    }
+    if owners.len() > MOST_SLOTS { fail wrong("too many addresses, want at most $MOST_SLOTS") }
+    let wanted: Vec<(uint.U256, Vec<uint.U256>)> = []
+    let many: u64 = 0
+    for i in 0..owners.len() {
+        let owner = read_exactly(owners[i], 20) ?? fail wrong("address isn't 20 bytes of data: ${shown(owners[i])}")
+        let .Some(list) = member(p.need(0)?, owners[i]) else { fail wrong("storage keys have to be a list") }
+        let keys: Vec<uint.U256> = []
+        for j in 0..read_list(list, "storage keys", MOST_SLOTS)? { keys.push(read_slot_key(item(list, j)?)?.0) }
+        many += keys.len()
+        wanted.push((owner, move keys))
+    }
+    if many == 0 { fail wrong("empty request") }
+    if many > MOST_SLOTS { fail wrong("too many slots (max $MOST_SLOTS)") }
+    let at = find_state(p.get(1))?
+    w.begin_object()
+    for one in wanted {
+        w.key(address(one.0))
+        w.begin_array()
+        for key in one.1 { w.str(word(Chain.slot(at, one.0, key)?)) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn show_progress(mut w: std.json.Writer) needs { Chain } {
+    let .Some(it) = Chain.progress() else {
+        w.bool(false)
+        return
+    }
+    w.begin_object()
+    w.field_str("startingBlock", number(it.from))
+    w.field_str("currentBlock", number(it.at))
+    w.field_str("highestBlock", number(it.to))
+    w.end_object()
+}
+
+priv fn show_count(mut w: std.json.Writer, block: Option<uint.U256>, ommers: bool) needs { Chain } fails { Unavailable, evm.NotRlp } {
+    let .Some(hash) = block else {
+        w.null()
+        return
+    }
+    let parts = read_parts(block_of(hash)?)?
+    w.str(number(if ommers { parts.ommers.len() } else { parts.transactions.len() }))
+}
+
+/// The number of the block that a method ending in ByNumber means, or the hash for one ending in ByHash
+priv fn which_block(p: Params, by_hash: bool) -> Option<uint.U256> needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    if by_hash { return find_block(.Hash { hash: read_word(p.need(0)?, "block hash")?, is_canonical: false })? }
+    let _ = p.need(0)?
+    find_block(read_which(p.get(0))?)?
+}
+
+/// Answers a method of the public port, or says that there is none with this name.
+pub fn answer_eth(
+    mut w: std.json.Writer, method: str, p: Params,
+) -> bool needs { Chain } fails { jsonrpc.RpcError, Unavailable, Refused, evm.NotRlp } {
+    match method {
+        "web3_clientVersion" => w.str(CLIENT)
+        "web3_sha3" => {
+            p.check(1, 1)?
+            w.str(word(evm.keccak(read_bytes(p.need(0)?, "data")?)))
+        }
+        "net_version" => w.str("${Chain.network().chain_id}")
+        "net_listening" => w.bool(true)
+        "net_peerCount" => w.str(number(Chain.peers()))
+        "eth_chainId" => {
+            p.check(0, 0)?
+            w.str(number(Chain.network().chain_id))
+        }
+        "eth_blockNumber" => {
+            p.check(0, 0)?
+            w.str(number(Chain.heads().head.number))
+        }
+        "eth_syncing" => show_progress(mut w)
+        "eth_accounts" => {
+            w.begin_array()
+            w.end_array()
+        }
+        "eth_getBlockByHash" | "eth_getBlockByNumber" => {
+            p.check(1, 2)?
+            let is_full = if p.get(1) is .Some(it) { read_flag(it, "the second argument")? } else { false }
+            if which_block(p, method == "eth_getBlockByHash")? is .Some(hash) {
+                show_block(mut w, block_of(hash)?, is_full)?
+            } else {
+                w.null()
+            }
+        }
+        "eth_getHeaderByHash" | "eth_getHeaderByNumber" => {
+            p.check(1, 1)?
+            if which_block(p, method == "eth_getHeaderByHash")? is .Some(hash) {
+                show_header_alone(mut w, Setting { hash, header: header_of(hash)? })
+            } else {
+                w.null()
+            }
+        }
+        "eth_getBlockTransactionCountByHash" | "eth_getBlockTransactionCountByNumber" => {
+            p.check(1, 1)?
+            show_count(mut w, which_block(p, method == "eth_getBlockTransactionCountByHash")?, false)?
+        }
+        "eth_getUncleCountByBlockHash" | "eth_getUncleCountByBlockNumber" => {
+            p.check(1, 1)?
+            show_count(mut w, which_block(p, method == "eth_getUncleCountByBlockHash")?, true)?
+        }
+        "eth_getTransactionByBlockHashAndIndex" | "eth_getTransactionByBlockNumberAndIndex" => {
+            p.check(2, 2)?
+            let index = read_u64(p.need(1)?, "transaction index")?
+            show_transaction_at(mut w, which_block(p, method == "eth_getTransactionByBlockHashAndIndex")?, index)?
+        }
+        "eth_getTransactionByHash" => {
+            p.check(1, 1)?
+            let hash = read_word(p.need(0)?, "transaction hash")?
+            if Chain.find(hash)? is .Some(found) {
+                show_transaction_at(mut w, .Some(found.block), found.index)?
+            } else if Chain.waiting(hash) is .Some(bytes) {
+                show_transaction(mut w, read_sent(bytes)?, .None, 0)
+            } else {
+                w.null()
+            }
+        }
+        "eth_getTransactionReceipt" => {
+            p.check(1, 1)?
+            if Chain.find(read_word(p.need(0)?, "transaction hash")?)? is .Some(found) {
+                show_receipts(mut w, found.block, .Some(found.index))?
+            } else {
+                w.null()
+            }
+        }
+        "eth_getBlockReceipts" => {
+            p.check(1, 1)?
+            if find_block(read_which(p.get(0))?)? is .Some(hash) {
+                w.begin_array()
+                show_receipts(mut w, hash, .None)?
+                w.end_array()
+            } else {
+                w.null()
+            }
+        }
+        "eth_getBalance" => {
+            p.check(1, 2)?
+            let owner = read_address(p.need(0)?, "address")?
+            let found = Chain.account(find_state(p.get(1))?, owner)?
+            w.str(quantity(if found is .Some(it) { it.balance } else { uint.U256.ZERO }))
+        }
+        "eth_getTransactionCount" => {
+            p.check(1, 2)?
+            let owner = read_address(p.need(0)?, "address")?
+            let found = Chain.account(find_state(p.get(1))?, owner)?
+            let nonce = if found is .Some(it) { it.nonce } else { 0 }
+            if read_which(p.get(1))? is .Pending && Chain.next_nonce(owner) is .Some(next) && next > nonce { nonce = next }
+            w.str(number(nonce))
+        }
+        "eth_getCode" => {
+            p.check(1, 2)?
+            let owner = read_address(p.need(0)?, "address")?
+            w.str(data(Chain.code(find_state(p.get(1))?, owner)?))
+        }
+        "eth_getStorageAt" => {
+            p.check(2, 3)?
+            let owner = read_address(p.need(0)?, "address")?
+            let key = read_slot_key(p.need(1)?)?.0
+            w.str(word(Chain.slot(find_state(p.get(2))?, owner, key)?))
+        }
+        "eth_getStorageValues" => show_slots(mut w, p)?
+        "eth_getProof" => show_proof(mut w, p)?
+        "eth_getLogs" => {
+            p.check(1, 1)?
+            show_logs(mut w, p.need(0)?)?
+        }
+        "eth_call" => {
+            p.check(1, 2)?
+            answer_call(mut w, p)?
+        }
+        "eth_estimateGas" => {
+            p.check(1, 2)?
+            answer_estimate(mut w, p)?
+        }
+        "eth_baseFee" => w.str(quantity(next_base_fee()?))
+        "eth_blobBaseFee" => {
+            let head = Chain.heads().head.hash
+            w.str(quantity(next_blob_price(header_of(head)?, head)))
+        }
+        "eth_maxPriorityFeePerGas" => w.str(quantity(usual_tip()?))
+        "eth_gasPrice" => w.str(quantity(next_base_fee()?.saturating_add(usual_tip()?)))
+        "eth_feeHistory" => {
+            p.check(2, 3)?
+            show_fees(mut w, p)?
+        }
+        "eth_sendRawTransaction" => {
+            p.check(1, 1)?
+            w.str(word(Chain.send(read_bytes(p.need(0)?, "transaction")?)?))
+        }
+        "debug_getRawBlock" | "debug_getRawHeader" | "debug_getRawReceipts" => {
+            p.check(1, 1)?
+            let hash = find_state(p.get(0))?
+            if method == "debug_getRawReceipts" {
+                w.begin_array()
+                for it in Chain.receipts(hash)? ?? [] { w.str(data(it)) }
+                w.end_array()
+            } else {
+                let block = block_of(hash)?
+                w.str(data(if method == "debug_getRawBlock" { block.view_of() } else { header_bytes(block)? }))
+            }
+        }
+        "debug_getRawTransaction" | "eth_getRawTransactionByHash" => {
+            p.check(1, 1)?
+            let hash = read_word(p.need(0)?, "transaction hash")?
+            if Chain.find(hash)? is .Some(found) {
+                let block = block_of(found.block)?
+                let parts = read_parts(block)?
+                w.str(data(transaction_bytes(block, parts.transactions[found.index])))
+            } else if Chain.waiting(hash) is .Some(bytes) {
+                w.str(data(bytes))
+            } else {
+                w.null()
+            }
+        }
+        _ => return false
+    }
+    true
+}

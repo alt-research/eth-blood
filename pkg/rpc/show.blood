@@ -1,0 +1,242 @@
+/// Blocks, transactions, receipts and logs as the answers have them
+namespace rpc
+
+/// Where in which block something is
+pub struct Setting { pub hash: uint.U256, pub header: Header }
+
+priv fn show_header(mut w: std.json.Writer, h: Header, hash: uint.U256) {
+    if h.base_fee is .Some(it) { w.field_str("baseFeePerGas", quantity(it)) }
+    if h.blob_gas_used is .Some(it) { w.field_str("blobGasUsed", number(it)) }
+    if h.access_list_hash is .Some(it) { w.field_str("blockAccessListHash", word(it)) }
+    w.field_str("difficulty", quantity(h.difficulty))
+    if h.excess_blob_gas is .Some(it) { w.field_str("excessBlobGas", number(it)) }
+    w.field_str("extraData", data(h.extra))
+    w.field_str("gasLimit", number(h.gas_limit))
+    w.field_str("gasUsed", number(h.gas_used))
+    w.field_str("hash", word(hash))
+    w.field_str("logsBloom", data(h.bloom))
+    w.field_str("miner", address(h.coinbase))
+    w.field_str("mixHash", word(h.random))
+    w.field_str("nonce", data(uint.U256.from_u64(h.nonce).to_be_bytes()[24..]))
+    w.field_str("number", number(h.number))
+    if h.beacon_root is .Some(it) { w.field_str("parentBeaconBlockRoot", word(it)) }
+    w.field_str("parentHash", word(h.parent_hash))
+    w.field_str("receiptsRoot", word(h.receipts_root))
+    if h.requests_hash is .Some(it) { w.field_str("requestsHash", word(it)) }
+    w.field_str("sha3Uncles", word(h.ommers_hash))
+    if h.slot is .Some(it) { w.field_str("slotNumber", number(it)) }
+    w.field_str("stateRoot", word(h.state_root))
+    w.field_str("timestamp", number(h.timestamp))
+    w.field_str("transactionsRoot", word(h.transactions_root))
+    if h.withdrawals_root is .Some(it) { w.field_str("withdrawalsRoot", word(it)) }
+}
+
+pub fn show_header_alone(mut w: std.json.Writer, at: Setting) {
+    w.begin_object()
+    show_header(mut w, at.header, at.hash)
+    w.end_object()
+}
+
+/// A block, with whole transactions or with their hashes only
+pub fn show_block(mut w: std.json.Writer, block: [u8], is_full: bool) fails { evm.NotRlp } {
+    let parts = read_parts(block)?
+    let head: [u8] = block[parts.header.start..parts.header.to]
+    let at = Setting { hash: evm.keccak(head), header: read_header(head)? }
+    w.begin_object()
+    show_header(mut w, at.header, at.hash)
+    w.field_str("size", number(block.len()))
+    w.key("transactions")
+    w.begin_array()
+    for i in 0..parts.transactions.len() {
+        let bytes: [u8] = transaction_bytes(block, parts.transactions[i])
+        if is_full {
+            show_transaction(mut w, read_sent(bytes)?, .Some(at), i)
+        } else {
+            w.str(word(evm.keccak(bytes)))
+        }
+    }
+    w.end_array()
+    w.key("uncles")
+    w.begin_array()
+    for item in parts.ommers { w.str(word(evm.keccak(block[item.start..item.to]))) }
+    w.end_array()
+    if parts.withdrawals is .Some(list) {
+        w.key("withdrawals")
+        w.begin_array()
+        for item in list { show_withdrawal(mut w, read_withdrawal(block, item)?) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+pub fn show_withdrawal(mut w: std.json.Writer, it: evm.Withdrawal) {
+    w.begin_object()
+    w.field_str("index", number(it.index))
+    w.field_str("validatorIndex", number(it.validator))
+    w.field_str("address", address(it.address))
+    w.field_str("amount", number(it.amount))
+    w.end_object()
+}
+
+/// A transaction and where it is. One that waits has no block.
+pub fn show_transaction(mut w: std.json.Writer, tx: Sent, at: Option<view Setting>, index: u64) {
+    w.begin_object()
+    if at is .Some(it) {
+        w.field_str("blockHash", word(it.hash))
+        w.field_str("blockNumber", number(it.header.number))
+        w.field_str("blockTimestamp", number(it.header.timestamp))
+    } else {
+        w.field_null("blockHash")
+        w.field_null("blockNumber")
+        w.field_null("blockTimestamp")
+    }
+    w.field_str("from", address(tx.sender ?? uint.U256.ZERO))
+    w.field_str("gas", number(tx.gas))
+    w.field_str("gasPrice", quantity(tx.price(if at is .Some(it) { it.header.base_fee } else { .None })))
+    if tx.max_tip is .Some(tip) {
+        w.field_str("maxFeePerGas", quantity(tx.max_fee))
+        w.field_str("maxPriorityFeePerGas", quantity(tip))
+    }
+    if tx.max_blob_fee is .Some(it) { w.field_str("maxFeePerBlobGas", quantity(it)) }
+    w.field_str("hash", word(tx.hash))
+    w.field_str("input", data(tx.input))
+    w.field_str("nonce", number(tx.nonce))
+    if tx.to is .Some(to) { w.field_str("to", address(to)) } else { w.field_null("to") }
+    if at is .Some(_) { w.field_str("transactionIndex", number(index)) } else { w.field_null("transactionIndex") }
+    w.field_str("value", quantity(tx.value))
+    w.field_str("type", number(tx.kind.to_u64()))
+    if tx.access_list is .Some(list) { show_access_list(mut w, list) }
+    if tx.chain_id is .Some(it) { w.field_str("chainId", quantity(it)) }
+    if tx.max_blob_fee is .Some(_) {
+        w.key("blobVersionedHashes")
+        w.begin_array()
+        for hash in tx.blobs { w.str(word(hash)) }
+        w.end_array()
+    }
+    if tx.authorizations is .Some(list) {
+        w.key("authorizationList")
+        w.begin_array()
+        for it in list {
+            w.begin_object()
+            w.field_str("chainId", quantity(it.chain_id))
+            w.field_str("address", address(it.address))
+            w.field_str("nonce", number(it.nonce))
+            w.field_str("yParity", quantity(it.parity))
+            w.field_str("r", quantity(it.r))
+            w.field_str("s", quantity(it.s))
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.field_str("v", quantity(tx.v))
+    w.field_str("r", quantity(tx.r))
+    w.field_str("s", quantity(tx.s))
+    if tx.kind != 0 { w.field_str("yParity", quantity(tx.v)) }
+    w.end_object()
+}
+
+priv fn show_access_list(mut w: std.json.Writer, list: Vec<evm.Access>) {
+    w.key("accessList")
+    w.begin_array()
+    for it in list {
+        w.begin_object()
+        w.field_str("address", address(it.address))
+        w.key("storageKeys")
+        w.begin_array()
+        for key in it.keys { w.str(word(key)) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// A receipt, read from the bytes that the block's trie has
+pub struct Receipt {
+    /// Whether the transaction succeeded. Before Byzantium the receipts had the state's root instead.
+    pub is_ok: Option<bool>
+    pub root: uint.U256
+    /// The gas that the block's transactions used up to and with this one
+    pub gas_so_far: u64
+    pub bloom: Vec<u8>
+    pub logs: Vec<evm.Log>
+}
+
+pub fn read_receipt(bytes: [u8]) -> Receipt fails { evm.NotRlp } {
+    if bytes.is_empty() { fail evm.NotRlp { } }
+    let body: [u8] = if bytes[0] >= 0xc0 { bytes[0..] } else { bytes[1..] }
+    let i = evm.read_list(body)?
+    if i.len() != 4 { fail evm.NotRlp { } }
+    let is_root = i[0].to - i[0].from == 32
+    let logs: Vec<evm.Log> = []
+    for item in evm.read_items(body, i[3])? {
+        let parts = evm.read_items(body, item)?
+        if parts.len() != 3 { fail evm.NotRlp { } }
+        logs.push(evm.Log {
+            address: evm.read_address(body, parts[0])?, topics: read_words(body, parts[1])?,
+            data: evm.read_bytes(body, parts[2])?,
+        })
+    }
+    Receipt {
+        is_ok: if is_root { .None } else { .Some(evm.read_u64(body, i[0])? == 1) },
+        root: if is_root { evm.read_exactly(body, i[0], 32)? } else { uint.U256.ZERO },
+        gas_so_far: evm.read_u64(body, i[1])?, bloom: evm.read_bytes(body, i[2])?, logs: move logs,
+    }
+}
+
+/// Where a log is: its transaction, and its place among all logs of the block
+pub fn show_log(mut w: std.json.Writer, log: evm.Log, at: Setting, transaction: uint.U256, index: u64, log_index: u64) {
+    w.begin_object()
+    w.field_str("address", address(log.address))
+    w.key("topics")
+    w.begin_array()
+    for topic in log.topics { w.str(word(topic)) }
+    w.end_array()
+    w.field_str("data", data(log.data))
+    w.field_str("blockNumber", number(at.header.number))
+    w.field_str("transactionHash", word(transaction))
+    w.field_str("transactionIndex", number(index))
+    w.field_str("blockHash", word(at.hash))
+    w.field_str("blockTimestamp", number(at.header.timestamp))
+    w.field_str("logIndex", number(log_index))
+    w.field_bool("removed", false)
+    w.end_object()
+}
+
+/// A receipt with its transaction. `gas_before` and `logs_before` are what the transactions before it in the block have.
+pub fn show_receipt(
+    mut w: std.json.Writer, r: Receipt, tx: Sent, at: Setting, index: u64, gas_before: u64, logs_before: u64,
+    blob_price: uint.U256,
+) {
+    w.begin_object()
+    if tx.max_blob_fee is .Some(_) {
+        w.field_str("blobGasPrice", quantity(blob_price))
+        w.field_str("blobGasUsed", number(0x2_0000 * tx.blobs.len()))
+    }
+    w.field_str("blockHash", word(at.hash))
+    w.field_str("blockNumber", number(at.header.number))
+    let sender = tx.sender ?? uint.U256.ZERO
+    if tx.to is .None {
+        w.field_str("contractAddress", address(evm.created_address(sender, tx.nonce)))
+    } else {
+        w.field_null("contractAddress")
+    }
+    w.field_str("cumulativeGasUsed", number(r.gas_so_far))
+    w.field_str("effectiveGasPrice", quantity(tx.price(at.header.base_fee)))
+    w.field_str("from", address(sender))
+    w.field_str("gasUsed", number(r.gas_so_far.saturating_sub(gas_before)))
+    w.key("logs")
+    w.begin_array()
+    for i in 0..r.logs.len() { show_log(mut w, r.logs[i], at, tx.hash, index, logs_before + i) }
+    w.end_array()
+    w.field_str("logsBloom", data(r.bloom))
+    if r.is_ok is .Some(is_ok) {
+        w.field_str("status", if is_ok { "0x1" } else { "0x0" })
+    } else {
+        w.field_str("root", word(r.root))
+    }
+    if tx.to is .Some(to) { w.field_str("to", address(to)) } else { w.field_null("to") }
+    w.field_str("transactionHash", word(tx.hash))
+    w.field_str("transactionIndex", number(index))
+    w.field_str("type", number(tx.kind.to_u64()))
+    w.end_object()
+}

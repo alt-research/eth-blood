@@ -1,0 +1,129 @@
+/// eth_call and eth_estimateGas
+namespace rpc
+
+const MOST_ACCESSES: u64 = 10_000
+
+/// How a caller describes a message. What it leaves out stays open.
+pub fn read_call(v: std.json.Value) -> Call fails { jsonrpc.RpcError, Refused } {
+    if !v.is_object() { fail wrong("the call has to be an object") }
+    let c = Call {
+        to: .None, gas: .None, gas_price: .None, max_fee: .None, max_tip: .None, input: [], access_list: [],
+        max_blob_fee: .None, blobs: .None, authorizations: .None,
+    }
+    if member(v, "from") is .Some(it) { c.from = read_address(it, "from")? }
+    if member(v, "to") is .Some(it) { c.to = .Some(read_address(it, "to")?) }
+    if member(v, "gas") is .Some(it) { c.gas = .Some(read_u64(it, "gas")?) }
+    if member(v, "gasPrice") is .Some(it) { c.gas_price = .Some(read_amount(it, "gasPrice")?) }
+    if member(v, "maxFeePerGas") is .Some(it) { c.max_fee = .Some(read_amount(it, "maxFeePerGas")?) }
+    if member(v, "maxPriorityFeePerGas") is .Some(it) { c.max_tip = .Some(read_amount(it, "maxPriorityFeePerGas")?) }
+    if member(v, "maxFeePerBlobGas") is .Some(it) { c.max_blob_fee = .Some(read_amount(it, "maxFeePerBlobGas")?) }
+    if member(v, "value") is .Some(it) { c.value = read_amount(it, "value")? }
+    let input = member(v, "input")
+    let old = member(v, "data")
+    if input is .Some(it) { c.input = read_bytes(it, "input")? }
+    if old is .Some(it) {
+        let bytes = read_bytes(it, "data")?
+        if input is .Some(_) && !std.slice.eq(bytes, c.input) {
+            fail wrong("both \"data\" and \"input\" are set and not equal")
+        }
+        c.input = move bytes
+    }
+    if member(v, "accessList") is .Some(list) {
+        for i in 0..read_list(list, "accessList", MOST_ACCESSES)? {
+            let it = item(list, i)?
+            let .Some(owner) = member(it, "address") else { fail wrong("an access needs an address") }
+            let access = evm.Access { address: read_address(owner, "address")?, keys: [] }
+            if member(it, "storageKeys") is .Some(keys) {
+                for j in 0..read_list(keys, "storageKeys", MOST_ACCESSES)? {
+                    access.keys.push(read_word(item(keys, j)?, "storage key")?)
+                }
+            }
+            c.access_list.push(move access)
+        }
+    }
+    if member(v, "blobVersionedHashes") is .Some(list) {
+        let hashes: Vec<uint.U256> = []
+        for i in 0..read_list(list, "blobVersionedHashes", 128)? { hashes.push(read_word(item(list, i)?, "versioned hash")?) }
+        c.blobs = .Some(move hashes)
+    }
+    if member(v, "authorizationList") is .Some(list) {
+        let all: Vec<evm.Authorization> = []
+        for i in 0..read_list(list, "authorizationList", 1000)? { all.push(read_authorization(item(list, i)?)?) }
+        c.authorizations = .Some(move all)
+    }
+    if c.gas_price is .Some(_) && (c.max_fee is .Some(_) || c.max_tip is .Some(_)) {
+        fail Refused { why: "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified" }
+    }
+    if c.max_blob_fee is .Some(_) && (if c.blobs is .Some(list) { list.is_empty() } else { true }) {
+        fail Refused { why: "maxFeePerBlobGas specified without blobVersionedHashes" }
+    }
+    c
+}
+
+priv fn need_member(v: std.json.Value, key: str) -> view std.json.Value fails { jsonrpc.RpcError } {
+    member(v, key) ?? fail wrong("missing $key")
+}
+
+priv fn read_authorization(v: std.json.Value) -> evm.Authorization fails { jsonrpc.RpcError } {
+    let chain_id = read_amount(need_member(v, "chainId")?, "chainId")?
+    let target = read_address(need_member(v, "address")?, "address")?
+    let nonce = read_u64(need_member(v, "nonce")?, "nonce")?
+    let parity = if member(v, "yParity") is .Some(it) { read_amount(it, "yParity")? } else { read_amount(need_member(v, "v")?, "v")? }
+    let r = read_amount(need_member(v, "r")?, "r")?
+    let s = read_amount(need_member(v, "s")?, "s")?
+    evm.Authorization { chain_id, address: target, nonce, signer: evm.authority_of(chain_id, target, nonce, parity, r, s) }
+}
+
+/// What a contract says with `revert("...")` or a failed `assert`, as Solidity writes it
+priv fn reason_of(output: Vec<u8>) -> Option<str> {
+    if output.len() < 36 { return .None }
+    let kind = std.bytes.load_u32_be(output, 0)
+    if kind == 0x4e48_7b71 {
+        return .Some(match evm.load_word(output, 4).to_u64_saturating() {
+            0x00 => "generic panic"
+            0x01 => "assert(false)"
+            0x11 => "arithmetic underflow or overflow"
+            0x12 => "division or modulo by zero"
+            0x21 => "enum overflow"
+            0x22 => "invalid encoded storage byte array accessed"
+            0x31 => "out-of-bounds array access; popping on an empty array"
+            0x32 => "out-of-bounds access of an array or bytesN"
+            0x41 => "out of memory"
+            0x51 => "uninitialized function"
+            _ => "unknown panic code"
+        })
+    }
+    if kind != 0x08c3_79a0 || output.len() < 68 { return .None }
+    let at = evm.load_word(output, 4).to_u64_saturating()
+    if at > output.len() - 36 { return .None }
+    let size = evm.load_word(output, 4 + at).to_u64_saturating()
+    if size > output.len() - 36 - at { return .None }
+    let text = std.bytes.to_str(output[36 + at..36 + at + size]) ?? return .None
+    .Some(move text)
+}
+
+priv fn failure_of(outcome: Outcome) -> jsonrpc.RpcError {
+    if !outcome.is_reverted { return plain("execution failed: it broke a rule or ran out of gas") }
+    let why = if reason_of(outcome.output) is .Some(reason) { "execution reverted: $reason" } else { "execution reverted" }
+    let e = jsonrpc.RpcError.new(3, move why)
+    e.data = .Some("\"${data(outcome.output)}\"")
+    e
+}
+
+pub fn answer_call(mut w: std.json.Writer, p: Params) needs { Chain } fails { jsonrpc.RpcError, Unavailable, Refused } {
+    let c = read_call(p.need(0)?)?
+    let outcome = Chain.call(find_state(p.get(1))?, c)?
+    if !outcome.is_ok { fail failure_of(outcome) }
+    w.str(data(outcome.output))
+}
+
+pub fn answer_estimate(mut w: std.json.Writer, p: Params) needs { Chain } fails { jsonrpc.RpcError, Unavailable, Refused } {
+    let c = read_call(p.need(0)?)?
+    match Chain.estimate(find_state(p.get(1))?, c)? {
+        .Gas(gas) => w.str(number(gas))
+        .Fails { outcome, most } => {
+            if outcome.is_reverted { fail failure_of(outcome) }
+            fail plain("gas required exceeds allowance ($most)")
+        }
+    }
+}

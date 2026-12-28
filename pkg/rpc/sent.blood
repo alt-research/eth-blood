@@ -1,0 +1,116 @@
+/// Transactions with all that they were sent with. `evm.Transaction` has only what the EVM needs.
+namespace rpc
+
+pub struct Authorization {
+    pub chain_id: uint.U256
+    pub address: uint.U256
+    pub nonce: u64
+    pub parity: uint.U256
+    pub r: uint.U256
+    pub s: uint.U256
+}
+
+pub struct Sent {
+    pub kind: u8
+    pub hash: uint.U256
+    /// Who sent it, or nothing if the signature doesn't count
+    pub sender: Option<uint.U256>
+    pub chain_id: Option<uint.U256>
+    pub nonce: u64
+    pub gas: u64
+    pub to: Option<uint.U256>
+    pub value: uint.U256
+    pub input: Vec<u8>
+    /// The price of the gas. Since EIP-1559 this is the most that the sender pays.
+    pub max_fee: uint.U256
+    pub max_tip: Option<uint.U256>
+    pub access_list: Option<Vec<evm.Access>>
+    pub max_blob_fee: Option<uint.U256>
+    pub blobs: Vec<uint.U256>
+    pub authorizations: Option<Vec<Authorization>>
+    pub v: uint.U256
+    pub r: uint.U256
+    pub s: uint.U256
+}
+
+priv fn read_words(bytes: [u8], list: evm.Item) -> Vec<uint.U256> fails { evm.NotRlp } {
+    let all: Vec<uint.U256> = []
+    for item in evm.read_items(bytes, list)? { all.push(evm.read_exactly(bytes, item, 32)?) }
+    all
+}
+
+priv fn read_access_list(bytes: [u8], list: evm.Item) -> Vec<evm.Access> fails { evm.NotRlp } {
+    let all: Vec<evm.Access> = []
+    for item in evm.read_items(bytes, list)? {
+        let parts = evm.read_items(bytes, item)?
+        if parts.len() != 2 { fail evm.NotRlp { } }
+        all.push(evm.Access { address: evm.read_address(bytes, parts[0])?, keys: read_words(bytes, parts[1])? })
+    }
+    all
+}
+
+priv fn read_authorizations(bytes: [u8], list: evm.Item) -> Vec<Authorization> fails { evm.NotRlp } {
+    let all: Vec<Authorization> = []
+    for item in evm.read_items(bytes, list)? {
+        let i = evm.read_items(bytes, item)?
+        if i.len() != 6 { fail evm.NotRlp { } }
+        all.push(Authorization {
+            chain_id: evm.read_number(bytes, i[0])?, address: evm.read_address(bytes, i[1])?,
+            nonce: evm.read_u64(bytes, i[2])?, parity: evm.read_number(bytes, i[3])?, r: evm.read_number(bytes, i[4])?,
+            s: evm.read_number(bytes, i[5])?,
+        })
+    }
+    all
+}
+
+/// The transaction with these bytes: a list, or a type from 1 to 4 and a list
+pub fn read_sent(bytes: [u8]) -> Sent fails { evm.NotRlp } {
+    if bytes.is_empty() { fail evm.NotRlp { } }
+    let kind: u8 = if bytes[0] >= 0xc0 { 0 } else { bytes[0] }
+    if kind > 4 || kind == 0 && bytes[0] < 0xc0 { fail evm.NotRlp { } }
+    let body: [u8] = if kind == 0 { bytes[0..] } else { bytes[1..] }
+    let i = evm.read_list(body)?
+    let n = i.len()
+    let counts: [u64; 5] = [9, 11, 12, 14, 13]
+    if n != counts[kind.to_u64()] { fail evm.NotRlp { } }
+
+    // The fields that all types have come in the same order.
+    let at: u64 = if kind == 0 { 0 } else { 1 }
+    let nonce = evm.read_u64(body, i[at])?
+    let max_tip: Option<uint.U256> = .None
+    if kind >= 2 {
+        max_tip = .Some(evm.read_number(body, i[at + 1])?)
+        at += 1
+    }
+    let target = i[at + 3]
+    if target.is_list { fail evm.NotRlp { } }
+    let v = evm.read_number(body, i[n - 3])?
+    let chain_id: Option<uint.U256> = .None
+    if kind != 0 {
+        chain_id = .Some(evm.read_number(body, i[0])?)
+    } else if !evm.is_below(v, uint.U256.from_u64(35)) {
+        chain_id = .Some(v.wrapping_sub(uint.U256.from_u64(35)).shr(1))
+    }
+    let signer = evm.signer_of(bytes)?
+    Sent {
+        kind, hash: evm.keccak(bytes), sender: if signer is .Some(it) { .Some(it.address) } else { .None }, chain_id, nonce,
+        gas: evm.read_u64(body, i[at + 2])?,
+        to: if target.from == target.to { .None } else { .Some(evm.read_address(body, target)?) },
+        value: evm.read_number(body, i[at + 4])?,
+        input: evm.read_bytes(body, i[at + 5])?,
+        max_fee: evm.read_number(body, i[at + 1])?,
+        max_tip,
+        access_list: if kind == 0 { .None } else { .Some(read_access_list(body, i[at + 6])?) },
+        max_blob_fee: if kind == 3 { .Some(evm.read_number(body, i[at + 7])?) } else { .None },
+        blobs: if kind == 3 { read_words(body, i[at + 8])? } else { [] },
+        authorizations: if kind == 4 { .Some(read_authorizations(body, i[at + 7])?) } else { .None },
+        v, r: evm.read_number(body, i[n - 2])?, s: evm.read_number(body, i[n - 1])?,
+    }
+}
+
+/// What the sender pays for each unit of gas in a block with this base fee
+pub fn Sent.price(tx: Sent, base_fee: Option<uint.U256>) -> uint.U256 {
+    let .Some(tip) = tx.max_tip else { return tx.max_fee }
+    let .Some(fee) = base_fee else { return tx.max_fee }
+    fee.saturating_add(tip).min(tx.max_fee)
+}

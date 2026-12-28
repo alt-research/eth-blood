@@ -1,0 +1,158 @@
+/// Execution payloads: blocks as the Engine API writes them
+namespace rpc
+
+/// How many transactions, withdrawals or requests a payload may have. No block of 8 MiB has as many.
+const MOST_ITEMS: u64 = 1_000_000
+
+/// A block out of a payload. Its hash is that of its header, which may be another one than the payload names.
+pub struct Assembled {
+    pub header: Header
+    pub block: Vec<u8>
+    pub hash: uint.U256
+    pub claimed: uint.U256
+    pub transactions: Vec<Vec<u8>>
+}
+
+priv fn need(v: std.json.Value, key: str) -> view std.json.Value fails { jsonrpc.RpcError } {
+    member(v, key) ?? fail wrong("missing $key")
+}
+
+pub fn read_withdrawals(v: std.json.Value) -> Vec<evm.Withdrawal> fails { jsonrpc.RpcError } {
+    let all: Vec<evm.Withdrawal> = []
+    for i in 0..read_list(v, "withdrawals", MOST_ITEMS)? {
+        let it = item(v, i)?
+        all.push(evm.Withdrawal {
+            index: read_u64(need(it, "index")?, "index")?,
+            validator: read_u64(need(it, "validatorIndex")?, "validatorIndex")?,
+            address: read_address(need(it, "address")?, "address")?,
+            amount: read_u64(need(it, "amount")?, "amount")?,
+        })
+    }
+    all
+}
+
+/// The hash of the requests (EIP-7685). Each has its type in front.
+pub fn hash_requests(requests: Vec<Vec<u8>>) -> uint.U256 {
+    let hashes: Vec<u8> = []
+    for it in requests { hashes.push_bytes(std.crypto.sha256(it)) }
+    uint.U256.from_be_bytes(std.crypto.sha256(hashes))
+}
+
+/// The requests of a payload: each has a type and something behind it, and the types go up.
+pub fn read_requests(v: std.json.Value) -> Vec<Vec<u8>> fails { jsonrpc.RpcError } {
+    let all: Vec<Vec<u8>> = []
+    for i in 0..read_list(v, "executionRequests", 256)? {
+        let bytes = read_bytes(item(v, i)?, "execution request")?
+        if bytes.len() < 2 { fail wrong("execution request $i is empty") }
+        if i > 0 && all[i - 1][0] >= bytes[0] { fail wrong("execution requests aren't in the order of their types") }
+        all.push(move bytes)
+    }
+    all
+}
+
+/// Reads a payload of the version 1, 2 or 3. What a version doesn't have must not be there, and all else has to be.
+pub fn read_payload(
+    v: std.json.Value, version: u64, beacon_root: Option<uint.U256>, requests_hash: Option<uint.U256>,
+) -> Assembled fails { jsonrpc.RpcError } {
+    if !v.is_object() { fail wrong("the payload has to be an object") }
+    if version < 3 && (member(v, "blobGasUsed") is .Some(_) || member(v, "excessBlobGas") is .Some(_)) {
+        fail wrong("a payload of version $version has no blobs")
+    }
+    if version < 2 && member(v, "withdrawals") is .Some(_) { fail wrong("a payload of version 1 has no withdrawals") }
+    let bloom = read_bytes(need(v, "logsBloom")?, "logsBloom")?
+    if bloom.len() != 256 { fail wrong("logsBloom isn't 256 bytes of data") }
+
+    let list = need(v, "transactions")?
+    let transactions: Vec<Vec<u8>> = []
+    for i in 0..read_list(list, "transactions", MOST_ITEMS)? { transactions.push(read_bytes(item(list, i)?, "transaction")?) }
+    let withdrawals: Option<Vec<Vec<u8>>> = .None
+    if member(v, "withdrawals") is .Some(some) {
+        let all: Vec<Vec<u8>> = []
+        for it in read_withdrawals(some)? { all.push(encode_withdrawal(it)) }
+        withdrawals = .Some(move all)
+    } else if version >= 3 {
+        fail wrong("missing withdrawals")
+    }
+    let header = Header {
+        parent_hash: read_word(need(v, "parentHash")?, "parentHash")?,
+        ommers_hash: NO_OMMERS,
+        coinbase: read_address(need(v, "feeRecipient")?, "feeRecipient")?,
+        state_root: read_word(need(v, "stateRoot")?, "stateRoot")?,
+        transactions_root: evm.ordered_root(transactions),
+        receipts_root: read_word(need(v, "receiptsRoot")?, "receiptsRoot")?,
+        bloom: move bloom,
+        difficulty: uint.U256.ZERO,
+        number: read_u64(need(v, "blockNumber")?, "blockNumber")?,
+        gas_limit: read_u64(need(v, "gasLimit")?, "gasLimit")?,
+        gas_used: read_u64(need(v, "gasUsed")?, "gasUsed")?,
+        timestamp: read_u64(need(v, "timestamp")?, "timestamp")?,
+        extra: read_bytes(need(v, "extraData")?, "extraData")?,
+        random: read_word(need(v, "prevRandao")?, "prevRandao")?,
+        nonce: 0,
+        base_fee: .Some(read_amount(need(v, "baseFeePerGas")?, "baseFeePerGas")?),
+        withdrawals_root: if withdrawals is .Some(all) { .Some(evm.ordered_root(all)) } else { .None },
+        blob_gas_used: if version >= 3 { .Some(read_u64(need(v, "blobGasUsed")?, "blobGasUsed")?) } else { .None },
+        excess_blob_gas: if version >= 3 { .Some(read_u64(need(v, "excessBlobGas")?, "excessBlobGas")?) } else { .None },
+        beacon_root, requests_hash, access_list_hash: .None, slot: .None,
+    }
+    let claimed = read_word(need(v, "blockHash")?, "blockHash")?
+    let head = header.encode()
+    let hash = evm.keccak(head)
+    let block = as_block(head, transactions, withdrawals)
+    Assembled { header: move header, block: move block, hash, claimed, transactions: move transactions }
+}
+
+/// A block as a payload of the version 1, 2 or 3
+pub fn show_payload(mut w: std.json.Writer, block: [u8], version: u64) fails { evm.NotRlp } {
+    let head: [u8] = header_bytes(block)?
+    let h = read_header(head)?
+    let parts = read_parts(block)?
+    w.begin_object()
+    w.field_str("parentHash", word(h.parent_hash))
+    w.field_str("feeRecipient", address(h.coinbase))
+    w.field_str("stateRoot", word(h.state_root))
+    w.field_str("receiptsRoot", word(h.receipts_root))
+    w.field_str("logsBloom", data(h.bloom))
+    w.field_str("prevRandao", word(h.random))
+    w.field_str("blockNumber", number(h.number))
+    w.field_str("gasLimit", number(h.gas_limit))
+    w.field_str("gasUsed", number(h.gas_used))
+    w.field_str("timestamp", number(h.timestamp))
+    w.field_str("extraData", data(h.extra))
+    w.field_str("baseFeePerGas", quantity(h.base_fee ?? uint.U256.ZERO))
+    w.field_str("blockHash", word(evm.keccak(head)))
+    show_sent(mut w, block, parts)
+    if version >= 2 && parts.withdrawals is .Some(_) { show_returned(mut w, block, parts)? }
+    if version >= 3 {
+        w.field_str("blobGasUsed", number(h.blob_gas_used ?? 0))
+        w.field_str("excessBlobGas", number(h.excess_blob_gas ?? 0))
+    }
+    w.end_object()
+}
+
+priv fn show_sent(mut w: std.json.Writer, block: [u8], parts: Parts) {
+    w.key("transactions")
+    w.begin_array()
+    for it in parts.transactions { w.str(data(transaction_bytes(block, it))) }
+    w.end_array()
+}
+
+priv fn show_returned(mut w: std.json.Writer, block: [u8], parts: Parts) fails { evm.NotRlp } {
+    let .Some(list) = parts.withdrawals else {
+        w.field_null("withdrawals")
+        return
+    }
+    w.key("withdrawals")
+    w.begin_array()
+    for it in list { show_withdrawal(mut w, read_withdrawal(block, it)?) }
+    w.end_array()
+}
+
+/// The transactions and withdrawals of a block, without its header
+pub fn show_body(mut w: std.json.Writer, block: [u8]) fails { evm.NotRlp } {
+    let parts = read_parts(block)?
+    w.begin_object()
+    show_sent(mut w, block, parts)
+    show_returned(mut w, block, parts)?
+    w.end_object()
+}

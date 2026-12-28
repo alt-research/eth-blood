@@ -1,0 +1,151 @@
+/// The parameters of a request. A caller may send anything here, so nothing in this file may trap.
+namespace rpc
+
+pub struct Params { priv all: Vec<std.json.Value> }
+
+/// Reads the parameters, which have to be a list. `raw` is JSON already, but it may be nested too deeply.
+pub fn read_params(raw: str) -> Params fails { jsonrpc.RpcError } {
+    if raw.is_empty() { return Params { all: [] } }
+    let value = try { std.json.decode_value_bytes(raw, MOST_DEPTH)? } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("the parameters are nested too deeply or no JSON")
+    }
+    match move value {
+        .List { items } => Params { all: Vec { items } }
+        _ => fail jsonrpc.RpcError.invalid_params("parameters have to be a list")
+    }
+}
+
+/// How deeply the parameters may be nested. No method needs more than 6.
+const MOST_DEPTH: u64 = 16
+
+pub fn wrong(move why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.invalid_params(move why) }
+
+/// Whether there are at least `least` and at most `most`. What comes at the end and is null isn't there.
+pub fn Params.check(p: Params, least: u64, most: u64) fails { jsonrpc.RpcError } {
+    let len = p.all.len()
+    while len > 0 && p.all[len - 1].is_null() { len -= 1 }
+    if len < least { fail wrong("missing value for required argument $len") }
+    if len > most { fail wrong("too many arguments, want at most $most") }
+}
+
+/// A parameter, unless it is missing or null
+pub fn Params.get(p: Params, i: u64) -> Option<view std.json.Value> {
+    if p.all.get_view(i) is .Some(v) && !v.is_null() { return .Some(v) }
+    .None
+}
+
+/// A parameter that has to be there
+pub fn Params.need(p: Params, i: u64) -> view std.json.Value fails { jsonrpc.RpcError } {
+    if p.all.get_view(i) is .Some(v) && !v.is_null() { return v }
+    fail wrong("missing value for required argument $i")
+}
+
+/// Text is cut before it goes into an error, so that nobody gets back all that he sent.
+priv fn shown(s: str) -> str { if s.len() <= 100 { s.clone() } else { "${s[0..s.floor_char_boundary(100)]}..." } }
+
+priv fn not_a(v: std.json.Value, what: str, kind: str) -> jsonrpc.RpcError {
+    wrong("$what isn't $kind: ${shown(v.as_str() ?? "")}")
+}
+
+priv fn text_of(v: std.json.Value, what: str) -> view str fails { jsonrpc.RpcError } {
+    v.as_str_view() ?? fail wrong("$what has to be a string")
+}
+
+pub fn read_word(v: std.json.Value, what: str) -> uint.U256 fails { jsonrpc.RpcError } {
+    try { read_exactly(text_of(v, what)?, 32)? } catch {
+        NotHex { } => fail not_a(v, what, "32 bytes of data")
+        it => fail it
+    }
+}
+
+pub fn read_address(v: std.json.Value, what: str) -> uint.U256 fails { jsonrpc.RpcError } {
+    try { read_exactly(text_of(v, what)?, 20)? } catch {
+        NotHex { } => fail not_a(v, what, "20 bytes of data")
+        it => fail it
+    }
+}
+
+pub fn read_amount(v: std.json.Value, what: str) -> uint.U256 fails { jsonrpc.RpcError } {
+    try { read_quantity(text_of(v, what)?)? } catch {
+        NotHex { } => fail not_a(v, what, "a quantity")
+        it => fail it
+    }
+}
+
+pub fn read_u64(v: std.json.Value, what: str) -> u64 fails { jsonrpc.RpcError } {
+    try { read_number(text_of(v, what)?)? } catch {
+        NotHex { } => fail not_a(v, what, "a quantity of 64 bits")
+        it => fail it
+    }
+}
+
+pub fn read_bytes(v: std.json.Value, what: str) -> Vec<u8> fails { jsonrpc.RpcError } {
+    try { read_data(text_of(v, what)?)? } catch {
+        NotHex { } => fail not_a(v, what, "data")
+        it => fail it
+    }
+}
+
+pub fn read_flag(v: std.json.Value, what: str) -> bool fails { jsonrpc.RpcError } {
+    v.as_bool() ?? fail wrong("$what has to be true or false")
+}
+
+/// A list with at most this many items
+pub fn read_list(v: std.json.Value, what: str, most: u64) -> u64 fails { jsonrpc.RpcError } {
+    if !v.is_array() { fail wrong("$what has to be a list") }
+    if v.len() > most { fail wrong("$what has ${v.len()} items, but at most $most are allowed") }
+    v.len()
+}
+
+/// The item of a list that `read_list` has looked at
+pub fn item(v: std.json.Value, i: u64) -> view std.json.Value fails { jsonrpc.RpcError } {
+    v.at_view(i) ?? fail wrong("missing item $i")
+}
+
+/// A member of an object, unless it is missing or null
+pub fn member(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    if v.get_view(key) is .Some(it) && !it.is_null() { return .Some(it) }
+    .None
+}
+
+/// Which block a caller means (EIP-1898)
+@derive(Copy, Eq, Show)
+pub enum Which {
+    Latest
+    Pending
+    Safe
+    Finalized
+    Earliest
+    Number { number: u64 }
+    /// If `is_canonical` is set, the block has to lead to the head.
+    Hash { hash: uint.U256, is_canonical: bool }
+}
+
+pub fn read_which(v: Option<view std.json.Value>) -> Which fails { jsonrpc.RpcError } {
+    let .Some(it) = v else { return .Latest }
+    if it.is_object() {
+        let hash = member(it, "blockHash")
+        let number = member(it, "blockNumber")
+        if hash is .Some(h) {
+            if number is .Some(_) { fail wrong("cannot specify both BlockHash and BlockNumber, choose one or the other") }
+            let is_canonical = if member(it, "requireCanonical") is .Some(flag) { read_flag(flag, "requireCanonical")? } else { false }
+            return .Hash { hash: read_word(h, "blockHash")?, is_canonical }
+        }
+        if number is .Some(n) { return named(text_of(n, "blockNumber")?)? }
+        fail wrong("block needs blockHash or blockNumber")
+    }
+    let s: view str = text_of(it, "block")?
+    if s.len() == 66 { return .Hash { hash: read_word(it, "block")?, is_canonical: false } }
+    named(s)?
+}
+
+priv fn named(s: str) -> Which fails { jsonrpc.RpcError } {
+    match s {
+        "latest" => .Latest
+        "pending" => .Pending
+        "safe" => .Safe
+        "finalized" => .Finalized
+        "earliest" => .Earliest
+        _ => .Number { number: read_number(s) ?? fail wrong("block isn't a number or a name: ${shown(s)}") }
+    }
+}

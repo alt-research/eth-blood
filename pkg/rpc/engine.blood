@@ -1,0 +1,381 @@
+/// The Engine API, by which a consensus client drives the chain
+namespace rpc
+
+/// All methods but `engine_exchangeCapabilities`, which doesn't name itself
+const METHODS: [str; 18] = [
+    "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_getBlobsV1",
+    "engine_getBlobsV2", "engine_getBlobsV3", "engine_getClientVersionV1", "engine_getPayloadBodiesByHashV1",
+    "engine_getPayloadBodiesByRangeV1", "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3",
+    "engine_getPayloadV4", "engine_getPayloadV5", "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3",
+    "engine_newPayloadV4",
+]
+
+const UNKNOWN_PAYLOAD: i32 = -38001
+const BAD_FORKCHOICE: i32 = -38002
+const BAD_ATTRIBUTES: i32 = -38003
+const TOO_LARGE: i32 = -38004
+const WRONG_FORK: i32 = -38005
+
+priv fn wrong_fork(what: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(WRONG_FORK, "Unsupported fork: this version of the method isn't for a $what of that time")
+}
+
+/// What the engine says of a block
+pub enum Status {
+    Valid { hash: uint.U256 }
+    Invalid { latest_valid: Option<uint.U256>, why: str }
+    Syncing
+    Accepted
+}
+
+priv fn show_status(mut w: std.json.Writer, status: Status) {
+    w.begin_object()
+    match status {
+        .Valid(hash) => {
+            w.field_str("status", "VALID")
+            w.field_str("latestValidHash", word(hash))
+            w.field_null("validationError")
+        }
+        .Invalid { latest_valid, why } => {
+            w.field_str("status", "INVALID")
+            if latest_valid is .Some(hash) { w.field_str("latestValidHash", word(hash)) } else { w.field_null("latestValidHash") }
+            w.field_str("validationError", why)
+        }
+        .Syncing | .Accepted => {
+            w.field_str("status", if status is .Syncing { "SYNCING" } else { "ACCEPTED" })
+            w.field_null("latestValidHash")
+            w.field_null("validationError")
+        }
+    }
+    w.end_object()
+}
+
+/// Whether a version of `newPayload` or `getPayload` is for this fork
+priv fn is_for(version: u64, fork: Fork) -> bool {
+    match version {
+        1 => fork == .Paris
+        2 => fork == .Paris || fork == .Shanghai
+        3 => fork == .Cancun
+        4 => fork == .Prague
+        5 => fork == .Osaka
+        _ => false
+    }
+}
+
+priv fn new_payload(p: Params, version: u64) -> Status needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    let count: u64 = if version < 3 { 1 } else { version }
+    p.check(count, count)?
+    for i in 0..count { let _ = p.need(i)? }
+    let beacon_root: Option<uint.U256> = .None
+    let hashes: Vec<uint.U256> = []
+    let requests_hash: Option<uint.U256> = .None
+    if version >= 3 {
+        let list = p.need(1)?
+        for i in 0..read_list(list, "expectedBlobVersionedHashes", 4096)? {
+            hashes.push(read_word(item(list, i)?, "versioned hash")?)
+        }
+        beacon_root = .Some(read_word(p.need(2)?, "parentBeaconBlockRoot")?)
+    }
+    if version >= 4 { requests_hash = .Some(hash_requests(read_requests(p.need(3)?)?)) }
+    let it = read_payload(p.need(0)?, if version > 3 { 3 } else { version }, beacon_root, requests_hash)?
+
+    let fork = Chain.network().fork_at(it.header.timestamp)
+    let has_withdrawals = it.header.withdrawals_root is .Some(_)
+    if version == 1 && fork != .Paris { fail wrong("a block since Shanghai needs a later version of the method") }
+    if version == 2 && fork <= .Shanghai && has_withdrawals != (fork == .Shanghai) {
+        fail wrong("withdrawals have to be there since Shanghai, and not before")
+    }
+    if !is_for(version, fork) && !(version == 4 && fork == .Osaka) { fail wrong_fork("payload") }
+    if it.hash != it.claimed {
+        return .Invalid { latest_valid: .None, why: "blockhash mismatch: the block has ${word(it.hash)}, not ${word(it.claimed)}" }
+    }
+    // These are checked even while the chain is behind, since nothing else says that the blobs are the block's.
+    let found: Vec<uint.U256> = []
+    for bytes in it.transactions {
+        let tx = try { read_sent(bytes)? } catch {
+            evm.NotRlp { } => return .Invalid { latest_valid: .None, why: "a transaction can't be read" }
+        }
+        found.append_copy(tx.blobs)
+    }
+    if version >= 3 && !std.slice.eq(found, hashes) {
+        return .Invalid { latest_valid: .None, why: "the blobs of the block have other versioned hashes" }
+    }
+    match Chain.known(it.hash)? {
+        .Valid => return .Valid(it.hash)
+        .Invalid(latest_valid) => return .Invalid { latest_valid, why: "the block was invalid before" }
+        .Unknown | .NotChecked => {}
+    }
+    match Chain.import(it.block)? {
+        .Valid => .Valid(it.hash)
+        .Invalid { latest_valid, why } => .Invalid { latest_valid, why: why.clone() }
+        .NotChecked { .. } => .Syncing
+        .Kept => .Accepted
+    }
+}
+
+/// Whether `old` is `last` or one of the blocks that lead to it. Both were run.
+priv fn leads_to(old: uint.U256, last: uint.U256) -> bool needs { Chain } fails { Unavailable } {
+    if !(Chain.known(old)? is .Valid) { return false }
+    let goal = header_of(old)?.number
+    let at = last
+    loop {
+        if at == old { return true }
+        let h = header_of(at)?
+        if h.number <= goal { return false }
+        if Chain.hash_at(h.number)? == .Some(at) { return Chain.hash_at(goal)? == .Some(old) }
+        at = h.parent_hash
+    }
+}
+
+/// A block that may be named as safe or finalized, or nothing for the zero hash
+priv fn named_place(hash: uint.U256, head: uint.U256, what: str) -> Option<Place> needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    if hash.is_zero() { return .None }
+    if !leads_to(hash, head)? {
+        fail jsonrpc.RpcError.new(BAD_FORKCHOICE, "Invalid forkchoice state: the $what block doesn't lead to the head")
+    }
+    .Some(Place { hash, number: header_of(hash)?.number })
+}
+
+priv fn bad_attributes(why: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(BAD_ATTRIBUTES, "Invalid payload attributes: $why")
+}
+
+priv fn read_attributes(v: std.json.Value, version: u64) -> Attributes fails { jsonrpc.RpcError } {
+    if !v.is_object() { fail wrong("the attributes have to be an object") }
+    let withdrawals = member(v, "withdrawals")
+    let beacon_root = member(v, "parentBeaconBlockRoot")
+    if version < 2 && withdrawals is .Some(_) { fail wrong("version 1 has no withdrawals") }
+    if version < 3 && beacon_root is .Some(_) { fail wrong("version $version has no beacon root") }
+    if version >= 3 && (withdrawals is .None || beacon_root is .None) {
+        fail wrong("version $version needs withdrawals and a beacon root")
+    }
+    Attributes {
+        timestamp: read_u64(need(v, "timestamp")?, "timestamp")?,
+        random: read_word(need(v, "prevRandao")?, "prevRandao")?,
+        coinbase: read_address(need(v, "suggestedFeeRecipient")?, "suggestedFeeRecipient")?,
+        withdrawals: if withdrawals is .Some(it) { .Some(read_withdrawals(it)?) } else { .None },
+        beacon_root: if beacon_root is .Some(it) { .Some(read_word(it, "parentBeaconBlockRoot")?) } else { .None },
+    }
+}
+
+/// Orders a block on the head. The new head stays, also if the attributes are wrong.
+priv fn order_block(v: std.json.Value, version: u64, head: uint.U256) -> u64 needs { Chain, Desk } fails { jsonrpc.RpcError, Unavailable } {
+    let a = try { read_attributes(v, version)? } catch {
+        e => fail if version == 1 { e } else { bad_attributes(e.message) }
+    }
+    let fork = Chain.network().fork_at(a.timestamp)
+    if version == 1 && fork != .Paris { fail wrong("a block since Shanghai needs a later version of the method") }
+    if version == 2 {
+        if fork > .Shanghai { fail wrong_fork("block") }
+        if (a.withdrawals is .Some(_)) != (fork == .Shanghai) {
+            fail bad_attributes("withdrawals have to be there since Shanghai, and not before")
+        }
+    }
+    if version == 3 && (fork < .Cancun || fork > .Osaka) { fail wrong_fork("block") }
+    if a.timestamp <= header_of(head)?.timestamp { fail bad_attributes("the timestamp isn't after the head's") }
+    let id = order_id(head, a, version)
+    Desk.place(id, Order { parent: head, attributes: move a, built: .None })
+    id
+}
+
+priv fn update_forkchoice(
+    mut w: std.json.Writer, p: Params, version: u64,
+) needs { Chain, Desk } fails { jsonrpc.RpcError, Unavailable } {
+    p.check(1, 2)?
+    let state = p.need(0)?
+    let head = read_word(need(state, "headBlockHash")?, "headBlockHash")?
+    let safe = read_word(need(state, "safeBlockHash")?, "safeBlockHash")?
+    let finalized = read_word(need(state, "finalizedBlockHash")?, "finalizedBlockHash")?
+    let id: Option<u64> = .None
+    let status = choose(head, safe, finalized)?
+    if status.0 is .Valid(_) && status.1 && p.get(1) is .Some(v) { id = .Some(order_block(v, version, head)?) }
+    w.begin_object()
+    w.key("payloadStatus")
+    show_status(mut w, status.0)
+    if id is .Some(it) { w.field_str("payloadId", data(uint.U256.from_u64(it).to_be_bytes()[24..])) } else { w.field_null("payloadId") }
+    w.end_object()
+}
+
+/// Makes a block the head if that is right. Says whether a block may be built on it.
+priv fn choose(
+    head: uint.U256, safe: uint.U256, finalized: uint.U256,
+) -> (Status, bool) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    if head.is_zero() { return (.Invalid { latest_valid: .None, why: "the head is the zero hash" }, false) }
+    match Chain.known(head)? {
+        .Unknown | .NotChecked => return (.Syncing, false)
+        .Invalid(latest_valid) => return (.Invalid { latest_valid, why: "the block or one before it is invalid" }, false)
+        .Valid => {}
+    }
+    let old = Chain.heads()
+    let number = header_of(head)?.number
+    // Going back behind a finalized block makes no sense, and is no error either.
+    if old.finalized is .Some(last) && number < last.number && Chain.hash_at(number)? == .Some(head) {
+        return (.Valid(head), false)
+    }
+    let new_finalized = named_place(finalized, head, "finalized")?
+    let new_safe = named_place(safe, head, "safe")?
+    Chain.set_heads(Heads {
+        head: Place { hash: head, number }, safe: if new_safe is .Some(_) { new_safe } else { old.safe },
+        finalized: if new_finalized is .Some(_) { new_finalized } else { old.finalized },
+    })?
+    (.Valid(head), true)
+}
+
+priv fn get_payload(
+    mut w: std.json.Writer, p: Params, version: u64,
+) needs { Chain, Desk } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    p.check(1, 1)?
+    let id = read_bytes(p.need(0)?, "payloadId")?
+    if id.len() != 8 { fail wrong("payloadId isn't 8 bytes of data") }
+    let key = std.bytes.load_u64_be(id, 0)
+    let .Some(order) = Desk.order(key) else { fail jsonrpc.RpcError.new(UNKNOWN_PAYLOAD, "Unknown payload") }
+    if !is_for(version, Chain.network().fork_at(order.attributes.timestamp)) { fail wrong_fork("payload") }
+    let built = if order.built is .Some(it) { it.clone() } else {
+        let new = Chain.build(order.parent, order.attributes)?
+        Desk.finish(key, new)
+        new
+    }
+    if version == 1 {
+        show_payload(mut w, built.block, 1)?
+        return
+    }
+    w.begin_object()
+    w.key("executionPayload")
+    show_payload(mut w, built.block, if version > 3 { 3 } else { version })?
+    w.field_str("blockValue", quantity(built.value))
+    if version >= 3 {
+        w.key("blobsBundle")
+        w.begin_object()
+        show_nodes(mut w, "commitments", built.blobs.commitments)
+        show_nodes(mut w, "proofs", built.blobs.proofs)
+        show_nodes(mut w, "blobs", built.blobs.blobs)
+        w.end_object()
+        w.field_bool("shouldOverrideBuilder", false)
+    }
+    if version >= 4 { show_nodes(mut w, "executionRequests", built.requests) }
+    w.end_object()
+}
+
+/// How many bodies or blobs one request may ask for
+const MOST_BODIES: u64 = 1024
+const MOST_BLOBS: u64 = 128
+
+priv fn too_large(what: str, most: u64) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(TOO_LARGE, "Too large request: at most $most $what")
+}
+
+priv fn show_body_of(mut w: std.json.Writer, hash: Option<uint.U256>) needs { Chain } fails { Unavailable, evm.NotRlp } {
+    if hash is .Some(it) && Chain.known(it)? is .Valid { show_body(mut w, block_of(it)?)? } else { w.null() }
+}
+
+priv fn show_bodies(mut w: std.json.Writer, p: Params, by_hash: bool) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    if by_hash {
+        p.check(1, 1)?
+        let list = p.need(0)?
+        let many = read_list(list, "hashes", std.u64.MAX)?
+        if many > MOST_BODIES { fail too_large("bodies", MOST_BODIES) }
+        let hashes: Vec<uint.U256> = []
+        for i in 0..many { hashes.push(read_word(item(list, i)?, "block hash")?) }
+        w.begin_array()
+        for hash in hashes { show_body_of(mut w, .Some(hash))? }
+        w.end_array()
+        return
+    }
+    p.check(2, 2)?
+    let first = read_u64(p.need(0)?, "start")?
+    let count = read_u64(p.need(1)?, "count")?
+    if first == 0 || count == 0 { fail wrong("start and count have to be at least 1") }
+    if count > MOST_BODIES { fail too_large("bodies", MOST_BODIES) }
+    let head = Chain.heads().head.number
+    w.begin_array()
+    for i in 0..count {
+        if first > head || i > head - first { break }
+        show_body_of(mut w, Chain.hash_at(first + i)?)?
+    }
+    w.end_array()
+}
+
+/// The blobs that wait in the pool. Version 1 is for the proofs before Osaka, 2 gives all or nothing, and 3 has a null for
+/// each one that is missing.
+priv fn show_blobs(mut w: std.json.Writer, p: Params, version: u64) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    p.check(1, 1)?
+    let list = p.need(0)?
+    let many = read_list(list, "versioned hashes", std.u64.MAX)?
+    if many > MOST_BLOBS { fail too_large("blobs", MOST_BLOBS) }
+    let hashes: Vec<uint.U256> = []
+    for i in 0..many { hashes.push(read_word(item(list, i)?, "versioned hash")?) }
+    let head = Chain.heads().head.hash
+    let fork = Chain.network().fork_at(header_of(head)?.timestamp)
+    if version == 1 && fork >= .Osaka || version > 1 && fork < .Osaka { fail wrong_fork("head") }
+    let found = Chain.blobs(hashes)
+    if version == 2 {
+        for it in found {
+            if it is .None {
+                w.null()
+                return
+            }
+        }
+    }
+    w.begin_array()
+    for it in found {
+        // The pool has only the proofs of cells, which version 1 doesn't know.
+        if version > 1 && it is .Some(one) {
+            w.begin_object()
+            w.field_str("blob", data(one.blob))
+            show_nodes(mut w, "proofs", one.proofs)
+            w.end_object()
+        } else {
+            w.null()
+        }
+    }
+    w.end_array()
+}
+
+/// Answers a method of the engine, or says that there is none with this name.
+pub fn answer_engine(
+    mut w: std.json.Writer, method: str, p: Params,
+) -> bool needs { Chain, Desk } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    match method {
+        "engine_exchangeCapabilities" => {
+            p.check(1, 1)?
+            let list = p.need(0)?
+            for i in 0..read_list(list, "capabilities", 1000)? {
+                if !item(list, i)?.is_str() { fail wrong("a capability has to be a string") }
+            }
+            w.begin_array()
+            for name in METHODS { w.str(name) }
+            w.end_array()
+        }
+        "engine_getClientVersionV1" => {
+            p.check(1, 1)?
+            if !p.need(0)?.is_object() { fail wrong("the client has to be an object") }
+            w.begin_array()
+            w.begin_object()
+            w.field_str("code", "EB")
+            w.field_str("name", "eth-blood")
+            w.field_str("version", "v0.1.0")
+            w.field_str("commit", "0x00000000")
+            w.end_object()
+            w.end_array()
+        }
+        "engine_newPayloadV1" => show_status(mut w, new_payload(p, 1)?)
+        "engine_newPayloadV2" => show_status(mut w, new_payload(p, 2)?)
+        "engine_newPayloadV3" => show_status(mut w, new_payload(p, 3)?)
+        "engine_newPayloadV4" => show_status(mut w, new_payload(p, 4)?)
+        "engine_forkchoiceUpdatedV1" => update_forkchoice(mut w, p, 1)?
+        "engine_forkchoiceUpdatedV2" => update_forkchoice(mut w, p, 2)?
+        "engine_forkchoiceUpdatedV3" => update_forkchoice(mut w, p, 3)?
+        "engine_getPayloadV1" => get_payload(mut w, p, 1)?
+        "engine_getPayloadV2" => get_payload(mut w, p, 2)?
+        "engine_getPayloadV3" => get_payload(mut w, p, 3)?
+        "engine_getPayloadV4" => get_payload(mut w, p, 4)?
+        "engine_getPayloadV5" => get_payload(mut w, p, 5)?
+        "engine_getPayloadBodiesByHashV1" => show_bodies(mut w, p, true)?
+        "engine_getPayloadBodiesByRangeV1" => show_bodies(mut w, p, false)?
+        "engine_getBlobsV1" => show_blobs(mut w, p, 1)?
+        "engine_getBlobsV2" => show_blobs(mut w, p, 2)?
+        "engine_getBlobsV3" => show_blobs(mut w, p, 3)?
+        _ => return false
+    }
+    true
+}
