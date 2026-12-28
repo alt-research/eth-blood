@@ -132,8 +132,8 @@ ME = hexed(keccak(b"".join(x.to_bytes(32, "big") for x in G))[12:])
 TO = "0x" + "11" * 20
 
 
-def transaction(nonce, to=b"\x11" * 20, value=0, data=b"", gas=100_000, key=1):
-    body = [CHAIN, nonce, 10**9, 10**11, gas, to, value, data, []]
+def transaction(nonce, to=b"\x11" * 20, value=0, data=b"", gas=100_000, key=1, times=1):
+    body = [CHAIN, nonce, times * 10**9, times * 10**11, gas, to, value, data, []]
     return hexed(b"\x02" + rlp(body + sign(key, keccak(b"\x02" + rlp(body)))))
 
 
@@ -334,6 +334,8 @@ def blocks(client):
     client.choose(first)
     check("before its block, a transaction waits again and has no receipt",
           ask("eth_getTransactionReceipt", call) is None and ask("eth_getTransactionByHash", call)["blockHash"] is None)
+    ask("eth_sendRawTransaction", transaction(4, times=2))
+    check("another one took its place, so it is nowhere", ask("eth_getTransactionReceipt", call) is None and ask("eth_getTransactionByHash", call) is None)
     client.choose(two["blockHash"])
     check("and is in its block again", ask("eth_getTransactionReceipt", call)["blockHash"] == two["blockHash"])
 
