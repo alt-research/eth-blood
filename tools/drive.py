@@ -7,6 +7,7 @@ Each part gets a client of its own with a new folder, and all run if none is nam
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1.
 """
 import base64
+import collections
 import copy
 import hashlib
 import hmac
@@ -187,10 +188,22 @@ class Port:
         return answer["result"]
 
 
+GIVEN = collections.deque(maxlen=1000)
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port that nobody has, and not one of the last thousand from here. It isn't one of those that the system gives to callers, since
+    such a caller could take it before the client does. By chance, so that processes with a common start don't all get the same ones."""
+    while True:
+        port = 10_000 + random.SystemRandom().randrange(20_000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        if port not in GIVEN:
+            GIVEN.append(port)
+            return port
 
 
 class Client:
