@@ -80,16 +80,21 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 | What | State |
 |---|---|
-| State tests, tests of blocks, tests with payloads of the Engine API | Works, on the EVM alone and through the import and the database. Osaka, BPO1 and BPO2 of tests@v21.0.3: 46,018 passed, 0 failed, 4,458 skipped, since they call contracts that the EVM lacks |
-| Whether it can fail | 36 changed tests and 12 broken clients: all noticed |
+| State tests, tests of blocks, tests with payloads of the Engine API | Works, on the EVM alone and through the import and the database. Osaka, BPO1 and BPO2 of tests@v21.0.3: 50,476 passed, 0 failed, 0 skipped, in each of the three ways (`evm`, `client`, `disk`) |
+| The same through the Engine API (`apps/enginetest`) | The 83 with choices of the head and the 1,329 with payloads for the rules of Osaka: all passed |
+| Blocks of the main network with witnesses | 147 of 147 come out as their headers say. None counts as valid. What is missing for that: the EVM has to tell what it has read from what it has only looked for, since a witness lacks the latter |
+| Random blocks, against eth-rattle | 46,980 random blocks and 20,000 changed official tests: both clients say the same of each |
+| Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed |
+| All of this before a push | `tools/check.sh`, about a minute and a half |
 
 ### Next
 
-1. Mainnet blocks with witnesses as a mode of this runner, on `Chain.check_alone`
+1. Hive: Engine API, JSON-RPC, and `eels/consume-engine` for Osaka
+2. Longer chains of random blocks, with reorganizations
 
 ### Not tested
 
-- The Engine API itself: this runner makes blocks out of the payloads. `apps/enginetest` runs tests through the API
+- The Engine API over HTTP: `ethtest` makes blocks out of the payloads, and `apps/enginetest` calls the API within the program
 - Forks before Osaka, and Amsterdam
 
 ## Other nodes

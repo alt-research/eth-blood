@@ -1,0 +1,59 @@
+/// Checks blocks of the main network, each with a witness: the nodes and codes that it needs from the state before it.
+namespace ethtest
+
+/// Reads the headers of a witness, which are in the form of `eth_getBlockByNumber`. They have to follow one another. Gives
+/// the last one, and the hashes of all from the last to the first.
+priv fn read_headers(list: std.json.Cursor) -> (evm.Header, Vec<uint.U256>) fails { std.json.Bad, BadTest } {
+    let all = list
+    let last: Option<evm.Header> = .None
+    let hashes: Vec<uint.U256> = []
+    while all.next_elem()? is .Some(it) {
+        let header = read_whole_header(header_bytes(it, BLOCK_NAMES)?)?
+        if header.hash != word_at(it, "hash")? { fail BadTest { what: "a header of the witness has another hash" } }
+        if last is .Some(before) && header.parent_hash != before.hash {
+            fail BadTest { what: "the headers of the witness aren't in a row" }
+        }
+        let next: Vec<uint.U256> = [header.hash]
+        next.append_copy(hashes)
+        hashes = move next
+        last = .Some(move header)
+    }
+    let .Some(parent) = last else { fail BadTest { what: "the witness has no header" } }
+    hashes.truncate(256)
+    (move parent, move hashes)
+}
+
+/// Runs the block in `it`. The main network has it, so it is valid, and anything else is a fault of this client.
+fn run_alone(it: std.json.Cursor, mut notes: Vec<str>) -> Verdict needs { evm.Curves } fails { std.json.Bad, BadTest } {
+    let block = bytes_at(it, "block")?
+    let witness = it.field("witness")?
+    let (parent, hashes) = read_headers(witness.field("headers")?)?
+    let w = chain.Witness.new([9; 16])
+    for name in ["state", "codes"] {
+        let list = witness.field(name)?
+        while list.next_elem()? is .Some(item) { w.add(bytes(item)?) }
+    }
+    let c = chain.Chain.new(chain.mainnet(), [7; 32])
+    let verdict = try {
+        let header = c.check_alone(block, parent, hashes, w)?
+        notes.push("number ${header.number}, gas ${header.gas_used}, state root ${hex(header.state_root)}")
+        .Passed
+    } catch {
+        chain.Invalid { why } => Verdict.Failed("refused, but it is valid: ${refused_block(why).says}")
+        chain.NotChecked.Contracts { missing } => .Skipped(missing_name(missing))
+        chain.NotChecked.Fork => .Skipped("a fork that this client doesn't know")
+        chain.NotChecked.Parent => .Failed("it says that it doesn't know the parent")
+        chain.NotChecked.Assumed { many, agrees } => if agrees {
+            notes.push("it looked for $many things that the witness lacks")
+            Verdict.Matches("as the header says, but the client can't tell what it has read from what it has only looked for")
+        } else {
+            Verdict.Failed("another result than the header has, with $many things taken for empty that the witness lacks")
+        }
+        chain.NotInWitness { hash } => .Failed("the witness lacks ${hex(hash)}, or the client looks for too much")
+        evm.TooLong { } => .Failed("refused, but it is valid: ${refused_size().says}")
+        evm.NotRlp { } => .Failed("refused, but it is valid: ${refused_bytes().says}")
+        evm.BadSignature { } => .Failed("refused, but it is valid: ${refused_signature().says}")
+    }
+    notes.push("${c.runs} runs")
+    verdict
+}

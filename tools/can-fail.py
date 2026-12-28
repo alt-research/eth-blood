@@ -3,8 +3,10 @@
 runner has to complain about every one, for the right reason.
 
     tools/can-fail.py ETHTEST FIXTURES [OPTION...]
+    tools/can-fail.py ETHTEST --mainnet FILE
 
 ETHTEST is the built program, FIXTURES the folder `fixtures` of a release of the execution-specs. Options go to ETHTEST.
+FILE is a block of the main network with its witness.
 """
 import copy
 import json
@@ -13,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 
+if len(sys.argv) < 3:
+    sys.exit(__doc__)
 program, fixtures, options = sys.argv[1], sys.argv[2], sys.argv[3:]
 OTHER = "0x" + "11" * 32
 
@@ -153,6 +157,53 @@ def header_field(place, value):
     return change
 
 
+def mainnet(program, path):
+    """Changes a block of the main network, or its witness. Gives how many changes there were, and how many were missed."""
+    with open(path) as file:
+        whole = json.load(file)
+
+    def field(place, value):
+        def change(it):
+            block, _ = read_rlp(bytes.fromhex(it["block"][2:]))
+            block[0][place] = value
+            it["block"] = "0x" + write_rlp(block).hex()
+        return change
+
+    def without(name):
+        def change(it):
+            it["witness"][name] = []
+        return change
+
+    def other_parent(it):
+        it["witness"]["headers"][-1]["gasUsed"] = "0x1"
+
+    result = "another result than the header has"
+    changes = [
+        ("the state root", field(3, b"\x11" * 32), result),
+        ("the root of the receipts", field(5, b"\x11" * 32), result),
+        ("the gas", field(10, b"\x52\x09"), result),
+        ("the hash of the requests", field(20, b"\x11" * 32), result),
+        ("the hash of the block before", field(0, b"\x11" * 32), "refused, but it is valid: BadBlock.Parent"),
+        ("a header of the witness", other_parent, "a header of the witness has another hash"),
+        ("no nodes", without("state"), "another result"),
+        ("no codes", without("codes"), "another result"),
+    ]
+    bad = 0
+    for what, change, says in [("nothing", lambda it: None, "as the header says")] + changes:
+        changed = copy.deepcopy(whole)
+        change(changed)
+        with tempfile.TemporaryDirectory() as folder:
+            name = os.path.join(folder, "block.json")
+            with open(name, "w") as file:
+                json.dump(changed, file)
+            done = subprocess.run([program, name], capture_output=True, text=True)
+        text = done.stdout + done.stderr
+        is_right = done.returncode == (0 if what == "nothing" else 1) and says in text
+        bad += not is_right
+        print(f"{'right' if is_right else 'BAD  '} mainnet: {what}\n        {text.strip() if not is_right else says}")
+    return len(changes), bad
+
+
 assert keccak(b"").hex() == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
 wrong = "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS"
 is_valid = lambda test: "expectException" not in test["post"]["Osaka"][0]
@@ -163,6 +214,10 @@ fine = lambda test: all("validationError" not in it for it in test["engineNewPay
 not_fine = lambda test: "validationError" in test["engineNewPayloads"][0]
 with_code = lambda test: "errorCode" in test["engineNewPayloads"][0]
 with_blobs = lambda test: fine(test) and test["engineNewPayloads"][0]["params"][1]
+if fixtures == "--mainnet":
+    count, bad = mainnet(program, options[0])
+    print(f"{count} changes, {bad} not noticed as they have to be")
+    sys.exit(1 if bad else 0)
 
 # The kind, the file, which test in it, and then each change with what the runner has to say about it
 CHANGES = [

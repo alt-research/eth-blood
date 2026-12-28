@@ -1,0 +1,75 @@
+#!/bin/sh
+# What everybody runs before a push, on Linux with the official tests at hand:
+#
+#   tools/check.sh FIXTURES [MAINNET]
+#
+# FIXTURES is the folder `fixtures` of a release of the execution-specs, and MAINNET one with blocks of the main network
+# and their witnesses, as `ethtest` reads them. It checks and builds everything, and then runs the tests of states, of
+# blocks, and with payloads for Osaka, BPO1 and BPO2
+#
+#   - all of them on the EVM alone,
+#   - all of them through the client's import, with the database's files in memory,
+#   - a part of them with these files on the disk,
+#   - and those of Osaka with choices of the head and with payloads through the Engine API,
+#
+# and a part of the mainnet blocks. Which part it is depends on the commit, so that over time all have their turn. PART=K/N
+# chooses another one, THREADS says how many run at once (16), and OUT where programs and results go (out/check).
+set -eu
+[ $# -ge 1 ] || { sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 2; }
+fixtures=$1
+mainnet=${2:-}
+cd "$(dirname "$0")/.."
+out=${OUT:-$PWD/out/check}
+threads=${THREADS:-16}
+mkdir -p "$out"
+start=$(date +%s)
+
+[ -f .native/blst/libblst.a ] || tools/get_blst.sh > /dev/null
+[ -f .native/ckzg/libckzg.a ] || tools/get_ckzg.sh > /dev/null
+[ ! -x tools/get_secp256k1.sh ] || [ -e .native/secp256k1 ] || tools/get_secp256k1.sh > /dev/null
+export LIBRARY_PATH="$PWD/.native/ckzg:$PWD/.native/blst:$PWD/.native/secp256k1${LIBRARY_PATH:+:$LIBRARY_PATH}"
+
+failed=
+note() { printf '%4s s  %s\n' $(($(date +%s) - start)) "$*"; }
+# run NAME COMMAND...: runs it, keeps what it says in a file, and shows the ends of that if it fails
+run() {
+    name=$1
+    shift
+    if "$@" > "$out/$name.txt" 2>&1; then
+        note "$name: right. $(grep -E '^ +all |[0-9] passed' "$out/$name.txt" | tail -1 | tr -s ' ')"
+        return 0
+    fi
+    note "$name: WRONG, see $out/$name.txt"
+    head -c 3000 "$out/$name.txt"
+    tail -5 "$out/$name.txt"
+    return 1
+}
+step() { run "$@" || failed="$failed $1"; }
+
+# This looks at the tests in the packages too, and goes on beside the rest.
+run check blood check &
+checking=$!
+for app in ethtest enginetest ethblood; do step "build-$app" blood build "apps/$app" -o "$out/$app"; done
+[ -z "$failed" ] || { wait $checking || true; exit 1; }
+
+folders=
+for form in state_tests blockchain_tests blockchain_tests_engine blockchain_tests_sync; do
+    for fork in osaka bpo1 bpo2 osakatobpo1attime15k bpo1tobpo2attime15k; do
+        [ ! -d "$fixtures/$form/for_$fork" ] || folders="$folders $fixtures/$form/for_$fork"
+    done
+done
+[ -n "$folders" ] || { echo "no tests in $fixtures" >&2; exit 2; }
+if [ -z "${PART:-}" ]; then
+    commit=$(git rev-parse HEAD 2> /dev/null || cat .commit 2> /dev/null || date +%j)
+    PART=$(printf '%s' "$commit" | cksum | awk '{ print $1 % 48 + 1 }')/48
+fi
+
+step evm "$out/ethtest" --through evm --threads "$threads" $folders
+step client "$out/ethtest" --through client --threads "$threads" $folders
+step disk "$out/ethtest" --through disk --part "$PART" --threads "$threads" --dir "$out" $folders
+step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for_osaka"
+step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka"
+[ -z "$mainnet" ] || step mainnet "$out/ethtest" --part "$PART" --threads "$threads" "$mainnet"
+wait $checking || failed="$failed check"
+[ -z "$failed" ] || { echo "wrong:$failed"; exit 1; }
+note "all is right, with the part $PART for the disk"

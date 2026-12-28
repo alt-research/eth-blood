@@ -9,9 +9,17 @@ blood build apps/ethtest -o ethtest
 ./ethtest --through client --only clz_from_set_code fixtures/state_tests/for_osaka/osaka
 ```
 
-The whole release (15 GB) takes half a minute with 12 threads. `--only TEXT` runs the tests with this text in their names, and says all it knows about each. `ethtest` without arguments lists the other options.
+The whole release (15 GB) takes half a minute with 12 threads. `--part 3/24` runs each 24th file from the third on. `--only TEXT` runs the tests with this text in their names, and says all it knows about each. `ethtest` without arguments lists the other options.
 
 It ends with 0 if no test failed, with 1 if one did, and with 2 if none was checked.
+
+## Before a push
+
+```
+tools/check.sh fixtures [mainnet]
+```
+
+It checks and builds the workspace, then runs all tests with `evm` and with `client`, a part of them with `disk`, tests through the Engine API, and a part of the mainnet blocks. That takes about a minute and a half with 16 threads. Which part depends on the commit, so that over time all have their turn.
 
 ## Three ways to run a test
 
@@ -45,7 +53,7 @@ A reason has to have the exact name that the test gives, or one of them if there
 A test counts as passed only if all of this was compared. These are skipped, each with its reason in the summary:
 
 - forks other than Osaka, BPO1, BPO2 and the changes between them
-- tests that call a contract that the EVM lacks
+- tests that call a contract that the EVM lacks (now it has all those of Osaka)
 - three forms: the one with first states in other files (`engine_x`), the one with choices of the head (`reorg`), and the one with only a transaction
 
 Each part of the tests runs in a program of its own. If that dies, or a test takes longer than `--seconds`, this test has failed, and the others go on.
@@ -56,25 +64,46 @@ tests@v21.0.3, 28 December 2026, for Osaka, BPO1, BPO2 and the changes between t
 
 | Form | Passed | Failed | Skipped |
 |---|---:|---:|---:|
-| State tests | 13,194 | 0 | 1,470 |
-| Blocks | 16,398 | 0 | 1,494 |
-| Engine API | 16,417 | 0 | 1,494 |
-| Engine API, syncing | 9 | 0 | 0 |
+| State tests | 14,664 | 0 | 0 |
+| Blocks | 17,892 | 0 | 0 |
+| Payloads of the Engine API | 17,911 | 0 | 0 |
+| The same, syncing | 9 | 0 | 0 |
 
-All that are skipped call the KZG contract (10) or those for BLS12-381 (11 to 17).
+evm-blood's own runner had 12,907 state tests passed and 1,757 skipped, and 16,083 tests of blocks passed and 1,784 skipped, since contracts for pairings, KZG and BLS12-381 were missing. While they were, this one had the same for state tests, and 25 more tests of blocks passed. These 25 are the change from Osaka to BPO1, which the other runner leaves out.
 
-evm-blood's own runner had 12,907 state tests passed and 1,757 skipped, and 16,083 tests of blocks passed and 1,784 skipped. Before the pairing for bn254 was added, this one had
+## Blocks of the main network
 
-- the same for state tests,
-- 25 more tests of blocks passed, and as many skipped. These 25 are the change from Osaka to BPO1, which the other runner leaves out.
+`ethtest` also takes files with a real block and a witness: `block` is its RLP, and `witness` has `headers` (as `eth_getBlockByNumber` gives them), `state` (nodes of the tries) and `codes`. The block runs by itself, on the parts of the state that are in the witness, through `Chain.check_alone`. The headers have to have the hashes that they name, and to follow one another. Nodes and codes are found by their hashes.
 
-The pairing then moved 287 state tests and 290 tests of blocks from skipped to passed. One more of each calls it, but also needs the KZG contract.
+Such a block can end in four ways:
+
+| Word | What it says |
+|---|---|
+| `passed` | The client says that the block is valid |
+| `matches` | All comes out as in the header, also the state root, but the client asked for something that the witness lacks and that may have mattered. So it doesn't call the block valid |
+| `failed` | Something comes out otherwise, or the client refuses the block |
+| `skipped` | It calls a contract that the EVM lacks, or is of another fork |
+
+All 147 blocks at hand, from 26,687,119 on, are `matches` and none is `passed`. The EVM looks for more than it reads, and a witness lacks what was never read. Before one of them can be called valid, the EVM has to tell what it has read from what it has only looked for.
+
+## Random blocks, against another client
+
+`tools/random-blocks.py ETHTEST RANDOM_BLOCKS SEED COUNT` compares this client with [eth-rattle](https://github.com/alt-research/eth-rattle). Its tool `tools/random_blocks` makes a first state at random, with contracts that share a few slots, and a block of up to 40 transactions of all types. Then it changes copies of that block. In most of them the hashes fit again, so that only the rules can tell what is wrong. Both clients have to agree on whether each block is valid, and on all that the hash of a valid one covers. The reasons for a refusal are only counted, since a block can have two and each client names the first that it sees.
+
+`tools/changed-tests.py ETHTEST CONFORMANCE FIXTURES SEED COUNT` starts from the official state tests instead, so that all instructions and precompiled contracts have their turn. It changes the code of the contracts, storage, balances, the block and the transaction, and signs the transaction again. Nobody knows what has to come out then. So this client says it first, and eth-rattle's `tests/conformance` has to find the same state root and the same hash of the logs, or refuse the transaction too.
+
+| What | Compared | Different |
+|---|---:|---:|
+| Random blocks through the import (`client`), seed 1, 40,000 tries | 46,980 blocks: 10,462 valid for both, 36,518 refused by both | 0 |
+| Changed official tests on the EVM (`evm`), seed 2 | 20,000: 19,621 with the same result, 379 refused by both | 0 |
+
+An earlier version of the second one found that `ethtest` gave state tests no hashes of older blocks. It also made accounts without code, nonce and balance, which EIP-161 has done away with. The two clients treat those differently. It doesn't make them any more.
 
 ## Can it fail?
 
-`tools/can-fail.py ETHTEST FIXTURES` copies tests, changes one thing in each, such as a root, the gas or the name of an exception, and looks whether the runner says what is wrong. Options after these go to `ethtest`. All 36 changes are noticed, with `evm` and with `client`.
+`tools/can-fail.py ETHTEST FIXTURES` copies tests, changes one thing in each, such as a root, the gas or the name of an exception, and looks whether the runner says what is wrong. Options after these go to `ethtest`. All 36 changes are noticed, with `evm` and with `client`. `tools/can-fail.py ETHTEST --mainnet FILE` does the same with 8 changes to a mainnet block and its witness.
 
-The other way round, the client was broken in one place at a time. These are the state tests and tests of blocks that failed then with `client`, out of 32,151 with 2,964 skipped:
+The other way round, the client was broken in one place at a time. These are the state tests and tests of blocks that failed then with `client`, out of 32,151, when 2,964 were still skipped:
 
 | What was broken | Failed |
 |---|---:|
