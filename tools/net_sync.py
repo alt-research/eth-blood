@@ -27,6 +27,18 @@ def skip(what):
     print("skipped " + what)
 
 
+class Line(Port):
+    """A port whose connection may have ended because nobody has used it for a while"""
+
+    used = 0
+
+    def post(self, body, headers=None):
+        if time.time() - self.used > 10:
+            self.connection.close()
+        self.used = time.time()
+        return super().post(body, headers)
+
+
 class Node(Client):
     """A client that talks to others"""
 
@@ -50,7 +62,7 @@ class Node(Client):
             except OSError:
                 assert self.process.poll() is None, tail(self)
         self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
-        self.engine, self.public = Port(engine, self.key), Port(public)
+        self.engine, self.public = Line(engine, self.key), Line(public)
 
     def name(self):
         return self.public("admin_nodeInfo")["enode"].split("?")[0]
@@ -58,8 +70,6 @@ class Node(Client):
     def point(self, head, safe=ZERO, finalized=ZERO):
         """What the client says to a new head"""
         state = {"headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": finalized}
-        # The server ends a connection that nobody has used for a while.
-        self.engine.connection.close()
         return self.engine("engine_forkchoiceUpdatedV3", state, None)["payloadStatus"]["status"]
 
     def give(self, built):
@@ -158,6 +168,21 @@ def fetch(town, source, chain):
     new = town.node("--peers", source.name())
     new.point(hash_of(head))
     check("the same from the head's hash alone", new.reach(head) is not None, tail(new))
+    town.leave(new)
+
+
+def named(town, source, chain):
+    """Nodes that a user names while the client runs, as hive does it"""
+    new = town.node()
+    said = new.public.full("admin_addPeer", source.name())
+    check("admin_addPeer is off", "--admin on" in str(said.get("error")), said)
+    town.leave(new)
+    new = town.node("--admin", "on")
+    new.point(hash_of(chain[-1]))
+    check("it takes a node", new.public("admin_addPeer", source.name()) is True)
+    check("something else gets an error", "error" in new.public.full("admin_addPeer", "enode://1@2"))
+    check("and it fetches from there", new.reach(chain[-1]) is not None, tail(new))
+    check("the node is static", new.public("admin_peers")[0]["network"]["static"])
     town.leave(new)
 
 
@@ -406,6 +431,7 @@ def main():
             raws = [source.public("debug_getRawBlock", it["executionPayload"]["blockNumber"]) for it in chain] if peer else []
             for name, run in [
                 ("fetch", lambda: fetch(town, source, chain)),
+                ("named", lambda: named(town, source, chain)),
                 ("moving", lambda: moving(town, source, chain)),
                 ("held", lambda: held(town, source, chain)),
                 ("branches", lambda: branches(town, source, chain, other)),

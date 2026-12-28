@@ -63,6 +63,7 @@ ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex \
 | `--peers NODES` | Nodes to stay connected with | None |
 | `--bootnodes NODES` | Looks for nodes, beginning with these | None |
 | `--discovery on` | Looks for nodes, beginning with those that it knows from before | It looks for none |
+| `--admin on` | `admin_addPeer` names more nodes to stay connected with | It is refused, since everybody who reaches the port could let the client call any address |
 
 At 127.0.0.1 it talks only to nodes on the same machine, and at a private address, or 0.0.0.0 without `--public`, also to those in private networks. With a public address it calls private ones only if `--peers` names them.
 
@@ -78,6 +79,7 @@ The consensus client names a head with `forkchoiceUpdated`, and it isn't here. T
 - On the way, the head goes along every 32 blocks. After a crash, the client goes on from there.
 - When the wanted block is here, the last `forkchoiceUpdated` is weighed again, by the same rules as one that comes just then. The next one gets `VALID`.
 - If a block on the way is invalid, the head that was named is `INVALID`, with the last valid block. If this client can't check one, the answer stays `SYNCING`.
+- A node that gives an invalid block has to go, and so does one that says three times that it lacks blocks before one that it gave. One that doesn't answer for 4 seconds is passed over, and asked again only if there is no other.
 - If no node has the block for a minute, it is given up and wanted again 2 seconds later, for as long as the consensus client wants it.
 
 Transactions are taken only while no block is missing, since before that nobody can say whether they are of use.
@@ -165,7 +167,7 @@ The rest are nodes with each other: in memory, on a simulated network that cuts,
 
 ### Clients with each other
 
-`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. It also sends transactions with and without blobs from one client to the other.
+`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. With `--peer`, the program of `apps/peer`, other nodes lie: about headers or bodies, about having blocks, by silence, and with a whole chain whose hashes fit but which has an invalid block. It also sends transactions with and without blobs from one client to the other.
 
 ### Beside eth-rattle
 

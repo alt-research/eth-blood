@@ -118,8 +118,9 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 |---|---|
 | RLPx, discovery v4 with node records, fork identifiers, `eth/69` to `eth/71`, `snap/1` | Works between nodes of this client: in memory, on a simulated network with faults, and over 127.0.0.1 |
 | Beside eth-rattle 0.3.0 on 127.0.0.1, with go-ethereum's private chain of 600 blocks (`tools/net_beside_others.py`) | 14 checks passed, 0 failed: blocks, receipts, whole states, transactions with blobs and discovery, in both directions |
-| Clients with each other on 127.0.0.1 (`tools/net_sync.py`) | A new client fetches 800 blocks from the newest head alone, in 2 to 4 seconds, to the same state root. Also with a head that moves, another branch, payloads before their parents, and SIGKILL on the way |
-| Tests of the packages `keys`, `wire`, `net`, `curve` and `peers` | 72 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
+| Clients with each other on 127.0.0.1 (`tools/net_sync.py`) | A new client fetches 800 blocks from the newest head alone, in 2 to 4 seconds, to the same state root. Also with a head that moves, another branch, payloads before their parents, SIGKILL on the way, and beside nodes that lie, say nothing, stop in the middle, or have an invalid block |
+| Beside Geth 1.17 behind Lighthouse 9 on a private network (`tools/network.py`) | Comes back to the head from an empty folder in about 30 seconds, 101 blocks, with Geth as its only peer. 137 blocks compared afterwards: no difference |
+| Tests of the packages `keys`, `wire`, `net`, `curve` and `peers` | 74 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
 | Hostile nodes | Tests for bad starts, floods, silence, false answers and random changes. All limits are in one file |
 | Secrets | libsecp256k1 does the work with the key. AES has no branches or places that depend on secrets in its source, but nobody has looked at the machine code |
 
