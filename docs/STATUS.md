@@ -120,6 +120,7 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 | Beside eth-rattle 0.3.0 on 127.0.0.1, with go-ethereum's private chain of 600 blocks (`tools/net_beside_others.py`) | 14 checks passed, 0 failed: blocks, receipts, whole states, transactions with blobs and discovery, in both directions |
 | Clients with each other on 127.0.0.1 (`tools/net_sync.py`) | A new client fetches 800 blocks from the newest head alone, in 2 to 4 seconds, to the same state root. Also with a head that moves, another branch, payloads before their parents, SIGKILL on the way, and beside nodes that lie, say nothing, stop in the middle, or have an invalid block |
 | Beside eth-rattle 0.3.0 on a chain of 800 blocks that begins with Osaka (`tools/net_sync.py --other`) | eth-rattle fetches it from this client, and a new one of this client from eth-rattle, to the same state root. Transactions go both ways, with blobs from eth-rattle to here |
+| States for others (`tools/net_sync.py`, parts `states` and `snap`) | Whole states after blocks 800, 736 and 673 of 800, with every proof checked by `apps/peer`. eth-rattle 0.3.0 with `--sync snap` gets its state from this client |
 | Beside Geth 1.17 behind Lighthouse 9 on a private network (`tools/network.py`) | Comes back to the head from an empty folder in about 30 seconds, 101 blocks, with Geth as its only peer. 137 blocks compared afterwards: no difference |
 | Tests of the packages `keys`, `wire`, `net`, `curve` and `peers` | 74 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
 | Hostile nodes | Tests for bad starts, floods, silence, false answers and random changes. All limits are in one file |
@@ -127,9 +128,8 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 
 ### Next
 
-1. Parts of states for `snap/1`
-2. go-ethereum's test program for devp2p, by itself or in hive
-3. A driver for the sync by snapshots, and discovery v5
+1. go-ethereum's test program for devp2p, by itself or in hive
+2. A driver for the sync by snapshots, and discovery v5
 
 ### Not tested
 

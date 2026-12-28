@@ -103,8 +103,8 @@ class Other(Node):
             [self.program, "--genesis", GENESIS, "--data", self.folder + "/data", "--jwt", secret]
             + ["--engine", "127.0.0.1:%d" % engine, "--rpc", "127.0.0.1:%d" % public, "--listen", "127.0.0.1:%d" % self.listen]
             + self.options,
-            stderr=open(self.folder + "/log.txt", "a"),
-            stdout=subprocess.DEVNULL,
+            stdout=open(self.folder + "/log.txt", "a"),
+            stderr=subprocess.STDOUT,
         )
         self.wait_for_start(public)
         self.engine, self.public = Line(engine, b"\x5e" * 32), Line(public)
@@ -284,6 +284,10 @@ def held(town, source, chain):
 
 def sent(town, source, chain, nonce):
     """Transactions go from node to node, and so do their blobs."""
+    # Other parts have left transactions of the same account in the source's pool. That is only in memory.
+    source.kill()
+    source.start()
+    source.point(hash_of(chain[-1]))
     new = town.node("--peers", source.name())
     new.point(hash_of(chain[-1]))
     assert new.reach(chain[-1]) is not None, tail(new)
@@ -331,6 +335,7 @@ class Liar:
 
 
 def liar(town, program, source, blocks, *options):
+    """One that has these blocks from the start"""
     folder = "%s/%d" % (town.folder, len(town.all))
     os.mkdir(folder)
     town.all.append(Liar(program, folder, source.public("debug_getRawHeader", "0x0"), blocks, *options))
@@ -445,6 +450,95 @@ def stops(town, source, chain):
     town.leave(middle, new)
 
 
+def states(town, program, source, chain):
+    """Whole states with all slots and codes, each part with its proofs, from eth-blood to the node that only tries things"""
+    middle = town.node("--peers", source.name())
+    middle.point(hash_of(chain[-1]))
+    assert middle.reach(chain[-1]) is not None, tail(middle)
+    # The last two are too long ago.
+    for number, is_there in (LENGTH, True), (LENGTH - 64, True), (LENGTH - 127, True), (LENGTH - 129, False), (5, False):
+        it = liar(town, program, source, [], "--peer", middle.name(), "--want", hash_of(chain[-1]), "--states", str(number))
+        took = wait(lambda: "the state has the root" in tail(it) or it.process.poll() is not None, 30 if is_there else 5)
+        said = tail(it)
+        fetched = [line for line in said.splitlines() if "accounts" in line or "codes" in line]
+        if is_there:
+            check("the state after block %d, in %s s: %s" % (number, took, ", ".join(fetched)), took is not None and "FAILED" not in said, said)
+        else:
+            check("the state after block %d isn't there" % number, "the state has the root" not in said, said)
+        town.leave(it)
+    middle.kill()
+    middle.start()
+    it = liar(town, program, source, [], "--peer", middle.name(), "--want", hash_of(chain[-1]), "--states", str(LENGTH))
+    check("the head's state after a restart", wait(lambda: "the state has the root" in tail(it), 30) is not None, tail(it))
+    town.leave(it, middle)
+
+
+def busy(town, program, source, chain, nonce):
+    """What the consensus client waits for new blocks, with nobody else there and with nodes that ask for everything all the time"""
+    # The source may have transactions left from other parts.
+    builder = town.node("--peers", source.name())
+    builder.point(hash_of(chain[-1]))
+    assert builder.reach(chain[-1]) is not None, tail(builder)
+    ahead, _ = build(builder, hash_of(chain[-1]), time_of(chain[-1]), 90, nonce, sent=20)
+    town.leave(builder)
+    node = town.node("--peers", source.name())
+    node.point(hash_of(chain[-1]))
+    assert node.reach(chain[-1]) is not None, tail(node)
+
+    def times(blocks):
+        out = []
+        for built in blocks:
+            begun = time.time()
+            said = node.give(built), node.point(hash_of(built))
+            out.append(1000 * (time.time() - begun))
+            assert said == ("VALID", "VALID"), said
+            time.sleep(0.05)
+        out.sort()
+        return "median %.1f ms, longest %.1f ms" % (out[len(out) // 2], out[-1]), out
+
+    alone, first = times(ahead[:30])
+    others = []
+
+    def one_more():
+        # Blocks, receipts and a state, and then the same again
+        options = "--peer", node.name(), "--want", hash_of(chain[-1]), "--states", str(LENGTH)
+        others.append(liar(town, program, source, [], *options))
+
+    done = 0
+    for _ in range(6):
+        one_more()
+    out = []
+    for at in range(30, 90):
+        for it in list(others):
+            if "has all of it" in tail(it) or it.process.poll() is not None:
+                assert "FAILED" not in tail(it), tail(it)
+                town.leave(it)
+                others.remove(it)
+                done += 1
+                one_more()
+        out += times(ahead[at : at + 1])[1]
+    out.sort()
+    print("        alone: " + alone)
+    print("        beside six nodes that ask for everything (%d got it): median %.1f ms, longest %.1f ms" % (done, out[len(out) // 2], out[-1]))
+    check("nobody else holds up the blocks", out[len(out) // 2] < 3 * first[len(first) // 2] + 5 and out[-1] < first[-1] + 200, out)
+    town.leave(node, *others)
+
+
+def snap(town, program, source, chain):
+    """eth-rattle gets a state from eth-blood, and only the blocks around it."""
+    new = town.node("--peers", source.name(), "--sync", "snap", other=program)
+    new.give(chain[-1])
+    new.point(hash_of(chain[-1]))
+    took = new.reach(chain[-1], 60)
+    log = open(new.folder + "/log.txt").read()
+    check("eth-rattle has the head with a state from eth-blood, in %s s" % took, took is not None and "has the state after block" in log, log[-2500:])
+    check("and all accounts are the same", all(
+        new.public("eth_getBalance", it, "latest") == source.public("eth_getBalance", it, "latest")
+        for it in [drive.ME] + ["0x" + bytes([i % 200 + 1]).hex() * 20 for i in range(0, 200, 3)]
+    ))
+    town.leave(new)
+
+
 def beside(town, program, source, chain, nonce):
     """eth-rattle gets all blocks from eth-blood, and then a new eth-blood gets them from eth-rattle."""
     a = town.node("--peers", source.name(), other=program)
@@ -508,6 +602,9 @@ def main():
                 ("lies", peer and (lambda: lies(town, peer, source, chain, raws))),
                 ("invalid", peer and (lambda: invalid(town, peer, source, chain, raws))),
                 ("beside", other_one and (lambda: beside(town, other_one, source, chain, nonce))),
+                ("states", peer and (lambda: states(town, peer, source, chain))),
+                ("busy", peer and (lambda: busy(town, peer, source, chain, nonce))),
+                ("snap", other_one and (lambda: snap(town, other_one, source, chain))),
                 ("sent", lambda: sent(town, source, chain, nonce)),
             ]:
                 if parts and name not in parts:

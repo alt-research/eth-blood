@@ -47,3 +47,8 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **There is no safe way to give C a list of pointers.** An `extern service` takes slices and structs. For a C function with `const T *const points[]` a few lines of C have to make the list, as in `pkg/bls12/sums.c`.
 - **`blood bench` runs no function with `needs`**, also if the service has a default. `provide` the service inside the benchmark.
 - **A package whose tests provide a layer that stands on C code** needs `ffi: Ffi { symbols: [] }`, although it declares no C function itself.
+- **A closure can go on under a lock only as it is.** `with_mutex(lock, look)?` works for a parameter `look: |mut T| -> R fails E`. `with_mutex(lock) { m => look(m)? }` is refused. With a closure that is written there, `with_mutex` raises the failure itself, and a `?` after it is refused.
+- **A `Vec<str>` that a function returns counts as borrowed from its `str` parameter**, also if each part was cloned and with `from {}`. Keep the text, and split it where the parts are used.
+- **`all { .. }` can't take an outer value with it.** Its arms can't `move` one or change one. Put it into a `Shared<Mutex<Option<T>>>`, and take it out there.
+- **A block after a call can't stand in the head of `if`, `while` or `for`**: `if o.look { d => d.x }` needs parentheses, `if (o.look { d => d.x })`.
+- **`kv.KvDb.scan_at` can't stop early**, and there is no `scan_each_while` for a snapshot. `pkg/store/ranges.blood` first asks the present state how far a part goes.

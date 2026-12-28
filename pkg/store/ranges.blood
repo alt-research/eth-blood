@@ -1,0 +1,184 @@
+/// Parts of the last states, for nodes that get a whole state from others (`snap/1`).
+///
+/// The database keeps what a snapshot of it still sees, also when later blocks write over it. So a snapshot after each block is
+/// all it takes to read the state after that block. Snapshots don't outlive the program.
+namespace store
+
+/// The state with this root, as it is on disk
+linear struct Kept { root: uint.U256, snap: kv.Snapshot }
+
+/// Leaves of a trie in the order of their keys
+pub struct Row {
+    pub leaves: Vec<(uint.U256, Vec<u8>)>
+    /// Whether there are more that belong to the row
+    pub is_cut: bool
+}
+
+/// Leaves are looked for in parts of at least so many bytes.
+priv const LEAST_PART: u64 = 4096
+
+/// Keeps the state that is here now readable, besides those before it, at most so many in all.
+pub fn Store.remember(mut s: Store, most: u64) requires most > 0 {
+    if !s.is_whole || s.is_new() { return }
+    let root = s.head.root
+    // The same root can come again after the head has gone back. It counts once, and nobody else has to go for it.
+    let again = s.place_of(root)
+    let old = std.mem.replace(mut s.past, Vec.new_linear<Kept>())
+    let count = old.len_linear() + 1 - if again is .Some(_) { 1u64 } else { 0 }
+    let i: u64 = 0
+    for it in move old {
+        if it.root == root {
+            let_go(mut s.db, move it)
+            continue
+        }
+        if i + most < count { let_go(mut s.db, move it) } else { s.past.push_linear(move it) }
+        i += 1
+    }
+    s.past.push_linear(Kept { root, snap: s.db.snapshot() })
+}
+
+/// Lets the database forget what only this state still needs.
+fn let_go(mut db: kv.KvDb, move it: Kept) {
+    let Kept { snap, .. } = move it
+    // Only another database than the one that gave it would refuse it.
+    match db.release_snapshot(move snap) {
+        .Ok(()) => {},
+        .Err(back) => { let_go(mut db, Kept { root: uint.U256.ZERO, snap: move back }) }
+    }
+}
+
+/// How many states can be read
+pub fn Store.remembered(s: Store) -> u64 { s.past.len_linear() }
+
+priv fn Store.place_of(s: Store, root: uint.U256) -> Option<u64> {
+    let all = s.past.view_linear()
+    for i in 0..all.len() { if all[i].root == root { return .Some(i) } }
+    .None
+}
+
+priv fn Store.get_at(mut s: Store, i: u64, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    s.db.get_at(key, s.past.view_linear()[i].snap)?
+}
+
+/// The first key after all those that begin with this one
+priv fn past_all(prefix: [u8]) -> Vec<u8> {
+    let out = std.slice.to_vec(prefix)
+    while !out.is_empty() {
+        let last = out.len() - 1
+        if out[last] != 255 {
+            out[last] += 1
+            break
+        }
+        out.truncate(last)
+    }
+    out
+}
+
+priv fn leaf_key(owner: Option<uint.U256>, key: uint.U256) -> Vec<u8> {
+    if owner is .Some(account) { slot_key(account, key) } else { account_key(key) }
+}
+
+/// The last 32 bytes of a key
+priv fn end_word(key: [u8]) -> uint.U256 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = key[key.len() - 32 + i] }
+    uint.U256.from_be_bytes(out)
+}
+
+/// The leaves of the trie of accounts, or of the slots of the account with this key, in the state with this root: from the key `from`
+/// up to the first one at or after `to`, or until they are longer than `most` bytes. At least one, if there is any. Nothing if the state
+/// isn't here, or has no such account.
+pub fn Store.row(mut s: Store, root: uint.U256, owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Option<Row>
+    needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(i) = s.place_of(root) else { return .None }
+    if owner is .Some(account) && s.get_at(i, account_key(account))? is .None { return .None }
+    let out = Row { leaves: [], is_cut: false }
+    let size: u64 = 0
+    let table: Vec<u8> = if owner is .Some(account) { word_key(0x73, account) } else { [0x61] }
+    let end = past_all(table)
+    let start = leaf_key(owner, from)
+    loop {
+        // Only the state that is here now can be read up to a size. It says where a part ends that isn't too long.
+        let (seen, stop): (u64, Option<Vec<u8>>) = (0, .None)
+        let room = std.num.max(LEAST_PART, most - std.num.min(size, most))
+        let _ = s.db.scan_each_while(.Some(start), .Some(end)) { key, value =>
+            seen += key.len() + value.len()
+            if seen < room { return true }
+            let after = std.slice.to_vec(key)
+            after.push(0)
+            stop = .Some(move after)
+            false
+        }?
+        let part = s.db.scan_at(.Some(start), .Some(stop ?? end), s.past.view_linear()[i].snap)?
+        for it in part {
+            if size > most {
+                out.is_cut = true
+                return .Some(out)
+            }
+            let key = end_word(it.key)
+            size += 32 + it.value.len()
+            out.leaves.push((key, it.value.clone()))
+            if key >= to { return .Some(out) }
+        }
+        let .Some(next) = stop else { return .Some(out) }
+        start = next
+    }
+}
+
+/// The link of a node to the one below it on the way to a key, and how deep that one is. Nothing if the way ends there, or if the
+/// next node is so short that it is inside of this one.
+priv fn below(bytes: [u8], key: uint.U256, depth: u64) -> Option<(uint.U256, u64)> fails { evm.NotRlp } {
+    let items = evm.read_list(bytes)?
+    let steps = key.to_be_bytes()
+    if items.len() == 17 {
+        if depth >= mpt.KEY_LEN { fail evm.NotRlp { } }
+        let link = items[(steps[depth / 2] >> (if depth % 2 == 0 { 4u8 } else { 0u8 }) & 15).to_u64()]
+        if link.is_list || link.to - link.from != 32 { return .None }
+        return .Some((evm.read_exactly(bytes, link, 32)?, depth + 1))
+    }
+    if items.len() != 2 || items[0].is_list || items[0].from == items[0].to { fail evm.NotRlp { } }
+    let way: [u8] = bytes[items[0].from..items[0].to]
+    // A leaf
+    if way[0] & 0x20 != 0 { return .None }
+    let at = depth
+    let is_odd = way[0] & 0x10 != 0
+    for k in (if is_odd { 1u64 } else { 2 })..2 * way.len() {
+        if at >= mpt.KEY_LEN { fail evm.NotRlp { } }
+        let step = way[k / 2] >> (if k % 2 == 0 { 4u8 } else { 0u8 }) & 15
+        if step != steps[at / 2] >> (if at % 2 == 0 { 4u8 } else { 0u8 }) & 15 { return .None }
+        at += 1
+    }
+    if items[1].is_list || items[1].to - items[1].from != 32 { return .None }
+    .Some((evm.read_exactly(bytes, items[1], 32)?, at))
+}
+
+/// The nodes from the root of such a trie down to a key, as far as there are any, but none that is deeper than `deepest`. Each has the
+/// hash that the one above it says.
+pub fn Store.way(
+    mut s: Store, root: uint.U256, owner: Option<uint.U256>, key: uint.U256, deepest: u64,
+) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let .Some(i) = s.place_of(root) else { return [] }
+    let hash = root
+    if owner is .Some(account) {
+        let bytes = s.get_at(i, account_key(account))? ?? return []
+        hash = (state.read_record(bytes) ?? fail Broken { what: .Account }).root
+    }
+    let out: Vec<(u64, Vec<u8>)> = []
+    if hash == mpt.EMPTY_ROOT { return out }
+    let depth: u64 = 0
+    while depth <= deepest {
+        let node = s.get_at(i, node_key(owner, mpt.Place.new(key, depth)))? ?? fail Broken { what: .Node }
+        if evm.keccak(node) != hash { fail Broken { what: .Node } }
+        let next = below(node, key, depth) ?? fail Broken { what: .Node }
+        out.push((depth, move node))
+        let .Some((link, at)) = next else { break }
+        hash = link
+        depth = at
+    }
+    out
+}
+
+/// A code with this hash, if it was ever in use
+pub fn Store.any_code(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    s.db.get(code_key(hash))?
+}

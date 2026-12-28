@@ -21,6 +21,8 @@ struct Settings {
     /// Where both ports listen
     address: u32 = 0x7f00_0001
     listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    /// Whether other nodes are expected at all
+    has_others: bool = false
     outside: Option<std.sys.IpAddr> = .None
     peers: Vec<wire.Neighbor> = []
     bootnodes: Vec<wire.Neighbor> = []
@@ -83,7 +85,10 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
             "--address" => s.address = address_of(value) ?? fail NoStart { why: "$value isn't an address" }
             "--gas-limit" => s.gas_limit = number_of(name, value, std.u64.MAX)?
             "--import" => s.blocks = "$value"
-            "--listen" => s.listen = std.sys.SocketAddr.parse(value) ?? fail NoStart { why: "$name isn't an address with a port: $value" }
+            "--listen" => {
+                s.listen = std.sys.SocketAddr.parse(value) ?? fail NoStart { why: "$name isn't an address with a port: $value" }
+                s.has_others = true
+            }
             "--public" => s.outside = .Some(std.sys.IpAddr.parse(value) ?? fail NoStart { why: "$name isn't an address: $value" })
             "--peers" => s.peers = nodes_of(name, value)?
             "--bootnodes" => {
@@ -97,6 +102,7 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
         i += 2
     }
     if s.genesis.is_empty() || s.folder.is_empty() || s.secret.is_empty() { fail NoStart { why: USAGE } }
+    if s.is_finding || s.is_open || !s.peers.is_empty() { s.has_others = true }
     s
 }
 
@@ -135,7 +141,7 @@ priv fn answer(s: Settings, key: [u8; 32], office: peers.Office)
 /// Runs everything until something fails. Says what.
 priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16])
     needs {
-        rpc.Chain, net.Callers, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        rpc.Chain, peers.States, net.Callers, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
         std.tasks.Tasks,
     } fails { NoStart } {
     let plan = peers.Plan {
@@ -175,7 +181,11 @@ priv fn start(args: Vec<str>)
     let (network, first) = try { live.read_genesis(text, secret)? } catch {
         live.BadGenesis { why } => fail NoStart { why: "${s.genesis}: $why" }
     }
-    let options = live.Options { network: move network, secret, gas_limit: s.gas_limit, extra: std.bytes.of_str("eth-blood") }
+    let options = live.Options {
+        network: move network, secret, gas_limit: s.gas_limit, extra: std.bytes.of_str("eth-blood"),
+        // The protocol wants the states of 128 blocks. They cost time and space, so only somebody who has others keeps them.
+        states: if s.has_others { 128 } else { 0 },
+    }
     let node = try { live.Node.open(s.folder, move options, first)? } catch {
         rpc.Unavailable { why } => fail NoStart { why: "${s.folder}: $why" }
     }
@@ -183,7 +193,7 @@ priv fn start(args: Vec<str>)
     let (shared, front) = node.share()
     let seed: [u8; 16] = [0; 16]
     for i in 0..16 { seed[i] = random[32 + i] }
-    let failed = provide { live.NodeChain(shared, front) } {
+    let failed = provide { live.NodeChain(shared, front), OwnStates(shared) } {
         try {
             import_files(s.blocks)?
             let _ = all { run(s, key, seed)?, live.keep_house(shared, front) }

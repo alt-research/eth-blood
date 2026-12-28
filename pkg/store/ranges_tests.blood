@@ -1,0 +1,127 @@
+/// Parts of the last states, compared with the roots that the blocks have
+namespace store
+
+/// All leaves of a trie, asked for in parts, from the smallest key on
+priv fn all_leaves(mut s: Store, root: uint.U256, owner: Option<uint.U256>, most: u64) -> Vec<(uint.U256, Vec<u8>)>
+    needs { std.sys.Fs } fails { kv.Error, std.NotFound } {
+    let out: Vec<(uint.U256, Vec<u8>)> = []
+    let from = uint.U256.ZERO
+    loop {
+        let row = s.row(root, owner, from, uint.U256.MAX, most)?.get()?
+        for it in row.leaves { out.push((it.0, it.1.clone())) }
+        if !row.is_cut { return out }
+        // A part that ends has at least one leaf, and not more than it may.
+        let size: u64 = 0
+        for it in row.leaves { size += 32 + it.1.len() }
+        assert !row.leaves.is_empty() && size > most && size - 32 - row.leaves[row.leaves.len() - 1].1.len() <= most
+        from = out[out.len() - 1].0.wrapping_add(small(1))
+    }
+}
+
+priv fn root_of(leaves: Vec<(uint.U256, Vec<u8>)>) -> uint.U256 fails { mpt.Missing } {
+    let t = mpt.Trie.new(mpt.EMPTY_ROOT)
+    for it in leaves { t.set(it.0, it.1.clone())? }
+    t.seal()
+}
+
+/// The nodes on the way to a key are enough to find its value, or that it has none, and none is there for nothing.
+priv fn check_way(mut s: Store, root: uint.U256, own: uint.U256, owner: Option<uint.U256>, key: uint.U256, value: Option<Vec<u8>>)
+    needs { std.sys.Fs } fails { kv.Error, Broken, mpt.BadNode } {
+    let way = s.way(root, owner, key, mpt.KEY_LEN)?
+    let t = mpt.Trie.new(own)
+    let used: u64 = 0
+    loop {
+        let missing: Option<mpt.Missing> = .None
+        let found: Option<Vec<u8>> = try { if t.get(key)? is .Some(v) { .Some(std.slice.to_vec(v)) } else { .None } } catch {
+            it => {
+                missing = .Some(it)
+                .None
+            }
+        }
+        let .Some(it) = missing else {
+            assert found == value && used == way.len()
+            return
+        }
+        assert used < way.len() && way[used].0 == it.place.depth
+        t.reveal(it, way[used].1)?
+        // The same node by its place
+        let short = s.way(root, owner, it.place.key, it.place.depth)?
+        assert short[short.len() - 1].0 == it.place.depth && short[short.len() - 1].1 == way[used].1
+        used += 1
+    }
+}
+
+/// Everything in the state with this root
+priv fn check_state(mut s: Store, root: uint.U256)
+    needs { std.sys.Fs } fails { kv.Error, Broken, mpt.BadNode, mpt.Missing, std.NotFound, evm.NotRlp } {
+    let accounts = all_leaves(mut s, root, .None, 150)?
+    assert root_of(accounts)? == root && root_of(all_leaves(mut s, root, .None, 1_000_000)?)? == root
+    for k in 0..accounts.len() {
+        let key = accounts[k].0
+        check_way(mut s, root, root, .None, key, .Some(accounts[k].1.clone()))?
+        let own = state.read_record(accounts[k].1)?.root
+        let slots = all_leaves(mut s, root, .Some(key), 70)?
+        assert root_of(slots)? == own
+        for one in slots { check_way(mut s, root, own, .Some(key), one.0, .Some(one.1.clone()))? }
+        // A key that nobody has, next to one that somebody has
+        let none = key.bit_xor(small(1 + k))
+        check_way(mut s, root, root, .None, none, .None)?
+        if own != mpt.EMPTY_ROOT { check_way(mut s, root, own, .Some(key), none, .None)? }
+        assert s.row(root, .Some(none), uint.U256.ZERO, uint.U256.MAX, 1000)? is .None
+    }
+    if accounts.len() < 3 { return }
+    // A row ends with the first key at or after its end.
+    let mid = accounts[accounts.len() / 2].0
+    let row = s.row(root, .None, uint.U256.ZERO, mid, 1_000_000)?.get()?
+    assert !row.is_cut && row.leaves.len() == accounts.len() / 2 + 1
+    let inside = s.row(root, .None, accounts[0].0.wrapping_add(small(1)), mid.wrapping_sub(small(1)), 1_000_000)?.get()?
+    assert inside.leaves[inside.leaves.len() - 1].0 == mid
+}
+
+test "the last states, leaf by leaf and with the ways to them" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", TIGHT)?
+        defer s.close_quiet()
+        let model = new_model()
+        for i in 0..40 {
+            step(mut s, mut model, i, seed + 1000 * i)?
+            s.remember(12)
+        }
+        assert s.remembered() == 12
+        for i in 28..40 { check_state(mut s, model.roots[i])? }
+        // The state goes back and on again, and one that is remembered twice counts once.
+        for _ in 0..5 { s.back()? }
+        check_state(mut s, model.roots[39])?
+        s.remember(12)
+        for i in 35..40 {
+            s.again(hash_of(i))?
+            s.remember(12)
+        }
+        assert s.remembered() == 12
+        s.db.flush()?
+        s.db.compact()?
+        for i in 28..40 { check_state(mut s, model.roots[i])? }
+        // Fewer from now on
+        s.remember(3)
+        assert s.remembered() == 3 && s.row(model.roots[36], .None, uint.U256.ZERO, uint.U256.MAX, 1000)? is .None
+        check_state(mut s, model.roots[37])?
+        assert s.row(model.roots[20], .None, uint.U256.ZERO, uint.U256.MAX, 1000)? is .None
+        assert s.way(model.roots[20], .None, uint.U256.ZERO, mpt.KEY_LEN)?.is_empty()
+        for code in model.codes {
+            if code.len > 0 { assert s.any_code(code.hash)? is .Some(bytes) && evm.keccak(bytes) == code.hash }
+        }
+        assert s.any_code(small(5))? is .None && (s.examine()? ?? "") == ""
+    }
+}
+
+test "a new store, and one that isn't whole, give no states" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", kv.Config { })?
+        defer s.close_quiet()
+        s.remember(3)
+        assert s.remembered() == 0
+        s.start_at(Head { hash: small(1), number: 5, root: small(2) }, [0xc0])?
+        s.remember(3)
+        assert s.remembered() == 0 && s.row(small(2), .None, uint.U256.ZERO, uint.U256.MAX, 1000)? is .None
+    }
+}

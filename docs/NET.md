@@ -84,6 +84,22 @@ The consensus client names a head with `forkchoiceUpdated`, and it isn't here. T
 
 Transactions are taken only while no block is missing, since before that nobody can say whether they are of use.
 
+### Parts of states
+
+Other nodes get the states after the last 128 blocks that this client has run, with `snap/1`. `Store.remember` takes a snapshot of the database after each of them, so the database keeps what later blocks write over for as long. That is only so if other nodes are expected: with `--listen`, `--peers`, `--bootnodes`, `--discovery on` or `--admin on`. `pkg/store/ranges.blood` reads from there. Each node of a trie is compared with the hash that the one above it names before it goes out, so a fault on the disk never becomes a wrong answer.
+
+What it costs, with blocks that each change 500 of 1,200 accounts and 8 slots in each of those, 220 blocks, two runs of each in turns:
+
+| | Without | With 128 states |
+|---|---|---|
+| Median for `Store.put` | 411 and 410 ms | 440 and 444 ms |
+| Housekeeping between blocks, all and longest | 10.6 s, 1.4 s | 19.9 and 21.1 s, 4.0 and 4.5 s |
+| Database afterwards | 292 MB | 635 MB |
+
+Beside six nodes that ask for all blocks, receipts and a whole state, a small block with its choice as head took 7 to 8 ms in the median, as without them.
+
+Snapshots don't outlive the program. After a restart there is only the state after the head, and the others come back with new blocks.
+
 ### Who goes first
 
 `live.Node` has one lock, and a block holds it while it runs. Geth, Reth, Nethermind and Erigon read their databases beside a writer, so nobody waits there. eth-rattle has one lock as well, and lets the consensus layer go before everybody else. This client does it like eth-rattle, with more in memory:
@@ -144,8 +160,8 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 
 ## What the client still needs
 
-1. **Parts of old states** for `snap/1`: leaves of a trie in the order of their keys from any key on, for the last 128 blocks, with the nodes on the way to a key. Without them `row` says that the state isn't here, which is allowed, and other nodes ask somebody else.
-2. **A driver for the sync by snapshots**: which ranges to ask, and how to repair the tries when the state changes meanwhile. `apps/peer/tour.blood` shows the questions, but holds everything in memory.
+1. **A driver for the sync by snapshots**: which ranges to ask, and how to repair the tries when the state changes meanwhile. `apps/peer/tour.blood` shows the questions, but holds everything in memory. Until then a new client runs all blocks from the first one on, and a chain that doesn't begin with Osaka can't be followed at all.
+2. **Access lists** for `eth/71`, once Amsterdam is there.
 
 ## Tests
 
