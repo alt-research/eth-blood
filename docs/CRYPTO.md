@@ -2,19 +2,20 @@
 
 | Contracts | Code | Where it comes from |
 |---|---|---|
-| 1 to 7, 9, 0x100 | `vendor/evm` | evm-blood, in Blood |
-| 8, bn254 pairing | `pkg/bn254` | written here, in Blood |
+| 1 to 5, 9 | `vendor/evm` | evm-blood, in Blood |
+| 6, 7 and 8, sums, multiples and the pairing on bn254 | `pkg/bn254` | written here, in Blood |
 | 10, KZG point evaluation | `vendor/kzg` | eth-cl-blood, on c-kzg-4844 v2.1.8 and blst |
 | 11 to 17, BLS12-381 | `pkg/bls12` | written here, on blst v0.3.17 |
+| 0x100, signatures on P-256 | `pkg/p256` | written here, in Blood |
 
-`pkg/bn254` and `pkg/bls12` take bytes, give an answer, and know nothing of the EVM or of gas, so that other programs can use them. The gas is in `vendor/evm/builtins.blood`.
+`pkg/bn254`, `pkg/bls12` and `pkg/p256` take bytes, give an answer, and know nothing of the EVM or of gas, so that other programs can use them. The gas is in `vendor/evm/builtins.blood`. `pkg/inverse` has the inversion that both packages in Blood use.
 
 ## How the EVM gets to native code
 
-`vendor/evm` has no C code and asks for none. It declares a service, `evm.Curves`, and calls it for the contracts 10 to 17 once their gas is paid. The program around it provides an answer:
+`vendor/evm` has no C code and asks for none. It declares a service, `evm.Curves`, and calls it for the contracts 6, 7, 10 to 17 and 0x100 once their gas is paid. The program around it provides an answer:
 
-- `precompiles.Native`, from `pkg/precompiles`, asks blst and c-kzg-4844. The client and `ethtest` provide it.
-- `evm.NoCurves`, the default, says `Unknown`. Then `Machine.missing` has a bit for the contract, and the block is "not checked", never valid or invalid.
+- `precompiles.Native`, from `pkg/precompiles`, asks blst and c-kzg-4844, and for 6, 7 and 0x100 our own packages. The client and `ethtest` provide it.
+- `evm.NoCurves`, the default, says `Unknown`. For 6, 7 and 0x100 the EVM then goes its own, slower way. For the others `Machine.missing` has a bit for the contract, and the block is "not checked", never valid or invalid.
 
 `Unknown` is also the answer if c-kzg-4844 reports a fault of its own, such as no memory. Input that breaks the rules is `Refused`, and the call fails.
 
@@ -44,14 +45,57 @@ Predicates of blst return a C `int`, and any value but 0 is yes. Functions that 
 
 ## bn254
 
-- Numbers modulo p are in Montgomery's form with four limbs. Sums of up to six products share one reduction, after Longa's paper; the comments say why nothing overflows.
+- Numbers modulo p are in Montgomery's form with four limbs. In the pairing, sums of up to six products share one reduction, after Longa's paper; the comments say why nothing overflows.
 - The tower is `Fp12` over `Triple` over `Pair`, with w⁶ = 9 + u.
 - The loop is that of the optimal ate pairing with the formulas of Aranha and others in projective coordinates, so that it needs no inversion. All pairs share its squarings and the last power.
 - A point of the twist needs a check of its order. The loop's own end gives it: it is -ψ³(q) for points of the right order and for no others. The comment at `miller_loop` has the argument, which comes from our other client eth-rattle, and a test has points of four kinds of wrong order. Points whose partner is at infinity go through the loop as well, only for this check.
 
+- A sum of two points (contract 6) is the school's formula with one inversion.
+- A multiple (contract 7) halves the number of doublings with the curve's endomorphism, after Gallant, Lambert and Vanstone: λ·(x, y) is (β·x, y), and each factor is a + b·λ with halves of 127 bits. The halves are written with odd digits between -15 and 15, at least five places apart, so there are about 43 additions to 127 doublings. The table of the first eight odd multiples is made with Meloni's sums of points that share a z, and used as if this z were 1, on another curve of the same form. So there is one inversion in all, at the end.
+- In these multiples the numbers are only kept below 2·p, or 4·p between two steps. That is possible since p is less than a fifth of 2²⁵⁶. `loose.blood` says for each operation what it takes and gives.
+
+gnark-crypto and arkworks take the same endomorphism, with two bits of both halves at a time and a table of 15 points, which makes 64 steps with about 60 additions, none of them with a z of 1. eth-rattle has the same digits as here. Its table takes an inversion of its own.
+
 Nothing in it takes constant time, as it never sees a secret.
 
+## P-256
+
+`pkg/p256` checks a signature by the rules of EIP-7951. They count, not those of a library: a sum at infinity is no signature, r and s are in 1 to n - 1, coordinates are below p, and the x of the sum is compared modulo n, so it may be r + n.
+
+- The prime is 2²⁵⁶ - 2²²⁴ + 2¹⁹² + 2⁹⁶ - 1. In Montgomery's form its inverse modulo 2⁶⁴ is -1, so a reduction takes four products of limbs in place of 20. Numbers may be p or more, as long as they are below 2²⁵⁶.
+- u·G + v·Q goes in one pass with 256 doublings. The digits for Q are those of bn254. For G they go to 127, with a table of 64 points in the source, which a test works out again.
+- The comparison with r multiplies r by z², so there is no inversion at the end.
+- There is no endomorphism on this curve. The way of Antipa and others to halve the doublings needs the point itself and not only its x. With both signs to try, it wouldn't be faster.
+
+No C library is needed. OpenSSL and AWS-LC have assembly for this curve and might be faster still, though not by much more than their products of numbers are. At 59 µs for 6,900 gas this contract is cheaper for its gas than most.
+
+## Inversion
+
+`pkg/inverse` divides modulo an odd number with the division steps of Bernstein and Yang, 62 at a time. That takes 1.9 µs. The power p - 2, which was here before, took six times as long.
+
 ## Speed
+
+### Sums and multiples on bn254, and P-256
+
+The inputs of all calls in 147 mainnet blocks (26687119 to 26687265), one after the other on one thread of a Xeon at 2.2 GHz. All programs have link-time optimization and ran in turns, and the best of three rounds counts. "Before" is the EVM's own plain code. The slowest is that among all inputs of the row.
+
+| Contract | Inputs | Before | Here | eth-rattle | Slowest before | here | eth-rattle |
+|---|---|---|---|---|---|---|---|
+| 6, sum | 2,791 | 21.2 µs | 2.2 µs | 2.8 µs | 21.9 µs | 2.5 µs | 3.1 µs |
+| 7, multiple | 2,776 | 187 µs | 33.8 µs | 45.4 µs | 221 µs | 37.7 µs | 50.3 µs |
+| 0x100, signature | 9 | 499 µs | 59.0 µs | 114 µs | 510 µs | 59.4 µs | 116 µs |
+
+The most work that an input can make:
+
+| Contract | Gas | Worst input | Time | Mgas/s |
+|---|---|---|---|---|
+| 6 | 150 | the slowest of 20,000 random ones. All but the inversion is the same for all | 2.6 µs | 57 |
+| 7 | 6,000 | both halves with a digit at every fifth place | 37 µs | 161 |
+| 0x100 | 6,900 | digits at every fifth and every eighth place | 61 µs | 114 |
+
+A block of 60 million gas with nothing but the slowest sums takes 1.1 s, and the calls themselves cost gas as well.
+
+### The others
 
 One thread of a Xeon at 2.2 GHz, both programs with link-time optimization (`--lto full` here), overflow checks and the same processor settings, in turns, the best of three rounds. eth-rattle, our other client, has code of its own for all of these, and here `cargo` built it.
 
@@ -87,6 +131,7 @@ Without `--lto full` the bn254 pairing takes 1.6 to 1.9 times as long.
 - 42 faults were put into the code on purpose, one at a time: 19 into `pkg/bn254/pairing.blood` and 23 into `pkg/bls12/contracts.blood`. The tests of the packages notice 38. The other four can't change an answer. In `pkg/bls12`, a pair whose first point is at infinity gives 1 even if it isn't left out. At the end of the bn254 loop, each of the three comparisons can go, as the others are enough.
 - `contracts check NUMBER FILE...` runs official vector files with exact gas.
 - `ethtest` runs the official tests of states and blocks.
-- `contracts answer NUMBER FILE...` says what a contract makes of any inputs. 180,000 of them went to eth-rattle's contracts as well: sums and pairings of random multiples of the generators, half of the pairings with the product 1, points outside the groups, factors around the order, and inputs with changed bits, numbers around p, exchanged or missing parts. All answers were the same. An earlier form of `tools/curve-inputs.py` made them. It makes the same kinds of inputs, and says how to use them.
+- `contracts plain NUMBER FILE...` answers with the EVM's own code for 6, 7 and 0x100. It has nothing in common with the fast code but the rules: one general field, doubling and adding.
+- `contracts answer NUMBER FILE...` says what a contract makes of any inputs. For each of 6, 7 and 0x100, 100,000 lines of `tools/curve-inputs.py` had the same answers here, from the plain code and from eth-rattle. Among them are equal and opposite points, factors above the order and near the limits of the halves, signatures whose sum is at infinity or has an x of n or more, and a third with damage. For the nine other contracts, 180,000 inputs went to eth-rattle's contracts as well: sums and pairings of random multiples of the generators, half of the pairings with the product 1, points outside the groups, factors around the order, and inputs with changed bits, numbers around p, exchanged or missing parts. All answers were the same. An earlier form of the same script made them.
 
 [STATUS.md](STATUS.md) has the numbers.

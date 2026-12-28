@@ -40,16 +40,19 @@ All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work and 
 |---|---|
 | Official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3): states, blocks and payloads | 50,417 passed, 0 failed, 0 skipped, on the EVM alone and again through the import with its database. Before this work 3,541 of the states and blocks weren't checked |
 | The same payloads and those with choices of the head, through the Engine API (`enginetest`) | 17,969 passed, 0 failed, 0 skipped |
-| 8, bn254 pairing | 14 of 14 cases of Geth |
+| 6, 7 and 8, bn254 sums, multiples and pairing | 16 of 16, 19 of 19 and 14 of 14 cases of Geth |
 | 10, KZG point evaluation | 122 of 122 cases of `verify_kzg_proof` (consensus-specs v1.6.1) |
 | 11 to 17, BLS12-381 | 473 of 473 cases in the files of EIP-2537 |
-| Comparison with eth-rattle | 180,000 random inputs, 20,000 for each contract, about a third of them damaged on purpose: the same output and gas for all |
+| 0x100, signatures on P-256 | 782 of 782 cases of Geth, which hold those of Wycheproof |
+| Comparison with eth-rattle | 480,000 random inputs, 100,000 for each of 6, 7 and 0x100 and 20,000 for each of the others, about a third of them damaged on purpose: the same output and gas for all |
+| Comparison of 6, 7 and 0x100 with the EVM's own plain code | The same 300,000 inputs: the same output and gas for all |
+| Speed on mainnet's inputs, before and after | A multiple on bn254 187 and 34 µs, a sum 21 and 2.2 µs, a signature on P-256 499 and 59 µs. All three are faster than eth-rattle's |
 
 Each case with an output ran with just enough gas, with less and with more. `contracts check` does that.
 
 All of this passes with programs built with and without `--lto full`, but for the comparison with eth-rattle, which ran with it only.
 
-Not done: nobody has audited `pkg/bn254`. eth-rattle's contracts and these share some ideas for bn254, though no code, so a mistake in such an idea could be in both. The official tests are the check against that.
+Not done: nobody has audited `pkg/bn254`, `pkg/p256` and `pkg/inverse`. eth-rattle's contracts and these share some ideas, though no code, so a mistake in such an idea could be in both. The official tests and the EVM's plain code are the check against that.
 
 ## Amsterdam
 
