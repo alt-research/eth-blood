@@ -35,10 +35,46 @@ pub struct Nodes { pub all: Vec<NodeAt>, pub next: Option<Vec<u8>> }
 
 pub struct Codes { pub all: Vec<(uint.U256, Vec<u8>)>, pub is_cut: bool }
 
-pub service Stock {
+/// A point in the one order in which a state comes: all slots of an account, then the account, then the slots of the next one. This is
+/// before the slot `slot` of the account `account`.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub account: uint.U256, pub slot: uint.U256 }
+
+const START: Mark = Mark { account: uint.U256.ZERO, slot: uint.U256.ZERO }
+
+/// Rows of a table, one behind the other: the key and then the value
+pub struct Rows { pub bytes: Vec<u8>, pub at: Vec<RowAt> }
+
+@derive(Copy)
+pub struct RowAt { pub start: u32, pub key_len: u16, pub value_len: u16 }
+
+/// A part of the state, from one mark up to another, ready for the disk.
+///
+/// The keys are 32 bytes for an account, and before a slot or a node of its trie those of its account. A node has its place there
+/// (`mpt.Place.push_to`). Leaves are in the order of their keys, and nodes in any order. All rows of a table come after those of the
+/// runs before, except for `border`.
+pub struct Run {
+    pub start: Mark
+    /// Accounts whose slots came with the runs before, and that have none any more. What is here of them goes first.
+    pub gone: Vec<uint.U256>
+    pub accounts: Rows
+    pub slots: Rows
+    pub nodes: Rows
+    pub slot_nodes: Rows
+    /// Nodes above the start. Something below them came with the runs before.
+    pub border: Vec<Change>
+    pub note: Vec<u8>
+}
+
+pub shareable service Stock {
     fn note() -> Option<Vec<u8>> fails { Trouble }
     /// Makes all of these changes in this order, or none.
     fn write(changes: Vec<Change>) fails { Trouble }
+    /// Puts all of a run into the tables, and its note and the border after everything else. After a kill, either the note is here and all
+    /// of the run too, or the note isn't, and then there may be anything of the run. `clear_from` takes that away.
+    fn add(run: Run) fails { Trouble }
+    /// Takes out every leaf after this mark, and every node that has something after it below.
+    fn clear_from(mark: Mark) fails { Trouble }
     /// The leaves from one key to another, both with them, or until they have so many bytes. At least one, if there is any.
     fn leaves(owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Row fails { Trouble }
     fn node(owner: Option<uint.U256>, place: mpt.Place) -> Option<Vec<u8>> fails { Trouble }
@@ -53,6 +89,75 @@ pub service Stock {
     /// Codes in the order of their hashes, from this one on, up to so many bytes
     fn codes(from: uint.U256, most: u64) -> Codes fails { Trouble }
 }
+
+fn no_rows() -> Rows { Rows { bytes: [], at: [] } }
+
+fn Rows.add_leaf(mut r: Rows, owner: Option<uint.U256>, key: uint.U256, value: [u8]) {
+    let start = r.bytes.len()
+    if owner is .Some(it) { r.bytes.push_bytes(it.to_be_bytes()) }
+    r.bytes.push_bytes(key.to_be_bytes())
+    r.close(start, value)
+}
+
+fn Rows.add_node(mut r: Rows, owner: Option<uint.U256>, place: mpt.Place, bytes: [u8]) {
+    let start = r.bytes.len()
+    if owner is .Some(it) { r.bytes.push_bytes(it.to_be_bytes()) }
+    place.push_to(mut r.bytes)
+    r.close(start, bytes)
+}
+
+priv fn Rows.close(mut r: Rows, start: u64, value: [u8]) {
+    r.at.push(RowAt { start: start.to_u32(), key_len: (r.bytes.len() - start).to_u16(), value_len: value.len.to_u16() })
+    r.bytes.push_bytes(value)
+}
+
+/// Takes out the last rows as long as their keys begin with this account.
+fn Rows.drop_last(mut r: Rows, owner: uint.U256) {
+    let begin = owner.to_be_bytes()
+    while !r.at.is_empty() {
+        let it = r.at[r.at.len() - 1]
+        let start = it.start.to_u64()
+        if it.key_len < 32 || !std.slice.eq(r.bytes[start..start + 32], begin) { return }
+        let _ = r.at.try_pop()
+        r.bytes.truncate(start)
+    }
+}
+
+pub fn Rows.key(r: Rows, i: u64) -> [u8] from { r } {
+    let start = r.at[i].start.to_u64()
+    r.bytes[start..start + r.at[i].key_len.to_u64()]
+}
+
+pub fn Rows.value(r: Rows, i: u64) -> [u8] from { r } {
+    let start = r.at[i].start.to_u64() + r.at[i].key_len.to_u64()
+    r.bytes[start..start + r.at[i].value_len.to_u64()]
+}
+
+/// The numbers of the rows in the order of their keys
+pub fn Rows.order(r: Rows) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(r.at.len())
+    let is_sorted = true
+    for i in 0..r.at.len() {
+        if i > 0 && is_sorted { is_sorted = std.bytes.cmp(r.key(i - 1), r.key(i)) == .Less }
+        out.push(i.to_u32())
+    }
+    if !is_sorted { out.sort_unstable_by { a, b => std.bytes.cmp(r.key(a.to_u64()), r.key(b.to_u64())) } }
+    out
+}
+
+fn new_run(start: Mark) -> Run {
+    Run {
+        start, gone: [], accounts: no_rows(), slots: no_rows(), nodes: no_rows(), slot_nodes: no_rows(), border: [], note: [],
+    }
+}
+
+/// Bytes of its largest table
+fn Run.size(r: Run) -> u64 {
+    std.num.max(std.num.max(r.accounts.bytes.len(), r.slots.bytes.len()), std.num.max(r.nodes.bytes.len(), r.slot_nodes.bytes.len()))
+}
+
+/// Puts it into the stock. Runs have to go there one after the other, but nobody has to wait for that.
+pub fn Run.put(r: Run) needs { Stock } fails { Trouble } { Stock.add(r)? }
 
 /// The key after this one
 fn after(key: uint.U256) -> Option<uint.U256> { if key == uint.U256.MAX { .None } else { .Some(key.wrapping_add(uint.U256.ONE)) } }

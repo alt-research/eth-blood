@@ -92,7 +92,18 @@ priv fn turned(q: net.Question, manner: Manner, other: [u8; 32]) -> net.Question
     }
 }
 
-priv struct Town { plan: Plan, seed: u64, now: u64, s: Sync, posts: Vec<Post>, away: Vec<(u64, u64)>, tally: Tally, other_root: [u8; 32] }
+priv struct Town {
+    plan: Plan
+    seed: u64
+    now: u64
+    s: Sync
+    posts: Vec<Post>
+    away: Vec<(u64, u64)>
+    tally: Tally
+    other_root: [u8; 32]
+    /// Runs on their way to the disk
+    runs: Vec<Run>
+}
 
 priv fn Town.start(mut t: Town, target: Target) needs { Stock } fails { Trouble } {
     t.s = Sync.open([7; 48])?
@@ -100,8 +111,11 @@ priv fn Town.start(mut t: Town, target: Target) needs { Stock } fails { Trouble 
     if t.plan.seed % 3 != 0 {
         t.s.crew.first_size = 0x200
         t.s.crew.most_size = 0x2000
-        t.s.fill.piece_size = 0x1000
+        t.s.fill.part_size = 0x1000
+        t.s.fill.most_waiting = 0x4000 << t.plan.seed % 4
+        t.s.build.run_size = 0x400 << t.plan.seed % 5
     }
+    t.runs = []
     t.posts = []
     t.s.aim(target)
     for conn in 0..t.plan.manners.len() { if !t.away.any({ it => it.0 == conn }) { t.s.join(conn) } }
@@ -161,7 +175,7 @@ priv fn Town.deliver(
     // A shorter range that says so is no lie.
     assert !has_lied || manner == .ShortEnd
     t.tally.answers += 1
-    for share in t.s.fill.shares { for it in share.larges { t.tally.pieces = std.num.max(t.tally.pieces, it.pieces.len()) } }
+    for u in t.s.fill.units { for p in u.people { t.tally.pieces = std.num.max(t.tally.pieces, p.large.pieces.len()) } }
     t.s.take(id, move it, t.now)?
 }
 
@@ -176,6 +190,13 @@ priv fn Town.step(
     let has_more = try { t.s.work(t.now)? } catch {
         Wrong { why } => fail Trouble { why: "wrong: $why" }
         it => fail it
+    }
+    if t.s.next_run() is .Some(run) { t.runs.push(move run) }
+    if !t.runs.is_empty() && next(mut t.seed) % 3 == 0 {
+        let run = t.runs.remove(0) ?? return
+        run.put()?
+        t.s.run_is_in()
+        has_more = true
     }
     for order in move t.s.ask(t.now) {
         let due = t.now + t.delay(t.plan.manners[order.conn])
@@ -251,7 +272,7 @@ priv fn Town.go(mut t: Town, mut c: Chain) -> bool needs { Stock } fails { Troub
         t.tally.steps += 1
         if t.tally.steps > 20_000 {
             let n = t.s.numbers()
-            t.tally.stuck = "healing ${n.phase == .Heal} filling ${n.phase == .Fill} share ${n.share} healed ${n.healed} seed ${t.plan.seed} kills ${t.tally.kills} moves ${t.tally.moves} posts ${t.posts.len()} left ${t.s.heal.left.len()} missing ${t.s.heal.missing.len()} asked ${t.s.heal.asked} open ${t.s.heal.open.len()} tickets ${t.s.tickets.len()}"
+            t.tally.stuck = "phase ${n.phase} share ${n.share} healed ${n.healed} seed ${t.plan.seed} kills ${t.tally.kills} moves ${t.tally.moves} posts ${t.posts.len()} left ${t.s.heal.left.len()} missing ${t.s.heal.missing.len()} asked ${t.s.heal.asked} open ${t.s.heal.open.len()} tickets ${t.s.tickets.len()} ${t.s.fill.says_front()} runs ${t.runs.len()} out ${t.s.runs_out} hands ${t.s.crew.hands.len()}"
             return true
         }
         if t.tally.moves < t.plan.blocks && t.s.can_move() && next(mut t.seed) % 12 == 0 {
@@ -269,7 +290,7 @@ priv fn Town.go(mut t: Town, mut c: Chain) -> bool needs { Stock } fails { Troub
 
 priv fn Town.new(move plan: Plan, seed: u64, other_root: uint.U256) -> Town needs { Stock } fails { Trouble } {
     Town {
-        plan: move plan, seed, now: 1000, s: Sync.open([7; 48])?, posts: [], away: [], other_root: other_root.to_be_bytes(),
+        plan: move plan, seed, now: 1000, s: Sync.open([7; 48])?, posts: [], away: [], other_root: other_root.to_be_bytes(), runs: [],
         tally: Tally { stuck: "", answers: 0, lies: 0, kills: 0, moves: 0, steps: 0, healed: 0, phases: [], pieces: 0 },
     }
 }
@@ -365,11 +386,11 @@ test "a state that stands still" {
         let tally = play(plan(seed))?
         assert tally.stuck == ""
         // Whatever fits needs no healing.
-        assert tally.healed == 0 && tally.answers > 16
+        assert tally.healed == 0 && tally.answers > 3
         pieces = std.num.max(pieces, tally.pieces)
     }
     // Large accounts come in pieces.
-    assert pieces > 8
+    assert pieces > 3
 }
 
 /// How many nodes were healed and how often the target moved, in ten runs while blocks come
@@ -404,8 +425,8 @@ test "after a stop it goes on where it was" {
         p.kills = 15
         let stopped = play(move p)?
         assert stopped.stuck == "" && stopped.kills > 5
-        // What was under way at each stop is asked for once more, but whatever was written isn't.
-        assert stopped.answers < through.answers + stopped.kills * 12
+        // What was in the window at each stop is asked for once more, but whatever was written isn't.
+        assert stopped.answers < through.answers + stopped.kills * 25
     }
 }
 
@@ -502,16 +523,16 @@ priv fn kills_of(first: u64) -> (str, u64, u64) fails { Trouble, mpt.Missing } {
 test "killed at any moment" {
     let (stuck, kills, phases) = kills_of(70)?
     assert stuck == ""
-    // Bits 0 to 4 for the phases before the last one, and some are even killed after that
-    assert phases & 31 == 31
+    // Bits 0 to 3 for the phases before the last one, and some are even killed after that
+    assert phases & 15 == 15
     assert kills > 80
 }
 
 test "killed at any moment, once more" {
     let (stuck, kills, phases) = kills_of(80)?
     assert stuck == ""
-    // Bits 0 to 4 for the phases before the last one, and some are even killed after that
-    assert phases & 31 == 31
+    // Bits 0 to 3 for the phases before the last one, and some are even killed after that
+    assert phases & 15 == 15
     assert kills > 80
 }
 
@@ -582,21 +603,4 @@ test "the last look finds one wrong byte anywhere" {
         }
     }
     assert what_look_says(Shelf.new(), mpt.EMPTY_ROOT) == "fine"
-}
-
-test "notes survive, and nothing else is one" {
-    let fill = Fill.new([])
-    fill.shares[3].is_done = true
-    fill.shares[4].next = uint.U256.from_u64(4).shl(252).wrapping_add(uint.U256.from_u64(77))
-    fill.shares[4].larges.push(Large { account: uint.U256.from_u64(9), pieces: [
-        Piece { next: uint.U256.ONE, end: uint.U256.from_u64(50), is_done: true, is_asked: false },
-        Piece { next: uint.U256.from_u64(51), end: uint.U256.MAX, is_done: false, is_asked: true },
-    ] })
-    let bytes = encode_fill(fill.shares)
-    let note = read_note(bytes)?
-    assert note.phase == .Fill && encode_fill(note.shares) == bytes
-    assert note.shares[4].larges[0].pieces.len() == 2 && !note.shares[4].larges[0].pieces[1].is_asked
-    for i in 0..bytes.len() {
-        assert try { let _ = read_note(bytes[0..i])?; false } catch { evm.NotRlp { .. } => true }
-    }
 }

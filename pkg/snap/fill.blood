@@ -1,354 +1,483 @@
 /// Fetches all accounts, slots and codes, in ranges of their keys.
 ///
-/// The accounts are in 16 shares, which come side by side. In each share, the accounts of one answer wait in memory until their slots
-/// and codes are here. Then they go to the stock together with a note of where the share goes on. Slots go there at once.
+/// Many ranges are fetched side by side, in a window that moves over the state from the first key to the last one. What has come waits
+/// in memory until everything before it is here. Then it passes to `Build` in one strict order: the slots of an account, the account,
+/// the slots of the next one. So the disk gets everything sorted, and one mark says how far the sync is. The window has a limit in
+/// bytes. If it is full, only what everything else waits for is asked for.
 ///
-/// Others have the states after the last blocks only, so the state changes on the way. What is here already stays, though some of it is
-/// old. `Build` and `Heal` put that right.
+/// Others have the states after the last blocks only, so the state changes on the way. What is on the disk stays, though some of it is
+/// old, and what is whole in the window stays too. `Heal` puts that right. The rest of the window comes once more.
 namespace snap
 
-const SHARES: u64 = 16
 /// Accounts whose slots one question asks for, and codes
 const SMALL_AT_ONCE: u64 = 512
 const CODES_AT_ONCE: u64 = 64
-/// The slots of a large account are split into at most so many pieces, each of about so many bytes or more.
-const PIECES: u64 = 16
-const PIECE_SIZE: u64 = 0x10_0000
+/// How many bytes one range should have, a bit less than the largest answer
+const PART_SIZE: u64 = 0x6_0000
+/// How many bytes may wait, and in how many ranges of accounts
+const MOST_WAITING: u64 = 0x800_0000
+const MOST_UNITS: u64 = 512
+/// How many ranges of the account that everything waits for may be asked for in any case
+const FRONT_PIECES: u64 = 16
+/// How many rows pass in one step
+const ROWS_AT_ONCE: u64 = 4096
 
-@derive(Copy)
-struct Piece { next: uint.U256, end: uint.U256, is_done: bool, is_asked: bool }
+/// A range of the slots of a large account. `next` is the first slot that isn't here.
+struct Piece { next: uint.U256, end: uint.U256, leaves: Vec<wire.Leaf>, is_done: bool, is_asked: bool }
 
-/// An account whose slots don't fit an answer
-struct Large { account: uint.U256, pieces: Vec<Piece> }
+/// Slots that don't fit an answer
+struct Large { line: Line, pieces: Vec<Piece> }
 
-/// Accounts that have come, and what is still missing for them
-priv struct Batch {
-    /// Without that there is nothing in it.
-    is_here: bool
-    leaves: Vec<(uint.U256, Vec<u8>)>
-    /// Where the share goes on after them. Nothing if they are the last ones
-    next: Option<uint.U256>
-    /// The roots of slots that are missing
-    roots: Map<uint.U256, uint.U256>
-    /// Those that nobody is asked for now
-    small: Vec<uint.U256>
-    codes: Map<uint.U256, bool>
-}
+/// An account that waits
+struct Person { key: uint.U256, value: Vec<u8>, root: uint.U256, code: uint.U256, slots: Vec<wire.Leaf>, has_slots: bool, is_large: bool, large: Large }
 
-struct Share {
-    /// The first account that isn't in the stock yet, and the last one of the share
-    next: uint.U256
+/// A range of accounts
+struct Unit {
+    id: u64
+    from: uint.U256
     end: uint.U256
-    is_done: bool
+    /// The first account that hasn't come
+    next: uint.U256
+    is_known: bool
     is_asked: bool
-    batch: Batch
-    larges: Vec<Large>
-    /// Accounts after `next` whose slots are here already, with the roots that these had
-    had: Map<uint.U256, uint.U256>
-}
-
-priv fn no_batch() -> Batch { Batch { is_here: false, leaves: [], next: .None, roots: Map.new(), small: [], codes: Map.new() } }
-
-fn Share.new(next: uint.U256, end: uint.U256) -> Share {
-    Share { next, end, is_done: false, is_asked: false, batch: no_batch(), larges: [], had: Map.new() }
+    people: Vec<Person>
+    /// How many of them have passed
+    passed: u64
+    /// Those whose slots nobody is asked for, the last one first
+    small: Vec<u32>
+    larges: Vec<u32>
 }
 
 struct Fill {
-    shares: Vec<Share>
-    /// The share that may ask first next time
-    turn: u64
-    /// Codes that others are being asked for
-    coming: Map<uint.U256, bool>
-    /// About how many bytes of slots make a piece of their own
-    piece_size: u64
-    draft: Draft
+    /// In the order of their keys, one right after the other
+    units: Vec<Unit>
+    line: Line
+    last_id: u64
+    /// Where the first unit goes on in the middle of an account's slots, until that account has come
+    resume: Option<Mark>
+    /// Codes that are missing, and whether somebody is asked for them. `codes_left` are those that nobody is asked for.
+    codes: Map<uint.U256, bool>
+    codes_left: Vec<uint.U256>
+    /// An account that has no slots any more, though some have passed
+    gone: Option<uint.U256>
+    /// How many bytes wait
+    waiting: u64
+    most_waiting: u64
+    part_size: u64
+    is_done: bool
+    /// What has come since the program began
     accounts: u64
     slots: u64
-    codes: u64
+    code_count: u64
 }
 
 /// What was asked for
 enum Part {
-    Accounts { share: u64, from: uint.U256 },
-    Slots { share: u64, accounts: Vec<uint.U256>, roots: Vec<uint.U256> },
-    Piece { share: u64, account: uint.U256, from: uint.U256 },
+    Accounts { unit: u64, from: uint.U256 },
+    Slots { unit: u64, people: Vec<u32> },
+    Piece { unit: u64, person: u32, from: uint.U256 },
     Codes(Vec<uint.U256>),
 }
 
-fn Fill.new(move shares: Vec<Share>) -> Fill {
-    if shares.is_empty() {
-        for i in 0..SHARES {
-            let next = uint.U256.from_u64(i).shl(252)
-            shares.push(Share.new(next, next.bit_or(uint.U256.MAX.shr(4))))
+priv fn no_large() -> Large { Large { line: Line.new(uint.U256.ZERO), pieces: [] } }
+
+priv fn Unit.new(id: u64, from: uint.U256, end: uint.U256) -> Unit {
+    Unit { id, from, end, next: from, is_known: false, is_asked: false, people: [], passed: 0, small: [], larges: [] }
+}
+
+/// Goes on at a mark. Everything before it is in the stock.
+fn Fill.new(mark: Mark) -> Fill {
+    let f = Fill {
+        units: [], line: Line.new(mark.account), last_id: 0, resume: if mark.slot.is_zero() { .None } else { .Some(mark) }, codes: Map.new(),
+        codes_left: [], gone: .None, waiting: 0, most_waiting: MOST_WAITING, part_size: PART_SIZE, is_done: false, accounts: 0, slots: 0,
+        code_count: 0,
+    }
+    f.add_unit()
+    f
+}
+
+priv fn Fill.add_unit(mut f: Fill) {
+    let (from, end) = f.line.part(f.part_size) ?? return
+    f.last_id += 1
+    f.units.push(Unit.new(f.last_id, from, end))
+}
+
+priv fn Unit.is_whole(u: Unit, codes: Map<uint.U256, bool>) -> bool {
+    u.is_known && !u.people[u.passed..].any({ it => !it.is_whole() || codes.contains(it.code) })
+}
+
+priv fn Person.is_whole(p: Person) -> bool {
+    if p.is_large { p.large.line.next is .None && p.large.pieces.all({ it => it.is_done }) } else { p.has_slots }
+}
+
+priv fn bytes_of(leaves: Vec<wire.Leaf>) -> u64 {
+    let sum: u64 = 0
+    for it in leaves { sum += 40 + it.value.len() }
+    sum
+}
+
+/// There is another state to fetch. Whatever isn't whole comes once more, from the mark on.
+fn Fill.change_state(mut f: Fill, mark: Mark) {
+    let is_new = false
+    for i in 0..f.units.len() {
+        if f.units[i].is_whole(f.codes) { continue }
+        let from = f.units[i].from
+        if i == 0 && mark.account.gt(from) { from = mark.account }
+        if i == 0 && !mark.slot.is_zero() { f.resume = .Some(mark) }
+        f.last_id += 1
+        f.units[i] = Unit.new(f.last_id, from, f.units[i].end)
+        is_new = true
+    }
+    // Whoever has no slots any more is known already.
+    if f.gone is .Some(_) { f.resume = .None }
+    if !is_new { return }
+    let old = std.mem.replace(mut f.codes, Map.new())
+    f.codes_left = []
+    f.waiting = 0
+    for u in f.units {
+        for p in u.people[u.passed..] {
+            f.waiting += 40 + p.value.len() + bytes_of(p.slots)
+            for it in p.large.pieces { f.waiting += bytes_of(it.leaves) }
+            if old.contains(p.code) { f.codes.insert(p.code, false) }
         }
     }
-    Fill { shares: move shares, turn: 0, coming: Map.new(), piece_size: PIECE_SIZE, draft: Draft.new(), accounts: 0, slots: 0, codes: 0 }
+    for hash in f.codes.keys() { f.codes_left.push(hash) }
 }
 
-fn Fill.is_done(f: Fill) -> bool { f.shares.all({ it => it.is_done }) }
-
-/// How much of all accounts is here, in 1/1000
-fn Fill.share_done(f: Fill) -> u64 {
-    let sum: u64 = 0
-    for s in f.shares {
-        // Keys are hashes, so they are spread evenly.
-        sum += if s.is_done { 0x1000_0000 } else { s.next.shr(224).low_u64() & 0x0fff_ffff }
-    }
-    sum * 1000 / (f.shares.len() * 0x1000_0000)
-}
-
-/// There is another state to fetch. Accounts that wait were those of the old one, so they come once more.
-fn Fill.change_state(mut f: Fill) {
-    for i in 0..f.shares.len() {
-        f.shares[i].batch = no_batch()
-        f.shares[i].is_asked = false
-    }
-}
-
-priv fn bytes_all(all: Vec<uint.U256>) -> Vec<[u8; 32]> { all.map { it => it.to_be_bytes() } }
-
-/// The next question, for an answer of up to so many bytes
-fn Fill.next(mut f: Fill, root: uint.U256, size: u64) -> Option<(Part, net.Question)> {
-    let count = f.shares.len()
-    for k in 0..count {
-        let i = (f.turn + k) % count
-        if f.shares[i].is_done { continue }
-        let found = f.shares[i].next_question(i, root, size, mut f.coming)
-        if found is .None { continue }
-        f.turn = (i + 1) % count
-        return move found
+/// The next question, for an answer of up to so many bytes. `coming` is how many bytes others have been asked for.
+fn Fill.next(mut f: Fill, root: uint.U256, size: u64, coming: u64) -> Option<(Part, net.Question)> {
+    if !f.codes_left.is_empty() { return .Some(f.ask_for_codes()) }
+    let has_room = f.waiting + coming < f.most_waiting
+    let i: u64 = 0
+    while i < f.units.len() {
+        if i > 0 && !has_room { return .None }
+        let found = f.units[i].next_question(root.to_be_bytes(), size, f.part_size, i == 0, has_room)
+        if found is .Some(_) { return move found }
+        i += 1
+        if i == f.units.len() && i < MOST_UNITS && has_room && f.line.is_known() { f.add_unit() }
     }
     .None
 }
 
-priv fn Share.next_question(
-    mut s: Share, i: u64, root: uint.U256, size: u64, mut coming: Map<uint.U256, bool>,
+priv fn Fill.ask_for_codes(mut f: Fill) -> (Part, net.Question) {
+    let hashes: Vec<uint.U256> = []
+    let bytes: Vec<[u8; 32]> = []
+    while hashes.len() < CODES_AT_ONCE {
+        let .Some(hash) = f.codes_left.try_pop() else { break }
+        if f.codes.get_cloned(hash) != .Some(false) { continue }
+        f.codes.insert(hash, true)
+        hashes.push(hash)
+        bytes.push(hash.to_be_bytes())
+    }
+    (Part.Codes(move hashes), net.Question.Codes(move bytes))
+}
+
+priv fn Unit.next_question(
+    mut u: Unit, root: [u8; 32], size: u64, part_size: u64, is_front: bool, has_room: bool,
 ) -> Option<(Part, net.Question)> {
-    let root_bytes = root.to_be_bytes()
-    if !s.batch.is_here {
-        if s.is_asked { return .None }
-        s.is_asked = true
-        let question = net.Question.Accounts { root: root_bytes, from: s.next.to_be_bytes(), to: s.end.to_be_bytes(), size }
-        return .Some((Part.Accounts { share: i, from: s.next }, move question))
+    if !u.is_known && !u.is_asked {
+        u.is_asked = true
+        let question = net.Question.Accounts { root, from: u.next.to_be_bytes(), to: u.end.to_be_bytes(), size }
+        return .Some((Part.Accounts { unit: u.id, from: u.next }, move question))
     }
-    for k in 0..s.larges.len() {
-        let account = s.larges[k].account
-        let .Some(own) = s.batch.roots.get_cloned(account) else { continue }
-        for j in 0..s.larges[k].pieces.len() {
-            let it = s.larges[k].pieces[j]
-            if it.is_done || it.is_asked { continue }
-            s.larges[k].pieces[j].is_asked = true
-            let question = net.Question.Slots {
-                root: root_bytes, accounts: [account.to_be_bytes()], roots: [own.to_be_bytes()], from: it.next.to_be_bytes(),
-                to: it.end.to_be_bytes(), size,
-            }
-            return .Some((Part.Piece { share: i, account, from: it.next }, move question))
-        }
-    }
-    if !s.batch.small.is_empty() {
-        let accounts: Vec<uint.U256> = []
-        let roots: Vec<uint.U256> = []
+    if !u.small.is_empty() {
+        let people: Vec<u32> = []
+        let accounts: Vec<[u8; 32]> = []
+        let roots: Vec<[u8; 32]> = []
         // Even one slot takes about 70 bytes.
         let most = std.num.min(SMALL_AT_ONCE, size / 128 + 1)
         while accounts.len() < most {
-            let .Some(account) = s.batch.small.try_pop() else { break }
-            accounts.push(account)
-            roots.push(s.batch.roots.get_cloned(account) ?? mpt.EMPTY_ROOT)
+            let .Some(i) = u.small.try_pop() else { break }
+            people.push(i)
+            accounts.push(u.people[i.to_u64()].key.to_be_bytes())
+            roots.push(u.people[i.to_u64()].root.to_be_bytes())
         }
-        let question = net.Question.Slots {
-            root: root_bytes, accounts: bytes_all(accounts), roots: bytes_all(roots), from: [0; 32], to: [0xff; 32], size,
+        let question = net.Question.Slots { root, accounts: move accounts, roots: move roots, from: [0; 32], to: [0xff; 32], size }
+        return .Some((Part.Slots { unit: u.id, people: move people }, move question))
+    }
+    for i in u.larges {
+        if i.to_u64() < u.passed { continue }
+        let is_first = is_front && i.to_u64() == u.passed
+        if !has_room && !is_first { return .None }
+        let root_of = u.people[i.to_u64()].root
+        let account = u.people[i.to_u64()].key
+        if u.people[i.to_u64()].large.next_piece(part_size, has_room) is .Some((from, end)) {
+            let question = net.Question.Slots {
+                root, accounts: [account.to_be_bytes()], roots: [root_of.to_be_bytes()], from: from.to_be_bytes(), to: end.to_be_bytes(), size,
+            }
+            return .Some((Part.Piece { unit: u.id, person: i, from }, move question))
         }
-        return .Some((Part.Slots { share: i, accounts: move accounts, roots: move roots }, move question))
     }
-    let codes: Vec<uint.U256> = []
-    for hash in s.batch.codes.keys() {
-        if codes.len() == CODES_AT_ONCE { break }
-        if !coming.contains(hash) { codes.push(hash) }
-    }
-    if codes.is_empty() { return .None }
-    for hash in codes { coming.insert(hash, true) }
-    let question = net.Question.Codes(bytes_all(codes))
-    .Some((Part.Codes(move codes), move question))
+    .None
 }
 
-/// Nobody has answered this. `is_old` says that it was for another state than the one that is wanted now.
-fn Fill.give_back(mut f: Fill, move part: Part, is_old: bool) {
+/// The next range of slots to ask for
+priv fn Large.next_piece(mut l: Large, part_size: u64, has_room: bool) -> Option<(uint.U256, uint.U256)> {
+    for i in 0..l.pieces.len() {
+        if l.pieces[i].is_done || l.pieces[i].is_asked { continue }
+        l.pieces[i].is_asked = true
+        return .Some((l.pieces[i].next, l.pieces[i].end))
+    }
+    if !l.pieces.is_empty() && (!l.line.is_known() || !has_room && l.pieces.len() >= FRONT_PIECES) { return .None }
+    let (from, end) = l.line.part(part_size) ?? return .None
+    l.pieces.push(Piece { next: from, end, leaves: [], is_done: false, is_asked: true })
+    .Some((from, end))
+}
+
+/// Nobody has answered this.
+fn Fill.give_back(mut f: Fill, move part: Part) {
     match move part {
-        .Accounts { share, .. } => if !is_old { f.shares[share].is_asked = false }
-        .Slots { share, accounts, roots } => for k in 0..accounts.len() { f.want_again(share, accounts[k], roots[k]) }
-        .Piece { share, account, from } => f.free_piece(share, account, from)
-        .Codes(hashes) => for hash in hashes { let _ = f.coming.remove(hash) }
+        .Accounts { unit, from } => {
+            let i = f.find(unit) ?? return
+            if f.units[i].next == from { f.units[i].is_asked = false }
+        }
+        .Slots { unit, people } => {
+            let i = f.find(unit) ?? return
+            for k in people { f.units[i].want_again(k) }
+            f.units[i].sort_small()
+        }
+        .Piece { unit, person, from } => {
+            let i = f.find(unit) ?? return
+            let at = person.to_u64()
+            for k in 0..f.units[i].people[at].large.pieces.len() {
+                if f.units[i].people[at].large.pieces[k].next == from { f.units[i].people[at].large.pieces[k].is_asked = false }
+            }
+        }
+        .Codes(hashes) => for hash in hashes {
+            if f.codes.get_cloned(hash) != .Some(true) { continue }
+            f.codes.insert(hash, false)
+            f.codes_left.push(hash)
+        }
     }
 }
 
-priv fn Fill.want_again(mut f: Fill, i: u64, account: uint.U256, root: uint.U256) {
-    let is_wanted = f.shares[i].batch.roots.get_cloned(account) == .Some(root)
-    if is_wanted && !f.shares[i].batch.small.contains(account) { f.shares[i].batch.small.push(account) }
+priv fn Fill.find(f: Fill, unit: u64) -> Option<u64> { f.units.find_index { it => it.id == unit } }
+
+priv fn Unit.want_again(mut u: Unit, i: u32) {
+    if !u.people[i.to_u64()].has_slots && !u.people[i.to_u64()].is_large && !u.small.contains(i) { u.small.push(i) }
 }
 
-priv fn Fill.free_piece(mut f: Fill, i: u64, account: uint.U256, from: uint.U256) {
-    let .Some((k, j)) = f.find_piece(i, account, from) else { return }
-    f.shares[i].larges[k].pieces[j].is_asked = false
+/// Puts them in order, and takes out those that have come meanwhile.
+priv fn Unit.sort_small(mut u: Unit) {
+    let all = std.mem.take(mut u.small)
+    all.sort()
+    while all.try_pop() is .Some(i) {
+        if !u.people[i.to_u64()].has_slots && !u.people[i.to_u64()].is_large { u.small.push(i) }
+    }
 }
 
-/// Where a piece is that goes on at this slot
-priv fn Fill.find_piece(f: Fill, i: u64, account: uint.U256, from: uint.U256) -> Option<(u64, u64)> {
-    let s: view Share = f.shares[i]
-    let k = s.larges.find_index({ it => it.account == account }) ?? return .None
-    let j = s.larges[k].pieces.find_index({ it => !it.is_done && it.next == from }) ?? return .None
-    .Some((k, j))
+/// Whether everything waits for this
+fn Fill.is_in_front(f: Fill, part: Part) -> bool {
+    if f.units.is_empty() { return false }
+    match part { .Accounts { unit, .. } | .Slots { unit, .. } | .Piece { unit, .. } => unit == f.units[0].id, .Codes(_) => true }
 }
 
 /// The accounts from the first one that was asked for up to the last one here
-fn Fill.take_accounts(mut f: Fill, i: u64, leaves: Vec<wire.Leaf>, has_more: bool) needs { Stock } fails { Trouble } {
-    f.shares[i].is_asked = false
-    let end = f.shares[i].end
-    let b = no_batch()
-    b.is_here = true
+fn Fill.take_accounts(mut f: Fill, unit: u64, from: uint.U256, move leaves: Vec<wire.Leaf>, has_more: bool) needs { Stock } fails { Trouble } {
+    let i = f.find(unit) ?? return
+    if f.units[i].is_known || f.units[i].next != from { return }
+    let (end, first) = (f.units[i].end, f.units[i].people.len())
     let is_last = !has_more
-    for it in leaves {
+    let last = from
+    let size: u64 = 0
+    for it in move leaves {
         let key = uint.U256.from_be_bytes(it.key)
+        if key.ge(end) { is_last = true }
         if key.gt(end) {
-            is_last = true
+            f.line.skip_to(key, end)
             break
         }
-        if key == end { is_last = true }
+        last = key
+        size += 40 + it.value.len()
         let r = read_account(it.value)?
-        if r.root != mpt.EMPTY_ROOT && !f.has_slots(i, key, r.root) {
-            b.roots.insert(key, r.root)
-            if !f.shares[i].larges.any({ one => one.account == key }) { b.small.push(key) }
+        if r.code != state.NO_CODE && !f.codes.contains(r.code) && !Stock.has_code(r.code)? {
+            f.codes.insert(r.code, false)
+            f.codes_left.push(r.code)
         }
-        if r.code != state.NO_CODE && !b.codes.contains(r.code) && !Stock.has_code(r.code)? { b.codes.insert(r.code, true) }
-        b.leaves.push((key, it.value.clone()))
+        let wire.Leaf { value, .. } = move it
+        f.units[i].people.push(Person {
+            key, value: move value, root: r.root, code: r.code, slots: [], has_slots: r.root == mpt.EMPTY_ROOT,
+            is_large: false, large: no_large(),
+        })
     }
-    if !is_last && !b.leaves.is_empty() { b.next = after(b.leaves[b.leaves.len() - 1].0) }
-    f.shares[i].batch = move b
-    f.finish_batch(i)?
-}
-
-/// Whether all slots of an account are here, though maybe from an older state
-priv fn Fill.has_slots(f: Fill, i: u64, account: uint.U256, root: uint.U256) -> bool {
-    if f.shares[i].had.get_cloned(account) == .Some(root) { return true }
-    let k = f.shares[i].larges.find_index({ it => it.account == account }) ?? return false
-    f.shares[i].larges[k].pieces.all({ it => it.is_done })
-}
-
-/// Puts the accounts that wait into the stock, if nothing is missing any more.
-priv fn Fill.finish_batch(mut f: Fill, i: u64) needs { Stock } fails { Trouble } {
-    if !f.shares[i].batch.is_here || !f.shares[i].batch.roots.is_empty() || !f.shares[i].batch.codes.is_empty() { return }
-    let b = std.mem.replace(mut f.shares[i].batch, no_batch())
-    f.accounts += b.leaves.len()
-    for (key, value) in b.leaves { f.draft.add(.Leaf { owner: .None, key, value: value.clone() }) }
-    // An account that isn't there any more in a newer state has nothing to wait for either.
-    if b.next is .Some(next) {
-        f.shares[i].next = next
-        f.shares[i].larges.retain { it => it.account.ge(next) }
-    } else {
-        f.shares[i].is_done = true
-        f.shares[i].larges = []
+    f.accounts += f.units[i].people.len() - first
+    f.waiting += size
+    if i == 0 && first == 0 && f.resume is .Some(mark) { f.go_on_with(mark) }
+    for k in first..f.units[i].people.len() { f.units[i].want_again(k.to_u32()) }
+    f.units[i].sort_small()
+    f.units[i].is_asked = false
+    if last != from || size > 0 { f.line.learn(size, from, if is_last { end } else { last }) }
+    if !is_last && end == uint.U256.MAX && size > 0 {
+        // Nobody knew how much there is. The rest goes to others.
+        f.units[i].end = last
+        f.line.next = after(last)
+        is_last = true
     }
-    f.shares[i].had = Map.new()
-    f.save()?
+    f.units[i].is_known = is_last
+    if size > 0 { f.units[i].next = after(last) ?? last }
 }
 
-/// Writes what waits to be written, with a note of how far everything is.
-priv fn Fill.save(mut f: Fill) needs { Stock } fails { Trouble } {
-    f.draft.add(.Note(encode_fill(f.shares)))
-    f.draft.write()?
+/// The first account after a stop in the middle of an account's slots. If it is that one, its other slots are asked for.
+priv fn Fill.go_on_with(mut f: Fill, mark: Mark) {
+    f.resume = .None
+    let people = f.units[0].people.len()
+    if people == 0 || f.units[0].people[0].key != mark.account || f.units[0].people[0].has_slots {
+        f.gone = .Some(mark.account)
+        return
+    }
+    f.units[0].people[0].is_large = true
+    f.units[0].people[0].large = Large { line: Line.new(mark.slot), pieces: [] }
+    f.units[0].larges.push(0)
 }
 
 /// The slots of the first of these accounts. Of the last one there may be more.
-fn Fill.take_slots(
-    mut f: Fill, i: u64, accounts: Vec<uint.U256>, roots: Vec<uint.U256>, given: Vec<Vec<wire.Leaf>>, has_more: bool,
-) needs { Stock } fails { Trouble } {
-    for k in 0..accounts.len() {
-        let (account, root) = (accounts[k], roots[k])
-        if k >= given.len() {
-            f.want_again(i, account, root)
+fn Fill.take_slots(mut f: Fill, unit: u64, people: Vec<u32>, move given: Vec<Vec<wire.Leaf>>, has_more: bool) {
+    let i = f.find(unit) ?? return
+    let count = given.len()
+    let k: u64 = 0
+    for leaves in move given {
+        if k >= people.len() { break }
+        let at = people[k].to_u64()
+        k += 1
+        if f.units[i].people[at].has_slots || f.units[i].people[at].is_large { continue }
+        f.slots += leaves.len()
+        let size = bytes_of(leaves)
+        f.waiting += size
+        if !has_more || k < count || leaves.is_empty() {
+            f.units[i].people[at].slots = move leaves
+            f.units[i].people[at].has_slots = true
             continue
         }
-        // If the state has changed meanwhile and somebody else has given the slots, these are of no use.
-        if f.shares[i].is_done || account.lt(f.shares[i].next) || f.has_slots(i, account, root) { continue }
-        let is_wanted = !f.shares[i].batch.is_here || f.shares[i].batch.roots.get_cloned(account) == .Some(root)
-        if !is_wanted || f.shares[i].larges.any({ it => it.account == account }) { continue }
-        f.put_slots(account, given[k])
-        if has_more && k == given.len() - 1 {
-            f.shares[i].larges.push(split(account, given[k], f.piece_size))
-            continue
-        }
-        f.shares[i].had.insert(account, root)
-        f.done_with(i, account)
+        let last = uint.U256.from_be_bytes(leaves[leaves.len() - 1].key)
+        let line = Line.new(last)
+        line.next = after(last)
+        line.learn(size, uint.U256.ZERO, last)
+        let first = Piece { next: last, end: last, leaves: move leaves, is_done: true, is_asked: false }
+        f.units[i].people[at].is_large = true
+        f.units[i].people[at].large = Large { line, pieces: [move first] }
+        f.units[i].larges.push(at.to_u32())
+        f.units[i].larges.sort()
     }
-    f.finish_batch(i)?
-    if !f.draft.changes.is_empty() { f.save()? }
-}
-
-priv fn Fill.put_slots(mut f: Fill, account: uint.U256, leaves: Vec<wire.Leaf>) {
-    f.slots += leaves.len()
-    for it in leaves { f.draft.add(.Leaf { owner: .Some(account), key: uint.U256.from_be_bytes(it.key), value: it.value.clone() }) }
-}
-
-priv fn Fill.done_with(mut f: Fill, i: u64, account: uint.U256) {
-    let _ = f.shares[i].batch.roots.remove(account)
-    f.shares[i].batch.small.retain { it => it != account }
-}
-
-/// What is left of an account's slots after the first ones, in pieces that come side by side. Keys are hashes, so the first ones say
-/// about how many there are.
-priv fn split(account: uint.U256, first: Vec<wire.Leaf>, piece_size: u64) -> Large {
-    let out = Large { account, pieces: [] }
-    if first.is_empty() { return out }
-    let size: u64 = 0
-    for it in first { size += 32 + it.value.len() }
-    let .Some(next) = after(uint.U256.from_be_bytes(first[first.len() - 1].key)) else { return out }
-    let place = next.shr(224).low_u64() + 1
-    let rest = std.num.min(size, 0x1000_0000) * (0x1_0000_0000 - std.num.min(place, 0x1_0000_0000)) / place
-    let count = std.num.clamp(rest / piece_size + 1, 1, PIECES)
-    // Pieces are made with 32 of the key's 256 bits. With fewer left than that, one is enough.
-    let step = (0x1_0000_0000 - std.num.min(place, 0x1_0000_0000)) / count
-    if step == 0 { count = 1 }
-    let from = next
-    for k in 0..count {
-        let end = if k + 1 == count { uint.U256.MAX } else { uint.U256.from_u64(place + (k + 1) * step).shl(224).wrapping_sub(uint.U256.ONE) }
-        out.pieces.push(Piece { next: from, end, is_done: false, is_asked: false })
-        from = end.wrapping_add(uint.U256.ONE)
-    }
-    out
+    for j in k..people.len() { f.units[i].want_again(people[j]) }
+    f.units[i].sort_small()
 }
 
 /// Some slots of a large account, from the first one that was asked for up to the last one here
-fn Fill.take_piece(
-    mut f: Fill, i: u64, account: uint.U256, from: uint.U256, leaves: Vec<wire.Leaf>, has_more: bool,
-) needs { Stock } fails { Trouble } {
-    let .Some((k, j)) = f.find_piece(i, account, from) else { return }
-    let end = f.shares[i].larges[k].pieces[j].end
-    let own: Vec<wire.Leaf> = []
+fn Fill.take_piece(mut f: Fill, unit: u64, person: u32, from: uint.U256, move leaves: Vec<wire.Leaf>, has_more: bool) {
+    let i = f.find(unit) ?? return
+    let (count, size) = f.units[i].people[person.to_u64()].large.take(from, move leaves, has_more)
+    f.slots += count
+    f.waiting += size
+}
+
+/// The next leaves of one piece. Says how many of them are new, and how many bytes these have.
+priv fn Large.take(mut l: Large, from: uint.U256, move leaves: Vec<wire.Leaf>, has_more: bool) -> (u64, u64) {
+    let (count, size) = (0u64, 0u64)
+    let k = l.pieces.find_index({ it => !it.is_done && it.next == from }) ?? return (0, 0)
+    let end = l.pieces[k].end
     let is_last = !has_more
-    let next = from
-    for it in leaves {
+    let last = from
+    for it in move leaves {
         let key = uint.U256.from_be_bytes(it.key)
         if key.ge(end) { is_last = true }
-        if key.gt(end) { break }
-        own.push(wire.Leaf { key: it.key, value: it.value.clone() })
-        next = after(key) ?? end
+        if key.gt(end) {
+            l.line.skip_to(key, end)
+            break
+        }
+        last = key
+        count += 1
+        size += 40 + it.value.len()
+        l.pieces[k].leaves.push(move it)
     }
-    f.put_slots(account, own)
-    f.shares[i].larges[k].pieces[j] = Piece { next, end, is_done: is_last, is_asked: false }
-    if f.shares[i].larges[k].pieces.all({ one => one.is_done }) { f.done_with(i, account) }
-    f.finish_batch(i)?
-    if !f.draft.changes.is_empty() || is_last { f.save()? }
+    if count > 0 { l.line.learn(size, from, if is_last { end } else { last }) }
+    if !is_last && end == uint.U256.MAX && count > 0 {
+        l.pieces[k].end = last
+        l.line.next = after(last)
+        is_last = true
+    }
+    if count > 0 { l.pieces[k].next = after(last) ?? last }
+    l.pieces[k].is_done = is_last
+    l.pieces[k].is_asked = false
+    (count, size)
 }
 
 /// Codes, each with its hash. Those that are missing have to come from somebody else.
 fn Fill.take_codes(mut f: Fill, hashes: Vec<uint.U256>, codes: Vec<Option<Vec<u8>>>) needs { Stock } fails { Trouble } {
+    let changes: Vec<Change> = []
     for k in 0..hashes.len() {
-        let _ = f.coming.remove(hashes[k])
-        if k >= codes.len() { continue }
-        let .Some(bytes) = codes[k] else { continue }
-        f.codes += 1
-        f.draft.add(.Code { hash: hashes[k], bytes: bytes.clone() })
-        for i in 0..f.shares.len() { let _ = f.shares[i].batch.codes.remove(hashes[k]) }
+        if !f.codes.contains(hashes[k]) { continue }
+        if k < codes.len() && codes[k] is .Some(bytes) {
+            f.code_count += 1
+            changes.push(.Code { hash: hashes[k], bytes: bytes.clone() })
+            let _ = f.codes.remove(hashes[k])
+        } else if f.codes.get_cloned(hashes[k]) == .Some(true) {
+            f.codes.insert(hashes[k], false)
+            f.codes_left.push(hashes[k])
+        }
     }
-    f.draft.write()?
-    for i in 0..f.shares.len() { f.finish_batch(i)? }
+    if !changes.is_empty() { Stock.write(changes)? }
+}
+
+/// Lets some of what has come pass, in the order of the keys, and says whether anything did.
+fn Fill.pour(mut f: Fill, mut w: Build) -> bool {
+    if f.is_done { return false }
+    if std.mem.replace(mut f.gone, Option<uint.U256>.None) is .Some(owner) { w.drop_slots(owner) }
+    let rows: u64 = 0
+    while !f.units.is_empty() {
+        if f.units[0].passed == f.units[0].people.len() {
+            if !f.units[0].is_known { return rows > 0 }
+            let _ = f.units.remove(0) ?? return false
+            continue
+        }
+        if rows >= ROWS_AT_ONCE { return true }
+        let i = f.units[0].passed
+        let has_code = !f.codes.contains(f.units[0].people[i].code)
+        let key = f.units[0].people[i].key
+        if f.units[0].people[i].is_large {
+            let some = f.units[0].people[i].large.pour(has_code)
+            let .Some((leaves, next)) = move some else { return rows > 0 }
+            rows += leaves.len()
+            f.waiting -= bytes_of(leaves)
+            w.add_slots(key, leaves)
+            if next is .Some(slot) {
+                w.pause_slots(key, slot)
+                continue
+            }
+        } else {
+            if !has_code || !f.units[0].people[i].has_slots { return rows > 0 }
+            let leaves = std.mem.take(mut f.units[0].people[i].slots)
+            rows += leaves.len()
+            f.waiting -= bytes_of(leaves)
+            if !leaves.is_empty() { w.add_slots(key, leaves) }
+        }
+        let value = std.mem.take(mut f.units[0].people[i].value)
+        f.waiting -= 40 + value.len()
+        w.add_account(key, value, f.units[0].people[i].root)
+        f.units[0].passed += 1
+        rows += 1
+    }
+    // The last unit always goes up to the last key, unless there are more.
+    if f.line.next is .Some(_) {
+        f.add_unit()
+        return true
+    }
+    w.finish()
+    f.is_done = true
+    true
+}
+
+/// The next slots that can pass, and where the ones after them begin. There is no such place if they are the last ones, and then the
+/// account has to be able to follow at once.
+priv fn Large.pour(mut l: Large, has_code: bool) -> Option<(Vec<wire.Leaf>, Option<uint.U256>)> {
+    if l.pieces.is_empty() { return .None }
+    let is_last = l.pieces[0].is_done && l.pieces.len() == 1 && l.line.next is .None
+    if is_last {
+        if !has_code { return .None }
+        return .Some((std.mem.take(mut l.pieces[0].leaves), .None))
+    }
+    if !l.pieces[0].is_done && l.pieces[0].leaves.is_empty() { return .None }
+    let leaves = std.mem.take(mut l.pieces[0].leaves)
+    let next: Option<uint.U256> = if l.pieces[0].is_done { after(l.pieces[0].end) } else { .Some(l.pieces[0].next) }
+    if l.pieces[0].is_done { let _ = l.pieces.remove(0) ?? return .None }
+    .Some((move leaves, next))
 }

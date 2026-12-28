@@ -1,0 +1,215 @@
+/// `syncspeed sync SOURCE TARGET` takes the state of the folder SOURCE into the new folder TARGET, without a network, and says how
+/// long each step takes. So many tasks answer and check.
+namespace syncspeed
+
+struct Wrong { why: str }
+
+/// How many nodes there are to ask
+priv const NODES: u64 = 24
+
+/// A number after a name, out of one of the files that Linux has about this process
+priv fn field(path: str, name: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        if !line.starts_with(name) { continue }
+        let out: u64 = 0
+        for c in std.bytes.of_str(line) { if c >= 48 && c <= 57 { out = out * 10 + c.to_u64() - 48 } }
+        return out
+    }
+    0
+}
+
+/// What the tasks do beside the sync itself: how long in all, and with how many bytes
+struct Beside { serving: u64, checking: u64, answers: u64, bytes: u64 }
+
+/// How long the one task with the sync does what
+struct Own { asking: u64, taking: u64, working: u64, waiting: u64, rounds: u64 }
+
+struct Answer { id: u64, reply: net.Reply }
+
+priv fn seconds(ns: u64) -> str { "${ns / 1_000_000_000}.${ns / 100_000_000 % 10} s" }
+
+/// Answers questions as another node would, and checks the answers, until there are no more questions.
+priv fn answer(orders: std.sync.Channel<snap.Order>, answers: std.sync.Channel<Answer>, spent: std.sync.Shared<std.sync.Mutex<Beside>>)
+    needs { net.Chain, std.sys.Clock } {
+    loop {
+        let it = orders.recv() ?? break
+        let t0 = now()
+        let body = net.encode_question(it.question, it.id, 1)
+        let id: u64 = match it.question { .Accounts { .. } => wire.GET_ACCOUNTS, .Slots { .. } => wire.GET_SLOTS, .Codes(_) => wire.GET_CODES, _ => wire.GET_NODES }
+        let reply: net.Reply = .NoState
+        let (t1, size) = (t0, 0u64)
+        try {
+            let m = net.serve(wire.Lane { protocol: .Snap, version: 1, at: 0, count: 0 }, id, body)?
+            t1 = now()
+            size = m.body.len()
+            reply = net.read_reply(it.question, 1, m.body)?
+        } catch { wire.Bad { .. } => {} }
+        let t2 = now()
+        spent.with_mutex { mut s =>
+            s.serving += t1 - t0
+            s.checking += t2 - t1
+            s.answers += 1
+            s.bytes += size
+        }
+        if answers.send(Answer { id: it.id, reply: move reply }) is .Err(_) { break }
+    }
+}
+
+priv fn sync(source: str, target: str, tasks: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { kv.Error, store.Broken, snap.Trouble, snap.Wrong, wire.Bad, Wrong } {
+    std.sys.Fs.make_dir_all(target) ?? fail Wrong { why: "$target can't be made" }
+    let from = store.Store.open("$source/state", store.settings())?
+    from.remember(1)
+    let root = from.head().root
+    let to = try { store.Store.open("$target/state", store.settings())? } catch { e => { from.close_quiet(); fail e } }
+    try { to.begin_fill()? } catch { e => { from.close_quiet(); to.close_quiet(); fail e } }
+    let f = to.filler()
+    let shared = std.sync.Shared.new_mutex(move from)
+    let times = std.sync.Shared.new_mutex(Times.new())
+    let why = try {
+        provide { net.Chain.Source(shared), snap.Stock.Timed(f, times) } { go(root, times, tasks)? }
+        ""
+    } catch { snap.Trouble { why } | snap.Wrong { why } => why }
+    f.close_quiet()
+    to.close_quiet()
+    std.sync.Shared.release_mutex_with(move shared) { move it => it.close_quiet() }
+    let _ = std.sync.Shared.release_mutex(move times)
+    if why != "" { fail Wrong { why } }
+}
+
+priv fn go(root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, tasks: u64)
+    needs { net.Chain, snap.Stock, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { snap.Trouble, snap.Wrong } {
+    let orders = std.sync.Channel.unbounded<snap.Order>()
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let runs = std.sync.Channel.new<snap.Run>(snap.MOST_RUNS)
+    let done = std.sync.Channel.unbounded<str>()
+    let spent = std.sync.Shared.new_mutex(Beside { serving: 0, checking: 0, answers: 0, bytes: 0 })
+    let why = ""
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..tasks {
+            let one: std.tasks.Task<(), std.tasks.NoError> = fork { answer(orders, answers, spent) }
+            all.push_linear(move one)
+        }
+        let writer: std.tasks.Task<(), std.tasks.NoError> = fork { snap.put_runs(runs, done) }
+        why = try { watch(root, times, orders, answers, runs, done, spent)?; "" } catch { snap.Trouble { why } | snap.Wrong { why } => why }
+        orders.close()
+        runs.close()
+        for one in move all { std.tasks.Task.join_ok(move one) }
+        std.tasks.Task.join_ok(move writer)
+    }
+    orders.release()
+    answers.release()
+    runs.release()
+    done.release()
+    let _ = std.sync.Shared.release_mutex(move spent)
+    if why != "" { fail snap.Trouble { why } }
+}
+
+priv fn watch(
+    root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, orders: std.sync.Channel<snap.Order>, answers: std.sync.Channel<Answer>,
+    runs: std.sync.Channel<snap.Run>, done: std.sync.Channel<str>, spent: std.sync.Shared<std.sync.Mutex<Beside>>,
+) needs { snap.Stock, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { snap.Trouble, snap.Wrong } {
+    let s = snap.Sync.open([7; 48])?
+    for conn in 1..NODES + 1 { s.join(conn) }
+    s.aim(snap.Target { number: 1, hash: uint.U256.ONE, root })
+    let o = Own { asking: 0, taking: 0, working: 0, waiting: 0, rounds: 0 }
+    let phase = s.phase()
+    let (start, begun) = (now(), now())
+    let written = field("/proc/self/io", "write_bytes:")
+    let said = now()
+    let values: u64 = 0
+    loop {
+        o.rounds += 1
+        let t0 = now()
+        for it in move s.ask(t0 / 1_000_000) { let _ = orders.try_send(move it) }
+        let t1 = now()
+        o.asking += t1 - t0
+        let has_any = false
+        while move answers.try_recv() is .Ok(it) {
+            let Answer { id, reply } = move it
+            if reply is .NoState { fail snap.Trouble { why: "the source doesn't have its own state" } }
+            s.take(id, move reply, t1 / 1_000_000)?
+            has_any = true
+        }
+        let t2 = now()
+        o.taking += t2 - t1
+        let has_more = s.work(t2 / 1_000_000)?
+        s.pass_runs(runs, done)?
+        let t3 = now()
+        o.working += t3 - t2
+        if !has_any && !has_more {
+            std.sys.Clock.sleep(std.time.micros(200))
+            o.waiting += now() - t3
+        }
+        let is_over = s.phase() != phase
+        if is_over || now() > said + 20_000_000_000 {
+            let n = s.numbers()
+            let all = now() - begun
+            let speed = (n.accounts + n.slots - values) * 1_000_000 / ((now() - said) / 1000 + 1)
+            values = n.accounts + n.slots
+            said = now()
+            say("${seconds(now() - start)}: $phase, ${seconds(all)}, ${n.accounts} accounts, ${n.slots} slots, $speed a second, ${n.codes} codes, own memory ${field("/proc/self/status", "RssAnon:") / 1000} MB, at most with files ${field("/proc/self/status", "VmHWM:") / 1000} MB, ${(field("/proc/self/io", "write_bytes:") - written) / 1_000_000} MB written")
+        }
+        if is_over {
+            let b = spent.with_mutex { mut it => std.mem.replace(mut it, Beside { serving: 0, checking: 0, answers: 0, bytes: 0 }) }
+            say("    ${b.answers} answers with ${b.bytes / 1_000_000} MB; in other tasks: serving ${seconds(b.serving)}, checking ${seconds(b.checking)}")
+            say("    in the one task: asking ${seconds(o.asking)}, taking ${seconds(o.taking)}, working ${seconds(o.working)}, waiting ${seconds(o.waiting)}, ${o.rounds} rounds")
+            times.with_mutex { mut it =>
+                it.say()
+                it = Times.new()
+            }
+            o = Own { asking: 0, taking: 0, working: 0, waiting: 0, rounds: 0 }
+            phase = s.phase()
+            begun = now()
+        }
+        if s.phase() == .Over { break }
+    }
+}
+
+/// Builds the tries of `count` slots that come in order, with nothing behind: all in one trie, and as many small ones with `each` slots,
+/// and then a trie of accounts.
+@overflow(wrap)
+priv fn build(count: u64, each: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    for (name, own, size) in [("slots of one account", count, 5u64), ("slots of many accounts", each, 5u64), ("accounts", count, 78u64)] {
+        let begun = now()
+        let (nodes, bytes) = (0u64, 0u64)
+        let b = mpt.Builder.new()
+        let value: Vec<u8> = []
+        for i in 0..size { value.push((i + 1).to_u8()) }
+        let step = 0xffff_ffff_ffff_ffff / own
+        let seed: u64 = 1
+        for i in 0..count {
+            // Keys as even as hashes: one in each of as many equal parts
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            let high = i % own * step + seed % step
+            b.add(uint.U256.from_limbs([seed, seed ^ i, seed, high]), value, false)
+            if (i + 1) % own == 0 { let _ = b.finish() }
+            if b.done.len() < 1000 { continue }
+            for it in std.mem.take(mut b.done) { nodes += 1; bytes += it.bytes.len() }
+        }
+        let time = now() - begun
+        say("$name: ${time / count} ns each, $nodes nodes with ${bytes / count} bytes for each")
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { kv.Error, store.Broken, snap.Trouble, snap.Wrong, wire.Bad, Wrong } {
+    if args.len() < 3 { fail Wrong { why: "usage: syncspeed sync SOURCE TARGET [TASKS]" } }
+    match args[0] {
+        "build" => build(std.num.parse_u64(args[1]) ?? fail Wrong { why: "how many?" }, std.num.parse_u64(args[2]) ?? 4)
+        "sync" => sync(args[1], args[2], if args.len() > 3 { std.num.parse_u64(args[3]) ?? 12 } else { 12 })?
+        it => fail Wrong { why: "what is $it?" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    try { provide { std.tasks.PoolTasks } { run(std.os.args())? }; 0 } catch {
+        Wrong { why } | snap.Trouble { why } | snap.Wrong { why } | wire.Bad { why } => { std.sys.Stdio.eprintln(why); 1 }
+        store.Broken { what } => { std.sys.Stdio.eprintln("the database is broken: $what"); 1 }
+        it => { std.sys.Stdio.eprintln("the database has a fault: $it"); 1 }
+    }
+}

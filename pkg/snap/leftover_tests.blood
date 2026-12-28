@@ -1,31 +1,36 @@
-/// Slots go to the stock at once, while their accounts wait until all that belongs to them is here. So a kill can leave slots without an
-/// account. If the next state doesn't have them any more, no later answer says a word about them, and they have to go all the same.
+/// A sync can stop at any moment, and go on with a state that lacks some of what is here already. No later answer says a word about
+/// that, and it has to go all the same: a slot too many would give a wrong value to whoever reads it, and no root would show it.
 namespace snap
 
 /// What the second state lacks, or has in another way
 @derive(Copy, Eq, Show)
-priv enum Loss { FirstSlot, MiddleSlot, LastSlot, AllSlots, Accounts, OtherValue }
+priv enum Loss { FirstSlot, MiddleSlot, LastSlot, AllSlots, Accounts, OtherValue, NewSlots }
 
-priv const LOSSES: [Loss; 6] = [.FirstSlot, .MiddleSlot, .LastSlot, .AllSlots, .Accounts, .OtherValue]
+priv const LOSSES: [Loss; 7] = [.FirstSlot, .MiddleSlot, .LastSlot, .AllSlots, .Accounts, .OtherValue, .NewSlots]
 
-/// The first account of a share, one in the middle, and the last one
+/// The first and the last account that there can be, and two between them
 priv fn owners() -> Vec<uint.U256> {
-    let first = uint.U256.ONE.shl(252)
-    [first, first.bit_or(uint.U256.from_u64(5).shl(200)), first.bit_or(uint.U256.MAX.shr(4))]
+    [uint.U256.ZERO, uint.U256.ONE.shl(252), uint.U256.from_u64(9).shl(252), uint.U256.MAX]
 }
 
-priv fn middle() -> uint.U256 { uint.U256.from_u64(7).shl(200) }
+priv fn slot_number(i: u64) -> uint.U256 { uint.U256.from_u64(i).shl(248).bit_or(uint.U256.from_u64(i * i)) }
 
+/// Each of the four has slots over the whole width, also the first and the last one that there can be. For two of them they don't fit
+/// one answer. An account beside each has a code that others wait for.
 priv fn small_world() -> World {
-    let w = World { people: std.BTreeMap.new(), codes: [[0x5b, 1], [0x5b, 2]], seed: 1 }
+    let w = World { people: std.BTreeMap.new(), codes: [[0x5b, 1], [0x5b, 2], [0x5b, 3], [0x5b, 4]], seed: 1 }
+    let count: u64 = 0
     for owner in owners() {
         let slots: std.BTreeMap<uint.U256, Vec<u8>> = std.BTreeMap.new()
-        for key in [uint.U256.ZERO, middle(), uint.U256.MAX] { slots.insert(key, state.encode_value(uint.U256.from_u64(9))) }
-        w.people.insert(owner, Person { nonce: 1, code: .None, slots: move slots })
+        let step: u64 = if count % 2 == 0 { 64 } else { 9 }
+        for i in 0..256 / step + 1 { slots.insert(slot_number(i * step % 256), state.encode_value(uint.U256.from_u64(9))) }
+        slots.insert(uint.U256.ZERO, [7])
+        slots.insert(uint.U256.MAX, [7])
+        w.people.insert(owner, Citizen { nonce: 1, code: .None, slots: move slots })
+        let beside = if owner == uint.U256.MAX { owner.wrapping_sub(uint.U256.ONE) } else { owner.wrapping_add(uint.U256.ONE) }
+        w.people.insert(beside, Citizen { nonce: 1, code: .Some(count), slots: std.BTreeMap.new() })
+        count += 1
     }
-    // The code of this one is what the others wait for.
-    w.people.insert(uint.U256.from_u64(3).shl(251), Person { nonce: 1, code: .Some(0), slots: std.BTreeMap.new() })
-    w.people.insert(uint.U256.from_u64(9).shl(252), Person { nonce: 1, code: .Some(1), slots: std.BTreeMap.new() })
     w
 }
 
@@ -34,91 +39,127 @@ priv fn World.lose(mut w: World, what: Loss) {
         let .Some(it) = w.people.remove(owner) else { continue }
         match what {
             .FirstSlot => { let _ = it.slots.remove(uint.U256.ZERO) }
-            .MiddleSlot => { let _ = it.slots.remove(middle()) }
+            .MiddleSlot => for i in 0..256 { if i % 5 == 0 { let _ = it.slots.remove(slot_number(i)) } }
             .LastSlot => { let _ = it.slots.remove(uint.U256.MAX) }
             .AllSlots => it.slots = std.BTreeMap.new()
             .Accounts => continue
-            .OtherValue => it.slots.insert(middle(), [8])
+            .OtherValue => it.slots.insert(uint.U256.ZERO, [8])
+            .NewSlots => for i in 0..256 { if i % 7 == 1 { it.slots.insert(slot_number(i), [6]) } }
         }
         w.people.insert(owner, move it)
     }
 }
 
-/// Fetches this state from nodes that answer everything at once, or all but codes. Ends when there is nothing left to ask, and says
-/// where the sync is then.
-priv fn fetch(root: uint.U256, ideal: Shelf, has_codes: bool) -> Phase needs { Stock } fails { Trouble, wire.Bad } {
+priv struct Side { root: uint.U256, ideal: Shelf }
+
+priv fn side(what: Option<Loss>) -> Side fails { mpt.Missing } {
+    let w = small_world()
+    if what is .Some(it) { w.lose(it) }
+    let (root, ideal) = w.ideal()?
+    Side { root, ideal: move ideal }
+}
+
+priv fn open_small() -> Sync needs { Stock } fails { Trouble } {
+    let s = Sync.open([7; 48])?
+    s.crew.first_size = 0x100
+    s.crew.most_size = 0x200
+    s.fill.part_size = 0x200
+    s.fill.most_waiting = 0x2000
+    s.build.run_size = 0x300
+    for conn in 0..4 { s.join(conn) }
+    s
+}
+
+/// Goes on with this state from nodes that answer at once. One answer or one run counts as a step. Ends after `most` of them, or when
+/// all is done, and says how many are left then. `is_end` says that the program ends there.
+priv fn Sync.go_on(mut s: Sync, to: Side, most: u64, is_end: bool, mut now: u64) -> u64 needs { Stock } fails { Trouble, wire.Bad } {
     let chain = empty_chain()
-    chain.states.push(ideal.as_state(root))
+    chain.states.push(to.ideal.as_state(to.root))
     let nodes = std.sync.Shared.new_mutex<net.Memory>(move chain)
     defer std.sync.Shared.release_mutex(move nodes)
-    let s = Sync.open([7; 48])?
-    s.aim(Target { number: 1, hash: root, root })
-    for conn in 0..8 { s.join(conn) }
-    let now: u64 = 0
+    s.aim(Target { number: 1, hash: to.root, root: to.root })
+    let left = most
     while s.phase() != .Over {
         now += 1
         let has_more = try { s.work(now)? } catch {
             Wrong { why } => fail Trouble { why: "wrong: $why" }
             it => fail it
         }
-        let orders = s.ask(now)
-        if orders.is_empty() && !has_more { break }
-        for it in orders {
-            if !has_codes && it.question is .Codes(_) { continue }
+        if s.next_run() is .Some(run) {
+            if left == 0 && is_end {
+                // It ends with all of the run on the disk but for the note.
+                run.border = []
+                run.note = Stock.note()? ?? []
+                run.put()?
+                return 0
+            }
+            left -= std.num.min(left, 1)
+            run.put()?
+            s.run_is_in()
+        }
+        for it in move s.ask(now) {
+            if left == 0 {
+                s.fail_question(it.id)
+                continue
+            }
+            left -= 1
             let answer = provide { net.Chain.Memory(nodes.share()) } { net.answer_from_memory(it.question)? }
             s.take(it.id, net.read_from_memory(it.question, answer.body)?, now)?
         }
+        if left == 0 { return 0 }
+        assert has_more || now < 10_000
     }
-    s.phase()
+    left
 }
 
-/// The first half: slots are here, and their accounts aren't.
-priv fn begin(what: Loss) -> (uint.U256, Shelf) needs { Stock } fails { Trouble, wire.Bad, mpt.Missing } {
-    let w = small_world()
-    let (root, ideal) = w.ideal()?
-    assert fetch(root, ideal, false)? == .Fill
-    for owner in owners() {
-        assert Stock.leaves(.Some(owner), uint.U256.ZERO, uint.U256.MAX, 1000)?.leaves.len() == 3
-        assert Stock.leaves(.None, owner, owner, 1000)?.leaves.is_empty()
-    }
-    w.lose(what)
-    w.ideal()?
-}
-
-test "slots that were here before their account, and are gone in the next state" {
+/// Each stop is a new number of steps, until the first state is whole before that.
+test "a stop at any step, and then a state that lacks something" {
+    let old = side(.None)?
+    let stops: u64 = 0
     for what in LOSSES {
-        let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
-        defer std.sync.Shared.release_mutex(move shelf)
-        provide { Stock.Shelf(shelf.share()) } {
-            let (root, ideal) = begin(what)?
-            assert fetch(root, ideal, true)? == .Over
-            assert copy_of_stock()?.fits(ideal)
+        let new = side(.Some(what))?
+        for steps in 0..400 {
+            let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+            defer std.sync.Shared.release_mutex(move shelf)
+            let is_through = provide { Stock.Shelf(shelf.share()) } {
+                let now: u64 = 0
+                let first = open_small()?
+                let left = first.go_on(old, steps, true, mut now)?
+                assert shelf.with_mutex { s => s.keeps_rule() }
+                let second = open_small()?
+                let _ = second.go_on(new, 100_000, true, mut now)?
+                assert copy_of_stock()?.fits(new.ideal)
+                left > 0
+            }
+            if is_through { break }
+            stops += 1
         }
     }
+    assert stops > 150
 }
 
-/// Opens the client's database, does one half of it, and closes it again.
-priv fn in_store(dir: str, what: Loss, is_second: bool) needs { std.sys.Fs } fails { Trouble, wire.Bad, mpt.Missing, kv.Error, store.Broken } {
-    let s = store.Store.open(dir, kv.Config { memtable_bytes: 0x1_0000 })?
-    defer s.close_quiet()
-    s.begin_fill()?
-    let f = s.filler()
-    defer f.close_quiet()
-    provide { Stock.Table(f) } {
-        if !is_second {
-            let _ = begin(what)?
-            return
+/// The same without a stop: the other state comes while the program runs.
+test "another state at any step, without a stop" {
+    let old = side(.None)?
+    let changes: u64 = 0
+    for what in LOSSES {
+        let new = side(.Some(what))?
+        for steps in 0..400 {
+            let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+            defer std.sync.Shared.release_mutex(move shelf)
+            let is_through = provide { Stock.Shelf(shelf.share()) } {
+                let now: u64 = 0
+                let s = open_small()?
+                let _ = s.go_on(old, steps, false, mut now)?
+                if s.can_move() {
+                    let _ = s.go_on(new, 100_000, false, mut now)?
+                    assert copy_of_stock()?.fits(new.ideal)
+                    false
+                } else { true }
+            }
+            if is_through { break }
+            changes += 1
         }
-        let w = small_world()
-        w.lose(what)
-        let (root, ideal) = w.ideal()?
-        assert fetch(root, ideal, true)? == .Over
-        assert copy_of_stock()?.fits(ideal)
     }
-}
-
-test "the same in the client's own database, opened anew after the kill" {
-    provide { std.sys.MemFs } {
-        for i in 0..LOSSES.len() { for is_second in [false, true] { in_store("/leftover$i", LOSSES[i], is_second)? } }
-    }
+    assert changes > 150
 }

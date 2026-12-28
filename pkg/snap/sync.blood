@@ -13,8 +13,8 @@ pub struct Order { pub conn: u64, pub id: u64, pub question: net.Question }
 
 priv enum Asked { Fill(Part), Heal(Vec<Want>) }
 
-/// A question that is under way
-priv struct Ticket { id: u64, conn: u64, asked: Asked, round: u64, since: u64, ahead: u64 }
+/// A question that is under way. `again` is the same question for a second node, if it may go there as well.
+priv struct Ticket { id: u64, conn: u64, asked: Asked, round: u64, since: u64, ahead: u64, size: u64, again: Option<net.Question> }
 
 /// How far the sync is, for people
 @derive(Copy, Eq, Show)
@@ -37,9 +37,10 @@ pub struct Sync {
     priv crew: Crew
     priv tickets: Vec<Ticket>
     priv last_id: u64
-    priv clear: Draft
     priv fill: Fill
     priv build: Build
+    /// Runs that were given out, and aren't in the stock yet
+    priv runs_out: u64
     priv heal: Heal
     priv look: Look
     priv secret: [u8; 48]
@@ -51,23 +52,30 @@ pub struct Sync {
 priv const NODES_AT_ONCE: u64 = 384
 /// How many places are looked at in one step
 priv const LOOKED_AT_ONCE: u64 = 1024
+/// How many runs may wait for the disk
+pub const MOST_RUNS: u64 = 2
+/// If everything waits for one answer and it hasn't come after so many milliseconds, somebody else is asked as well.
+priv const LATE: u64 = 2000
 
 /// Goes on where the stock's note says, or begins. `secret` is 48 random bytes.
 pub fn Sync.open(secret: [u8; 48]) -> Sync needs { Stock } fails { Trouble } {
-    let note = Note { phase: .Clear, next: uint.U256.ZERO, shares: [] }
+    let note = Note { phase: .Clear, mark: START }
     if Stock.note()? is .Some(bytes) {
-        note = read_note(bytes) ?? fail Trouble { why: "the note about the sync can't be read" }
+        // A sync that an older version has begun starts anew.
+        note = (read_note(bytes) ?? fail Trouble { why: "the note about the sync can't be read" }) ?? note
     }
+    // Of the runs after the mark, anything may be here.
+    if note.phase == .Fill { Stock.clear_from(note.mark)? }
     // What came after the last look isn't known, so there has to be another one.
     let phase: Phase = if note.phase == .Look { .Heal } else { note.phase }
     Sync {
-        phase, target: .None, round: 0, crew: Crew.new(), tickets: [], last_id: 0, clear: Draft.new(), fill: Fill.new(std.mem.take(mut note.shares)),
-        build: Build.new(note.next), heal: Heal.new(), look: Look.new(uint.U256.ZERO, secret), secret, moved: 0,
+        phase, target: .None, round: 0, crew: Crew.new(), tickets: [], last_id: 0, fill: Fill.new(note.mark), build: Build.new(note.mark),
+        runs_out: 0, heal: Heal.new(), look: Look.new(uint.U256.ZERO, secret), secret, moved: 0,
     }
 }
 
 /// Sees to it that the next sync begins from nothing.
-pub fn start_over() needs { Stock } fails { Trouble } { Stock.write([.Note(encode_note(.Clear, uint.U256.ZERO, []))])? }
+pub fn start_over() needs { Stock } fails { Trouble } { Stock.write([.Note(encode_note(.Clear, START))])? }
 
 pub fn Sync.phase(s: Sync) -> Phase { s.phase }
 
@@ -81,10 +89,13 @@ pub fn Sync.moved(s: Sync) -> u64 { s.moved }
 
 pub fn Sync.numbers(s: Sync) -> Numbers {
     Numbers {
-        phase: s.phase, share: if s.phase == .Clear || s.phase == .Fill { s.fill.share_done() } else { 1000 }, accounts: s.fill.accounts,
-        slots: s.fill.slots, codes: s.fill.codes, healed: s.heal.given,
+        phase: s.phase, share: if s.phase == .Clear || s.phase == .Fill { share_before(s.build.mark) } else { 1000 }, accounts: s.fill.accounts,
+        slots: s.fill.slots, codes: s.fill.code_count, healed: s.heal.given,
     }
 }
+
+/// How much of all accounts is before a mark, in 1/1000. Keys are hashes, so they are spread evenly.
+priv fn share_before(mark: Mark) -> u64 { mark.account.shr(224).low_u64() * 1000 >> 32 }
 
 /// Wants the state after this block from now on.
 pub fn Sync.aim(mut s: Sync, target: Target) {
@@ -93,7 +104,7 @@ pub fn Sync.aim(mut s: Sync, target: Target) {
     s.target = .Some(target)
     if !is_other { return }
     s.round += 1
-    s.fill.change_state()
+    if s.phase == .Fill { s.fill.change_state(s.build.mark) }
     s.heal.start(target.root)
     s.crew.wake()
 }
@@ -112,25 +123,18 @@ pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble,
         .Clear => {
             // The first batch with a note makes the state one that nobody else may use.
             start_over()?
-            s.clear.clear(.None, uint.U256.ZERO, uint.U256.MAX)?
-            // Slots without an account, as after a kill
-            while Stock.owner(uint.U256.ZERO)? is .Some(owner) {
-                s.clear.clear(.Some(owner), uint.U256.ZERO, uint.U256.MAX)?
-                s.clear.write()?
-            }
-            s.clear.write()?
+            Stock.clear_from(START)?
             s.go_to(.Fill, now)?
         }
         .Fill => {
-            if !s.fill.is_done() { return false }
-            s.go_to(.Build, now)?
-        }
-        .Build => {
-            if s.build.step()? {
+            if s.build.ready.len() + s.runs_out < MOST_RUNS && s.fill.pour(mut s.build) {
                 s.moved = now
                 return true
             }
-            s.go_to(.Heal, now)?
+            if !s.fill.is_done || !s.build.ready.is_empty() || s.runs_out > 0 { return false }
+            // The note of the last run says so already.
+            s.phase = .Heal
+            s.moved = now
         }
         .Heal => {
             let .Some(target) = s.target else { return false }
@@ -153,17 +157,60 @@ pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble,
 }
 
 priv fn Sync.go_to(mut s: Sync, phase: Phase, now: u64) needs { Stock } fails { Trouble } {
-    let shares: Vec<Share> = []
-    if phase == .Fill { return s.start_fill(now)? }
-    Stock.write([.Note(Note { phase, next: uint.U256.ZERO, shares: move shares }.encode())])?
+    Stock.write([.Note(encode_note(phase, START))])?
     s.phase = phase
     s.moved = now
 }
 
-priv fn Sync.start_fill(mut s: Sync, now: u64) needs { Stock } fails { Trouble } {
-    Stock.write([.Note(encode_fill(s.fill.shares))])?
-    s.phase = .Fill
-    s.moved = now
+/// The next part of the state that is ready for the disk. Whoever takes it calls `Run.put` and then `Sync.run_is_in`, for one run after
+/// the other. Another task can do that meanwhile.
+pub fn Sync.next_run(mut s: Sync) -> Option<Run> {
+    if s.build.ready.is_empty() { return .None }
+    s.runs_out += 1
+    .Some(s.build.ready.remove(0) ?? return .None)
+}
+
+pub fn Sync.run_is_in(mut s: Sync) { s.runs_out -= 1 }
+
+/// Puts runs into the stock until there are no more, as a task of its own. Says for each one that it is in, with an empty text, or what
+/// went wrong. After that it does nothing more.
+pub fn put_runs(runs: std.sync.Channel<Run>, done: std.sync.Channel<str>) needs { Stock } {
+    loop {
+        let run = runs.recv() ?? break
+        let why = try { run.put()?; "" } catch { Trouble { why } => why }
+        let is_over = why != ""
+        if done.send(move why) is .Err(_) || is_over { break }
+    }
+}
+
+/// Hands runs to that task, and notes which ones are in. The channel has to have room for `MOST_RUNS`.
+pub fn Sync.pass_runs(mut s: Sync, runs: std.sync.Channel<Run>, done: std.sync.Channel<str>) fails { Trouble } {
+    while move done.try_recv() is .Ok(why) {
+        if why != "" { fail Trouble { why } }
+        s.run_is_in()
+    }
+    while s.next_run() is .Some(run) { if runs.try_send(move run) is .Err(_) { fail Trouble { why: "nobody writes any more" } } }
+}
+
+/// How many bytes others have been asked for
+priv fn Sync.coming(s: Sync) -> u64 {
+    let sum: u64 = 0
+    for it in s.tickets { sum += it.size }
+    sum
+}
+
+/// A question that everything waits for, though it is late, once more
+priv fn Sync.ask_again(mut s: Sync, conn: u64, now: u64) -> Option<(Asked, net.Question)> {
+    for i in 0..s.tickets.len() {
+        let t: view Ticket = s.tickets[i]
+        if t.conn == conn || t.since + LATE > now || t.round != s.round { continue }
+        if t.again is .Some(question) && t.asked is .Fill(part) && s.fill.is_in_front(part) {
+            let out = (Asked.Fill(part.clone()), question.clone())
+            s.tickets[i].again = .None
+            return .Some(move out)
+        }
+    }
+    .None
 }
 
 /// The questions that can go out now
@@ -174,7 +221,11 @@ pub fn Sync.ask(mut s: Sync, now: u64) -> Vec<Order> {
     while s.crew.choose(now) is .Some((conn, size, ahead)) {
         let found: Option<(Asked, net.Question)> = .None
         if s.phase == .Fill {
-            if move s.fill.next(target.root, size) is .Some((part, question)) { found = .Some((Asked.Fill(move part), move question)) }
+            if move s.fill.next(target.root, size, s.coming()) is .Some((part, question)) {
+                found = .Some((Asked.Fill(move part), move question))
+            } else {
+                found = s.ask_again(conn, now)
+            }
         } else {
             let wants = s.heal.next(NODES_AT_ONCE)
             if !wants.is_empty() {
@@ -187,7 +238,8 @@ pub fn Sync.ask(mut s: Sync, now: u64) -> Vec<Order> {
             break
         }
         s.last_id += 1
-        s.tickets.push(Ticket { id: s.last_id, conn, asked: move asked, round: s.round, since: now, ahead })
+        let again: Option<net.Question> = if s.phase == .Fill { .Some(question.clone()) } else { .None }
+        s.tickets.push(Ticket { id: s.last_id, conn, asked: move asked, round: s.round, since: now, ahead, size, again: move again })
         out.push(Order { conn, id: s.last_id, question: move question })
     }
     out
@@ -211,7 +263,7 @@ priv fn Sync.give_back(mut s: Sync, move t: Ticket) {
     let is_old = t.round != s.round
     let Ticket { asked, .. } = move t
     match move asked {
-        .Fill(part) => s.fill.give_back(move part, is_old)
+        .Fill(part) => if !is_old || part is .Codes(_) { s.fill.give_back(move part) }
         // With another state, the healing has begun again, and knows nothing of this any more.
         .Heal(wants) => if !is_old { for it in wants { s.heal.give_back(it) } }
     }
@@ -245,7 +297,7 @@ pub fn Sync.take(mut s: Sync, id: u64, move reply: net.Reply, now: u64) needs { 
         .Slots { accounts, has_more } => {
             let sum: u64 = 0
             for one in accounts { sum += size_of(one) }
-            let asked: u64 = if t.asked is .Fill(.Slots { accounts, .. }) { accounts.len() } else { 1 }
+            let asked: u64 = if t.asked is .Fill(.Slots { people, .. }) { people.len() } else { 1 }
             (sum, has_more || accounts.len() < asked, true)
         },
         .Codes(codes) => {
@@ -266,16 +318,18 @@ pub fn Sync.take(mut s: Sync, id: u64, move reply: net.Reply, now: u64) needs { 
     s.moved = now
     let Ticket { asked, .. } = move t
     match (move asked, move reply) {
-        (.Fill(.Accounts { share, .. }), .Accounts { leaves, has_more }) => {
-            if !is_old { s.fill.take_accounts(share, leaves, has_more)? }
-        }
-        (.Fill(.Slots { share, accounts, roots }), .Slots { accounts: given, has_more }) => {
-            s.fill.take_slots(share, accounts, roots, given, has_more)?
-        }
-        (.Fill(.Piece { share, account, from }), .Slots { accounts: given, has_more }) => {
-            s.fill.take_piece(share, account, from, given[0], has_more)?
-        }
         (.Fill(.Codes(hashes)), .Codes(codes)) => s.fill.take_codes(hashes, codes)?
+        (.Fill(.Accounts { unit, from }), .Accounts { leaves, has_more }) => {
+            if !is_old { s.fill.take_accounts(unit, from, move leaves, has_more)? }
+        }
+        (.Fill(.Slots { unit, people }), .Slots { accounts: given, has_more }) => {
+            if !is_old { s.fill.take_slots(unit, people, move given, has_more) }
+        }
+        (.Fill(.Piece { unit, person, from }), .Slots { accounts: given, has_more }) => {
+            if is_old { return }
+            let first = given.remove(0) ?? return
+            s.fill.take_piece(unit, person, from, move first, has_more)
+        }
         (.Heal(wants), .Codes(parts)) | (.Heal(wants), .Nodes(parts)) => {
             if is_old { return }
             for i in 0..wants.len() {

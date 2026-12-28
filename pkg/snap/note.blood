@@ -5,10 +5,8 @@ namespace snap
 pub enum Phase {
     /// Whatever was here before goes.
     Clear,
-    /// Leaves and codes come.
+    /// Leaves and codes come, and tries are made from them.
     Fill,
-    /// Tries are made from them.
-    Build,
     /// What doesn't fit yet comes node by node.
     Heal,
     /// Everything is read once more.
@@ -16,90 +14,46 @@ pub enum Phase {
     Over,
 }
 
-const PHASES: [Phase; 6] = [.Clear, .Fill, .Build, .Heal, .Look, .Over]
+const PHASES: [Phase; 5] = [.Clear, .Fill, .Heal, .Look, .Over]
 
-/// `next` is the first account whose tries aren't made yet. `shares` is how far each part of the accounts is.
-struct Note { phase: Phase, next: uint.U256, shares: Vec<Share> }
+/// While the state is filled, everything before the mark is here.
+@derive(Copy, Eq, Show)
+struct Note { phase: Phase, mark: Mark }
 
-priv const NOTE_VERSION: u64 = 1
+/// Version 1 had shares that were filled side by side.
+priv const NOTE_VERSION: u64 = 2
 
-fn Note.encode(n: Note) -> Vec<u8> { encode_note(n.phase, n.next, n.shares) }
-
-/// The note while the shares come
-fn encode_fill(shares: Vec<Share>) -> Vec<u8> { encode_note(.Fill, uint.U256.ZERO, shares) }
-
-fn encode_note(own: Phase, next: uint.U256, all: Vec<Share>) -> Vec<u8> {
+fn encode_note(own: Phase, mark: Mark) -> Vec<u8> {
     let fields: Vec<u8> = []
     evm.push_number(mut fields, uint.U256.from_u64(NOTE_VERSION))
     let phase: u64 = 0
     for i in 0..PHASES.len() { if PHASES[i] == own { phase = i } }
     evm.push_number(mut fields, uint.U256.from_u64(phase))
-    evm.push_word(mut fields, next)
-    let shares: Vec<u8> = []
-    for it in all { shares.push_bytes(it.encode()) }
-    fields.push_bytes(evm.as_list(shares))
+    evm.push_word(mut fields, mark.account)
+    evm.push_word(mut fields, mark.slot)
     evm.as_list(fields)
 }
 
-priv fn Share.encode(s: Share) -> Vec<u8> {
-    let larges: Vec<u8> = []
-    for large in s.larges {
-        let pieces: Vec<u8> = []
-        for it in large.pieces { pieces.push_bytes(encode_piece(it.next, it.end, it.is_done)) }
-        let one: Vec<u8> = []
-        evm.push_word(mut one, large.account)
-        one.push_bytes(evm.as_list(pieces))
-        larges.push_bytes(evm.as_list(one))
-    }
-    let fields = encode_piece(s.next, s.end, s.is_done)
-    fields.push_bytes(evm.as_list(larges))
-    evm.as_list(fields)
-}
-
-priv fn encode_piece(next: uint.U256, end: uint.U256, is_done: bool) -> Vec<u8> {
-    let fields: Vec<u8> = []
-    evm.push_word(mut fields, next)
-    evm.push_word(mut fields, end)
-    evm.push_number(mut fields, uint.U256.from_u64(if is_done { 1 } else { 0 }))
-    evm.as_list(fields)
-}
-
-/// The parts of a list, each with its head
-priv fn parts_of(bytes: [u8]) -> Vec<Vec<u8>> fails { evm.NotRlp } {
-    let out: Vec<Vec<u8>> = []
-    for it in evm.read_list(bytes)? { out.push(std.slice.to_vec(bytes[it.start..it.to])) }
-    out
-}
-
-priv fn read_piece(bytes: [u8]) -> (uint.U256, uint.U256, bool) fails { evm.NotRlp } {
+/// Nothing if it is from another version of this program
+fn read_note(bytes: [u8]) -> Option<Note> fails { evm.NotRlp } {
     let i = evm.read_list(bytes)?
-    if i.len() != 3 { fail evm.NotRlp { } }
-    (evm.read_exactly(bytes, i[0], 32)?, evm.read_exactly(bytes, i[1], 32)?, evm.read_u64(bytes, i[2])? != 0)
-}
-
-fn read_note(bytes: [u8]) -> Note fails { evm.NotRlp } {
-    let i = evm.read_list(bytes)?
-    if i.len() != 4 || evm.read_u64(bytes, i[0])? != NOTE_VERSION { fail evm.NotRlp { } }
+    if i.is_empty() { fail evm.NotRlp { } }
+    if evm.read_u64(bytes, i[0])? != NOTE_VERSION { return .None }
+    if i.len() != 4 { fail evm.NotRlp { } }
     let phase = evm.read_u64(bytes, i[1])?
     if phase >= PHASES.len() { fail evm.NotRlp { } }
-    let out = Note { phase: PHASES[phase], next: evm.read_exactly(bytes, i[2], 32)?, shares: [] }
-    for share in parts_of(bytes[i[3].start..i[3].to])? {
-        let parts = parts_of(share)?
-        if parts.len() != 2 { fail evm.NotRlp { } }
-        let (next, end, is_done) = read_piece(parts[0])?
-        let s = Share.new(next, end)
-        s.is_done = is_done
-        for one in parts_of(parts[1])? {
-            let j = evm.read_list(one)?
-            if j.len() != 2 { fail evm.NotRlp { } }
-            let large = Large { account: evm.read_exactly(one, j[0], 32)?, pieces: [] }
-            for piece in parts_of(one[j[1].start..j[1].to])? {
-                let (next, end, is_done) = read_piece(piece)?
-                large.pieces.push(Piece { next, end, is_done, is_asked: false })
-            }
-            s.larges.push(move large)
-        }
-        out.shares.push(move s)
+    let mark = Mark { account: evm.read_exactly(bytes, i[2], 32)?, slot: evm.read_exactly(bytes, i[3], 32)? }
+    .Some(Note { phase: PHASES[phase], mark })
+}
+
+test "notes survive, and nothing else is one" {
+    let mark = Mark { account: uint.U256.from_u64(77), slot: uint.U256.MAX }
+    for phase in PHASES {
+        let bytes = encode_note(phase, mark)
+        assert read_note(bytes)? == .Some(Note { phase, mark })
+        for i in 0..bytes.len() { assert try { let _ = read_note(bytes[0..i])?; false } catch { evm.NotRlp { .. } => true } }
     }
-    out
+    let old: Vec<u8> = []
+    evm.push_number(mut old, uint.U256.ONE)
+    assert read_note(evm.as_list(old))? is .None
 }

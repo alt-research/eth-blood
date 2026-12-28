@@ -36,6 +36,46 @@ fn Shelf.make(mut s: Shelf, change: Change) {
     }
 }
 
+priv fn Shelf.take_in(mut s: Shelf, run: Run) {
+    for owner in run.gone {
+        for (at, _) in s.leaves.range_cloned(.Included(spot(.Some(owner), uint.U256.ZERO, 0)), .Included(spot(.Some(owner), uint.U256.MAX, 64))) {
+            let _ = s.leaves.remove(at)
+        }
+        for (at, _) in s.nodes.range_cloned(.Included(spot(.Some(owner), uint.U256.ZERO, 0)), .Included(spot(.Some(owner), uint.U256.MAX, 64))) {
+            let _ = s.nodes.remove(at)
+        }
+    }
+    for i in run.accounts.order() { s.leaves.insert(spot(.None, word(run.accounts.key(i.to_u64()), 0), 64), std.slice.to_vec(run.accounts.value(i.to_u64()))) }
+    for i in run.slots.order() {
+        let key = run.slots.key(i.to_u64())
+        s.leaves.insert(spot(.Some(word(key, 0)), word(key, 32), 64), std.slice.to_vec(run.slots.value(i.to_u64())))
+    }
+    for i in run.nodes.order() {
+        let place = mpt.Place.read(run.nodes.key(i.to_u64())) ?? TOP
+        s.nodes.insert(spot(.None, place.key, place.depth), std.slice.to_vec(run.nodes.value(i.to_u64())))
+    }
+    for i in run.slot_nodes.order() {
+        let key = run.slot_nodes.key(i.to_u64())
+        let place = mpt.Place.read(key[32..]) ?? TOP
+        s.nodes.insert(spot(.Some(word(key, 0)), place.key, place.depth), std.slice.to_vec(run.slot_nodes.value(i.to_u64())))
+    }
+}
+
+priv fn word(bytes: [u8], at: u64) -> uint.U256 { uint.U256.from_be_slice(bytes[at..at + 32]) ?? uint.U256.ZERO }
+
+priv fn Shelf.clear_from(mut s: Shelf, mark: Mark) {
+    let (account, slot) = (mark.account, mark.slot)
+    for (at, _) in s.leaves.entries_cloned() {
+        let is_after = if at.is_slot { at.owner.gt(account) || at.owner == account && at.key.ge(slot) } else { at.key.ge(account) }
+        if is_after { let _ = s.leaves.remove(at) }
+    }
+    for (at, _) in s.nodes.entries_cloned() {
+        let last = mpt.Place { key: at.key, depth: at.depth }.last()
+        let is_after = if at.is_slot { at.owner.gt(account) || at.owner == account && last.ge(slot) } else { last.ge(account) }
+        if is_after { let _ = s.nodes.remove(at) }
+    }
+}
+
 pub layer Stock.Shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf>>): Stock {
     fn note() -> Option<Vec<u8>> { shelf.with_mutex { s => s.note.clone() } }
 
@@ -48,6 +88,24 @@ pub layer Stock.Shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf>>): Stock
         }
         if is_over { fail Trouble { why: "killed" } }
     }
+
+    fn add(run: Run) fails { Trouble } {
+        // The leaves and nodes are there at once, but the note comes a moment later. The program can end between the two.
+        for step in 0..2 {
+            let is_over = shelf.with_mutex { s =>
+                if s.last_batch == .Some(s.batches) { return true }
+                s.batches += 1
+                if step == 0 { s.take_in(run) } else {
+                    for it in run.border { s.make(it) }
+                    s.note = .Some(run.note.clone())
+                }
+                false
+            }
+            if is_over { fail Trouble { why: "killed" } }
+        }
+    }
+
+    fn clear_from(mark: Mark) { shelf.with_mutex { s => s.clear_from(mark) } }
 
     fn leaves(owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Row {
         shelf.with_mutex { s =>
