@@ -1,0 +1,98 @@
+/// How fast the store takes slots from one writer, as a client writes a state that it gets from others
+namespace bigstate
+
+/// In which order the slots come, and who makes the batches
+struct Way {
+    /// `sorted`, all in the order of their keys, or `ranges`, 16 of them at once with each batch from one, or `random`
+    streams: u64
+    /// How many tasks make batches while one writes them. None: the writer makes them too.
+    sources: u64
+    /// Slots in a batch
+    size: u64
+}
+
+fn Way.read(order: str, sources: u64, size: u64) -> Way fails { Wrong } {
+    if size == 0 { fail Wrong { why: "a batch needs slots" } }
+    let streams: u64 = match order { "sorted" => 1, "ranges" => 16, "random" => 0, _ => fail Wrong { why: "sorted, ranges or random?" } }
+    Way { streams, sources, size }
+}
+
+/// Batch `turn` of `count` slots in all. Evenly spread keys look like hashes to the store, and need no sorting here.
+priv fn Way.batch(w: Way, turn: u64, count: u64) -> store.FillBatch {
+    let d = Dice { seed: std.hash.mix64(turn + 1), count: 0 }
+    let out = store.FillBatch.new()
+    for i in 0..w.size {
+        let place = if w.streams == 0 { d.next(1 << 62) * 4 } else {
+            let width = 0xffff_ffff_ffff_ffff / w.streams
+            turn % w.streams * width + (turn / w.streams * w.size + i) * (width / (count / w.streams + w.size * 2))
+        }
+        out.leaf(.Some(uint.U256.from_u64(place).shl(192)), uint.U256.from_u64(d.next(1 << 62)), uint.U256.from_u64(d.next(1 << 62)).shl(180).to_be_bytes())
+    }
+    out
+}
+
+fn fill_with(dir: str, config: kv.Config, count: u64, w: Way) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, kv.Error, store.Broken } {
+    std.sys.Fs.make_dir_all(dir)?
+    let s = store.Store.open("$dir/state", config)?
+    try {
+        s.begin_fill()?
+        let f = s.filler()
+        try {
+            let turns = (count + w.size - 1) / w.size
+            let writes: Vec<u64> = []
+            let since = use_now()
+            let begin = std.sys.Clock.now()
+            if w.sources == 0 {
+                for turn in 0..turns {
+                    let batch = w.batch(turn, count)
+                    let start = std.sys.Clock.now()
+                    f.write(batch)?
+                    writes.push((std.sys.Clock.now() - start) / 1000)
+                }
+            } else {
+                // Each source has a queue of its own, so that the batches come in their order.
+                let queues: Vec<std.sync.Channel<store.FillBatch>> = Vec.new_linear()
+                for _ in 0..w.sources { queues.push_linear(std.sync.Channel.new(4)) }
+                let fault: Option<kv.Error> = .None
+                scope {
+                    let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                    for i in 0..w.sources {
+                        tasks.push_linear(fork {
+                            let turn = i
+                            while turn < turns {
+                                if queues[i].send(w.batch(turn, count)).is_err() { break }
+                                turn += w.sources
+                            }
+                        })
+                    }
+                    for turn in 0..turns {
+                        let batch = queues[turn % w.sources].recv() ?? break
+                        let start = std.sys.Clock.now()
+                        try { f.write(batch)? } catch { e => { fault = .Some(e); break } }
+                        writes.push((std.sys.Clock.now() - start) / 1000)
+                    }
+                    for i in 0..w.sources { std.sync.Channel.close(queues[i]) }
+                    for it in move tasks { std.tasks.Task.join_ok(move it) }
+                }
+                for q in move queues { std.sync.Channel.release(move q) }
+                if fault is .Some(e) { fail e }
+            }
+            let middle = std.sys.Clock.now()
+            f.rest()?
+            let end = std.sys.Clock.now()
+            let done = turns * w.size
+            let bytes = done * 97
+            let spent: u64 = 0
+            for it in writes { spent += it }
+            say("$done slots with ${bytes / 1_000_000} MB: ${a_second(done, spent)} a second (${a_second(bytes, spent) / 1_000_000} MB) while it writes, ${a_second(done, (middle - begin) / 1000)} with the waits for batches, ${a_second(done, (end - begin) / 1000)} with the housekeeping at the end too, which took ${(end - middle) / 1_000_000} ms")
+            say("  a batch of ${w.size}: ${spread(writes)}")
+            say("  ${use_now().say(since)}")
+        } catch { e => { f.close_quiet(); fail e } }
+        f.close()?
+    } catch { e => { s.close_quiet(); fail e } }
+    s.close()?
+}
+
+/// How many of these in a second, if `n` took so many microseconds
+priv fn a_second(n: u64, time: u64) -> u64 { n * 1000 / std.num.max(time / 1000, 1) }
