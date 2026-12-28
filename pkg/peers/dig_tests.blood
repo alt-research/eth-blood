@@ -1,0 +1,143 @@
+/// The task that fetches old blocks, with a store in memory and nodes that answer from a chain
+namespace peers
+
+/// A chain whose blocks each have a transaction and a receipt
+priv fn busy_chain(count: u64) -> net.Memory fails { wire.Bad } {
+    let zero = uint.U256.ZERO
+    let none: Vec<Vec<u8>> = []
+    let (parent, blocks): (uint.U256, Vec<net.MemoryBlock>) = (zero, [])
+    for number in 0..count + 1 {
+        let transactions: Vec<Vec<u8>> = if number == 0 { [] } else { [[2, 0xc2, (number & 0x7f).to_u8(), 1]] }
+        let receipts: Vec<Vec<u8>> = if number == 0 { [] } else { [[0xc4, 2, 1, (number & 0x7f).to_u8(), 0xc0]] }
+        let full: Vec<Vec<u8>> = []
+        for it in receipts { full.push(net.full_receipt(it)?) }
+        let header = rpc.Header {
+            parent_hash: parent, ommers_hash: rpc.NO_OMMERS, coinbase: zero, state_root: zero, transactions_root: evm.ordered_root(transactions),
+            receipts_root: evm.ordered_root(full), bloom: Vec.zeroed_u8(256), difficulty: zero, number, gas_limit: 30_000_000,
+            gas_used: 21_000 * receipts.len(), timestamp: 1000 + number, extra: [1], random: zero, nonce: 0,
+            base_fee: .Some(uint.U256.from_u64(7)), withdrawals_root: .Some(rpc.NO_TRIE), blob_gas_used: .Some(0), excess_blob_gas: .Some(0),
+            beacon_root: .Some(zero), requests_hash: .Some(rpc.hash_requests([])), access_list_hash: .None, slot: .None,
+        }
+        let bytes = header.encode()
+        parent = evm.keccak(bytes)
+        let (_, _, body) = split(rpc.as_block(bytes, transactions, .Some(none.clone())))?
+        blocks.push(net.MemoryBlock.new(bytes, body, receipts)?)
+    }
+    let m = net.Memory.new(1, net.MemoryBlock.new(blocks[0].header, blocks[0].body, [])?)
+    m.blocks = move blocks
+    m
+}
+
+/// What the task with the sockets would do for these nodes. It says how often it was asked while the office was behind.
+priv fn play_sockets(o: Office, others: Vec<past.Other>, is_over: std.sync.Shared<std.sync.Semaphore>, asked: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { net.Chain, std.sys.Clock } fails { TooLate, wire.Bad }
+{
+    let end = now_ms() + 5000
+    while !(is_over.with { s => s.try_acquire_one() }) {
+        if now_ms() > end { fail TooLate { } }
+        let out: Vec<past.Order> = o.at_desk { d =>
+            d.old.others = others.clone()
+            std.mem.take(mut d.old.out)
+        }
+        for order in move out {
+            let _ = asked.with { a => a.fetch_add(1, .AcqRel) }
+            let past.Order { conn, id, question } = move order
+            // The node has numbers of its own for its questions.
+            o.at_desk { d => d.old.under_way.push((conn, 1000 + id, id)) }
+            let answer = net.answer_from_memory(question)?
+            // The second node never answers.
+            let reply: Option<net.Reply> = if conn == 2 { .None } else { .Some(net.read_from_memory(question, answer.body)?) }
+            o.desk.with_mutex { d => d.took(conn, 1000 + id, move reply) }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "old blocks are fetched beside the rest, and others hear of each stretch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let chain = busy_chain(100)?
+        let first_block = chain.blocks[0].facts.hash
+        let loft = std.sync.Shared.new_mutex<past.Loft>(past.Loft.new(90, chain.blocks[90].facts.parent, 0, 16, 2))
+        defer std.sync.Shared.release_mutex(move loft)
+        let world = std.sync.Shared.new_mutex<net.Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move world)
+        with_tale { office, _tale, _first =>
+            let is_over = std.sync.Shared.new(std.sync.Semaphore.new(0))
+            defer std.sync.Shared.release(move is_over)
+            let asked = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move asked)
+            office.at_desk { d =>
+                d.first_block = first_block
+                d.goal = .Some(named(uint.U256.from_u64(1)))
+            }
+            let others: Vec<past.Other> = [
+                past.Other { conn: 1, earliest: 0, latest: 100 }, past.Other { conn: 2, earliest: 0, latest: 100 },
+                past.Other { conn: 3, earliest: 0, latest: 100 },
+            ]
+            provide { past.Attic.Loft(loft.share()), net.Chain.Memory(world.share()) } {
+                let _ = all {
+                    {
+                        office.dig()
+                        is_over.with { s => s.release(1) }
+                    }
+                    play_sockets(office, others, is_over, asked)?
+                    {
+                        // While blocks after the head are missing, nobody is asked for old ones.
+                        std.sys.Clock.sleep(std.time.millis(100))
+                        assert (asked.with { a => a.load(.Acquire) }) == 0
+                        assert office.at_desk { d => d.old.is_on && d.oldest == 90 }
+                        office.at_desk { d => d.goal = .None }
+                    }
+                }
+            }
+            assert (asked.with { a => a.load(.Acquire) }) > 3
+            assert office.at_desk { d => !d.old.is_on && d.oldest == 0 }
+        }?
+        loft.with_mutex { l =>
+            assert l.lowest == 0 && l.blocks.len() == 89 && l.finished == 6
+            assert l.places[0] is .None && l.places[1] is .None
+        }
+    }
+}
+
+test "a store that doesn't take the old blocks isn't asked forever, and one that wants fewer by now is no fault" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (refuses, later, lowest) in [(false, 50u64, 48u64), (false, 96, 90), (true, 0, 90)] {
+            let chain = busy_chain(100)?
+            let first_block = chain.blocks[0].facts.hash
+            let loft = std.sync.Shared.new_mutex<past.Loft>(past.Loft.new(90, chain.blocks[90].facts.parent, 0, 16, 2))
+            defer std.sync.Shared.release_mutex(move loft)
+            let world = std.sync.Shared.new_mutex<net.Memory>(move chain)
+            defer std.sync.Shared.release_mutex(move world)
+            with_tale { office, _tale, _first =>
+                let is_over = std.sync.Shared.new(std.sync.Semaphore.new(0))
+                defer std.sync.Shared.release(move is_over)
+                let asked = std.sync.Shared.new_atomic<u64>(0)
+                defer std.sync.Shared.release_atomic(move asked)
+                office.at_desk { d =>
+                    d.first_block = first_block
+                    d.goal = .Some(named(uint.U256.from_u64(1)))
+                }
+                provide { past.Attic.Loft(loft.share()), net.Chain.Memory(world.share()) } {
+                    let _ = all {
+                        {
+                            office.dig()
+                            is_over.with { s => s.release(1) }
+                        }
+                        play_sockets(office, [past.Other { conn: 1, earliest: 0, latest: 100 }], is_over, asked)?
+                        {
+                            std.sys.Clock.sleep(std.time.millis(30))
+                            loft.with_mutex { l =>
+                                l.wanted = later
+                                l.refuses = refuses
+                            }
+                            office.at_desk { d => d.goal = .None }
+                        }
+                    }
+                }
+                assert office.at_desk { d => !d.old.is_on && d.oldest == lowest }
+            }?
+            assert loft.with_mutex { l => l.lowest == lowest && l.places[0] is .None && l.places[1] is .None }
+        }
+    }
+}

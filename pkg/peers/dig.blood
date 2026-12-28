@@ -1,0 +1,225 @@
+/// Fetches the blocks from before the first state that is here (`past`), beside everything else that the client does. New blocks go first:
+/// nobody is asked for old ones while others are missing, and nothing is written while the consensus client waits for an answer.
+namespace peers
+
+/// How long this waits if there is nothing to do, how often it says how far it is, and when it says that nobody helps. In milliseconds
+priv const DIG_WAIT: i64 = 20
+priv const DIG_SAY: u64 = 60_000
+/// How long a task that writes waits for more
+priv const WRITE_WAIT: i64 = 5
+
+/// What the task that fetches old blocks and the task with the sockets have to say to each other
+struct OldMail {
+    is_on: bool = false
+    /// Who is connected, and which blocks each says it has
+    others: Vec<past.Other> = []
+    out: Vec<past.Order> = []
+    /// Nodes that don't give what they say they have
+    useless: Vec<u64> = []
+    /// Questions under way: the connection, the number that the node gave them, and their own
+    under_way: Vec<(u64, u64, u64)> = []
+    letters: Vec<(u64, Option<net.Reply>)> = []
+}
+
+fn OldMail.find(m: OldMail, conn: u64, asked: u64) -> Option<u64> { m.under_way.find_index { it => it.0 == conn && it.1 == asked } }
+
+/// Passes on what came of a question, to whoever asked it.
+fn Desk.took(mut d: Desk, conn: u64, asked: u64, move reply: Option<net.Reply>) {
+    let i = d.old.find(conn, asked) ?? return d.mail.took(conn, asked, move reply)
+    let it = d.old.under_way.remove(i) ?? return
+    d.old.letters.push((it.2, move reply))
+}
+
+/// Passes questions on to the node, and tells who is there.
+fn Office.pass_old_mail(o: Office, mut h: net.Host) {
+    let (out, useless, conns): (Vec<past.Order>, Vec<u64>, Vec<u64>) = o.at_desk { d =>
+        if !d.old.is_on { return ([], [], []) }
+        let conns: Vec<u64> = []
+        for it in d.connections { conns.push(it.0) }
+        (std.mem.take(mut d.old.out), std.mem.take(mut d.old.useless), move conns)
+    }
+    for conn in useless { h.node.dismiss(conn, "it doesn't give the old blocks that it says it has") }
+    for order in move out {
+        let past.Order { conn, id, question } = move order
+        let asked = h.node.ask(conn, move question)
+        o.at_desk { d => if asked is .Some(number) { d.old.under_way.push((conn, number, id)) } else { d.old.letters.push((id, .None)) } }
+    }
+    if conns.is_empty() { return }
+    let others: Vec<past.Other> = []
+    for conn in conns {
+        if h.node.range_of(conn) is .Some(it) { others.push(past.Other { conn, earliest: it.earliest, latest: it.latest }) }
+    }
+    o.desk.with_mutex { d => d.old.others = move others }
+}
+
+priv enum Work { Begin(u64), Add(past.Whole), Finish }
+
+/// What there is to write, for each place, and what has been written
+priv struct Bench {
+    queues: Vec<Vec<Work>>
+    is_over: bool = false
+    written: u64 = 0
+    /// Places whose stretch is finished, and whether it counts
+    finished: Vec<(u64, bool)> = []
+    fault: Option<str> = .None
+}
+
+/// Writes for one place, until all is over.
+priv fn Office.write_old(o: Office, place: u64, bench: std.sync.Shared<std.sync.Mutex<Bench>>) needs { past.Attic } {
+    loop {
+        let (all, is_over): (Vec<Work>, bool) = bench.with_mutex { b => (std.mem.take(mut b.queues[place]), b.is_over || b.fault is .Some(_)) }
+        if is_over { break }
+        if all.is_empty() { o.rest(std.time.millis(WRITE_WAIT)) }
+        for work in move all {
+            if std.tasks.scope_cancelled() { break }
+            o.give_way()
+            try { do_work(place, move work, bench)? } catch {
+                past.NoAttic { why } => {
+                    bench.with_mutex { b => if b.fault is .None { b.fault = .Some(why) } }
+                    break
+                }
+            }
+        }
+        o.ring_mail()
+    }
+    past.Attic.drop(place)
+}
+
+priv fn do_work(place: u64, move work: Work, bench: std.sync.Shared<std.sync.Mutex<Bench>>) needs { past.Attic } fails { past.NoAttic } {
+    match move work {
+        .Begin(first) => past.Attic.begin(place, first)?
+        .Add(it) => {
+            past.Attic.add(place, it.number, it.hash, it.header, it.block, it.receipts)?
+            let size = it.size
+            bench.with_mutex { b => b.written += size }
+        }
+        .Finish => {
+            let counts = past.Attic.finish(place)?
+            bench.with_mutex { b => b.finished.push((place, counts)) }
+        }
+    }
+}
+
+/// Where the last wanted stretch begins
+priv fn bottom_now() -> u64 needs { past.Attic } { std.num.max(past.Attic.begins_at(past.Attic.wanted()), 1) }
+
+/// Fetches all old blocks that are wanted and missing, and returns when they are here. If the disk or the chain doesn't let it go on, it says
+/// so and stops until the client starts again. No state may be on its way from others then.
+pub fn Office.dig(o: Office) needs { past.Attic, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let has_begun = false
+        while !std.tasks.scope_cancelled() {
+            let (lowest, parent) = past.Attic.lowest()?
+            let bottom = bottom_now()
+            o.at_desk { d => d.oldest = lowest }
+            if lowest <= bottom {
+                if has_begun { std.sys.Stdio.eprintln("all old blocks that are wanted are here, from $lowest on") }
+                return
+            }
+            if !has_begun { std.sys.Stdio.eprintln("fetching the blocks from ${lowest - 1} back to $bottom from other nodes") }
+            has_begun = true
+            let p = past.Past.new(lowest, parent, o.at_desk { d => d.first_block }, past.Attic.places())
+            o.dig_and_write(mut p)?
+            // A stretch may not count because fewer blocks are wanted by now. If nothing has changed, it would go on like this forever.
+            if past.Attic.lowest()?.0 == lowest && bottom_now() == bottom && !std.tasks.scope_cancelled() {
+                fail past.NoAttic { why: "the store doesn't take them" }
+            }
+        }
+    } catch { past.NoAttic { why } => std.sys.Stdio.eprintln("no more old blocks until the next start: $why") }
+}
+
+/// The same with other tasks that write. Returns when all is here, or when a stretch doesn't count.
+priv fn Office.dig_and_write(o: Office, mut p: past.Past)
+    needs { past.Attic, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { past.NoAttic }
+{
+    let places = past.Attic.places()
+    let queues: Vec<Vec<Work>> = []
+    for _ in 0..places { queues.push([]) }
+    let bench = std.sync.Shared.new_mutex<Bench>(Bench { queues: move queues })
+    defer std.sync.Shared.release_mutex(move bench)
+    o.at_desk { d => d.old = OldMail { is_on: true } }
+    defer o.at_desk { d => d.old = OldMail { } }
+    let failed: Option<str> = .None
+    scope {
+        let writers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for place in 0..places {
+            let one: std.tasks.Task<(), std.tasks.NoError> = fork { o.write_old(place, bench) }
+            writers.push_linear(move one)
+        }
+        failed = try { o.dig_with(mut p, places, bench)?; .None } catch { past.NoAttic { why } => .Some(why) }
+        bench.with_mutex { b => b.is_over = true }
+        for one in move writers { std.tasks.Task.join_ok(move one) }
+    }
+    if failed is .Some(why) { fail past.NoAttic { why } }
+}
+
+priv fn Office.dig_with(o: Office, mut p: past.Past, count: u64, bench: std.sync.Shared<std.sync.Mutex<Bench>>)
+    needs { past.Attic, std.sys.Clock, std.sys.Stdio } fails { past.NoAttic }
+{
+    // Which stretch each place has
+    let places: Vec<Option<u64>> = Vec.filled(count, .None)
+    let (said, helped) = (now_ms(), now_ms())
+    let bottom = bottom_now()
+    while !std.tasks.scope_cancelled() {
+        let now = now_ms()
+        let (others, letters, is_behind): (Vec<past.Other>, Vec<(u64, Option<net.Reply>)>, bool) = o.at_desk { d =>
+            (d.old.others.clone(), std.mem.take(mut d.old.letters), d.goal is .Some(_))
+        }
+        p.know(others)
+        let is_idle = letters.is_empty()
+        for it in move letters {
+            let (id, reply) = move it
+            if move reply is .Some(it) { p.take(id, move it, now) { number => past.Attic.begins_at(number) }? } else { p.miss(id, now) }
+        }
+        let (written, finished, fault): (u64, Vec<(u64, bool)>, Option<str>) = bench.with_mutex { b =>
+            (std.mem.replace(mut b.written, 0), std.mem.take(mut b.finished), b.fault.clone())
+        }
+        if fault is .Some(why) { fail past.NoAttic { why } }
+        p.wrote(written)
+        for (place, counts) in finished {
+            if !counts { return }
+            if places[place] is .Some(first) { p.finished(first) }
+            places[place] = .None
+            let lowest = past.Attic.lowest()?.0
+            o.at_desk { d => d.oldest = lowest }
+            bottom = bottom_now()
+        }
+        pass_work(mut p, mut places, bench)
+        if p.is_over(bottom) { return }
+        // The blocks after the head go first.
+        let orders = if is_behind { [] } else { p.ask(bottom, now) }
+        let useless = p.take_useless()
+        if !orders.is_empty() || !useless.is_empty() {
+            o.desk.with_mutex { d =>
+                d.old.out.append_move(move orders)
+                d.old.useless.append_copy(useless)
+            }
+        }
+        if is_behind || p.has_help() { helped = now }
+        if said + DIG_SAY <= now {
+            said = now
+            let how = if helped + DIG_SAY <= now { ", but no node here has it" } else { "" }
+            std.sys.Stdio.eprintln("fetching old blocks: the next one is ${p.at()}$how")
+        }
+        if is_idle && finished.is_empty() { let _ = o.mail_bell.with { s => s.acquire_timeout(1, std.time.millis(DIG_WAIT)) } }
+    }
+}
+
+/// Hands the blocks that are whole to the tasks that write them.
+priv fn pass_work(mut p: past.Past, mut places: Vec<Option<u64>>, bench: std.sync.Shared<std.sync.Mutex<Bench>>) {
+    let all = p.stretches()
+    for first in all {
+        if places.contains(.Some(first)) { continue }
+        let i = places.find_index({ it => it is .None }) ?? break
+        places[i] = .Some(first)
+        bench.with_mutex { b => b.queues[i].push(.Begin(first)) }
+    }
+    for i in 0..places.len() {
+        let first = places[i] ?? continue
+        let out: Vec<Work> = []
+        while move p.give(first) is .Some(it) { out.push(.Add(move it)) }
+        // A stretch can be finished only after those above it.
+        if first == all[0] && p.close(first) { out.push(.Finish) }
+        if !out.is_empty() { bench.with_mutex { b => b.queues[i].append_move(move out) } }
+    }
+}
