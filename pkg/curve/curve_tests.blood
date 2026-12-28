@@ -1,0 +1,106 @@
+/// The library against the curve code of the EVM, which nobody wrote together
+namespace curve
+
+/// What one of them says to a secret, another secret, a hash and some bytes
+@derive(Eq)
+priv struct Said {
+    public: Option<[u8; 64]>
+    signature: Option<[u8; 65]>
+    shared: Option<[u8; 32]>
+    recovered: Option<[u8; 64]>
+    turned: Option<[u8; 64]>
+    odd: Option<[u8; 64]>
+    even: Option<[u8; 64]>
+    wild: Option<[u8; 64]>
+}
+
+priv struct Case { secret: [u8; 32], other: [u8; 64], hash: [u8; 32], wild: [u8; 65] }
+
+priv fn ask(c: Case) -> Said needs { keys.Curve } {
+    let signature = keys.Curve.sign(c.secret, c.hash)
+    let whole = signature ?? c.wild
+    // With the other sign for the point of r, it is somebody else's signature.
+    let turned = whole
+    turned[64] = turned[64] ^ 1
+    Said {
+        public: keys.Curve.public_of(c.secret), signature, shared: keys.Curve.share(c.secret, c.other),
+        recovered: keys.Curve.recover(c.hash, whole), turned: keys.Curve.recover(c.hash, turned),
+        odd: keys.Curve.expand(c.hash, true), even: keys.Curve.expand(c.hash, false),
+        wild: keys.Curve.recover(c.hash, c.wild),
+    }
+}
+
+/// Bytes that look random, always the same ones
+priv fn draw(seed: str, i: u64, part: u64) -> [u8; 32] {
+    let input = std.slice.to_vec(std.bytes.of_str(seed))
+    for n in [i, part] { input.push(n.to_u8()) }
+    std.crypto.sha256(input)
+}
+
+priv fn both_say(c: Case) -> Said needs { secp256k1.Native } {
+    let native = provide { Native } { ask(c) }
+    let slow = provide { testcurve.Slow } { ask(c) }
+    assert native == slow
+    native
+}
+
+test "both agree on 200 random keys, hashes and signatures" {
+    provide { secp256k1.Native } {
+        let (points, wild) = (0u64, 0u64)
+        for i in 0..200 {
+            let c = Case { secret: draw("curve", i, 0), other: [0; 64], hash: draw("curve", i, 1), wild: [0; 65] }
+            let .Some(other) = provide { Native } { keys.Curve.public_of(draw("curve", i, 2)) } else { assert false }
+            c.other = other
+            let _ = std.slice.copy_bytes(mut c.wild, draw("curve", i, 3))
+            let _ = std.slice.copy_bytes(mut c.wild[32..], draw("curve", i, 4))
+            c.wild[64] = (i % 5).to_u8()
+            let said = both_say(c)
+            assert said.public.is_some() && said.shared.is_some() && said.recovered == said.public
+            assert said.turned != said.public
+            assert (said.signature ?? [0; 65])[32] < 0x80
+            if said.odd.is_some() { points += 1 }
+            if said.wild.is_some() { wild += 1 }
+        }
+        // Half of all numbers are the x of a point, so both answers came often.
+        assert points > 60 && points < 140
+        assert wild > 20
+    }
+}
+
+test "both agree on what can't be right" {
+    provide { secp256k1.Native } {
+        let order: [u8; 32] = [0xff; 32]
+        let _ = std.enc.hex_decode("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141", mut order)?
+        let last = order
+        last[31] = last[31] - 1
+        let one: [u8; 32] = [0; 32]
+        one[31] = 1
+        for secret in [[0u8; 32], order, [0xffu8; 32], last, one] {
+            for hash in [[0u8; 32], order, [0xffu8; 32], one] {
+                // Neither all zeros nor all ones is a point.
+                for fill in [0u8, 0xff] {
+                    let said = both_say(Case { secret, other: [fill; 64], hash, wild: [fill; 65] })
+                    assert said.public.is_some() == (secret == last || secret == one)
+                    assert said.shared == .None && said.wild == .None
+                }
+            }
+        }
+    }
+}
+
+test "a sealed message, from one to the other" {
+    provide { secp256k1.Native, std.sys.Random.Fixed } {
+        let message = b"hello"
+        let sealed = provide { testcurve.Slow } {
+            let .Some(key) = keys.Key.new([7; 32]) else { assert false }
+            keys.seal(message, key.public, [1, 2])
+        }
+        let .Some(bytes) = sealed else { assert false }
+        let opened = provide { Native } {
+            let .Some(key) = keys.Key.new([7; 32]) else { assert false }
+            assert keys.Curve.is_safe()
+            key.open(bytes, [1, 2])
+        }
+        assert opened == .Some(std.slice.to_vec(message))
+    }
+}
