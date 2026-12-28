@@ -52,7 +52,7 @@ A consensus client can drive eth-blood over the Engine API on a network that beg
 | Official Engine tests through the handlers and the database (tests@v21.0.3) for Osaka, BPO1, BPO2 and the changes between them | 17,911 passed, 0 failed, 0 skipped |
 | The same for reorganizations, Osaka | 83 passed, 0 failed, 0 skipped |
 | Examples of execution-apis (commit 074c220c), 470 files | 169 passed, 0 failed, 301 skipped: 283 want methods that this client doesn't have (148 `debug_trace*`, 107 `eth_simulateV1`, 14 `eth_createAccessList`, 14 others), 14 call in blocks of older forks, and 4 have Amsterdam's gas |
-| The real program over its two ports (`tools/drive.py`) | 63 checks passed: building blocks, branches, blobs, hostile requests, about 88,000 changed requests, and 5 kills with SIGKILL |
+| The real program over its two ports (`tools/drive.py`) | 63 checks passed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, and 5 kills with SIGKILL |
 | Tests of the packages | 24 passed, 0 failed, with those of `pkg/store` |
 
 A block that needs something that this client lacks gets `SYNCING`, never `VALID`.

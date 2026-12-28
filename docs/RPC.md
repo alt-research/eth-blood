@@ -108,6 +108,7 @@ The limit on runs is there because the EVM can't ask for state while it runs, so
 ## Known gaps
 
 - One lock is around the whole node. Reads wait while a block is imported, and the other way round. An older block's proof moves the state back and forward again under that lock.
+- The first transaction with blobs loads the trusted setup, which takes about 1.7 s, and the node waits for it. After that the proofs of six blobs take 0.03 s. The EVM's contract has a setup of its own, so it is in memory twice.
 - The safe and the finalized block aren't kept over a restart. The consensus client sends them again with its next `forkchoiceUpdated`.
 - Only networks that begin with Osaka. A genesis file with a later start of Osaka is refused.
 - A block on an old parent moves the state back to it, however far that is, at about 4.5 ms for each block on a laptop. 1,200 blocks back and forward again work. -38006 for reorganizations that are too deep isn't used.
