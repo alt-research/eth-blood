@@ -19,7 +19,7 @@ It ends with 0 if no test failed, with 1 if one did, and with 2 if none was chec
 tools/check.sh fixtures [mainnet]
 ```
 
-It checks and builds the workspace, then runs all tests with `evm` and with `client`, a part of them with `disk`, tests through the Engine API, and a part of the mainnet blocks. That takes about a minute and a half with 16 threads. Which part depends on the commit, so that over time all have their turn.
+It checks and builds the workspace, then runs all tests with `evm` and with `client`, a part of them with `disk`, tests through the Engine API, Amsterdam in parts, and a part of the mainnet blocks. That takes about a minute and a half with 16 threads. Which part depends on the commit, so that over time all have their turn.
 
 ## Ways to run a test
 
@@ -122,10 +122,59 @@ All 147 blocks at hand, from 26,687,119 on, are `matches` and none is `passed`. 
 
 | What | Compared | Different |
 |---|---:|---:|
-| Random blocks through the import (`client`), seed 1, 40,000 tries | 46,980 blocks: 10,462 valid for both, 36,518 refused by both | 0 |
-| Changed official tests on the EVM (`evm`), seed 2 | 20,000: 19,621 with the same result, 379 refused by both | 0 |
+| Random blocks through the import (`client`), seeds 11 to 13 | 352,880 blocks: 77,543 valid for both, 275,337 refused by both | 0 |
+| Changed official tests on the EVM (`evm`), seeds 11 and 12 | 200,000: 196,569 with the same result, 3,431 refused by both | 0 |
+| The same through the import (`client`), seeds 911 and 912 | 40,000: 39,285 with the same result, 715 refused by both | 0 |
 
 An earlier version of the second one found that `ethtest` gave state tests no hashes of older blocks. It also made accounts without code, nonce and balance, which EIP-161 has done away with. The two clients treat those differently. It doesn't make them any more.
+
+To see what these comparisons find, 13 rules were broken one at a time in a copy of the client, which then got 9,350 random blocks and 6,000 changed tests:
+
+| What was broken | Blocks that differ | Tests that differ |
+|---|---:|---:|
+| A cold account costs 2,500 gas instead of 2,600 | 1,479 | 1,941 |
+| A creation keeps a 63rd of the gas, not a 64th | 107 | 91 |
+| Emptying a slot gives 4,801 gas back, not 4,800 | 583 | 229 |
+| A quarter of the gas can come back, not a fifth | 648 | 98 |
+| Data has no lowest price (EIP-7623) | 808 | 278 |
+| Each authorization gives gas back, also for a new account | 0 | 263 |
+| The coinbase isn't warm at first | 851 | 89 |
+| SSTORE also runs with exactly 2,300 gas | 0 | 0 |
+| A code can be a byte longer | 0 | 1 |
+| Transient storage stays for the next transaction | 0 | 0 |
+| The header isn't compared with its parent's | 592 | 0 |
+| The hash of the requests isn't compared | 124 | 0 |
+| The state root isn't compared | 2,680 | 0 |
+
+So 11 of 13 are found. The other two aren't: the changed tests have one transaction each, the random blocks have no transient storage, and exactly 2,300 gas is too rare. The official tests for Osaka find both: 10 of them fail for the gas and 2 for transient storage. The last three rules aren't part of the EVM alone, on which the changed tests ran here.
+
+## Hive
+
+[Hive](https://github.com/ethereum/hive) starts clients in Docker and asks them over HTTP, as a consensus client does.
+
+```
+blood build apps/ethblood -o ethblood
+tools/hive/setup.sh HIVE ethblood        # HIVE is a clone of hive, built with `go build .`
+cd HIVE
+./hive --client eth-blood --sim ethereum/eels/consume-engine --sim.parallelism 8 \
+    --sim.buildarg tag=v21.0.3 --sim.buildarg disable_strict_exception_matching=eth-blood \
+    --sim.limit '.*tests/osaka/.*fork_(Osaka|BPO).*' --sim.limit.exact=false
+tools/hive/results.py HIVE/workspace/logs
+```
+
+`results.py` counts tests as "not covered", apart from passed and failed, if the client said that it can't run their network. It can run those that begin with Osaka.
+
+On 28 December 2026, with hive at 28abc34d and tests@v21.0.3:
+
+| Simulator | Passed | Failed | Not covered |
+|---|---:|---:|---:|
+| `eels/consume-engine`, the tests of Osaka's EIPs | 1,464 | 0 | 0 |
+| `eels/consume-enginex`, all tests for Osaka, BPO1 and BPO2, with clients that go on from test to test | 17,911 | 0 | 0 |
+| `eels/consume-reorg` for Osaka | 83 | 0 | 0 |
+| `ethereum/engine` | 0 | 0 | 378: they begin with older forks |
+| `ethereum/rpc-compat` | 0 | 0 | all: it wants a chain with older forks from a file |
+
+The simulators don't know the names of this client's errors. So they only look whether a block is refused, and not why. `ethtest` compares the reasons.
 
 ## Can it fail?
 

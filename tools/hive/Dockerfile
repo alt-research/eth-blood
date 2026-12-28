@@ -5,5 +5,5 @@ COPY ethblood /usr/local/bin/ethblood
 COPY genesis.json genesis.jq start.sh /
 COPY enode.sh /hive-bin/enode.sh
 RUN chmod +x /start.sh /hive-bin/enode.sh && echo local > /version.txt
-EXPOSE 8545 8551
+EXPOSE 8545 8551 30303 30303/udp
 ENTRYPOINT ["/start.sh"]

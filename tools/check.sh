@@ -10,12 +10,13 @@
 #   - all of them on the EVM alone,
 #   - all of them through the client's import, with the database's files in memory,
 #   - a part of them with these files on the disk,
-#   - and those of Osaka with choices of the head and with payloads through the Engine API,
+#   - those of Osaka with choices of the head and with payloads through the Engine API,
+#   - and those of Amsterdam in parts, without running any transaction,
 #
 # and a part of the mainnet blocks. Which part it is depends on the commit, so that over time all have their turn. PART=K/N
 # chooses another one, THREADS says how many run at once (16), and OUT where programs and results go (out/check).
 set -eu
-[ $# -ge 1 ] || { sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 2; }
 fixtures=$1
 mainnet=${2:-}
 cd "$(dirname "$0")/.."
@@ -69,6 +70,7 @@ step client "$out/ethtest" --through client --threads "$threads" $folders
 step disk "$out/ethtest" --through disk --part "$PART" --threads "$threads" --dir "$out" $folders
 step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for_osaka"
 step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka"
+step amsterdam "$out/ethtest" --through parts --threads "$threads" "$fixtures/blockchain_tests_engine/for_amsterdam"
 [ -z "$mainnet" ] || step mainnet "$out/ethtest" --part "$PART" --threads "$threads" "$mainnet"
 wait $checking || failed="$failed check"
 [ -z "$failed" ] || { echo "wrong:$failed"; exit 1; }
