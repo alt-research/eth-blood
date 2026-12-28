@@ -1,0 +1,55 @@
+namespace rpc_server
+
+priv fn encoded(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// A token as consensus clients make them, with this header and these claims
+priv fn make_token(header: str, claims: str, key: [u8]) -> str {
+    let signed = "${encoded(std.bytes.of_str(header))}.${encoded(std.bytes.of_str(claims))}"
+    "$signed.${encoded(std.crypto.hmac_sha256(key, std.bytes.of_str(signed)))}"
+}
+
+const HS256: str = "{\"typ\":\"JWT\",\"alg\":\"HS256\"}"
+
+test "tokens" {
+    let key: [u8; 32] = [7; 32]
+    let now: i64 = 1_800_000_000
+    let of = "{\"iat\":$now}"
+    assert refusal_of(make_token(HS256, of, key), key, now) is .None
+    assert refusal_of(make_token("{\"alg\":\"HS256\"}", "{\"iat\":$now,\"id\":\"a\",\"clv\":\"b\"}", key), key, now) is .None
+    for apart in [-60i64, -59, 0, 59, 60] { assert refusal_of(make_token(HS256, "{\"iat\":${now + apart}}", key), key, now) is .None }
+    // Old, from the future, without a time, or with one that is no number
+    for apart in [-1_000_000i64, -61, 61, 1_000_000] { assert refusal_of(make_token(HS256, "{\"iat\":${now + apart}}", key), key, now) is .Some(_) }
+    for claims in ["{}", "[]", "1", "", "{\"iat\":\"$now\"}", "{\"iat\":null}", "{\"iat\":-9223372036854775808}", "{\"iat\":9223372036854775807}",
+        "{\"iat\":1e300}", "{\"iat\":18446744073709551615}", "{\"exp\":$now}"] {
+        assert refusal_of(make_token(HS256, claims, key), key, now) is .Some(_)
+    }
+    // Another key, another algorithm, and none
+    assert refusal_of(make_token(HS256, of, [8; 32]), key, now) is .Some(_)
+    for alg in ["none", "None", "HS512", "RS256", ""] { assert refusal_of(make_token("{\"alg\":\"$alg\"}", of, key), key, now) is .Some(_) }
+    let good = make_token(HS256, of, key)
+    for bad in ["", ".", "..", "...", "a.b.c", good[..good.len() - 1].clone(), "${good}A", " $good", good[..good.find(".") ?? 0].clone(), "$good.", good.replace(".", "")] {
+        assert refusal_of(bad, key, now) is .Some(_)
+    }
+    // Any bit of the signature counts.
+    let at = (good.rfind(".") ?? 0) + 1
+    for i in at..good.len() - 1 {
+        let other = if good[i..i + 1] == "A" { "B" } else { "A" }
+        assert refusal_of("${good[..i]}$other${good[i + 1..]}", key, now) is .Some(_)
+    }
+}
+
+test "the file with the secret" {
+    let hex = "0x${"ab".repeat(32)}"
+    let key: [u8; 32] = [0xab; 32]
+    for text in ["$hex", "$hex\n", " $hex \r\n", "AB".repeat(32)] { assert read_key(text) == .Some(key) }
+    for text in ["", "0x", "0x${"ab".repeat(31)}", "0x${"ab".repeat(33)}", "0x${"zz".repeat(32)}", "0x${"ab".repeat(31)}a", "$hex $hex"] {
+        assert read_key(text) is .None
+    }
+}
+
+test "names of this machine, and types of content" {
+    for host in ["localhost", "localhost:8545", "LocalHost", "127.0.0.1", "127.0.0.1:8551", "[::1]:8545", "10.0.0.7:8545"] { assert is_own_host(host) }
+    for host in ["", ":8545", "evil.example", "evil.example:8545", "localhost.evil.example", "127.0.0.1.evil.example", "[::2]", "1e100.net"] { assert !is_own_host(host) }
+    for kind in ["application/json", "Application/JSON; charset=utf-8", "application/json-rpc"] { assert is_json(kind) }
+    for kind in ["", "text/plain", "application/x-www-form-urlencoded", "application/jsonx", "text/plain; application/json"] { assert !is_json(kind) }
+}

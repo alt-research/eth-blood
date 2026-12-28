@@ -1,0 +1,341 @@
+namespace rpc
+
+/// A chain that does what a test tells it: the first block is its head, and what comes of another one stands in the first
+/// byte of its extra data.
+priv layer Script(first: Vec<u8>, cancun: u64): Chain {
+    fn network() -> Network {
+        Network { chain_id: 7, shanghai: 100, cancun, prague: 300, osaka: 400, amsterdam: 500, blobs: [Blobs { from: 200, schedule: evm.OSAKA }] }
+    }
+    fn heads() -> Heads { Heads { head: Place { hash: script_hash(first), number: 0 }, safe: .None, finalized: .None } }
+    fn progress() -> Option<Progress> { .None }
+    fn peers() -> u64 { 3 }
+    fn known(hash: uint.U256) -> Known fails { Unavailable } { if hash == script_hash(first) { .Valid } else { .Unknown } }
+    fn block(hash: uint.U256) -> Option<Vec<u8>> fails { Unavailable } {
+        if hash == script_hash(first) { .Some(first.clone()) } else { .None }
+    }
+    fn hash_at(number: u64) -> Option<uint.U256> fails { Unavailable } { if number == 0 { .Some(script_hash(first)) } else { .None } }
+    fn receipts(hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { Unavailable } {
+        let none: Vec<Vec<u8>> = []
+        if hash == script_hash(first) { .Some(move none) } else { .None }
+    }
+    fn find(_transaction: uint.U256) -> Option<Found> fails { Unavailable } { .None }
+    fn import(block: [u8]) -> Imported fails { Unavailable } {
+        let h = read_header(header_bytes(block) ?? []) ?? fail Unavailable { why: "no header" }
+        match h.extra[0] {
+            0 => .Valid
+            1 => .Invalid { latest_valid: .Some(h.parent_hash), why: "the script says so" }
+            2 => .NotChecked("the script says so")
+            3 => .Kept
+            _ => fail Unavailable { why: "the script says so" }
+        }
+    }
+    fn set_heads(_heads: Heads) fails { Unavailable } {}
+    fn account(_at: uint.U256, address: uint.U256) -> Option<Account> fails { Unavailable } {
+        if address.is_zero() { return .None }
+        .Some(Account { nonce: 1, balance: address, root: NO_TRIE, code: evm.keccak([]) })
+    }
+    fn slot(_at: uint.U256, _address: uint.U256, key: uint.U256) -> uint.U256 fails { Unavailable } { key }
+    fn code(_at: uint.U256, _address: uint.U256) -> Vec<u8> fails { Unavailable } { [] }
+    fn prove(_at: uint.U256, _address: uint.U256, keys: Vec<uint.U256>) -> Proof fails { Unavailable } {
+        let slots: Vec<SlotProof> = []
+        for key in keys { slots.push(SlotProof { key, value: key, nodes: [[1, 2]] }) }
+        Proof { account: .None, nodes: [[3]], slots: move slots }
+    }
+    fn call(_at: uint.U256, message: Call) -> Outcome fails { Unavailable, Refused } {
+        Outcome { is_ok: true, is_reverted: false, gas_used: 21000, most_gas: 21000, output: message.input.clone() }
+    }
+    fn estimate(_at: uint.U256, _message: Call) -> Estimate fails { Unavailable, Refused } { fail Refused { why: "the script says so" } }
+    fn build(_parent: uint.U256, attributes: Attributes) -> Built fails { Unavailable } {
+        Built {
+            block: script_block(attributes.timestamp, 0, script_hash(first)), value: uint.U256.from_u64(5), requests: [[0, 7]],
+            blobs: BlobsBundle { commitments: [], proofs: [], blobs: [] },
+        }
+    }
+    fn send(transaction: [u8]) -> uint.U256 fails { Unavailable, Refused } { evm.keccak(transaction) }
+    fn waiting(_hash: uint.U256) -> Option<Vec<u8>> { .None }
+    fn next_nonce(_address: uint.U256) -> Option<u64> { .None }
+    fn blobs(hashes: Vec<uint.U256>) -> Vec<Option<BlobAndProofs>> {
+        let all: Vec<Option<BlobAndProofs>> = []
+        for i in 0..hashes.len() { all.push(if i % 2 == 0 { .Some(BlobAndProofs { blob: [1], proofs: [[2]] }) } else { .None }) }
+        all
+    }
+}
+
+priv fn script_hash(block: [u8]) -> uint.U256 { evm.keccak(header_bytes(block) ?? []) }
+
+/// A block with the fields of the fork at that time, without transactions
+priv fn script_block(time: u64, extra: u8, parent: uint.U256) -> Vec<u8> {
+    let zero = uint.U256.ZERO
+    let none: Vec<Vec<u8>> = []
+    let has_blobs = time >= 200
+    let header = Header {
+        parent_hash: parent, ommers_hash: NO_OMMERS, coinbase: zero, state_root: zero, transactions_root: NO_TRIE, receipts_root: NO_TRIE,
+        bloom: Vec.zeroed_u8(256), difficulty: zero, number: if parent.is_zero() { 0 } else { 1 }, gas_limit: 30_000_000, gas_used: 0,
+        timestamp: time, extra: [extra], random: zero, nonce: 0, base_fee: .Some(uint.U256.from_u64(7)),
+        withdrawals_root: if time >= 100 { .Some(NO_TRIE) } else { .None }, blob_gas_used: if has_blobs { .Some(0) } else { .None },
+        excess_blob_gas: if has_blobs { .Some(0) } else { .None }, beacon_root: if has_blobs { .Some(zero) } else { .None },
+        requests_hash: if time >= 300 { .Some(hash_requests([])) } else { .None }, access_list_hash: .None, slot: .None,
+    }
+    as_block(header.encode(), [], if time >= 100 { .Some(move none) } else { .None })
+}
+
+/// The parameters of `newPayload` for this block
+priv fn as_params(block: [u8], version: u64) -> str {
+    let w = std.json.Writer.new()
+    let _ = show_payload(mut w, block, std.num.min(version, 3)) ?? {}
+    let payload = std.text.from_utf8_slice(w.view_of()) ?? ""
+    let root = word(uint.U256.ZERO)
+    match version {
+        1 | 2 => "[$payload]"
+        3 => "[$payload,[],\"$root\"]"
+        _ => "[$payload,[],\"$root\",[]]"
+    }
+}
+
+priv fn send_to(port: Port, body: str) -> str needs { Chain, Desk } {
+    std.text.from_utf8_slice(answer(body, port, Limits { }).view_of()) ?? "?"
+}
+
+priv fn ask_engine(method: str, params: str) -> str needs { Chain, Desk } {
+    send_to(.Engine, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}")
+}
+
+test "what isn't a right request" {
+    provide { Script(script_block(400, 0, uint.U256.ZERO), 200), Desk.Live } {
+        let no_json = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"Parse error\"},\"id\":null}"
+        for body in ["", "{", "[", "nonsense", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\"", "\u{0}", "{}{}"] {
+            assert send_to(.Public, body) == no_json
+        }
+        for body in ["{}", "[]", "1", "null", "\"a\"", "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"eth_chainId\"}"] {
+            assert send_to(.Public, body).contains("\"code\":-32600")
+        }
+        // More than a parser can take of nested lists, in the request and in its parameters
+        let deep = "${"[".repeat(100_000)}${"]".repeat(100_000)}"
+        assert send_to(.Public, deep).contains("\"error\"")
+        assert send_to(.Public, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":$deep}").contains("\"error\"")
+        let nested = "${"[".repeat(17)}${"]".repeat(17)}"
+        assert send_to(.Public, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":$nested}").contains("\"code\":-32602")
+
+        assert send_to(.Public, "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"eth_chainId\"}") == "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":\"0x7\"}"
+        assert send_to(.Public, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_none\"}").contains("\"code\":-32601")
+        // Each port has its own methods.
+        assert send_to(.Public, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV4\",\"params\":[]}").contains("\"code\":-32601")
+        assert send_to(.Engine, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getProof\",\"params\":[]}").contains("\"code\":-32601")
+        assert ask_engine("eth_chainId", "[]").contains("\"0x7\"")
+    }
+}
+
+test "batches" {
+    provide { Script(script_block(400, 0, uint.U256.ZERO), 200), Desk.Live } {
+        let one = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\"}"
+        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"eth_chainId\"}"
+        let result = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x7\"}"
+        assert send_to(.Public, "[$one,$note,$one]") == "[$result,$result]"
+        assert send_to(.Public, "[$note]") == "" && send_to(.Public, note) == ""
+        assert send_to(.Public, "[$note,$one]") == "[$result]" && send_to(.Public, "[$one,$note]") == "[$result]"
+        assert send_to(.Public, "[1,$one]").contains("\"code\":-32600") && send_to(.Public, "[1,$one]").contains(result)
+        let many: Vec<str> = []
+        for _ in 0..101 { many.push(one.clone()) }
+        assert send_to(.Public, "[${std.text.join(many, ",")}]").contains("\"code\":-32600")
+        // There is no room for the second answer.
+        let out = std.text.from_utf8_slice(answer("[$one,$one]", .Public, Limits { answer: 10 }).view_of()) ?? "?"
+        assert out.starts_with("[$result,{") && out.contains("\"code\":-32003")
+    }
+}
+
+/// Sends a block of which the script says what comes.
+priv fn put_scripted(extra: u8, parent: uint.U256) -> str needs { Chain, Desk } {
+    ask_engine("engine_newPayloadV4", as_params(script_block(412, extra, parent), 4))
+}
+
+test "what the engine says of a block" {
+    let first = script_block(400, 0, uint.U256.ZERO)
+    let parent = script_hash(first)
+    provide { Script(first.clone(), 200), Desk.Live } {
+        let hash = word(script_hash(script_block(412, 0, parent)))
+        assert put_scripted(0, parent).contains("\"result\":{\"status\":\"VALID\",\"latestValidHash\":\"$hash\",\"validationError\":null}")
+        assert put_scripted(1, parent).contains("\"result\":{\"status\":\"INVALID\",\"latestValidHash\":\"${word(parent)}\",\"validationError\":\"the script says so\"}")
+        // What isn't checked is never valid.
+        assert put_scripted(2, parent).contains("\"result\":{\"status\":\"SYNCING\",\"latestValidHash\":null,\"validationError\":null}")
+        assert put_scripted(3, parent).contains("\"result\":{\"status\":\"ACCEPTED\",\"latestValidHash\":null,\"validationError\":null}")
+        assert put_scripted(9, parent).contains("\"code\":-32000")
+
+        let good = as_params(script_block(412, 2, parent), 4)
+        // Another hash, a blob that isn't there, and requests out of order
+        assert ask_engine("engine_newPayloadV4", good.replace("\"gasUsed\":\"0x0\"", "\"gasUsed\":\"0x1\"")).contains("\"INVALID\",\"latestValidHash\":null")
+        assert ask_engine("engine_newPayloadV4", good.replace(",[],\"0x", ",[\"${word(parent)}\"],\"0x")).contains("\"INVALID\",\"latestValidHash\":null")
+        assert ask_engine("engine_newPayloadV4", "${good[..good.len() - 3]}[\"0x01aa\",\"0x00bb\"]]").contains("\"code\":-32602")
+        assert ask_engine("engine_newPayloadV4", "${good[..good.len() - 3]}[\"0x01\"]]").contains("\"code\":-32602")
+        // Too few, too many, and wrong ones
+        for bad in ["[]", "[{}]", "[null,[],null,[]]", "${good[..good.len() - 1]},1]", good.replace("\"gasUsed\":\"0x0\"", "\"gasUsed\":\"0x00\""),
+            good.replace("\"gasUsed\":\"0x0\"", "\"gasUsed\":0"), good.replace("\"gasUsed\":\"0x0\",", "")] {
+            assert ask_engine("engine_newPayloadV4", bad).contains("\"code\":-32602")
+        }
+    }
+}
+
+test "each version of a method is for its forks" {
+    let first = script_block(50, 0, uint.U256.ZERO)
+    let parent = script_hash(first)
+    provide { Script(first.clone(), 200), Desk.Live } {
+        // At these times Paris, Shanghai, Cancun, Prague, Osaka and Amsterdam are the forks.
+        let times: [u64; 6] = [60, 160, 260, 360, 460, 560]
+        // What the versions 1 to 4 say of a block of each. The first letter is the first fork's.
+        let wanted: [str; 4] = ["vpppff", "vvffff", "ffvfff", "fffvvf"]
+        for v in 1..5 {
+            for i in 0..6 {
+                let out = ask_engine("engine_newPayloadV$v", as_params(script_block(times[i], 0, parent), v))
+                match std.bytes.of_str(wanted[v - 1])[i] {
+                    'v' => assert out.contains("\"VALID\"")
+                    // Version 1 has no words for withdrawals, so its hash or its parameters are wrong.
+                    'p' => assert out.contains("\"code\":-32602")
+                    _ => assert out.contains("\"code\":-38005") || out.contains("\"code\":-32602")
+                }
+            }
+        }
+        let zero = word(uint.U256.ZERO)
+        let choice = "{\"headBlockHash\":\"${word(parent)}\",\"safeBlockHash\":\"$zero\",\"finalizedBlockHash\":\"$zero\"}"
+        let common = "\"prevRandao\":\"$zero\",\"suggestedFeeRecipient\":\"${zero[..42]}\""
+        // With the version that asks for a block: its time, what else it says, and the versions of getPayload that may have it
+        let orders: [(u64, u64, str, u64); 5] = [
+            (1, 60, "", 1), (2, 160, ",\"withdrawals\":[]", 2), (3, 260, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\"", 3),
+            (3, 360, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\"", 4), (3, 460, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\"", 5),
+        ]
+        for (version, time, more, right) in orders {
+            let out = ask_engine("engine_forkchoiceUpdatedV$version", "[$choice,{\"timestamp\":\"${quantity(uint.U256.from_u64(time))}\",$common$more}]")
+            assert out.contains("\"VALID\"")
+            let at = out.find("\"payloadId\":\"") ?? 0
+            assert at > 0
+            let id = out[at + 13..at + 31]
+            for v in 1..6 {
+                let payload = ask_engine("engine_getPayloadV$v", "[\"$id\"]")
+                if v == right { assert payload.contains("\"blockHash\"") } else {
+                    assert payload.contains("\"code\":-38005") || v == 2 && right == 1
+                }
+            }
+        }
+        assert ask_engine("engine_getPayloadV1", "[\"0x0000000000000009\"]").contains("\"code\":-38001")
+        assert ask_engine("engine_getPayloadV1", "[\"0x09\"]").contains("\"code\":-32602")
+        // The time isn't after the head's. Something is missing. The block is of a later fork.
+        for (time, more, code) in [(50u64, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\"", "-38005"), (460u64, ",\"withdrawals\":[]", "-38003"),
+            (560u64, ",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\"", "-38005")] {
+            let out = ask_engine("engine_forkchoiceUpdatedV3", "[$choice,{\"timestamp\":\"${quantity(uint.U256.from_u64(time))}\",$common$more}]")
+            assert out.contains("\"code\":$code")
+        }
+    }
+}
+
+priv fn choose_head(head: str, safe: str, finalized: str) -> str needs { Chain, Desk } {
+    ask_engine("engine_forkchoiceUpdatedV3", "[{\"headBlockHash\":\"$head\",\"safeBlockHash\":\"$safe\",\"finalizedBlockHash\":\"$finalized\"}]")
+}
+
+test "the choice of a head" {
+    let first = script_block(400, 0, uint.U256.ZERO)
+    let head = word(script_hash(first))
+    let other = word(uint.U256.from_u64(9))
+    let zero = word(uint.U256.ZERO)
+    provide { Script(first.clone(), 200), Desk.Live } {
+        assert choose_head(head, zero, zero).contains("\"VALID\"") && choose_head(head, head, head).contains("\"VALID\"")
+        assert choose_head(other, zero, zero).contains("\"SYNCING\"") && choose_head(other, other, other).contains("\"SYNCING\"")
+        assert choose_head(zero, zero, zero).contains("\"INVALID\"")
+        assert choose_head(head, other, zero).contains("\"code\":-38002") && choose_head(head, zero, other).contains("\"code\":-38002")
+        assert choose_head(head, zero, "0x1").contains("\"code\":-32602")
+        assert ask_engine("engine_getBlobsV1", "[[]]").contains("\"code\":-38005")
+        assert ask_engine("engine_getBlobsV2", "[[\"$zero\"]]").contains("\"result\":[{\"blob\":\"0x01\",\"proofs\":[\"0x02\"]}]")
+        assert ask_engine("engine_getBlobsV2", "[[\"$zero\",\"$zero\"]]").contains("\"result\":null")
+        assert ask_engine("engine_getBlobsV3", "[[\"$zero\",\"$zero\"]]").contains(",null]")
+        let many: Vec<str> = []
+        for _ in 0..129 { many.push("\"$zero\"") }
+        assert ask_engine("engine_getBlobsV2", "[[${std.text.join(many, ",")}]]").contains("\"code\":-38004")
+        for _ in 0..1000 { many.push("\"$zero\"") }
+        assert ask_engine("engine_getPayloadBodiesByHashV1", "[[${std.text.join(many, ",")}]]").contains("\"code\":-38004")
+        assert ask_engine("engine_getPayloadBodiesByHashV1", "[[\"$head\",\"$other\"]]").contains("\"result\":[{\"transactions\":[],\"withdrawals\":[]},null]")
+        assert ask_engine("engine_getPayloadBodiesByRangeV1", "[\"0x0\",\"0x1\"]").contains("\"code\":-32602")
+        assert ask_engine("engine_getPayloadBodiesByRangeV1", "[\"0x1\",\"0x0\"]").contains("\"code\":-32602")
+        assert ask_engine("engine_getPayloadBodiesByRangeV1", "[\"0x1\",\"0x401\"]").contains("\"code\":-38004")
+        assert ask_engine("engine_getPayloadBodiesByRangeV1", "[\"0xffffffffffffffff\",\"0x400\"]").contains("\"result\":[]")
+    }
+}
+
+const NAMES: [str; 38] = [
+    "eth_accounts", "eth_baseFee", "eth_blobBaseFee", "eth_blockNumber", "eth_call", "eth_chainId", "eth_estimateGas", "eth_feeHistory",
+    "eth_gasPrice", "eth_getBalance", "eth_getBlockByHash", "eth_getBlockByNumber", "eth_getBlockReceipts",
+    "eth_getBlockTransactionCountByHash", "eth_getBlockTransactionCountByNumber", "eth_getCode", "eth_getHeaderByHash",
+    "eth_getHeaderByNumber", "eth_getLogs", "eth_getProof", "eth_getStorageAt", "eth_getStorageValues",
+    "eth_getTransactionByBlockHashAndIndex", "eth_getTransactionByBlockNumberAndIndex", "eth_getTransactionByHash",
+    "eth_getTransactionCount", "eth_getTransactionReceipt", "eth_getUncleCountByBlockHash", "eth_getUncleCountByBlockNumber",
+    "eth_maxPriorityFeePerGas", "eth_sendRawTransaction", "eth_syncing", "net_version", "web3_sha3", "debug_getRawBlock",
+    "debug_getRawHeader", "debug_getRawReceipts", "debug_getRawTransaction",
+]
+
+/// Strings and numbers in which a mistake could hide
+const ODD: [str; 26] = [
+    "null", "true", "false", "0", "-1", "1.5", "1e400", "18446744073709551616", "\"\"", "\"0x\"", "\"0x0\"", "\"0x00\"", "\"0x1\"", "\"0X1\"",
+    "\"0xg\"", "\"latest\"", "\"earliest\"", "\"pending\"", "\"safe\"", "\"0xffffffffffffffff\"", "\"0x10000000000000000\"", "\"0x3\"",
+    "\"0x0000000000000000000000000000000000000001\"", "\"0x0000000000000000000000000000000000000000000000000000000000000001\"",
+    "\"0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"", "\"\\u0000\\ud83d\\ude00\"",
+]
+
+const KEYS: [str; 30] = [
+    "blockHash", "blockNumber", "requireCanonical", "fromBlock", "toBlock", "address", "topics", "from", "to", "gas", "gasPrice",
+    "maxFeePerGas", "maxPriorityFeePerGas", "value", "data", "input", "nonce", "accessList", "storageKeys", "authorizationList",
+    "blobVersionedHashes", "maxFeePerBlobGas", "chainId", "type", "timestamp", "withdrawals", "transactions", "headBlockHash",
+    "safeBlockHash", "extraData",
+]
+
+/// A random value as JSON
+priv fn push_value(mut out: str, mut t: std.Tape, hash: str, depth: u64) {
+    match if depth == 0 { 0 } else { t.pick(6) } {
+        4 => {
+            out.push("[")
+            for i in 0..t.pick(4) {
+                if i > 0 { out.push(",") }
+                push_value(mut out, mut t, hash, depth - 1)
+            }
+            out.push("]")
+        }
+        5 => {
+            out.push("{")
+            for i in 0..t.pick(5) {
+                if i > 0 { out.push(",") }
+                out.push("\"${KEYS[t.pick(30)]}\":")
+                push_value(mut out, mut t, hash, depth - 1)
+            }
+            out.push("}")
+        }
+        3 => out.push("\"$hash\"")
+        _ => out.push(ODD[t.pick(26)])
+    }
+}
+
+test "whatever a caller sends, he gets an answer" {
+    let first = script_block(400, 0, uint.U256.ZERO)
+    let hash = word(script_hash(first))
+    provide { Script(first.clone(), 200), Desk.Live } {
+        let methods: Vec<str> = []
+        for name in NAMES { methods.push(name.clone()) }
+        for name in METHODS { methods.push(name.clone()) }
+        verify.property(seed: 5, trials: 6000) { mut t =>
+            let method: str = methods[t.pick(methods.len())]
+            let port: Port = if method.starts_with("engine") { .Engine } else { .Public }
+            let params = "["
+            for i in 0..t.pick(5) {
+                if i > 0 { params.push(",") }
+                push_value(mut params, mut t, hash, 3)
+            }
+            params.push("]")
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+            let is_cut = t.pick(8) == 0
+            let sent: str = if is_cut { body[..body.floor_char_boundary(t.pick(body.len()))].clone() } else { body.clone() }
+            let v = std.json.decode_value_bytes(answer(sent, port, Limits { }).view_of(), 64) ?? return false
+            let is_error = v.get_view("error") is .Some(_)
+            if is_cut { return is_error }
+            // Every method of these is known, and nothing but the script's own errors comes from inside.
+            if v.get_view("error") is .Some(e) && e.get_view("code") is .Some(code) {
+                let n = code.as_i64() ?? 0
+                return n == -32602 || n == -32000 || n == 3 || n <= -38001 && n >= -38005
+            }
+            v.get_view("result") is .Some(_)
+        }
+    }
+}
