@@ -5,6 +5,8 @@
     tools/network.py start FOLDER [NUMBER...]        # all of a node, or of all nodes
     tools/network.py stop | kill | go FOLDER NUMBER PART      # PART is el, cl or vc
     tools/network.py wipe FOLDER NUMBER PART          # stops it and deletes its data
+    tools/network.py split FOLDER NUMBER...           # cuts these nodes off from all others, but not from each other
+    tools/network.py join FOLDER                      # ends all cuts
     tools/network.py status FOLDER
     tools/network.py remove FOLDER
 
@@ -103,7 +105,7 @@ def enode(i, ip):
     return "enode://%s@%s:30303" % (b"".join(x.to_bytes(32, "big") for x in times(0xEB00 + i)).hex(), ip)
 
 
-def make(folder, nodes, slot_ms, program, alone):
+def make(folder, nodes, slot_ms, program, alone, scores):
     os.makedirs(folder + "/config")
     os.makedirs(folder + "/genesis")
     parts = [dict(zip(("el", "cl", "validators"), n.split("/"))) for n in nodes]
@@ -145,7 +147,7 @@ def make(folder, nodes, slot_ms, program, alone):
         f.write("0x" + secrets.token_hex(32))
     shutil.copy(program, folder + "/ethblood")
     with open(folder + "/net.json", "w") as f:
-        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone}, f)
+        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores}, f)
     docker("network", "create", NETWORK)
     print("begins in %d s" % (begin - time.time()))
 
@@ -163,7 +165,19 @@ class Network:
             return
         ports = [(20000 + 1000 * i + 545, 18545), (20000 + 1000 * i + 551, 18551), (20000 + 1000 * i + 52, 5052)]
         docker("run", "-d", "--name", "ebl-%d-box" % i, "--network", NETWORK, "--cpus", "0.5", "--memory", "256m", "--user", me(),
+               # For `cut`, which changes the routes of this small network only
+               "--cap-add", "NET_ADMIN",
                *[x for out, own in ports for x in ("-p", "127.0.0.1:%d:%d" % (out, own))], IMAGES["box"], "python3", "-c", RELAY)
+
+    def cut(self, some):
+        """Cuts these nodes off from all others, or ends all cuts if there are none. What is cut hears nothing, as if a cable were gone."""
+        all = range(1, len(self.nodes) + 1)
+        ips = {i: self.ip(i) for i in all}
+        for a in all:
+            for b in all:
+                if a != b:
+                    is_cut = (a in some) != (b in some)
+                    docker("exec", "--user", "0", "ebl-%d-box" % a, "ip", "route", "add" if is_cut else "del", "blackhole", ips[b] + "/32", check=False)
 
     def enrs(self, i):
         """The addresses of the other consensus clients that run already"""
@@ -205,6 +219,8 @@ class Network:
                 "--disable-packet-filter", "--disable-enr-auto-update", "--enr-address=" + ip, "--enr-tcp-port=9000", "--enr-udp-port=9000",
                 "--enr-quic-port=9001", "--enable-private-discovery", "--execution-endpoints=http://127.0.0.1:8551", "--jwt-secrets=/net/jwt.hex",
                 "--suggested-fee-recipient=" + fee, "--supernode", "--allow-insecure-genesis-sync", "--ignore-ws-check",
+                # After a cut Lighthouse bans a client for what it sent from its own branch. With so few nodes, that would be another cut.
+                *([] if self.__dict__.get("scores") else ["--disable-peer-scoring"]),
                 # Without this, Lighthouse gives no block up to the finalized one to its execution client, which should get those by itself.
                 *(["--disable-optimistic-finalized-sync"] if self.alone else []),
             ] + (["--boot-nodes=" + ",".join(enrs)] if enrs else [])
@@ -277,16 +293,17 @@ class Network:
 
 def main():
     p = argparse.ArgumentParser(usage=__doc__)
-    p.add_argument("what", choices=["make", "start", "stop", "kill", "go", "wipe", "status", "remove"])
+    p.add_argument("what", choices=["make", "start", "stop", "kill", "go", "wipe", "split", "join", "status", "remove"])
     p.add_argument("folder")
     p.add_argument("rest", nargs="*")
     p.add_argument("--slot-ms", type=int, default=3000)
     p.add_argument("--ethblood", default="ethblood")
     p.add_argument("--alone", action="store_true", help="the execution clients don't know each other")
+    p.add_argument("--scores", action="store_true", help="Lighthouse bans others for what it finds wrong with them, as it does by itself")
     a = p.parse_args()
     folder = os.path.abspath(a.folder)
     if a.what == "make":
-        return make(folder, a.rest, a.slot_ms, a.ethblood, a.alone)
+        return make(folder, a.rest, a.slot_ms, a.ethblood, a.alone, a.scores)
     net = Network(folder)
     if a.what == "start":
         for i in range(1, len(net.nodes) + 1):
@@ -312,6 +329,8 @@ def main():
             docker("rm", name)
             shutil.rmtree("%s/%d/%s" % (net.folder, i, part))
             os.makedirs("%s/%d/%s" % (net.folder, i, part))
+    elif a.what in ("split", "join"):
+        net.cut([int(x) for x in a.rest])
     elif a.what == "status":
         net.status()
     else:

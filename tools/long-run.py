@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""A long run of a network from tools/network.py: traffic for every node, and one after another kills, cuts and a node that begins anew.
+
+    tools/long-run.py FOLDER SETUP [--seconds 7200] [--seed 7] [--minutes-apart 15]
+
+The network of FOLDER runs already. After each event it waits until all nodes have the same chain, and says how long that took. It reads
+the head of each node every second, and counts there how often a node left a branch, and how many blocks of it. If the nodes don't agree
+after --minutes-apart, it ends, since each further event would only hide the cause. At the end it compares all nodes with the last one.
+SETUP is the file trusted_setup.txt of c-kzg-4844.
+"""
+import argparse
+import collections
+import json
+import os
+import random
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class Apart(Exception):
+    pass
+
+
+def ask(port, method, *params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    q = urllib.request.Request("http://127.0.0.1:%d" % port, body, {"Content-Type": "application/json"})
+    with urllib.request.urlopen(q, timeout=10) as answer:
+        return json.load(answer).get("result")
+
+
+class Run:
+    def __init__(self, folder, setup, seconds, seed, apart):
+        self.folder, self.setup, self.most_apart = folder, setup, 60 * apart
+        self.end, self.begun = time.time() + seconds, time.time()
+        self.dice = random.Random(seed)
+        with open(folder + "/net.json") as f:
+            net = json.load(f)
+        self.kinds = [n["el"] + "/" + n["cl"] for n in net["nodes"]]
+        self.count = len(self.kinds)
+        # Teku runs its validators itself.
+        self.has_validators = net["nodes"][0]["cl"] != "teku" and net["nodes"][0]["validators"] not in (0, "0")
+        self.senders, self.events, self.took, self.turns = {}, collections.Counter(), collections.defaultdict(list), [collections.Counter() for _ in self.kinds]
+        self.back = [collections.Counter() for _ in self.kinds]
+        self.slow, self.longest = [0] * self.count, [0.0] * self.count
+        self.is_over = False
+
+    def port(self, i):
+        return 20545 + 1000 * i
+
+    def say(self, *words):
+        print(time.strftime("%H:%M:%S"), "%6d" % (time.time() - self.begun), *words, flush=True)
+
+    def net(self, what, *more):
+        done = subprocess.run([sys.executable, HERE + "/network.py", what, self.folder, *map(str, more)], capture_output=True, text=True)
+        if done.returncode:
+            self.say("  tools/network.py", what, *more, (done.stdout + done.stderr)[-300:].strip())
+        return done.stdout
+
+    # What the nodes say
+
+    def head(self, i):
+        try:
+            head, last = (ask(self.port(i), "eth_getBlockByNumber", t, False) for t in ("latest", "finalized"))
+            return int(head["number"], 16), head["hash"], int(last["number"], 16) if last else 0
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def agree(self):
+        heads = [self.head(i) for i in range(1, self.count + 1)]
+        if None in heads:
+            return False, heads
+        low, high = min(h[0] for h in heads), max(h[0] for h in heads)
+        if high - low > 2 or low < 2:
+            return False, heads
+        try:
+            return len({ask(self.port(i), "eth_getBlockByNumber", hex(low - 1), False)["hash"] for i in range(1, self.count + 1)}) == 1, heads
+        except (OSError, TypeError, ValueError):
+            return False, heads
+
+    def watch(self, i):
+        """Counts how often the node leaves a branch, and for how many blocks. What happens between two looks counts as one change."""
+        chain, port = {}, self.port(i)
+
+        def get(which):
+            begun = time.time()
+            block = ask(port, "eth_getBlockByNumber", which, False)
+            took = time.time() - begun
+            self.longest[i - 1] = max(self.longest[i - 1], took)
+            if took > 0.5:
+                self.slow[i - 1] += 1
+                self.say("    node %d took %.1f s for a block, load %.0f" % (i, took, os.getloadavg()[0]))
+            return int(block["number"], 16), block["hash"], block["parentHash"]
+
+        while not self.is_over:
+            time.sleep(1)
+            try:
+                chain = self.follow(i, chain, get)
+            except (OSError, TypeError, ValueError):
+                pass
+
+    def follow(self, i, chain, get):
+        n, name, _ = get("latest")
+        new = {}
+        while chain.get(n) != name:
+            new[n] = name
+            # So far down when it begins, begins anew or is far ahead
+            if n - 1 < min(chain, default=n) or len(new) > 300:
+                return new
+            n, name, _ = get(hex(n - 1))
+        left = sum(m > n for m in chain)
+        if left and new:
+            self.turns[i - 1][left] += 1
+        elif left:
+            self.back[i - 1][left] += 1
+        return {**{m: h for m, h in chain.items() if n - 300 < m <= n}, **new}
+
+    def settle(self, what):
+        begun, good, notice = time.time(), 0, 60
+        while True:
+            is_same, heads = self.agree()
+            good = good + 1 if is_same else 0
+            passed = time.time() - begun
+            if good == 3:
+                self.took[what].append(round(passed))
+                self.say("  all agree after %d s: heads %s, finalized %s" % (passed, [h[0] for h in heads], [h[2] for h in heads]))
+                return
+            if passed > notice:
+                notice += 60
+                self.say("  still apart after %d s: %s" % (passed, [h and (h[0], h[1][:10], h[2]) for h in heads]))
+            if passed > self.most_apart:
+                raise Apart("%s: %s" % (what, heads))
+            self.traffic()
+            time.sleep(2)
+
+    def traffic(self):
+        for i in range(1, self.count + 1):
+            if i not in self.senders or self.senders[i].poll() is not None:
+                self.senders[i] = subprocess.Popen(
+                    [sys.executable, HERE + "/traffic.py", "send", "http://127.0.0.1:%d" % self.port(i), str(i * 11 - 10), self.setup, "--seconds", "900", "--pause", "0.4"],
+                    stdout=open("%s/sent-%d.txt" % (self.folder, i), "a"), stderr=subprocess.STDOUT)
+
+    def wait(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.traffic()
+            time.sleep(min(5, max(0.1, end - time.time())))
+
+    # What happens to them
+
+    def cut(self, i, seconds, dies=False):
+        self.say("node %d is cut off for %d s%s" % (i, seconds, ", and its client is killed meanwhile" if dies else ""))
+        self.net("split", i)
+        self.wait(seconds / 2)
+        if dies:
+            self.net("kill", i, "el")
+            self.wait(3)
+            self.net("go", i, "el")
+        self.wait(seconds / 2)
+        self.say("  heads apart: %s" % [h and (h[0], h[1][:10]) for h in map(self.head, range(1, self.count + 1))])
+        self.net("join")
+
+    def kill(self, i, seconds, *parts):
+        self.say("%s of node %d killed for %d s" % (" and ".join(parts), i, seconds))
+        for part in parts:
+            self.net("kill", i, part)
+        self.wait(seconds)
+        for part in reversed(parts):
+            self.net("go", i, part)
+
+    def anew(self, i, has_validators):
+        self.say("node %d begins anew, with nothing" % i)
+        if has_validators:
+            self.net("stop", i, "vc")
+        self.net("stop", i, "cl")
+        self.net("wipe", i, "el")
+        self.net("wipe", i, "cl")
+        self.net("go", i, "el")
+        self.net("go", i, "cl")
+        self.settle("a node begins anew")
+        if has_validators:
+            self.net("go", i, "vc")
+
+    def play(self):
+        others = [("cut off", lambda: self.cut(1, 60)), ("client killed", lambda: self.kill(1, 5, "el")), ("client killed", lambda: self.kill(2, 20, "el")),
+                  ("cut off and killed", lambda: self.cut(1, 60, True)), ("cut off", lambda: self.cut(2, 90)),
+                  ("a node begins anew", lambda: self.anew(1, self.has_validators)),
+                  ("cut off", lambda: self.cut(self.count, 60)), ("both killed", lambda: self.kill(1, 15, "cl", "el")), ("client killed", lambda: self.kill(2, 1, "el")),
+                  ("cut off", lambda: self.cut(1, 150)), ("cut off and killed", lambda: self.cut(2, 60, True)), ("both killed", lambda: self.kill(2, 40, "cl", "el"))]
+        self.settle("the begin")
+        around = 0
+        while time.time() < self.end:
+            around += 1
+            self.say("round %d" % around)
+            for what, event in others:
+                if time.time() > self.end:
+                    break
+                self.events[what] += 1
+                event()
+                self.settle(what)
+                self.wait(self.dice.randrange(30, 90))
+            print(self.net("status"), flush=True)
+
+    def finish(self):
+        for p in self.senders.values():
+            p.terminate()
+        time.sleep(30)
+        self.settle("the end")
+
+    def report(self):
+        self.is_over = True
+        self.say("events: %s" % dict(self.events))
+        for what, times in self.took.items():
+            self.say("  %s: all agreed after %s s" % (what, times))
+        for i, turns in enumerate(self.turns):
+            self.say("node %d (%s): left a branch %d times (blocks left: times) %s, went back without another branch %s, longest answer %.2f s, %d over 0.5 s" % (
+                i + 1, self.kinds[i], sum(turns.values()), dict(sorted(turns.items())), dict(sorted(self.back[i].items())), self.longest[i], self.slow[i]))
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("folder")
+    p.add_argument("setup")
+    p.add_argument("--seconds", type=float, default=7200)
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--minutes-apart", type=float, default=15)
+    a = p.parse_args()
+    run = Run(a.folder, a.setup, a.seconds, a.seed, a.minutes_apart)
+    for i in range(1, run.count + 1):
+        threading.Thread(target=run.watch, args=(i,), daemon=True).start()
+    is_good = True
+    try:
+        run.play()
+        run.finish()
+    except Apart as e:
+        is_good = False
+        run.say("STILL APART:", e)
+        print(run.net("status"), flush=True)
+    run.report()
+    if is_good:
+        for i in range(1, run.count):
+            done = subprocess.run([sys.executable, HERE + "/traffic.py", "compare", "http://127.0.0.1:%d" % run.port(i), "http://127.0.0.1:%d" % run.port(run.count), "--states", "60"])
+            is_good = is_good and done.returncode == 0
+    sys.exit(not is_good)
+
+
+if __name__ == "__main__":
+    main()

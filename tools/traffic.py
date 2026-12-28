@@ -2,11 +2,12 @@
 """Transactions of every type for a test network, and a comparison of what two clients make of them.
 
     tools/traffic.py send URL FIRST_KEY SETUP [--seconds 60] [--pause 0.5]
-    tools/traffic.py compare URL URL [--from NUMBER] [--states 100]
+    tools/traffic.py compare URL URL [--from NUMBER] [--to NUMBER] [--states 100]
 
 `send` signs with the private keys FIRST_KEY to FIRST_KEY + 9, which `tools/network.py` gives money, and says at the end what became of
 each transaction. Use other keys for each client. SETUP is the file trusted_setup.txt of c-kzg-4844: the blobs have true commitments and
-proofs. `compare` asks both for each block with its transactions, receipts, logs and bytes, and for accounts, proofs and calls.
+proofs. `compare` asks both for each block with its transactions, receipts, logs and bytes, for accounts, proofs and calls, and for traces of
+the last blocks.
 """
 import argparse
 import collections
@@ -317,10 +318,10 @@ def send(url, first, setup, seconds, pause):
     print("%d sent, %d in a block, %d refused" % (len(sent), len(ends), sum(refused.values())))
 
 
-def compare(one_url, other_url, start, states):
+def compare(one_url, other_url, start, last, states):
     urls = (one_url, other_url)
     names = [one(u, "web3_clientVersion").split("/")[0] for u in urls]
-    last = min(int(one(u, "eth_blockNumber"), 16) for u in urls)
+    last = min([int(one(u, "eth_blockNumber"), 16) for u in urls] + ([last] if last else []))
     counts, faults, seen = collections.Counter(), collections.Counter(), {}
 
     def same_numbers(x):
@@ -370,8 +371,15 @@ def compare(one_url, other_url, start, states):
     def lately():
         """A block whose state both still have, also when this takes long"""
         head = int(one(urls[0], "eth_blockNumber"), 16)
-        return hex(dice.randrange(max(start, head - 100), min(last, head) + 1)) if head - 100 <= last else hex(head - 2)
+        return hex(dice.randrange(max(start, head - 100), min(last, head) + 1)) if head - 100 <= last else None
 
+    for n in range(max(start, last - 40), last + 1):
+        if lately():
+            for name, settings in (("calls", {"tracer": "callTracer", "tracerConfig": {"withLog": True}}), ("states before", {"tracer": "prestateTracer"}), ("steps", {})):
+                both("traces of blocks: " + name, "debug_traceBlockByNumber", hex(n), settings)
+    if not lately():
+        some, places = [], {}
+        print("neither has the states of these blocks any more, so accounts, calls and traces weren't compared")
     for a in some:
         n = lately()
         slots = [hex(i) for i in range(22)] if a in places else ["0x0"]
@@ -384,6 +392,7 @@ def compare(one_url, other_url, start, states):
         n = lately()
         both("calls", "eth_call", {"from": rich, "to": a, "input": data}, n)
         both("estimates of gas", "eth_estimateGas", {"from": rich, "to": a, "input": data}, n)
+        both("access lists", "eth_createAccessList", {"from": rich, "to": a, "input": data}, n)
     for n in (last, last - 7):
         both("history of fees", "eth_feeHistory", "0x40", hex(n), [10, 50, 90])
     logs_of = [{"fromBlock": hex(start), "toBlock": hex(last), "address": a} for a in list(places)[:20]]
@@ -405,6 +414,7 @@ def main():
     p.add_argument("--seconds", type=float, default=60)
     p.add_argument("--pause", type=float, default=0.5)
     p.add_argument("--from", dest="start", type=int, default=1)
+    p.add_argument("--to", dest="last", type=int)
     p.add_argument("--states", type=int, default=100)
     p.add_argument("--seed", type=int, default=None)
     a = p.parse_args()
@@ -412,7 +422,7 @@ def main():
     if a.what == "send":
         send(a.rest[0], int(a.rest[1]), read_setup(a.rest[2]), a.seconds, a.pause)
     else:
-        sys.exit(not compare(*a.rest, a.start, a.states))
+        sys.exit(not compare(*a.rest, a.start, a.last, a.states))
 
 
 if __name__ == "__main__":
