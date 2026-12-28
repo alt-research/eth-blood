@@ -111,6 +111,30 @@ The EVM's functions that read a transaction take a function for that, `recoverin
 
 Others do it in different ways. In Geth a transaction remembers its sender, but a block from the consensus client has new ones, and threads find their senders in advance. Reth has a table like this one, by the hash of the transaction, since 2026. Nethermind recovers on threads while the block already runs. eth-rattle takes senders from its pool for the blocks that it makes, and finds those of a block that it checks anew, on all cores.
 
+### Where the time of a block goes
+
+A block of 2,857 transfers (60 million gas), sent in batches of 100, made with `engine_getPayloadV5`, checked with `engine_newPayloadV4` and chosen with `engine_forkchoiceUpdatedV3`. In milliseconds, the middle of 15 rounds in which the programs took turns, on a Xeon at 2.2 GHz with 32 threads. "Roots" has the table as well. There, the roots of transactions and receipts and the hashes of the transactions are made on all cores (`pkg/roots`).
+
+| One sender | Before | Table | Roots | eth-rattle |
+|---|---|---|---|---|
+| Send | 358 | 346 | 359 | 240 |
+| Make | 217 | 30.7 | 22.6 | 26.1 |
+| Check | 55.2 | 42.4 | 31.9 | 21.8 |
+| Choose | 13.1 | 11.2 | 11.5 | 3.0 |
+| Check, by a client that has none of them in its pool | 62.5 | 59.2 | 47.2 | 25.1 |
+| Choose, by that client | 12.3 | 11.2 | 10.5 | 0.5 |
+
+| 2,857 senders | Before | Table | Roots | eth-rattle |
+|---|---|---|---|---|
+| Send | 268 | 258 | 266 | 221 |
+| Make | 274 | 93.0 | 82.8 | 89.0 |
+| Check | 120 | 109 | 98.1 | 34.3 |
+| Choose | 19.5 | 17.7 | 17.0 | 14.3 |
+| Check, by a client that has none of them in its pool | 119 | 127 | 114 | 37.9 |
+| Choose, by that client | 13.0 | 12.2 | 10.9 | 0.6 |
+
+Most of what is left is in the check of a block with many senders. It has 637 million instructions: 59 % for the state's tries, on one core, 33 % to run the transactions, also on one core, and 6 % for the roots of the lists.
+
 ## Speed
 
 ### Sums and multiples on bn254, and P-256

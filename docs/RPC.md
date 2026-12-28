@@ -262,7 +262,7 @@ tools/beside-geth.py ./ethblood --seed 1 --blocks 40 --questions 300  # with Doc
 - The packages' own tests have round trips of headers, blocks and hex over random values, wrong requests of each kind, and 6,000 random requests over all methods, which may fail only with the codes that the specifications have.
 - `enginetest` sends the official tests through the handlers as JSON, with the database on files in memory. After each test it compares the accounts and slots with the expected state, by `eth_getProof`, and checks the proofs against the state root. `--all` says why a test was skipped.
 - `--examples` compares each answer with the one in execution-apis. The example chain begins before Osaka, and this client can't run those blocks. So Ethereum's specification in Python runs them first (`example_states.py`), and the client gets the changed accounts of each block, whose roots it checks.
-- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, plays a hostile caller, changes right requests at random, reads while a block with 50 million gas is built and imported, and kills the client with SIGKILL.
+- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, reads while a block with 50 million gas is built and imported, and kills the client with SIGKILL.
 
 `tools/network.py` and `tools/traffic.py` are for a network with real consensus clients, see below. [STATUS.md](STATUS.md) has the results.
 

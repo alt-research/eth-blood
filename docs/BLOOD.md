@@ -99,3 +99,24 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **glibc keeps gigabytes.** The runtime sets glibc's threshold for `mmap` to 32 MiB once, so every buffer below that lives in the heap of a thread, which keeps it. With 151 threads and answers of 2 to 30 MB, the client held 5.3 GB, and 1.7 GB with `MALLOC_ARENA_MAX=4`. `std.mem.trim_heap` would have to be called again and again. `pkg/heap` sets the limits with three lines of C instead, after the runtime has made its own settings.
 - **`http` copies a whole answer twice and forgets it early.** What a `WorkerHandler` replies goes into the reactor's buffer, which keeps its size, and from there into the connection's queue. `on_close` comes right after that, before the first byte is sent. `Outcome.Pull` copies only small pieces, and its `on_close` comes when all has been sent, but the connection ends with it.
 - **A closure parameter that is called in a loop within `try` or within another closure** passes `blood check`, and `blood build` refuses it: "[lower] unsupported ownership: BIR ownership rule UseUninit". There is no small example yet. A service in place of the parameter works.
+- **Two functions that call each other through closures** pass `blood check`, and `blood build` refuses them: "unsupported link: bad_callback". `pkg/roots` hands on names that were made before instead of a closure that makes them.
+
+  ```
+  fn even(n: u64, other: |u64| -> bool) -> bool { if n == 0 { true } else { other(n - 1) } }
+  fn odd(n: u64) -> bool { if n == 0 { false } else { even(n - 1) { m => odd(m) } } }
+  ```
+- **A function with `fails E` for its callback can't need `std.tasks.Tasks` as well**: "undeclared_failure … use a callback contract that permits forwarding", at the caller. Without `needs` it is fine. So `run_block` in `pkg/chain`, whose callback reads the state, ends before the roots, and `compare` makes them on all cores.
+
+  ```
+  fn many(items: Vec<u64>) -> u64 needs { std.tasks.Tasks } { let all = std.tasks.par_map(items) { it => it + 1 }; all[0] }
+  fn both(mut sum: u64, read: |mut u64| -> () fails E) -> u64 needs { std.tasks.Tasks } fails { E } {
+      read(mut sum)?
+      many([sum])
+  }
+  fn try_it(n: u64) -> u64 needs { std.tasks.Tasks } fails { std.NotFound } {
+      let sum = n
+      both(mut sum) { mut x => if x == 9 { fail std.NotFound {} }; x += 1 }?     // refused here
+  }
+  ```
+- **A function can't be the default value of a parameter.** The EVM has `read_transaction` and `read_transaction_by`, and the first calls the second with its own function.
+- **A private method of a private struct can't be called from another file of the package**, not even by a test ("no method"), though a private function can. `look_at` in `pkg/seek` is a function for that reason.
