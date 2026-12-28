@@ -1,0 +1,310 @@
+/// The client among other nodes, with a chain that does what a test tells it
+namespace peers
+
+priv struct Told { hash: uint.U256, parent: uint.U256, number: u64, block: Vec<u8>, is_run: bool }
+
+priv struct Tale {
+    blocks: Vec<Told>
+    heads: rpc.Heads
+    /// Blocks with this number and above are invalid, or can't be checked.
+    bad_from: u64
+    unchecked_from: u64
+    imports: u64
+    pool: Vec<Vec<u8>>
+}
+
+/// A block without transactions. `branch` makes it another one than its brothers.
+priv fn tale_block(parent: uint.U256, number: u64, branch: u8) -> (uint.U256, Vec<u8>) {
+    let zero = uint.U256.ZERO
+    let none: Vec<Vec<u8>> = []
+    let header = rpc.Header {
+        parent_hash: parent, ommers_hash: rpc.NO_OMMERS, coinbase: zero, state_root: zero, transactions_root: rpc.NO_TRIE,
+        receipts_root: rpc.NO_TRIE, bloom: Vec.zeroed_u8(256), difficulty: zero, number, gas_limit: 30_000_000, gas_used: 0,
+        timestamp: 1000 + number, extra: [branch], random: zero, nonce: 0, base_fee: .Some(uint.U256.from_u64(7)),
+        withdrawals_root: .Some(rpc.NO_TRIE), blob_gas_used: .Some(0), excess_blob_gas: .Some(0), beacon_root: .Some(zero),
+        requests_hash: .Some(rpc.hash_requests([])), access_list_hash: .None, slot: .None,
+    }
+    let bytes = header.encode()
+    (evm.keccak(bytes), rpc.as_block(bytes, [], .Some(move none)))
+}
+
+/// Blocks in a row, on `parent`
+priv fn tale_blocks(parent: uint.U256, first: u64, count: u64, branch: u8) -> Vec<Told> {
+    let out: Vec<Told> = []
+    let at = parent
+    for i in 0..count {
+        let (hash, block) = tale_block(at, first + i, branch)
+        out.push(Told { hash, parent: at, number: first + i, block: move block, is_run: false })
+        at = hash
+    }
+    out
+}
+
+priv fn new_tale() -> Tale {
+    let first = tale_blocks(uint.U256.ZERO, 0, 1, 0)
+    let hash = first[0].hash
+    first[0].is_run = true
+    Tale {
+        blocks: move first, heads: rpc.Heads { head: rpc.Place { hash, number: 0 }, safe: .None, finalized: .None }, bad_from: 1000,
+        unchecked_from: 1000, imports: 0, pool: [],
+    }
+}
+
+priv fn Tale.find(t: Tale, hash: uint.U256) -> Option<u64> { t.blocks.find_index { it => it.hash == hash } }
+
+priv fn Tale.on_line(t: Tale, number: u64) -> Option<uint.U256> {
+    let at = t.heads.head.hash
+    for _ in 0..1000 {
+        let i = t.find(at) ?? return .None
+        if t.blocks[i].number == number { return .Some(at) }
+        at = t.blocks[i].parent
+    }
+    .None
+}
+
+priv fn no_tale() -> rpc.Unavailable { rpc.Unavailable { why: "not in this tale" } }
+
+priv layer Telling(t: std.sync.Shared<std.sync.Mutex<Tale>>): rpc.Chain {
+    fn network() -> rpc.Network {
+        rpc.Network { chain_id: 7, amsterdam: 5000, blobs: [rpc.Blobs { from: 0, schedule: evm.OSAKA }, rpc.Blobs { from: 4000, schedule: evm.OSAKA }] }
+    }
+    fn heads() -> rpc.Heads { t.with_mutex { m => m.heads } }
+    fn progress() -> Option<rpc.Progress> { .None }
+    fn peers() -> u64 { 0 }
+    fn nodes() -> rpc.Nodes { rpc.Nodes { own: .None, others: [] } }
+    fn known(hash: uint.U256) -> rpc.Known fails { rpc.Unavailable } { t.with_mutex { m => if m.find(hash) is .Some(_) { .Valid } else { .Unknown } } }
+    fn block(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } {
+        t.with_mutex { m => if m.find(hash) is .Some(i) { .Some(m.blocks[i].block.clone()) } else { .None } }
+    }
+    fn header(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } {
+        t.with_mutex { m => if m.find(hash) is .Some(i) { .Some(std.slice.to_vec(rpc.header_bytes(m.blocks[i].block) ?? [])) } else { .None } }
+    }
+    fn hash_at(number: u64) -> Option<uint.U256> fails { rpc.Unavailable } { t.with_mutex { m => m.on_line(number) } }
+    fn receipts(hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { rpc.Unavailable } {
+        // One of a kind, with a filter of zeros
+        let items: Vec<u8> = [1, 0x82, 0x52, 0x08]
+        evm.push_bytes(mut items, Vec.zeroed_u8(256))
+        items.push(0xc0)
+        let one: Vec<u8> = [2]
+        one.append_copy(evm.as_list(items))
+        t.with_mutex { m => if m.find(hash) is .Some(_) { .Some([one.clone()]) } else { .None } }
+    }
+    fn find(_transaction: uint.U256) -> Option<rpc.Found> fails { rpc.Unavailable } { .None }
+    fn import(block: [u8]) -> rpc.Imported fails { rpc.Unavailable } {
+        let h = rpc.read_header(rpc.header_bytes(block) ?? []) ?? fail no_tale()
+        let hash = evm.keccak(rpc.header_bytes(block) ?? [])
+        t.with_mutex { m =>
+            m.imports += 1
+            if m.find(hash) is .Some(_) { return .Valid }
+            if m.find(h.parent_hash) is .None { return .NotChecked("no parent") }
+            if h.number >= m.unchecked_from { return .NotChecked("the tale says so") }
+            if h.number >= m.bad_from { return .Invalid { latest_valid: .Some(h.parent_hash), why: "the tale says so" } }
+            m.blocks.push(Told { hash, parent: h.parent_hash, number: h.number, block: std.slice.to_vec(block), is_run: true })
+            .Valid
+        }
+    }
+    fn set_heads(heads: rpc.Heads) fails { rpc.Unavailable } { t.with_mutex { m => m.heads = heads } }
+    fn seek(_named: rpc.Named) -> bool fails { rpc.Unavailable } { false }
+    fn account(_at: uint.U256, _address: uint.U256) -> Option<rpc.Account> fails { rpc.Unavailable } { fail no_tale() }
+    fn slot(_at: uint.U256, _address: uint.U256, _key: uint.U256) -> uint.U256 fails { rpc.Unavailable } { fail no_tale() }
+    fn code(_at: uint.U256, _address: uint.U256) -> Vec<u8> fails { rpc.Unavailable } { fail no_tale() }
+    fn prove(_at: uint.U256, _address: uint.U256, _keys: Vec<uint.U256>) -> rpc.Proof fails { rpc.Unavailable } { fail no_tale() }
+    fn call(_at: uint.U256, _message: rpc.Call) -> rpc.Outcome fails { rpc.Unavailable, rpc.Refused } { fail no_tale() }
+    fn estimate(_at: uint.U256, _message: rpc.Call) -> rpc.Estimate fails { rpc.Unavailable, rpc.Refused } { fail no_tale() }
+    fn build(_parent: uint.U256, _attributes: rpc.Attributes) -> rpc.Built fails { rpc.Unavailable } { fail no_tale() }
+    fn send(transaction: [u8]) -> uint.U256 fails { rpc.Unavailable, rpc.Refused } {
+        if transaction[1] == 0xc1 { fail rpc.Refused { why: "never", is_wrong: true } }
+        if transaction[1] == 0xc2 { fail rpc.Refused { why: "not now" } }
+        t.with_mutex { m => m.pool.push(std.slice.to_vec(transaction)) }
+        evm.keccak(transaction)
+    }
+    fn waiting(_hash: uint.U256) -> Option<Vec<u8>> { .None }
+    fn whole(hash: uint.U256) -> Option<Vec<u8>> {
+        t.with_mutex { m =>
+            for it in m.pool { if evm.keccak(it) == hash { return .Some(it.clone()) } }
+            .None
+        }
+    }
+    fn waits() -> Vec<rpc.Waits> {
+        t.with_mutex { m =>
+            let all: Vec<rpc.Waits> = []
+            for it in m.pool { all.push(rpc.Waits { hash: evm.keccak(it), kind: it[0], size: it.len() }) }
+            all
+        }
+    }
+    fn next_nonce(_address: uint.U256) -> Option<u64> { .None }
+    fn blobs(_hashes: Vec<uint.U256>) -> Vec<Option<rpc.BlobAndProofs>> { [] }
+}
+
+/// Something with a chain that has only its first block
+priv fn with_tale(body: |Office, std.sync.Shared<std.sync.Mutex<Tale>>, uint.U256| -> () fails E) fails { E, NoStart } {
+    let tale = std.sync.Shared.new_mutex<Tale>(new_tale())
+    defer std.sync.Shared.release_mutex(move tale)
+    let first = tale.with_mutex { m => m.blocks[0].hash }
+    let office = provide { Telling(tale) } { Office.open([7; 16])? }
+    defer Office.close(move office)
+    body(office, tale, first)?
+}
+
+priv fn named(head: uint.U256) -> rpc.Named { rpc.Named { head, safe: uint.U256.ZERO, finalized: uint.U256.ZERO } }
+
+/// What the server says when the consensus client names a head
+priv fn choose(o: Office, head: uint.U256) -> str needs { rpc.Chain } fails { rpc.Unavailable } {
+    if o.known(head)? is .Unknown && !o.seek(named(head))? { return "syncing" }
+    match o.known(head)? {
+        .Valid => {
+            let number = o.at_desk { d => if d.find(bytes_of(head)) is .Some(i) { d.recent[i].facts.number } else { 0 } }
+            o.choose(rpc.Heads { head: rpc.Place { hash: head, number }, safe: .None, finalized: .None })?
+            "valid"
+        }
+        .Invalid(latest_valid) => if latest_valid is .Some(it) { "invalid after ${rpc.word(it)}" } else { "invalid" }
+        _ => "syncing"
+    }
+}
+
+priv fn wanted(o: Office) -> Option<uint.U256> {
+    o.at_desk { d => if d.want is .Some(it) { .Some(word_of(it)) } else { .None } }
+}
+
+test "a head from far ahead" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            let blocks = tale_blocks(first, 1, 80, 1)
+            // The newest payload comes without its parent, and then the choice.
+            assert office.take_given(blocks[79].block)? is .NotChecked(_)
+            assert wanted(office) is .None && choose(office, blocks[79].hash)? == "syncing"
+            assert wanted(office) == .Some(blocks[78].hash)
+            assert office.at_desk { d => d.progress() } == .Some(rpc.Progress { from: 0, at: 0, to: 80 })
+            for i in 0..78 { assert office.add_fetched(blocks[i].block) == .Fine }
+            // The head has gone along, in steps.
+            assert rpc.Chain.heads().head.number == 64
+            office.arrive()?
+            assert rpc.Chain.heads().head.number == 64
+            assert office.add_fetched(blocks[78].block) == .Fine
+            office.arrive()?
+            assert rpc.Chain.heads().head == rpc.Place { hash: blocks[79].hash, number: 80 }
+            assert office.at_desk { d => d.progress() } is .None && choose(office, blocks[79].hash)? == "valid"
+        }
+    }? }
+}
+
+test "an older goal never takes the place of a newer one" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            let (a, b) = (tale_blocks(first, 1, 5, 1), tale_blocks(first, 1, 6, 2))
+            assert choose(office, a[4].hash)? == "syncing"
+            for it in a { assert office.add_fetched(it.block) == .Fine }
+            // Before anybody follows it, the consensus client gives another branch.
+            for it in b { assert office.take_given(it.block)? is .Valid }
+            assert choose(office, b[5].hash)? == "valid"
+            office.arrive()?
+            assert rpc.Chain.heads().head.hash == b[5].hash
+            // A goal that is replaced on the way
+            let more = tale_blocks(b[5].hash, 7, 9, 2)
+            assert choose(office, more[8].hash)? == "syncing" && choose(office, more[3].hash)? == "syncing"
+            for i in 0..4 { assert office.add_fetched(more[i].block) == .Fine }
+            office.arrive()?
+            assert rpc.Chain.heads().head.hash == more[3].hash
+        }
+    }? }
+}
+
+test "a goal behind an invalid block" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            tale.with_mutex { m => m.bad_from = 4 }
+            let blocks = tale_blocks(first, 1, 9, 1)
+            assert office.take_given(blocks[8].block)? is .NotChecked(_) && choose(office, blocks[8].hash)? == "syncing"
+            for i in 0..3 { assert office.add_fetched(blocks[i].block) == .Fine }
+            assert office.add_fetched(blocks[3].block) == .Bad
+            office.hear(net.News.NotFetched { hash: bytes_of(blocks[7].hash), why: .Bad }, 0)
+            let after = "invalid after ${rpc.word(blocks[2].hash)}"
+            assert choose(office, blocks[8].hash)? == after && choose(office, blocks[7].hash)? == after
+            // What comes after it is invalid too, and nobody runs it.
+            let next = tale_blocks(blocks[8].hash, 10, 1, 1)
+            let count = tale.with_mutex { m => m.imports }
+            assert office.take_given(next[0].block)? is .Invalid { latest_valid: .Some(it), .. } && it == blocks[2].hash
+            assert tale.with_mutex { m => m.imports } == count && choose(office, next[0].hash)? == after
+        }
+    }? }
+}
+
+test "a goal behind a block that this client can't check" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            tale.with_mutex { m => m.unchecked_from = 3 }
+            let blocks = tale_blocks(first, 1, 5, 1)
+            assert choose(office, blocks[4].hash)? == "syncing"
+            assert office.add_fetched(blocks[0].block) == .Fine && office.add_fetched(blocks[1].block) == .Fine
+            assert office.add_fetched(blocks[2].block) == .NotChecked && wanted(office) is .None
+            // Never valid, and never invalid
+            assert choose(office, blocks[4].hash)? == "syncing"
+        }
+    }? }
+}
+
+test "payloads that wait have a limit" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            let blocks = tale_blocks(first, 1, 100, 1)
+            for i in 1..100 { assert office.take_given(blocks[i].block)? is .NotChecked(_) }
+            assert office.at_desk { d => d.held.len() } == MOST_HELD
+            assert choose(office, blocks[99].hash)? == "syncing"
+            assert wanted(office) == .Some(blocks[99 - MOST_HELD].hash)
+            // All that wait run at once when the block before them is here.
+            for i in 0..100 - MOST_HELD { assert office.take_given(blocks[i].block)? is .Valid }
+            assert choose(office, blocks[99].hash)? == "valid" && office.at_desk { d => d.held.len() } == 0
+        }
+    }? }
+}
+
+test "what other nodes get" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            let blocks = tale_blocks(first, 1, 200, 1)
+            for it in blocks { assert office.take_given(it.block)? is .Valid }
+            assert choose(office, blocks[199].hash)? == "valid"
+            office.refresh()?
+            provide { Served(office) } {
+                let s = net.Chain.status()
+                assert s.network == 7 && s.range.latest == 200 && s.range.hash == bytes_of(blocks[199].hash) && s.fork.next == 4000
+                assert net.Chain.accepts(s.fork) && !net.Chain.accepts(wire.ForkId { hash: 5, next: 0 })
+                // The first ones aren't in memory any more.
+                for i in [0u64, 1, 70, 71, 72, 150, 199] {
+                    let hash = bytes_of(blocks[i].hash)
+                    assert net.Chain.hash_at(i + 1) == .Some(hash) && net.Chain.has(hash)
+                    let header = net.Chain.header(hash) ?? []
+                    let body = net.Chain.body(hash) ?? []
+                    assert std.crypto.keccak256(header) == hash && net.join_block(header, body)? == blocks[i].block
+                    // Kind, status, gas and logs, but no filter
+                    assert net.Chain.receipts(hash) == .Some([[0xc6, 2, 1, 0x82, 0x52, 0x08, 0xc0]])
+                }
+                assert net.Chain.hash_at(201) is .None && net.Chain.header([9; 32]) is .None && net.Chain.body([9; 32]) is .None
+                assert net.Chain.receipts([9; 32]) is .None && !net.Chain.has([9; 32])
+            }
+        }
+    }? }
+}
+
+test "transactions from other nodes" {
+    provide { std.sys.Host } { with_tale { office, tale, first =>
+        provide { Telling(tale) } {
+            provide { Served(office) } {
+                let good: Vec<u8> = [2, 0xc3, 1, 2, 3]
+                let it = net.announce(good) ?? wire.Announced { kind: 0, size: 0, hash: [0; 32] }
+                assert net.Chain.lacks(it) && net.Chain.offer(good) == .New && net.Chain.offer(good) == .Known
+                assert !net.Chain.lacks(it) && net.Chain.pending(9) == [it] && net.Chain.pooled(it.hash) == .Some(good)
+                assert net.Chain.offer([2, 0xc1, 5]) == .Bad && net.Chain.offer([2, 0xc2, 5, 5]) == .Refused
+                // Not again, for a while
+                assert net.Chain.offer([2, 0xc2, 5, 5]) == .Refused && net.Chain.offer([]) == .Bad
+                let refused = net.announce([2, 0xc2, 5, 5]) ?? it
+                assert !net.Chain.lacks(refused)
+                office.at_desk { d => d.now += SEEN_TIME + 1 }
+                assert net.Chain.lacks(refused)
+                // None at all while blocks are missing
+                assert choose(office, uint.U256.from_u64(99))? == "syncing" && !net.Chain.lacks(refused)
+            }
+            assert !first.is_zero()
+        }
+    }? }
+}

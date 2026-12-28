@@ -187,6 +187,8 @@ fn Office.add_fetched(o: Office, block: [u8]) -> net.Added needs { rpc.Chain, st
                 }
                 o.step_ahead(facts)?
                 if is_wanted { o.ring() }
+                // The lock of the chain isn't fair: without a moment of rest, users would wait for many blocks.
+                o.rest(std.time.nanos(100_000))
                 .Fine
             }
             .Kept => .Fine
@@ -212,12 +214,16 @@ fn Office.add_fetched(o: Office, block: [u8]) -> net.Added needs { rpc.Chain, st
     }
 }
 
-/// On the way to a goal, the head goes along with every block that comes right after it. So what users ask about the head
-/// stays near the state on the disk, and other nodes hear how far this one is.
+/// On the way to a goal, the head goes along with the blocks that come after it. So what users ask about the head stays near
+/// the state on the disk, and other nodes hear how far this one is.
 priv fn Office.step_ahead(o: Office, facts: net.Facts) needs { rpc.Chain } fails { rpc.Unavailable } {
+    if (o.at_desk { d => d.follow_trail(facts) }) is .None {
+        let is_after = o.comes_after_head(facts)?
+        o.at_desk { d => d.trail = .Some((facts.hash, is_after)) }
+    }
     o.turn.with_mutex { _ =>
-        let is_next = o.at_desk { d => d.goal is .Some(_) && d.tip.hash == facts.parent }
-        if !is_next { return }
+        let is_due = o.at_desk { d => d.goal is .Some(_) && d.trail == .Some((facts.hash, true)) && facts.number >= d.tip.number + STEP }
+        if !is_due { return }
         let old = rpc.Chain.heads()
         o.move_head(rpc.Heads {
             head: rpc.Place { hash: word_of(facts.hash), number: facts.number }, safe: old.safe, finalized: old.finalized,
@@ -225,9 +231,22 @@ priv fn Office.step_ahead(o: Office, facts: net.Facts) needs { rpc.Chain } fails
     }
 }
 
+/// Whether the head is among the blocks right before this one, as after a start with a few blocks more than the head
+priv fn Office.comes_after_head(o: Office, facts: net.Facts) -> bool needs { rpc.Chain } fails { rpc.Unavailable } {
+    let tip = o.at_desk { d => d.tip }
+    let at = facts
+    for _ in 0..2 * STEP {
+        if at.parent == tip.hash { return true }
+        if at.number <= tip.number { return false }
+        let .Some(header) = rpc.Chain.header(word_of(at.parent))? else { return false }
+        at = net.read_facts(header) ?? return false
+    }
+    false
+}
+
 /// The wanted block may be here. Then those that wait for it can run, and the head can move to where the consensus client
 /// wanted it.
-priv fn Office.arrive(o: Office) needs { rpc.Chain } fails { rpc.Unavailable, jsonrpc.RpcError } {
+fn Office.arrive(o: Office) needs { rpc.Chain } fails { rpc.Unavailable, jsonrpc.RpcError } {
     let has_come = o.at_desk { d => std.mem.replace(mut d.has_come, false) }
     if !has_come { return }
     let .Some(goal) = (o.at_desk { d => d.goal }) else { return }
@@ -245,7 +264,7 @@ priv fn Office.arrive(o: Office) needs { rpc.Chain } fails { rpc.Unavailable, js
 }
 
 /// Brings the hashes of the last blocks and the transactions up to the head.
-priv fn Office.refresh(o: Office) needs { rpc.Chain } fails { rpc.Unavailable } {
+fn Office.refresh(o: Office) needs { rpc.Chain } fails { rpc.Unavailable } {
     let (is_moved, tip) = o.at_desk { d => (std.mem.replace(mut d.is_moved, false), d.tip) }
     if !is_moved { return }
     let new: Vec<(u64, [u8; 32])> = []

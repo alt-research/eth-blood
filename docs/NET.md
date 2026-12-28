@@ -2,7 +2,7 @@
 
 How eth-blood finds other nodes and what it exchanges with them: devp2p with RLPx, discovery v4, `eth/69` to `eth/71` and `snap/1`.
 
-**The client doesn't use this yet.** `apps/ethblood` has no chain behind `net.Chain` so far, see [what is missing](#what-the-client-still-needs). `apps/peer` is a node with its chain in memory, to try all of it against other clients.
+`apps/ethblood` uses it: [in the client](#in-the-client) says how, and with which options. `apps/peer` is a node with its chain in memory, to try all of it against other clients.
 
 | Package | What it has |
 |---|---|
@@ -11,6 +11,7 @@ How eth-blood finds other nodes and what it exchanges with them: devp2p with RLP
 | `pkg/testcurve` | `keys.Curve` on the EVM's own curve code. Only for tests, since its steps depend on the key |
 | `pkg/wire` | Everything that has a form on the wire: handshake, frames, Hello, node records, packets of discovery, fork identifiers, messages of `eth` and `snap`. It does no input or output |
 | `pkg/net` | The node: whom it calls, what it answers and asks, all limits, the sockets and the tasks |
+| `pkg/peers` | The client's own chain among other nodes: what they get, what is fetched, and who goes first |
 | `apps/peer` | The node to try things with |
 
 ## How a node works
@@ -47,6 +48,48 @@ provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, secp256k1.Native, curv
 Blocks are fetched from the wanted one back, by hash. So nobody can make this node keep headers that don't lead to a block that its user has asked for. Bodies follow from the oldest block on, from several nodes at once.
 
 Transactions are only announced, never sent unasked. This node asks one of those who have a transaction, and the next one only if that one doesn't give it.
+
+## In the client
+
+```sh
+ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex \
+    --listen 0.0.0.0:30303 --public 203.0.113.5 --peers enode://..,enode://.. --bootnodes enode://.. --discovery on
+```
+
+| Option | What it does | Without it |
+|---|---|---|
+| `--listen ADDRESS:PORT` | Where other nodes can call | 127.0.0.1, at any free port: nobody outside this machine |
+| `--public ADDRESS` | The address that others hear, if it isn't the one of `--listen` | The one of `--listen` |
+| `--peers NODES` | Nodes to stay connected with | None |
+| `--bootnodes NODES` | Looks for nodes, beginning with these | None |
+| `--discovery on` | Looks for nodes, beginning with those that it knows from before | It looks for none |
+
+At 127.0.0.1 it talks only to nodes on the same machine, and at a private address, or 0.0.0.0 without `--public`, also to those in private networks. With a public address it calls private ones only if `--peers` names them.
+
+`node.key` in the folder is the node's key, which only its owner can read, and `nodes.txt` has up to 100 nodes that have answered. So a node is the same after a restart, and finds others without anybody's help. `admin_nodeInfo` gives its name, `admin_peers` the connected nodes, and `eth_syncing` and `net_peerCount` have real numbers.
+
+### Blocks that are missing
+
+The consensus client names a head with `forkchoiceUpdated`, and it isn't here. Then the client answers `SYNCING` and fetches: headers from that head back to a block that it has, then bodies, and it runs the blocks in order. Every block runs in the same way as one of the consensus client, so nothing is ever called valid that wasn't run.
+
+- Payloads whose parents are missing wait in memory, up to 64 blocks or 64 MiB. What is fetched is the block before the first of them. So the newest block needs no other node that has it already.
+- `newPayload` alone fetches nothing. A payload that nobody makes the head could be anything.
+- If a newer head is named meanwhile, that one counts. What is fetched already is of use for it, also on another branch.
+- On the way, the head goes along every 32 blocks. After a crash, the client goes on from there.
+- When the wanted block is here, the last `forkchoiceUpdated` is weighed again, by the same rules as one that comes just then. The next one gets `VALID`.
+- If a block on the way is invalid, the head that was named is `INVALID`, with the last valid block. If this client can't check one, the answer stays `SYNCING`.
+- If no node has the block for a minute, it is given up and wanted again 2 seconds later, for as long as the consensus client wants it.
+
+Transactions are taken only while no block is missing, since before that nobody can say whether they are of use.
+
+### Who goes first
+
+`live.Node` has one lock, and a block holds it while it runs. Geth, Reth, Nethermind and Erigon read their databases beside a writer, so nobody waits there. eth-rattle has one lock as well, and lets the consensus layer go before everybody else. This client does it like eth-rattle, with more in memory:
+
+1. The task that has the sockets never asks the chain. What it needs at once is on a desk (`pkg/peers/desk.blood`) with a lock of its own: the head, the hashes of the last 1,024 blocks, and what the pool has.
+2. Answers about the last 128 blocks come from there too, up to 64 MiB.
+3. Older things are read from the chain by one task at a time, one thing for each time the lock is taken. So a payload waits for at most one such read.
+4. Blocks that were fetched, and transactions from others, wait while the consensus client wants something. The signature and the proofs of blobs are checked before the lock is taken.
 
 ## Everything from outside is hostile
 
@@ -99,16 +142,14 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 
 ## What the client still needs
 
-1. **A chain behind `net.Chain`**, over `live.Node` and the store. All of its functions may be called from several tasks at once. Headers, bodies, receipts, fork identifiers and the pool are there already in some form.
-2. **Parts of old states** for `snap/1`: leaves of a trie in the order of their keys from any key on, for the last 128 blocks, with the nodes on the way to a key. Without them `row` says that the state isn't here, which is allowed, and other nodes ask somebody else.
-3. **A driver for the sync by snapshots**: which ranges to ask, and how to repair the tries when the state changes meanwhile. `apps/peer/tour.blood` shows the questions, but holds everything in memory.
-4. **The node's key and the nodes that it knows** in a file, so that they are the same after a restart.
+1. **Parts of old states** for `snap/1`: leaves of a trie in the order of their keys from any key on, for the last 128 blocks, with the nodes on the way to a key. Without them `row` says that the state isn't here, which is allowed, and other nodes ask somebody else.
+2. **A driver for the sync by snapshots**: which ranges to ask, and how to repair the tries when the state changes meanwhile. `apps/peer/tour.blood` shows the questions, but holds everything in memory.
 
 ## Tests
 
 ```sh
 export LIBRARY_PATH="$PWD/.native/secp256k1"
-blood test pkg/keys; blood test pkg/wire; blood test pkg/net; blood test pkg/curve
+blood test pkg/keys; blood test pkg/wire; blood test pkg/net; blood test pkg/curve; blood test pkg/peers
 ```
 
 | What | From where |
@@ -121,6 +162,10 @@ blood test pkg/keys; blood test pkg/wire; blood test pkg/net; blood test pkg/cur
 | Curve | `pkg/curve` and `pkg/testcurve` agree on 200 random keys, hashes and signatures |
 
 The rest are nodes with each other: in memory, on a simulated network that cuts, delays and loses things, and over 127.0.0.1. Some of them lie, flood, say nothing, or send random changes of right messages.
+
+### Clients with each other
+
+`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. It also sends transactions with and without blobs from one client to the other.
 
 ### Beside eth-rattle
 

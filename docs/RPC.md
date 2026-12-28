@@ -7,7 +7,7 @@ blood build ethblood.main -o ethblood
 
 This starts the client on a network that begins with Osaka. The genesis file has Geth's format, and `apps/ethblood/dev-genesis.json` is an example. It listens on 127.0.0.1 only: port 8551 is for the consensus client (`--engine-port`), port 8545 for everybody else on this machine (`--port`). If there is no file with the secret, one is made that only its owner can read. `--gas-limit` is what the blocks that it builds aim at, 60 million if it isn't given.
 
-It has no connection to other nodes yet. A block whose parent isn't here gets `SYNCING`, and the consensus client has to send the parents itself.
+A block whose parent isn't here gets `SYNCING`. Once `forkchoiceUpdated` names it or one after it, the client fetches what is missing from other nodes, see [NET.md](NET.md#in-the-client).
 
 ## Packages
 
@@ -108,13 +108,12 @@ The limit on runs is there because the EVM can't ask for state while it runs, so
 ## Known gaps
 
 - One lock is around the whole node. Reads wait while a block is imported, and the other way round. An older block's proof moves the state back and forward again under that lock.
-- The first transaction with blobs loads the trusted setup, which takes about 1.7 s, and the node waits for it. After that the proofs of six blobs take 0.03 s. The EVM's contract has a setup of its own, so it is in memory twice.
+- The first transaction with blobs loads the trusted setup, which takes about 1.7 s. Only that transaction waits for it. After that the proofs of six blobs take 0.03 s. The EVM's contract has a setup of its own, so it is in memory twice.
 - The safe and the finalized block aren't kept over a restart. The consensus client sends them again with its next `forkchoiceUpdated`.
 - Only networks that begin with Osaka. A genesis file with a later start of Osaka is refused.
 - A block on an old parent moves the state back to it, however far that is, at about 4.5 ms for each block on a laptop. 1,200 blocks back and forward again work. -38006 for reorganizations that are too deep isn't used.
-- `eth_syncing` is always `false` and `net_peerCount` 0, until the network is connected. `rpc.Chain` has `progress` and `peers` for that.
 
-What this part needs from others: state that the EVM asks for while it runs (core), and blocks and transactions from other nodes (net). For the latter, `live.Node.import` takes a block's bytes and `live.Node.send` a transaction's.
+What this part needs from others: state that the EVM asks for while it runs (core).
 
 ## Tests
 
