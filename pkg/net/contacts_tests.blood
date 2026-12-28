@@ -1,0 +1,117 @@
+/// Whom a node calls and when, and how many it takes from where
+namespace net
+
+priv fn public_node() -> Node needs { keys.Curve, std.sys.Random } fails { std.NotFound } {
+    let n = some_node(1, 1000)?
+    // This curve is for tests, and so a node with it stays on its own machine unless a test says otherwise.
+    assert n.settings.reach == .Machine
+    n.settings.reach = .Public
+    n
+}
+
+priv fn address(text: str) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse(text)? }
+
+test "a node that doesn't answer is called less and less often" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(80, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let n = public_node()?
+            n.add_contact(some_key(2)?.public, address("8.8.8.8:30303")?, false)
+            let times: Vec<u64> = []
+            // One day
+            for second in 1..86_401 {
+                n.tick(1000 + second * 1000)
+                for _ in n.calls() { times.push(second) }
+            }
+            // At once, then after 30 to 37 seconds, then after twice as long, and at last every 30 to 37 minutes.
+            assert times[0] == 1 && times[1] >= 31 && times[1] <= 39
+            for i in 2..times.len() {
+                let (pause, last) = (times[i] - times[i - 1], times[i - 1] - times[i - 2])
+                assert pause <= 2252 && (pause > last || pause >= 1800)
+            }
+            assert times.len() > 40 && times.len() < 60
+
+            // A new address is a new chance, and the node itself is never called.
+            n.add_contact(n.public(), address("8.8.8.8:30303")?, true)
+            assert n.contact_count() == 1
+        }
+    }
+}
+
+test "which calls come first, and how many" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let n = public_node()?
+        n.settings.most_called = 6
+        for i in 0..20 { n.add_contact([10 + i.to_u8(); 64], address("8.8.${i}.1:30303")?, false) }
+        n.add_contact([1; 64], address("192.168.0.1:30303")?, true)
+        // Only somebody whom the user names can be at such an address.
+        n.add_contact([2; 64], address("192.168.0.2:30303")?, false)
+        n.add_contact([3; 64], address("8.8.4.4:0")?, false)
+        assert n.contact_count() == 21
+        let calls = n.calls()
+        assert calls[0].public == [1; 64]
+        assert calls.len() <= 6
+        for i in 1..calls.len() { assert !calls[i].is_named }
+
+        // All places for contacts taken: one that never answered makes room, and one that was never called doesn't.
+        let full = public_node()?
+        for i in 0..MOST_CONTACTS {
+            let key: [u8; 64] = [5; 64]
+            std.bytes.store_u64_be_slice(mut key, 0, i)
+            full.add_contact(key, address("9.${i / 256}.${i % 256}.1:30303")?, false)
+        }
+        full.add_contact([1; 64], address("8.8.8.8:30303")?, false)
+        assert full.contact_count() == MOST_CONTACTS
+        assert !full.contacts.any({ it => it.public == [1; 64] })
+        let called = full.calls()[0].public
+        full.add_contact([1; 64], address("8.8.8.8:30303")?, false)
+        assert full.contact_count() == MOST_CONTACTS
+        assert full.contacts.any({ it => it.public == [1; 64] })
+        let _ = called
+    }
+}
+
+test "how many can come from one address, one network, and at once" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(81, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let n = public_node()?
+            // The same address has to wait for 30 seconds. IPv6 has so many addresses that a whole network counts as one.
+            assert n.open(1, address("8.8.8.8:1")?, .None)
+            assert !n.open(2, address("8.8.8.8:2")?, .None)
+            n.lost(1)
+            assert !n.open(3, address("8.8.8.8:3")?, .None)
+            n.tick(1000 + CALL_AGAIN + 1)
+            assert n.open(4, address("8.8.8.8:4")?, .None)
+            assert !n.open(5, address("224.0.0.1:5")?, .None)
+            assert !n.open(6, address("10.0.0.1:6")?, .None)
+            n.lost(4)
+
+            // At most ten from one network of 256 addresses
+            let taken: u64 = 0
+            for i in 0..40 { if n.open(100 + i, address("9.9.9.${i + 1}:1")?, .None) { taken += 1 } }
+            assert taken == MOST_BESIDE
+            taken = 0
+            for i in 0..40 { if n.open(200 + i, address("[2a01:4f8:$i::1]:1")?, .None) { taken += 1 } }
+            assert taken == MOST_BESIDE
+
+            // Those who don't say who they are take only so many places, and only for ten seconds.
+            for i in 0..100 { let _ = n.open(300 + i, address("9.${i}.1.1:1")?, .None) }
+            assert n.peers.len() == MOST_STARTING
+            assert !n.open(500, address("7.7.7.7:1")?, .None)
+            n.tick(1000 + 2 * CALL_AGAIN)
+            for conn in 100..500 { if n.is_over(conn) { n.lost(conn) } }
+            n.tick(1000 + 2 * CALL_AGAIN + 5000)
+            for conn in 100..500 { if n.is_over(conn) { n.lost(conn) } }
+            assert n.peers.is_empty()
+            assert n.open(501, address("7.7.7.7:1")?, .None)
+
+            // A node that stops takes nobody any more.
+            n.leave()
+            assert !n.open(502, address("7.7.7.8:1")?, .None)
+            assert n.calls().is_empty()
+        }
+    }
+}

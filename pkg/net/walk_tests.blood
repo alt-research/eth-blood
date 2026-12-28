@@ -1,0 +1,133 @@
+/// Fetching blocks when something is wrong with them, or with those who have them
+namespace net
+
+/// A node with a short chain wants the last block of a longer one, from another node, and this comes of it. `change` can
+/// make the longer chain wrong.
+priv fn outcome_of(seed: u64, fate: Option<(u64, Added)>, target: Option<[u8; 32]>, change: (mut Memory) -> ()) -> (News, u64)
+    needs { keys.Curve, std.sys.Random } fails { std.NotFound, wire.Bad }
+{
+    let chain = some_chain(seed, 40, 2)?
+    let short = first_part(chain, 5)?
+    short.fate = fate
+    let last = target ?? chain.blocks[40].facts.hash
+    change(mut chain)
+    let a = std.sync.Shared.new_mutex<Memory>(move chain)
+    defer std.sync.Shared.release_mutex(move a)
+    let b = std.sync.Shared.new_mutex<Memory>(move short)
+    defer std.sync.Shared.release_mutex(move b)
+    let p = new_pair(seed)?
+    p.pass(a, b, 2)
+    let _ = heard(mut p.b)
+    provide { Chain.Memory(b.share()) } { p.b.want_block(last) }
+    p.pass(a, b, 1500)
+    let out: Option<News> = .None
+    let news = heard(mut p.b)
+    for it in move news {
+        match it {
+            .Fetched(hash) => { if out is .None { out = .Some(News.Fetched(hash)) } },
+            .NotFetched { hash, why } => { if out is .None { out = .Some(News.NotFetched { hash, why }) } },
+            _ => {},
+        }
+    }
+    assert p.b.fetching() == .None
+    ((move out).get()?, height(b))
+}
+
+test "blocks that can't be had, and why" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let (news1, count1) = outcome_of(70, .None, .None, { _ => {} })?
+        assert news1 is .Fetched(_) && count1 == 40
+
+        // A block that nobody has
+        let (news2, count2) = outcome_of(71, .None, .Some([7; 32]), { _ => {} })?
+        assert news2 is .NotFetched { why: .Missing, .. } && count2 == 5
+
+        // A block that breaks a rule: those before it are fine, and stay.
+        let (news3, count3) = outcome_of(72, .Some((20, Added.Bad)), .None, { _ => {} })?
+        assert news3 is .NotFetched { why: .Bad, .. } && count3 == 19
+
+        // One that this client can't judge
+        let (news4, count4) = outcome_of(73, .Some((6, Added.NotChecked)), .None, { _ => {} })?
+        assert news4 is .NotFetched { why: .NotChecked, .. } && count4 == 5
+
+        // A chain that begins with another block, from a node that says otherwise
+        let other = some_chain(75, 12, 1)?
+        let last = other.blocks[12].facts.hash
+        let (news5, count5) = outcome_of(74, .None, .Some(last), { m => {
+            for it in other.blocks { m.blocks.push(copy_block(it)) }
+        } })?
+        assert news5 is .NotFetched { why: .OtherChain, .. } && count5 == 5
+    }
+}
+
+priv fn copy_block(b: MemoryBlock) -> MemoryBlock {
+    MemoryBlock { facts: b.facts, header: b.header.clone(), body: b.body.clone(), receipts: b.receipts.clone() }
+}
+
+/// A body like others, but of none of the blocks: one old transaction that isn't much of one
+priv fn other_body() -> Vec<u8> { [0xc5, 0xc2, 0xc1, 0x05, 0xc0, 0xc0] }
+
+test "a body that isn't the block's, and nobody else to ask" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let (news, count) = outcome_of(76, .None, .None, { m => {
+            m.blocks[30].body = other_body()
+        } })?
+        // Those before it are in, since they were right.
+        assert news is .NotFetched { why: .Missing, .. } && count == 29
+    }
+}
+
+test "of several nodes, one lies and one goes away" {
+    provide {
+        testcurve.Slow, Callers.Machine, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(),
+        std.sim.NetEnv, std.sim.SimRandom,
+    } {
+        std.sim.Env.seed(9)
+        let chain = some_chain(77, 900, 1)?
+        let last = chain.blocks[900].facts.hash
+        let false_one = first_part(chain, 900)?
+        for i in 1..901 { if i % 7 == 0 { false_one.blocks[i].body = other_body() } }
+        let short = first_part(chain, 0)?
+        let right = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move right)
+        let wrong = std.sync.Shared.new_mutex<Memory>(move false_one)
+        defer std.sync.Shared.release_mutex(move wrong)
+        let mine = std.sync.Shared.new_mutex<Memory>(move short)
+        defer std.sync.Shared.release_mutex(move mine)
+        let a = Host.open(some_key(1)?, some_plan(0, false, [], []))?
+        let b = Host.open(some_key(2)?, some_plan(0, false, [], []))?
+        let c = Host.open(some_key(3)?, some_plan(0, false, [], []))?
+        let own = Host.open(some_key(4)?, some_plan(0, false, [], [neighbor(a), neighbor(b), neighbor(c)]))?
+        let rounds: u64 = 0
+        while own.node.ready().len() < 3 && rounds < 1000 {
+            rounds += 1
+            go(mut a, right, 5)
+            go(mut b, right, 5)
+            go(mut c, wrong, 5)
+            go(mut own, mine, 5)
+        }
+        assert own.node.ready().len() == 3
+        provide { Chain.Memory(mine.share()) } { own.node.want_block(last) }
+        let is_gone = false
+        while height(mine) < 900 && rounds < 20_000 {
+            rounds += 1
+            if !is_gone && height(mine) > 200 {
+                provide { Chain.Memory(right.share()) } { a.close() }
+                is_gone = true
+            }
+            if !is_gone { go(mut a, right, 5) }
+            go(mut b, right, 5)
+            go(mut c, wrong, 5)
+            go(mut own, mine, 5)
+        }
+        assert is_gone && height(mine) == 900
+        let is_caught = false
+        for it in heard(mut own.node) {
+            if it is .Gone { note, is_theirs: false, .. } { if note == "a body that nobody asked for" { is_caught = true } }
+        }
+        assert is_caught
+        provide { Chain.Memory(right.share()) } { b.close() }
+        provide { Chain.Memory(wrong.share()) } { c.close() }
+        provide { Chain.Memory(mine.share()) } { own.close() }
+    }
+}

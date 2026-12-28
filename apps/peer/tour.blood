@@ -1,0 +1,262 @@
+/// Fetches all that another node has, and checks it: blocks, receipts, and the state after the last one
+namespace peer
+
+/// What comes next
+@derive(Copy, Eq, Show)
+enum Stage { Blocks, Receipts, Accounts, Slots, Codes, Over, Failed }
+
+struct Tour {
+    /// The last block to fetch, if there is anything to fetch
+    want: Option<[u8; 32]>
+    /// The blocks whose states to fetch, the next one first
+    states: Vec<u64>
+    stage: Stage
+    /// The question that waits for an answer
+    asked: Option<(u64, u64)>
+    /// How many blocks have their receipts, or how many accounts have their slots
+    done: u64
+    from: [u8; 32]
+    /// The first receipts of the next block, if they don't fit one answer
+    part: Vec<Vec<u8>>
+    /// How many blocks came in parts
+    in_parts: u64
+    slots: Vec<wire.Leaf>
+    state: net.MemoryState
+    codes: Vec<[u8; 32]>
+    /// Transactions that were there when this was last said
+    pooled: u64
+    until: u64
+}
+
+/// An account as the trie has it: the root of its slots, and the hash of its code
+priv fn read_account(value: [u8]) -> ([u8; 32], [u8; 32]) fails { wire.Bad } {
+    let l = wire.List.open(value)?
+    l.skip()?
+    l.skip()?
+    (l.hash()?, l.hash()?)
+}
+
+/// The items of a list, each with its head
+priv fn parts_of(list: [u8]) -> Vec<Vec<u8>> fails { wire.Bad } {
+    let l = wire.List.open(list)?
+    let out: Vec<Vec<u8>> = []
+    while !l.is_done() { out.push(std.slice.to_vec(l.raw()?)) }
+    out
+}
+
+priv fn joined(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for it in items { out.push_bytes(it) }
+    out
+}
+
+/// The key after this one, or nothing after the last one
+priv fn after(key: [u8; 32]) -> Option<[u8; 32]> {
+    let out = key
+    let i: u64 = 32
+    while i > 0 {
+        i -= 1
+        if out[i] < 0xff {
+            out[i] += 1
+            return .Some(out)
+        }
+        out[i] = 0
+    }
+    .None
+}
+
+priv const LAST: [u8; 32] = [0xff; 32]
+priv const BLOCKS_AT_ONCE: u64 = 100
+priv const ACCOUNTS_AT_ONCE: u64 = 20
+priv const CODES_AT_ONCE: u64 = 20
+
+/// Asks for the next part, or goes on to the next stage if there is none.
+fn Tour.ask(mut t: Tour, mut h: net.Host, chain: std.sync.Shared<std.sync.Mutex<net.Memory>>) needs { std.sys.Stdio } {
+    let ready = h.node.ready()
+    if ready.is_empty() || t.asked is .Some(_) { return }
+    let conn = ready[0].0
+    let question: Option<net.Question> = match t.stage {
+        .Receipts => {
+            let start = t.done
+            let hashes: Vec<[u8; 32]> = chain.with_mutex { m =>
+                let out: Vec<[u8; 32]> = []
+                for i in start..std.num.min(start + BLOCKS_AT_ONCE, m.blocks.len()) { out.push(m.blocks[i].facts.hash) }
+                out
+            }
+            if hashes.is_empty() { .None } else { .Some(net.Question.Receipts { hashes: move hashes, first: t.part.len() }) }
+        },
+        .Accounts => .Some(net.Question.Accounts { root: t.state.root, from: t.from, to: LAST, size: 20_000 }),
+        .Slots => t.next_slots(),
+        .Codes => {
+            let hashes: Vec<[u8; 32]> = []
+            for i in t.state.codes.len()..std.num.min(t.state.codes.len() + CODES_AT_ONCE, t.codes.len()) { hashes.push(t.codes[i]) }
+            if hashes.is_empty() { .None } else { .Some(net.Question.Codes(move hashes)) }
+        },
+        _ => return,
+    }
+    let .Some(it) = move question else { return t.next_stage(chain) }
+    if h.node.ask(conn, move it) is .Some(id) { t.asked = .Some((conn, id)) }
+}
+
+/// The slots of the next accounts that have any
+priv fn Tour.next_slots(mut t: Tour) -> Option<net.Question> {
+    let accounts: Vec<[u8; 32]> = []
+    let roots: Vec<[u8; 32]> = []
+    let i = t.done
+    while i < t.state.accounts.len() && accounts.len() < ACCOUNTS_AT_ONCE {
+        let root = try { read_account(t.state.accounts[i].value)?.0 } catch { wire.Bad { .. } => net.root_of([]) }
+        if root != net.root_of([]) {
+            accounts.push(t.state.accounts[i].key)
+            roots.push(root)
+        }
+        i += 1
+    }
+    if accounts.is_empty() { return .None }
+    // In the middle of an account, only that one is asked for.
+    if t.from != [0; 32] {
+        accounts.truncate(1)
+        roots.truncate(1)
+    }
+    .Some(net.Question.Slots { root: t.state.root, accounts: move accounts, roots: move roots, from: t.from, to: LAST, size: 20_000 })
+}
+
+fn Tour.next_stage(mut t: Tour, chain: std.sync.Shared<std.sync.Mutex<net.Memory>>) needs { std.sys.Stdio } {
+    let next: Stage = match t.stage {
+        .Blocks => .Receipts, .Receipts => if t.states.is_empty() { .Over } else { .Accounts }, .Accounts => .Slots,
+        .Slots => .Codes, .Codes => if t.states.len() < 2 { .Over } else { .Accounts }, .Over => .Over, .Failed => .Failed,
+    }
+    let count = chain.with_mutex { m => m.blocks.len() }
+    match t.stage {
+        .Blocks => std.sys.Stdio.eprintln("fetched ${count - 1} blocks, and each has the body that its header names"),
+        .Receipts => {
+            std.sys.Stdio.eprintln("fetched the receipts of ${count - 1} blocks, ${t.in_parts} of them in parts, and each has the root in its header")
+            t.start_state(chain)
+        },
+        .Accounts => std.sys.Stdio.eprintln("fetched ${t.state.accounts.len()} accounts"),
+        .Slots => std.sys.Stdio.eprintln("fetched the slots of ${t.state.slots.len()} accounts"),
+        .Codes => {
+            std.sys.Stdio.eprintln("fetched ${t.state.codes.len()} codes")
+            t.check_state(chain)
+            if t.stage == .Failed { return }
+            t.states = std.slice.to_vec(t.states[1..])
+            t.start_state(chain)
+        },
+        _ => {},
+    }
+    t.stage = next
+    t.done = 0
+    t.from = [0; 32]
+    if next == .Over { std.sys.Stdio.eprintln("has all of it") }
+}
+
+/// Forgets the last state and starts with the next one, if there is one.
+priv fn Tour.start_state(mut t: Tour, chain: std.sync.Shared<std.sync.Mutex<net.Memory>>) {
+    if t.states.is_empty() { return }
+    let number = t.states[0]
+    let root: [u8; 32] = [0; 32]
+    chain.with_mutex { m => if number < m.blocks.len() { root = m.blocks[number].facts.state } }
+    t.state = net.MemoryState { root, accounts: [], slots: [], codes: [] }
+    t.codes = []
+}
+
+/// Works out the roots again from all the parts together, and lets others ask for the state.
+priv fn Tour.check_state(mut t: Tour, chain: std.sync.Shared<std.sync.Mutex<net.Memory>>) needs { std.sys.Stdio } {
+    if net.root_of(t.state.accounts) != t.state.root { return t.fail_with("the accounts don't have the state's root") }
+    let with_slots: u64 = 0
+    for it in t.state.accounts {
+        let (root, _) = try { read_account(it.value)? } catch { wire.Bad { .. } => return t.fail_with("a broken account") }
+        if root == net.root_of([]) { continue }
+        with_slots += 1
+        let key = it.key
+        let .Some(k) = t.state.slots.find_index { one => one.account == key } else { return t.fail_with("slots are missing") }
+        if net.root_of(t.state.slots[k].leaves) != root { return t.fail_with("slots don't have their account's root") }
+    }
+    if with_slots != t.state.slots.len() { return t.fail_with("slots of an account without any") }
+    std.sys.Stdio.eprintln("the state has the root in the header of block ${t.states[0]}")
+    let state = net.MemoryState { root: t.state.root, accounts: net.copy_leaves(t.state.accounts), slots: [], codes: t.state.codes.clone() }
+    for it in t.state.slots { state.slots.push(net.MemorySlots { account: it.account, leaves: net.copy_leaves(it.leaves) }) }
+    chain.with_mutex { m => m.states.push(move state) }
+}
+
+fn Tour.fail_with(mut t: Tour, why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("FAILED: $why")
+    t.stage = .Failed
+}
+
+/// Takes an answer. Whatever `net` hasn't checked itself is checked here.
+fn Tour.take(mut t: Tour, move reply: net.Reply, chain: std.sync.Shared<std.sync.Mutex<net.Memory>>) needs { std.sys.Stdio } {
+    match move reply {
+        .Receipts { lists, is_cut } => {
+            let start = t.done
+            if lists.is_empty() { return t.fail_with("no receipts") }
+            for i in 0..lists.len() {
+                let items = parts_of(lists[i]) ?? return t.fail_with("receipts that aren't a list")
+                if i == lists.len() - 1 && is_cut {
+                    if items.is_empty() { return t.fail_with("a part without any receipt") }
+                    if t.part.is_empty() { t.in_parts += 1 }
+                    for it in items { t.part.push(it.clone()) }
+                    break
+                }
+                let all = std.mem.take(mut t.part)
+                for it in items { all.push(it.clone()) }
+                let whole: Vec<u8> = []
+                wire.push_list(mut whole, joined(all))
+                let k = start + i
+                let is_right = chain.with_mutex { m =>
+                    if k >= m.blocks.len() || !net.are_receipts_of(m.blocks[k].facts, whole) { return false }
+                    m.blocks[k].receipts = all.clone()
+                    true
+                }
+                if !is_right { return t.fail_with("block $k has another root of receipts than those that came") }
+                t.done += 1
+            }
+        },
+        .Accounts { leaves, has_more } => {
+            for it in leaves {
+                let (_, code) = try { read_account(it.value)? } catch { wire.Bad { .. } => return t.fail_with("a broken account") }
+                if code != std.crypto.keccak256([]) && !t.codes.contains(code) { t.codes.push(code) }
+            }
+            let last: Option<[u8; 32]> = if leaves.is_empty() { .None } else { after(leaves[leaves.len() - 1].key) }
+            for it in leaves { t.state.accounts.push(wire.Leaf { key: it.key, value: it.value.clone() }) }
+            match last {
+                .Some(key) if has_more => t.from = key,
+                _ => t.next_stage(chain),
+            }
+        },
+        .Slots { accounts, has_more } => t.take_slots(accounts, has_more),
+        .Codes(codes) => {
+            for it in codes {
+                let .Some(code) = it else { return t.fail_with("a code is missing") }
+                t.state.codes.push(code.clone())
+            }
+        },
+        .NoState => t.fail_with("the other node doesn't have the state"),
+        _ => t.fail_with("another answer than the one that was asked for"),
+    }
+}
+
+priv fn Tour.take_slots(mut t: Tour, accounts: Vec<Vec<wire.Leaf>>, has_more: bool) needs { std.sys.Stdio } {
+    let k: u64 = 0
+    while k < accounts.len() {
+        if t.done >= t.state.accounts.len() { return t.fail_with("slots of more accounts than there are") }
+        let account = t.state.accounts[t.done]
+        let root = try { read_account(account.value)?.0 } catch { wire.Bad { .. } => return t.fail_with("a broken account") }
+        if root == net.root_of([]) {
+            t.done += 1
+            continue
+        }
+        for it in accounts[k] { t.slots.push(wire.Leaf { key: it.key, value: it.value.clone() }) }
+        k += 1
+        if k == accounts.len() && has_more {
+            let next: Option<[u8; 32]> = if t.slots.is_empty() { .None } else { after(t.slots[t.slots.len() - 1].key) }
+            let .Some(from) = next else { return t.fail_with("more slots after the last one") }
+            t.from = from
+            return
+        }
+        let key = account.key
+        let leaves = std.mem.take(mut t.slots)
+        t.state.slots.push(net.MemorySlots { account: key, leaves: move leaves })
+        t.done += 1
+        t.from = [0; 32]
+    }
+}

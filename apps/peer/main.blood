@@ -1,0 +1,201 @@
+/// `peer --first FILE --network N [--forks TIME,TIME,..] [--port N] [--peer enode://..]... [--want HASH] [--states N,N,..]
+/// [--send FILE] [--find] [--workers N] [--seconds N]`
+///
+/// `--first` names a file with the header of the first block, in base 16. With `--want`, the program fetches the chain up to
+/// that block with its receipts, and with `--states` also the states after the blocks with these numbers. It serves all it has until the time is over.
+/// `--send` names a file with transactions in base 16, one in each line. Everything stays on this machine: it listens at
+/// 127.0.0.1, and calls no other address.
+namespace peer
+
+struct NoStart { why: str }
+
+const USAGE: str = "usage: peer --first FILE --network N [--forks TIME,..] [--port N] [--peer NODE].. [--want HASH] [--states N,..] [--send FILE] [--find] [--workers N] [--seconds N]"
+
+struct Wishes {
+    first: str = ""
+    network: u64 = 0
+    forks: Vec<u64> = []
+    port: u16 = 0
+    peers: Vec<wire.Neighbor> = []
+    want: Option<[u8; 32]> = .None
+    states: Vec<u64> = []
+    send: str = ""
+    is_finding: bool = false
+    workers: u64 = 2
+    seconds: u64 = 10
+}
+
+priv fn number_of(name: str, text: str, most: u64) -> u64 fails { NoStart } {
+    let n = std.num.parse_u64(text) ?? fail NoStart { why: "$name isn't a number: $text" }
+    if n > most { fail NoStart { why: "$name is too high: $text" } }
+    n
+}
+
+priv fn numbers_of(name: str, text: str) -> Vec<u64> fails { NoStart } {
+    let out: Vec<u64> = []
+    for it in std.text.split(text, ",") { out.push(number_of(name, it, std.u64.MAX)?) }
+    out
+}
+
+/// Bytes in base 16, with or without "0x"
+priv fn bytes_of(text: str) -> Vec<u8> fails { NoStart } {
+    let part = std.text.trim(text)
+    let digits = if part.starts_with("0x") { "${part[2..]}" } else { "$part" }
+    std.enc.hex_decode_vec(digits) ?? fail NoStart { why: "not in base 16" }
+}
+
+fn read_wishes(args: Vec<str>) -> Wishes fails { NoStart } {
+    let w = Wishes {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name: view str = args[i]
+        i += 1
+        match name {
+            "--find" => {
+                w.is_finding = true
+                continue
+            },
+            _ => {},
+        }
+        if i == args.len() { fail NoStart { why: USAGE } }
+        let value: view str = args[i]
+        i += 1
+        match name {
+            "--first" => w.first = "$value",
+            "--network" => w.network = number_of(name, value, std.u64.MAX)?,
+            "--forks" => w.forks = numbers_of(name, value)?,
+            "--states" => w.states = numbers_of(name, value)?,
+            "--port" => w.port = number_of(name, value, 65535)?.to_u16(),
+            "--peer" => w.peers.push(wire.Neighbor.parse(value) ?? fail NoStart { why: "not a node's name: $value" }),
+            "--want" => {
+                let hash = bytes_of(value)?
+                if hash.len() != 32 { fail NoStart { why: "not a hash: $value" } }
+                w.want = .Some(keys.take_32(hash))
+            },
+            "--send" => w.send = "$value",
+            "--workers" => w.workers = number_of(name, value, 32)?,
+            "--seconds" => w.seconds = number_of(name, value, 1_000_000)?,
+            _ => fail NoStart { why: "unknown setting $name\n$USAGE" },
+        }
+    }
+    if w.first.is_empty() || w.workers == 0 { fail NoStart { why: USAGE } }
+    w
+}
+
+/// Goes on with the tour after each round, says what happens, and ends the program when the time is over.
+layer Guided(
+    move tour: std.sync.Shared<std.sync.Mutex<Tour>>,
+    move chain: std.sync.Shared<std.sync.Mutex<net.Memory>>,
+): net.Guide needs { std.sys.Stdio, std.sys.Clock } {
+    fn go_on(mut h: net.Host) -> bool {
+        let t = move tour.with_mutex { m => std.mem.replace(mut m, Tour.empty()) }
+        let news = std.mem.take(mut h.node.news)
+        for it in move news { t.hear(move it, chain) }
+        t.ask(mut h, chain)
+        t.say_pool(chain)
+        let goes_on = std.sys.Clock.now() < t.until
+        tour.with_mutex { m => m = move t }
+        goes_on
+    }
+}
+
+priv fn Tour.hear(mut t: Tour, move it: net.News, chain: std.sync.Shared<std.sync.Mutex<net.Memory>>) needs { std.sys.Stdio } {
+    match move it {
+        .Connected { client, version, .. } => std.sys.Stdio.eprintln("connected with $client, eth/$version"),
+        .Gone { why, note, is_theirs, .. } => {
+            t.asked = .None
+            std.sys.Stdio.eprintln("gone: $why $note${if is_theirs { ", by the other node" } else { "" }}")
+        },
+        .Answer { id, reply, .. } => {
+            if t.asked is .Some((_, asked)) && asked == id {
+                t.asked = .None
+                t.take(move reply, chain)
+            }
+        },
+        .Unanswered { id, .. } => {
+            if t.asked is .Some((_, asked)) && asked == id {
+                t.asked = .None
+                std.sys.Stdio.eprintln("no answer")
+            }
+        },
+        .Fetched(hash) => { if t.want == .Some(hash) && t.stage == .Blocks { t.next_stage(chain) } },
+        .NotFetched { why, .. } => t.fail_with("the block can't be fetched: $why"),
+    }
+}
+
+/// Says which transactions have come.
+priv fn Tour.say_pool(mut t: Tour, chain: std.sync.Shared<std.sync.Mutex<net.Memory>>) needs { std.sys.Stdio } {
+    let start = t.pooled
+    let all: Vec<wire.Announced> = chain.with_mutex { m =>
+        let out: Vec<wire.Announced> = []
+        for i in start..m.pool.len() { out.push(m.pool[i].it) }
+        out
+    }
+    for it in all { std.sys.Stdio.eprintln("transaction 0x${std.enc.hex_32(it.hash)}, kind ${it.kind}, ${it.size} bytes") }
+    t.pooled += all.len()
+}
+
+fn Tour.empty() -> Tour {
+    Tour {
+        want: .None, states: [], stage: .Over, asked: .None, done: 0, from: [0; 32], part: [], in_parts: 0, slots: [],
+        state: net.MemoryState { root: [0; 32], accounts: [], slots: [], codes: [] }, codes: [], pooled: 0, until: 0,
+    }
+}
+
+priv fn start(args: Vec<str>) -> bool
+    needs {
+        std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks,
+        keys.Curve, net.Callers,
+    } fails { NoStart }
+{
+    let w = read_wishes(args)?
+    let header = bytes_of(std.sys.Fs.read_text(w.first) ?? fail NoStart { why: "${w.first} can't be read" })?
+    let first = net.MemoryBlock.new(header, [0xc3, 0xc0, 0xc0, 0xc0], []) ?? fail NoStart { why: "${w.first} isn't a header" }
+    let memory = net.Memory.new(w.network, move first)
+    memory.forks = wire.Forks.new(memory.blocks[0].facts.hash, memory.blocks[0].facts.time, [], w.forks)
+    if !w.send.is_empty() {
+        let text = std.sys.Fs.read_text(w.send) ?? fail NoStart { why: "${w.send} can't be read" }
+        for line in std.text.lines(text) {
+            if line.is_empty() { continue }
+            let bytes = bytes_of(line)?
+            let .Some(it) = net.announce(bytes) else { fail NoStart { why: "${w.send} has something else than transactions" } }
+            memory.pool.push(net.Pooled { it, bytes: move bytes })
+        }
+    }
+    let own = keys.Key.fresh() ?? fail NoStart { why: "no random numbers" }
+    let settings = net.Settings.new(.Machine)
+    settings.name = "eth-blood/peer"
+    let plan = net.Plan {
+        settings: move settings, listen: std.sys.SocketAddr.localhost(w.port), outside: .None, is_finding: w.is_finding,
+        first: w.peers.clone(), named: w.peers.clone(),
+    }
+    let h = try { net.Host.open(own, move plan)? } catch { net.NoStart { why } => fail NoStart { why } }
+    let at = wire.Endpoint { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), udp: h.port(), tcp: h.port() }
+    std.sys.Stdio.eprintln("listens at ${wire.Neighbor { at, public: h.node.public() }.text()}")
+    let tour = Tour.empty()
+    tour.until = std.sys.Clock.now() + w.seconds * 1_000_000_000
+    tour.states = w.states.clone()
+    tour.want = w.want
+    if w.want is .Some(_) { tour.stage = .Blocks }
+    let chain = std.sync.Shared.new_mutex<net.Memory>(move memory)
+    defer std.sync.Shared.release_mutex(move chain)
+    let shared = std.sync.Shared.new_mutex<Tour>(move tour)
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { net.Chain.Memory(chain.share()), Guided(shared.share(), chain.share()) } {
+        if w.want is .Some(hash) { h.node.want_block(hash) }
+        try { h.run(w.workers)? } catch { net.NoStart { why } => fail NoStart { why } }
+        h.close()
+    }
+    shared.with_mutex { t => t.stage == .Over }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, secp256k1.Native, curve.Native, net.Callers.Live } {
+        try { if start(std.os.args())? { 0 } else { 1 } } catch {
+            NoStart { why } => {
+                std.sys.Stdio.eprintln("peer: $why")
+                2
+            },
+        }
+    }
+}
