@@ -7,8 +7,8 @@ namespace live
 priv fn with_node<T: ?Discard>(
     shared: std.sync.Shared<std.sync.Mutex<Node>>, run: |mut Node| -> T fails E,
 ) -> T fails { E, rpc.Unavailable } {
-    let is_broken = std.sync.Shared.with_mutex(shared) { mut n => n.is_broken }
-    if is_broken { fail cannot("the database has a fault, and the client has to start again") }
+    let fault = std.sync.Shared.with_mutex(shared) { mut n => fault_of(n.front) }
+    if !fault.is_empty() { fail cannot(move fault) }
     std.sync.Shared.with_mutex(shared, run)?
 }
 
@@ -33,7 +33,7 @@ pub fn keep_house(
         let now = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
         quiet = if now == before { quiet + 1 } else { 0 }
         before = now
-        try { store.rest_tables(states, quiet >= 4)? } catch { store.Broken { .. } => cant_write(shared) }
+        try { store.rest_tables(states, quiet >= 4)? } catch { store.Broken { .. } => cant_write(shared, "a table can't be written to the disk") }
     }
 }
 
@@ -44,14 +44,23 @@ priv fn signers_of(shared: std.sync.Shared<std.sync.Mutex<Node>>) -> std.sync.Sh
 priv fn let_go_of(move signers: std.sync.Shared<senders.Table>) { std.sync.Shared.release(move signers) }
 
 /// Brings each block to the disk right after its answer, beside `keep_house` and as long as it. If that fails, the client takes no more
-/// blocks. Says once if the disk is slower than the blocks, so that they have to wait for it.
-pub fn keep_safe(shared: std.sync.Shared<std.sync.Mutex<Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, say: |str| -> ())
-    needs { std.sys.Fs, std.sys.Clock } {
+/// blocks. Says once if the disk is slower than the blocks, so that they have to wait for it, and once if the database has a fault.
+pub fn keep_safe(
+    shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>,
+    say: |str| -> (),
+) needs { std.sys.Fs, std.sys.Clock } {
     store.set_syncer(states, true)
     defer store.set_syncer(states, false)
-    let has_said = false
+    let (has_said, has_failed) = (false, false)
     while !std.tasks.scope_cancelled() {
-        let is_done = try { !store.sync_soon(states)? } catch { store.Broken { .. } => { cant_write(shared); true } }
+        let is_done = try { !store.sync_soon(states)? } catch {
+            store.Broken { .. } => { cant_write(shared, "the log can't be written to the disk, and its last blocks may be lost"); true }
+        }
+        let fault = if has_failed { "" } else { fault_of(front) }
+        if !fault.is_empty() {
+            has_failed = true
+            say("$fault. It takes no more blocks until then")
+        }
         if !has_said && store.ahead(states).1 > 0 {
             has_said = true
             say("the disk is slower than the blocks, so one had to wait for it. This happens when ${store.MOST_AHEAD} of them, or ${store.MOST_BYTES_AHEAD >> 20} MB, aren't on it yet")
@@ -63,15 +72,14 @@ pub fn keep_safe(shared: std.sync.Shared<std.sync.Mutex<Node>>, states: std.sync
 /// Merges files when there are too many, beside `keep_house` and as long as it.
 pub fn keep_files(shared: std.sync.Shared<std.sync.Mutex<Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>) needs { std.sys.Fs, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
-        let is_done = try { !store.rest_merges(states)? } catch { store.Broken { .. } => { cant_write(shared); true } }
+        let is_done = try { !store.rest_merges(states)? } catch { store.Broken { .. } => { cant_write(shared, "a file can't be written to the disk"); true } }
         if is_done { std.sys.Clock.sleep(std.time.millis(50)) }
     }
 }
 
 /// The node remembers a fault of the housekeeping, and everybody who asks for something hears of it.
-priv fn cant_write(shared: std.sync.Shared<std.sync.Mutex<Node>>) needs { std.sys.Fs, std.sys.Clock } {
-    let _ = std.sync.Shared.with_mutex(shared) { mut n => n.failed("the state can't be written") }
-    std.sys.Clock.sleep(std.time.millis(1000))
+priv fn cant_write(shared: std.sync.Shared<std.sync.Mutex<Node>>, what: str) {
+    let _ = std.sync.Shared.with_mutex(shared) { mut n => n.failed(what) }
 }
 
 pub layer NodeChain(
@@ -90,7 +98,7 @@ pub layer NodeChain(
     fn nodes() -> rpc.Nodes { rpc.Nodes { own: .None, others: [] } }
     fn connect(_node: str) fails { rpc.Refused } { fail rpc.Refused { why: "this client doesn't talk to other nodes" } }
     fn known(hash: uint.U256) -> rpc.Known fails { rpc.Unavailable } {
-        if std.sync.Shared.with_mutex(front, { mut f => f.knows(hash) }) { return .Valid }
+        if std.sync.Shared.with_mutex(front, { mut f => f.fault.is_empty() && f.knows(hash) }) { return .Valid }
         with_node(shared) { mut n => n.known(hash)? }?
     }
     fn block(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } {

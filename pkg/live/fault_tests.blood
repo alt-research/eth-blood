@@ -1,0 +1,122 @@
+/// What the consensus client hears when the disk fails
+namespace live
+
+/// How the disk is: well, or it takes no sync, has no room left, or takes only a part of what is written.
+const WELL: u64 = 0
+const NO_SYNC: u64 = 1
+const FULL: u64 = 2
+const SHORT: u64 = 3
+
+priv layer FailingFs(how: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let is = std.sync.Shared.with(how) { it => it.load(.Acquire) }
+        if is == FULL { fail std.sys.io_of(std.os.ENOSPC, "a file") }
+        std.sys.Fs.write_at(fd, at, if is == SHORT { bytes[..bytes.len / 2] } else { bytes })?
+    }
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sync.Shared.with(how, { it => it.load(.Acquire) }) == NO_SYNC { fail std.sys.io_of(std.os.EIO, "a file") }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    ..
+}
+
+/// Builds an empty block after this one and gives it to the client.
+priv fn next_block(parent: uint.U256, number: u64) -> (uint.U256, Vec<u8>, rpc.Imported) needs { rpc.Chain } fails { rpc.Unavailable } {
+    let wish = rpc.Attributes { timestamp: 12 * number + 1, random: uint.U256.ZERO, coinbase: uint.U256.ZERO, withdrawals: .Some([]), beacon_root: .Some(uint.U256.from_u64(5)) }
+    let built = rpc.Chain.build(parent, wish)?
+    let hash = evm.keccak(rpc.header_bytes(built.block) ?? fail cannot("a block that can't be read"))
+    (hash, built.block.clone(), rpc.Chain.import(built.block)?)
+}
+
+priv fn refusal<T>(done: std.Result<T, rpc.Unavailable>) -> str { if done is .Err(it) { it.why.clone() } else { "" } }
+
+/// Blocks 1 and 2 are valid. Then the disk fails, and the client is asked about the same blocks and the next one. Gives back block 2 and what
+/// the answers were.
+priv fn ask_while_broken(how: std.sync.Shared<std.sync.Atomic<u64>>, fault: u64, states: std.sync.Shared<std.sync.Mutex<store.Database>>) -> (uint.U256, Vec<str>)
+    needs { rpc.Chain, std.sys.Clock } fails { rpc.Unavailable } {
+    let (one, _, first) = next_block(rpc.Chain.heads().head.hash, 1)?
+    assert first is .Valid
+    rpc.Chain.set_heads(rpc.Heads { head: rpc.Place { hash: one, number: 1 }, safe: .None, finalized: .None })?
+    // Block 1 is on the disk before it fails.
+    while store.ahead(states).0 > 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+    let after = rpc.Attributes { timestamp: 37, random: uint.U256.ZERO, coinbase: uint.U256.ZERO, withdrawals: .Some([]), beacon_root: .Some(uint.U256.from_u64(5)) }
+    let (two, block, second) = next_block(one, 2)?
+    assert second is .Valid
+    let heads = rpc.Heads { head: rpc.Place { hash: two, number: 2 }, safe: .None, finalized: .None }
+    if fault == NO_SYNC {
+        std.sync.Shared.with(how) { it => it.store(fault, .Release) }
+        // The sync beside the answers finds it out, maybe before the choice is written.
+        let _ = refusal(try rpc.Chain.set_heads(heads))
+        while refusal(try rpc.Chain.known(two)).is_empty() { std.sys.Clock.sleep(std.time.millis(1)) }
+    } else {
+        rpc.Chain.set_heads(heads)?
+        // Nothing else writes now, so only the next block can find out.
+        std.sync.Shared.with(how) { it => it.store(fault, .Release) }
+        let _ = refusal(try next_block(two, 3))
+    }
+    // The disk is well again, but nobody can know what has become of the bytes.
+    std.sync.Shared.with(how) { it => it.store(WELL, .Release) }
+    let answers: Vec<str> = []
+    answers.push(refusal(try rpc.Chain.known(two)))
+    answers.push(refusal(try rpc.Chain.set_heads(heads)))
+    answers.push(refusal(try rpc.Chain.build(two, after)))
+    answers.push(refusal(try rpc.Chain.import(block)))
+    (two, move answers)
+}
+
+/// The client with its housekeeping, as in the program
+priv fn run_until_broken(
+    how: std.sync.Shared<std.sync.Atomic<u64>>, fault: u64, node: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>,
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, said: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> (uint.U256, Vec<str>) needs { rpc.Chain, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpc.Unavailable } {
+    let done = scope {
+        let keeper = fork { keep_safe(node, front, states, { text => std.sync.Shared.with_mutex(said) { mut it => it.push(text.clone()) } }) }
+        let out = try ask_while_broken(how, fault, states)
+        // Time enough to say it
+        std.sys.Clock.sleep(std.time.millis(300))
+        let _ = std.tasks.Task.cancel(move keeper)
+        move out
+    }
+    match move done { .Ok(it) => move it, .Err(e) => fail e }
+}
+
+test "after a disk that failed, nothing is valid until a new start, which says where it goes on" {
+    for fault in [NO_SYNC, FULL, SHORT] {
+        let how: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(WELL)
+        defer std.sync.Shared.release_atomic(move how)
+        let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer std.sync.Shared.release_mutex(move said)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, evm.NoCurves, NoBlobs } {
+            let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+            let options = Options { network: move network, secret: [7; 32], extra: [] }
+            let wrong = provide { FailingFs(how) } {
+                let (node, front, states) = Node.open("/chain", options.clone(), first)?.share()
+                let board = std.sync.Shared.new(rpc.Board.new(2))
+                let end = try {
+                    let (two, answers) = provide { NodeChain(node, front, states, board) } { run_until_broken(how, fault, node, front, states, said)? }
+                    let bad = ""
+                    for it in answers { if !it.contains("the database has a fault: ") || !it.ends_with("The client has to start again") { bad.push("'$it' ") } }
+                    if answers.len() != 4 { bad.push("${answers.len()} answers") }
+                    (two, move bad)
+                } catch {
+                    rpc.Unavailable { why } => (uint.U256.ZERO, why.clone())
+                }
+                std.sync.Shared.release(move board)
+                std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+                std.sync.Shared.release_mutex(move front)
+                store.let_go_of(move states)
+                move end
+            }
+            let (two, bad) = move wrong
+            assert bad == ""
+            let texts = std.sync.Shared.with_mutex(said) { mut it => it.clone() }
+            assert texts.len() == 1
+            assert texts[0].contains("the database has a fault: ") && texts[0].ends_with("It takes no more blocks until then")
+            let n = Node.open("/chain", move options, first)?
+            let (notes, head) = (n.notes.clone(), n.heads.head)
+            n.close()
+            assert notes[notes.len() - 1] == "goes on from block ${head.number}, ${rpc.word(head.hash)}"
+            assert head.hash == two || fault == NO_SYNC && head.number == 1
+        }
+    }
+}

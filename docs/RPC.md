@@ -98,6 +98,10 @@ The head, the safe and the finalized block are written down with each `forkchoic
 loses nothing, and a loss of power can take the last blocks, 16 at most. They are gone together with the choices that came after them, so the head, the safe and
 the finalized block are always blocks that are here.
 
+If the disk fails, whatever the consensus client asks for gets an error, "the database has a fault: ... The client has to start again", and nothing is `VALID`
+anymore, also no block that was valid before. The client doesn't end by itself, but it says the same once on stderr. When it starts again, it writes everything
+once more that no sync has covered, and says from which block it goes on ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)).
+
 If the folder was damaged or has lost something, the client says so on stderr when it starts, with one line for each: a gap in the log (what is behind it goes
 into a file), a batch that is cut off at its end, and a head, safe or finalized block that isn't there anymore. The index of transactions and the last choice are in the same
 database as the blocks. A damaged one isn't repaired: the client doesn't start, or it answers with errors. `tools/random-chains.py play ... --damage 40` changes the files 40 times for each chain and looks at that.
@@ -133,7 +137,7 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 | Blocks that a call, balance, slot or proof may lie before the head | 128 |
 | Time for the work on a request, or on a whole batch | 20 s |
 | Requests of the public port that take long and run at once | half of the processors, at most 8 |
-| Proofs of states before the last three (or 128), at once | 2 |
+| Proofs of states before the last three (or 128), at once, and those that wait for that | 2, and 4. The next one gets -32005 "too many proofs of old states at once, ask again in a few seconds" |
 | Answers of the public port longer than 64 KiB, all together, until they are sent | 512 MiB |
 | Time to send an answer longer than 1 MiB | 120 s, and 30 s without a byte |
 | Slots in one proof | 1,024 |
@@ -237,7 +241,7 @@ What one call takes at its peak beside what the client has anyway, on a server (
 ## Known gaps
 
 - A call that fails without a revert says why only if that happens within its first 50,000 opcodes. To find out, its beginning runs a second time, watched, which takes 10 ms at most on a server, also for all calls of an `eth_simulateV1` together. After that the error is "execution failed: it broke a rule or ran out of gas". So a loop that uses up its gas has other words than in Geth, and `eth_estimateGas` for it too. The EVM is to name the reason itself later, without a second run.
-- Old proofs beside many callers. Two are made at once, and they rest while blocks are at work. With 24 callers who never stop and a block every 0.2 s, 18 of 44 proofs of a state 120 blocks back ran into the limit of 20 s, where nearly each of these blocks changes 2,200 slots of the same contract. One alone takes 2 s. With a block every 12 s, as on the main network, the blocks aren't the reason anymore, but the two places are: the client makes 0.4 to 0.5 of these proofs a second, however many ask. With one caller all 72 came in time, with 4 callers 110 of 111, with 8 111 of 139, and with 24 114 of 345. `newPayload` took 98 to 109 ms at the median beside them, and 94 to 100 without them.
+- Old proofs beside many callers. Two are made at once, and they rest while blocks are at work. With 24 callers who never stop and a block every 0.2 s, 18 of 44 proofs of a state 120 blocks back ran into the limit of 20 s, where nearly each of these blocks changes 2,200 slots of the same contract. One alone takes 2 s. With a block every 12 s, as on the main network, the blocks aren't the reason anymore, but the two places are: the client makes 0.4 to 0.5 of these proofs a second, however many ask. With one caller all 72 came in time, with 4 callers 110 of 111, with 8 111 of 139, and with 24 114 of 345. Since then only four wait, and whoever comes when they do hears at once that there are too many. `newPayload` took 98 to 109 ms at the median beside them, and 94 to 100 without them.
 - A block still waits when more than 16 of them, or 64 MB, aren't on the disk yet. The client says so once on stderr. With syncs of 3 s and a block every 50 ms the longest answer took 3.0 s.
 - 13 ms of a block that writes 2,200 new slots go into the database's table in memory (6,314 entries, 1 MB), and nobody can read there meanwhile. Making the batch takes 0.7 ms, and the write to the log 0.8 ms. The sync after the answer takes 7 ms (`bigstate writes`, on a server).
 - The search for transactions that aren't among the last blocks, or nowhere at all, waits for the node.

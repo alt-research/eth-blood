@@ -346,6 +346,26 @@ The right client had 4,000 cuts with seeds 701 to 704 later that day, 673 of the
 | wasn't tried, since a port was taken | 1 | 0 |
 | answered wrongly | 0 | 0 |
 
+### A disk that fails
+
+```
+tools/bad-disk.py ETHBLOOD COUNT [SEED]
+```
+
+The blocks of a chain go to a client below which the disk fails at some moment: a small library stands before the C library's `pwrite`, `fdatasync` and `fsync`. A sync fails once, or all from then on, a write fails, the disk is full, or a write takes only half of its bytes. After that no answer may be `VALID`, although the disk may work again, and the client has to say once why. Then it ends by a kill or in an orderly way, and starts again: it has to go on from the last block that it chose, and to say so. The power goes twice, right before that new start and right after it. What the disk never got reads as zeros then. A byte counts as lost after a sync that failed, whatever later syncs say, until somebody writes it again, since that is what Linux does. After a loss of power the client has to have all blocks that a sync had covered, and after the new start also the one that it said it goes on from. It has to go on with the next blocks, and `--examine on` has to be content.
+
+| 29 December 2026, 400 cases with seed 2 | Cases | Of these, the disk lacked bytes before the new start | Wrong |
+|---|---:|---:|---:|
+| One sync fails | 80 | 46 | 0 |
+| All syncs fail from then on | 80 | 42 | 0 |
+| One write fails | 80 | 0 | 0 |
+| The disk is full from then on | 80 | 0 | 0 |
+| Half a write: the client writes the rest with a second call, and all goes on | 80 | 23 | 0 |
+
+The version before this test still called a block valid after the fault if it had been valid before and was among the last ones, and it said nothing on stderr. A version that doesn't write anything again at its start is wrong in 15 of 100 cases: a loss of power after the new start took up to three blocks that it had gone on from, and one folder didn't open anymore.
+
+`pkg/store/sync_tests.blood` has the same with simulated disks, at each write and sync in turn, at each size of a disk and with each write cut in half, and `pkg/live/fault_tests.blood` with the whole node.
+
 ### Whole files that come in, and ranges that go
 
 ```
@@ -385,7 +405,7 @@ Three faults were put into the database on purpose, one at a time. 600 cuts each
 
 ### Not covered
 
-- A drive that says it has written something and then loses it
+- A drive that says it has written something and then loses it. `tools/bad-disk.py` has a drive that says it couldn't
 - A chain with branches, and the snapshot sync. The latter has tests with kills (`tools/net_sync.py`)
 - Other file systems than one that keeps the order of names in a folder
 
