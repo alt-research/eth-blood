@@ -149,3 +149,51 @@ test "a block that is made here has at most 8 MiB" {
         n.close()
     }
 }
+
+/// Puts so many blocks onto the first one, and gives their hashes and that of the first.
+priv fn grow(node: std.sync.Shared<std.sync.Mutex<Node>>, first: uint.U256, count: u64) -> Vec<uint.U256>
+    needs { std.sys.Fs, std.tasks.Tasks, evm.Curves, BlobCheck } fails { rpc.Unavailable, evm.NotRlp } {
+    let all: Vec<uint.U256> = [first]
+    let signers = signers_of(node)
+    defer std.sync.Shared.release(move signers)
+    for number in 1..=count {
+        let hash = std.sync.Shared.with_mutex(node) { mut n =>
+            let gifts: Vec<evm.Withdrawal> = [evm.Withdrawal { index: number, validator: 1, address: uint.U256.from_u64(0x1234), amount: 1 }]
+            let built = n.build(all[number - 1], rpc.Attributes {
+                timestamp: 12 * number + 1, random: uint.U256.ZERO, coinbase: uint.U256.ZERO, withdrawals: .Some(gifts), beacon_root: .Some(uint.U256.from_u64(5)),
+            })?
+            assert n.import(read_arrived(built.block, signers)?)? is .Valid
+            let own = evm.keccak(rpc.header_bytes(built.block)?)
+            n.set_heads(rpc.Heads { head: rpc.Place { hash: own, number }, safe: .None, finalized: .None })?
+            own
+        }
+        all.push(hash)
+    }
+    all
+}
+
+test "the states of the last 128 blocks before the head are there" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, evm.NoCurves, NoBlobs } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+        let (node, front, states) = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?.share()
+        let board = std.sync.Shared.new(rpc.Board.new(1))
+        let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+        let failed = try {
+            let all = grow(node, head, 133)?
+            // Snapshots of the last three states are kept, and 128 blocks are the most from the oldest of them.
+            for (number, is_there) in [(1u64, false), (2, false), (3, true), (5, true), (133, true)] {
+                let got = try { prove_at(states, all[number], uint.U256.from_u64(0x1234), [], board, rpc.PATIENT)?.account } catch { rpc.Unavailable { .. } => .None }
+                assert (got is .Some(it) && it.balance == uint.U256.from_u64(1_000_000_000 * number)) == is_there
+            }
+            ""
+        } catch {
+            rpc.Unavailable { why } => why.clone()
+            evm.NotRlp { } => "a block that can't be read"
+        }
+        std.sync.Shared.release(move board)
+        std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        assert failed == ""
+    }
+}

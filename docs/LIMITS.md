@@ -86,7 +86,7 @@ The token has to be HS256, and its signature is compared in constant time. The p
 | `eth_simulateV1`: blocks, calls in one, calls in all, bytes of transfers | 256, 5,000, 10,000, 64 MiB | `pkg/rpc/simulate.blood`, `pkg/live/simulate.blood` | 256 blocks |
 | A trace: bytes in memory, bytes of the answer | 64 MiB, 128 MiB | `pkg/rpc/traces.blood` | - |
 | Bodies and blobs for the consensus client | 1,024, 128. Bodies end at 256 MiB of text, before the next one is read | `pkg/rpc/engine.blood` | Geth the same numbers |
-| Blocks before the head whose states are there | 128 | `pkg/store/views.blood` | Geth 128 |
+| Blocks before the head whose states are there | 128, or up to 130 while older snapshots are kept | `pkg/store/views.blood` | Geth 128 |
 
 ## Blocks
 
@@ -133,7 +133,7 @@ A cut or changed file ends in a clear error or an older head, never in a wrong a
 
 ## Which of these a test holds
 
-On 29 December 2026 each limit was taken away, one at a time, and the tests of its package ran. A third of them were in no test then. Since then each has one, with the plain number and not the constant's name, so that a change of the limit fails as well.
+On 29 December 2026 each of 145 limits and times was taken away, one at a time, and the tests of its package ran. 141 make a test fail. Most of the tests have the plain number and not the constant's name, so a change of the limit fails as well.
 
 What no test holds:
 
