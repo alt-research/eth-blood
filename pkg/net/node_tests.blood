@@ -54,3 +54,55 @@ test "a chain that is behind catches up to the newest block" {
         }
     }
 }
+
+/// Two nodes that have called each other: connection 1 is from `a`, and 2 from `b`. What they say arrives in any order. Says what is left:
+/// whether both have the same connection ready, and if neither has any, how long it takes until one calls again.
+priv fn call_both(state: std.sync.Shared<std.sync.Mutex<Memory>>, mut seed: u64) -> (bool, Option<u64>) needs { keys.Curve, std.sys.Random } fails { std.NotFound } {
+    let (a, b) = (some_node(1, 1000)?, some_node(2, 1000)?)
+    a.add_contact(b.public(), HOME, false)
+    b.add_contact(a.public(), HOME, false)
+    provide { Chain.Memory(state.share()) } {
+        // As `calls` leaves them
+        a.contacts[0].next = a.now + CALL_AGAIN
+        b.contacts[0].next = b.now + CALL_AGAIN
+        assert a.open(1, HOME, .Some(Call { at: HOME, public: b.public(), is_named: false })) && b.open(1, HOME, .None)
+        assert b.open(2, HOME, .Some(Call { at: HOME, public: a.public(), is_named: false })) && a.open(2, HOME, .None)
+        // What is on its way, for each connection and each direction
+        let ways: [Vec<Vec<u8>>; 4] = [[], [], [], []]
+        for _ in 0..400 {
+            for w in 0..4 {
+                let (conn, is_from_a) = (1 + w / 2, w % 2 == 0)
+                let bytes = std.slice.to_vec(if is_from_a { a.unsent(conn) } else { b.unsent(conn) })
+                if bytes.is_empty() { continue }
+                if is_from_a { a.sent(conn, bytes.len()) } else { b.sent(conn, bytes.len()) }
+                ways[w].push(move bytes)
+            }
+            let w = next(mut seed) % 4
+            if ways[w].is_empty() { continue }
+            let bytes = ways[w].remove(0) ?? continue
+            if w % 2 == 0 { b.feed(1 + w / 2, bytes) } else { a.feed(1 + w / 2, bytes) }
+        }
+    }
+    let (at_a, at_b) = (a.ready(), b.ready())
+    let is_same = at_a.len() == 1 && at_b.len() == 1 && at_a[0].0 == at_b[0].0
+    let wait = std.num.min(a.contacts[0].next - a.now, b.contacts[0].next - b.now)
+    (is_same, if at_a.is_empty() && at_b.is_empty() { .Some(wait) } else { .None })
+}
+
+test "of two calls at the same time one stays, or there is another one soon" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(5, 1, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        let (one, none) = (0u64, 0u64)
+        for seed in 1..60 {
+            let dice = seed
+            let (is_same, wait) = call_both(state, mut dice)?
+            if is_same { one += 1 }
+            if wait is .Some(time) {
+                none += 1
+                assert time <= 5000
+            }
+        }
+        assert one + none == 59 && none > 0 && none < 10
+    }
+}
