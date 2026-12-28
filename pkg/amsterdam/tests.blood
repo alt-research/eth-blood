@@ -1,0 +1,319 @@
+/// The rules at their limits. What the official tests say about them is in `apps/ethtest`.
+namespace amsterdam
+
+priv fn n(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+priv fn plain() -> evm.Transaction {
+    evm.Transaction {
+        sender: n(1), nonce: 5, gas: 1_000_000, to: .Some(n(2)), value: n(0), input: [], max_fee: n(100), max_tip: n(1),
+        chain_id: .Some(n(1)), access_list: [], blobs: .None, authorizations: .None,
+    }
+}
+
+const TERMS: Terms = Terms {
+    chain_id: 1, gas_limit: 60_000_000, base_fee: uint.U256.from_limbs([100, 0, 0, 0]),
+    blob_fee: uint.U256.from_limbs([7, 0, 0, 0]), most_blobs: 21,
+}
+
+priv fn blob_hash(version: u64) -> uint.U256 { uint.U256.from_limbs([9, 0, 0, version << 56]) }
+
+priv fn with_blobs(count: u64) -> evm.Transaction {
+    let tx = plain()
+    let hashes: Vec<uint.U256> = []
+    for _ in 0..count { hashes.push(blob_hash(1)) }
+    tx.blobs = .Some(evm.Blobs { max_fee: n(7), hashes: move hashes })
+    tx
+}
+
+priv fn authorization() -> evm.Authorization {
+    evm.Authorization { chain_id: n(1), address: n(9), nonce: 0, signer: .Some(n(3)) }
+}
+
+test "the start depends on what a transaction does" {
+    let tx = plain()
+    assert costs(tx) == Costs { before: 15000, least: 15000 }
+    tx.value = n(1)
+    assert costs(tx) == Costs { before: 21000, least: 21000 }
+    // To itself, with and without ether
+    tx.to = .Some(n(1))
+    assert costs(tx) == Costs { before: 12000, least: 12000 }
+    // 33 bytes of code are two words. One of the bytes isn't zero.
+    tx.to = .None
+    tx.input = Vec.zeroed_u8(33)
+    tx.input[7] = 1
+    assert costs(tx) == Costs { before: 24000 + 4 + 4 * 36, least: 24000 + 64 * 33 }
+}
+
+test "lists and authorizations" {
+    let tx = plain()
+    tx.access_list = [
+        evm.Access { address: n(2), keys: [n(1), n(1)] },
+        evm.Access { address: n(2), keys: [] },
+    ]
+    // 2900 + 80 * 16 for each account and 2000 + 128 * 16 for each key, also if it is there twice
+    assert costs(tx) == Costs { before: 15000 + 2 * 4180 + 2 * 4048, least: 15000 + 2 * 1280 + 2 * 2048 }
+    tx.access_list = []
+    tx.authorizations = .Some([authorization(), authorization()])
+    assert costs(tx) == Costs { before: 15000 + 2 * 7816, least: 15000 }
+}
+
+test "what a transaction needs in every state" {
+    assert refusal(TERMS, plain()) == .None
+    let tx = plain()
+    tx.chain_id = .None
+    assert refusal(TERMS, tx) == .None
+    tx.chain_id = .Some(n(2))
+    assert refusal(TERMS, tx) == .Some(.WrongChain)
+
+    tx = plain()
+    tx.nonce = std.u64.MAX - 1
+    assert refusal(TERMS, tx) == .None
+    tx.nonce = std.u64.MAX
+    assert refusal(TERMS, tx) == .Some(.NonceIsMax)
+
+    tx = plain()
+    tx.max_fee = n(99)
+    assert refusal(TERMS, tx) == .Some(.FeeTooLow)
+    tx = plain()
+    tx.max_tip = n(100)
+    assert refusal(TERMS, tx) == .None
+    tx.max_tip = n(101)
+    assert refusal(TERMS, tx) == .Some(.TipAboveFee)
+}
+
+test "the gas of one transaction" {
+    let tx = plain()
+    tx.gas = MOST_GAS
+    assert refusal(TERMS, tx) == .None
+    tx.gas += 1
+    assert refusal(TERMS, tx) == .Some(.GasLimitTooHigh)
+    tx.gas = 15000
+    assert refusal(TERMS, tx) == .None
+    tx.gas -= 1
+    assert refusal(TERMS, tx) == .Some(.TooLittleGas)
+    // Each byte costs 4 at the start and 64 at least.
+    tx.input = Vec.zeroed_u8(100)
+    tx.gas = 15000 + 6400
+    assert refusal(TERMS, tx) == .None
+    tx.gas -= 1
+    assert refusal(TERMS, tx) == .Some(.BelowFloor)
+    // Neither side may be more than the work of one transaction, whatever it brings.
+    tx.gas = MOST_GAS
+    tx.input = Vec.zeroed_u8((MOST_WORK - 15000) / 64)
+    assert refusal(TERMS, tx) == .None
+    tx.input.push(0)
+    assert refusal(TERMS, tx) == .Some(.BelowFloor)
+    tx = plain()
+    tx.gas = MOST_GAS
+    let signed: Vec<evm.Authorization> = []
+    for _ in 0..(MOST_WORK - 15000) / 7816 { signed.push(authorization()) }
+    tx.authorizations = .Some(signed.clone())
+    assert refusal(TERMS, tx) == .None
+    signed.push(authorization())
+    tx.authorizations = .Some(move signed)
+    assert refusal(TERMS, tx) == .Some(.TooLittleGas)
+}
+
+test "creations, blobs and authorizations" {
+    let tx = plain()
+    tx.to = .None
+    tx.gas = MOST_GAS
+    tx.input = Vec.zeroed_u8(0x2_0000)
+    assert refusal(TERMS, tx) == .None
+    tx.input.push(0)
+    assert refusal(TERMS, tx) == .Some(.CodeTooLong)
+
+    assert refusal(TERMS, with_blobs(0)) == .Some(.NoBlobs)
+    assert refusal(TERMS, with_blobs(1)) == .None
+    assert refusal(TERMS, with_blobs(6)) == .None
+    assert refusal(TERMS, with_blobs(7)) == .Some(.TooManyBlobs)
+    tx = with_blobs(2)
+    tx.blobs = .Some(evm.Blobs { max_fee: n(7), hashes: [blob_hash(1), blob_hash(2)] })
+    assert refusal(TERMS, tx) == .Some(.BlobVersion)
+    tx.blobs = .Some(evm.Blobs { max_fee: n(6), hashes: [blob_hash(1)] })
+    assert refusal(TERMS, tx) == .Some(.BlobFeeTooLow)
+    tx = with_blobs(1)
+    tx.to = .None
+    assert refusal(TERMS, tx) == .Some(.BlobsCreate)
+
+    tx = plain()
+    tx.authorizations = .Some([])
+    assert refusal(TERMS, tx) == .Some(.NoAuthorizations)
+    tx.authorizations = .Some([authorization()])
+    assert refusal(TERMS, tx) == .None
+    tx.to = .None
+    assert refusal(TERMS, tx) == .Some(.AuthorizationsCreate)
+}
+
+test "the room in a block" {
+    // Work counts only up to what one transaction may use, and state with everything that the transaction brings.
+    let tx = plain()
+    tx.gas = 20_000_000
+    assert (Used { work: 60_000_000 - MOST_WORK }).refusal(TERMS, tx) == .None
+    assert (Used { work: 60_000_001 - MOST_WORK }).refusal(TERMS, tx) == .Some(.BlockFull)
+    assert (Used { state: 40_000_000 }).refusal(TERMS, tx) == .None
+    assert (Used { state: 40_000_001 }).refusal(TERMS, tx) == .Some(.BlockFull)
+    tx.gas = 60_000_001
+    assert (Used { }).refusal(TERMS, tx) == .Some(.BlockFull)
+    assert (Used { blobs: 15 }).refusal(TERMS, with_blobs(6)) == .None
+    assert (Used { blobs: 16 }).refusal(TERMS, with_blobs(6)) == .Some(.TooManyBlobs)
+}
+
+test "the sender" {
+    let tx = with_blobs(1)
+    tx.value = n(3)
+    let cost: u64 = 100 * 1_000_000 + 7 * 0x2_0000 + 3
+    let sender = Sender { nonce: 5, balance: n(cost), has_code: false }
+    assert sender.refusal(tx) == .None
+    sender.balance = n(cost - 1)
+    assert sender.refusal(tx) == .Some(.TooPoor)
+    sender = Sender { nonce: 4, balance: n(cost), has_code: false }
+    assert sender.refusal(tx) == .Some(.NonceTooHigh)
+    sender.nonce = 6
+    assert sender.refusal(tx) == .Some(.NonceTooLow)
+    sender = Sender { nonce: 5, balance: uint.U256.MAX, has_code: true }
+    assert sender.refusal(tx) == .Some(.SenderHasCode)
+    // Sums that no word holds
+    sender.has_code = false
+    tx.value = uint.U256.MAX
+    assert sender.refusal(tx) == .Some(.TooPoor)
+    tx.value = n(0)
+    tx.max_fee = uint.U256.MAX
+    assert sender.refusal(tx) == .Some(.TooPoor)
+    tx.max_fee = n(100)
+    tx.blobs = .Some(evm.Blobs { max_fee: uint.U256.MAX, hashes: [blob_hash(1)] })
+    assert sender.refusal(tx) == .Some(.TooPoor)
+}
+
+test "gas for work and for state" {
+    let it = Costs { before: 21000, least: 30000 }
+    assert grant(21000, it) == Gas { work: 0, state: 0 }
+    assert grant(MOST_WORK, it) == Gas { work: MOST_WORK - 21000, state: 0 }
+    assert grant(MOST_WORK + 5, it) == Gas { work: MOST_WORK - 21000, state: 5 }
+
+    // 100,000 used, of which 40,000 for state. At most a fifth comes back, and the block doesn't see that.
+    let left = Gas { work: 890_000, state: 10_000 }
+    assert settle(1_000_000, it, left, 9000, 40_000) == Settled { paid: 91_000, work: 60_000, state: 40_000 }
+    assert settle(1_000_000, it, left, 50_000, 40_000) == Settled { paid: 80_000, work: 60_000, state: 40_000 }
+    // More was freed than filled.
+    assert settle(1_000_000, it, left, 0, -40_000) == Settled { paid: 100_000, work: 100_000, state: 0 }
+    // The least amount holds for what is paid and for the work.
+    let little = Gas { work: 975_000, state: 0 }
+    assert settle(1_000_000, it, little, 0, 4000) == Settled { paid: 30_000, work: 30_000, state: 4000 }
+
+    let used = Used { }
+    used.add(plain(), Settled { paid: 1, work: 10, state: 20 })
+    used.add(with_blobs(2), Settled { paid: 1, work: 15, state: 0 })
+    assert used == Used { work: 25, state: 20, blobs: 2 } && used.gas() == 25
+    assert (Used { work: 1, state: 2 }).gas() == 2
+}
+
+test "the queues" {
+    let names = [
+        "00000961ef480eb55e80d19ad83579a64c007002", "0000bbddc7ce488642fb579f8b00f3a590007251",
+        "0000bff46984e3725691fa540a8c7589300d8282", "000064d678505ad48f8ccb093bc65613800e8282",
+    ]
+    let all = queues()
+    for i in 0..4 {
+        for j in 0..20 {
+            let high = std.enc.hex_nibble(names[i].byte(2 * j)) ?? 16
+            let low = std.enc.hex_nibble(names[i].byte(2 * j + 1)) ?? 16
+            assert evm.address_bytes(all[i].address)[j] == high << 4 | low
+        }
+        assert all[i].kind.to_u64() == i + 1
+    }
+    assert SYSTEM_GRANT.state == 1_566_720
+}
+
+/// The fields of a header, in which each hash is its place
+priv fn header_fields(number: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    evm.push_word(mut out, n(100))
+    evm.push_word(mut out, evm.keccak([0xc0]))
+    evm.push_bytes(mut out, evm.address_bytes(n(2)))
+    for i in 3..6 { evm.push_word(mut out, n(i)) }
+    evm.push_bytes(mut out, Vec.zeroed_u8(256))
+    for x in [0u64, number, 60_000_000, 0, 1000 + number] { evm.push_number(mut out, n(x)) }
+    evm.push_bytes(mut out, [])
+    evm.push_word(mut out, n(13))
+    evm.push_bytes(mut out, Vec.zeroed_u8(8))
+    evm.push_number(mut out, n(7))
+    evm.push_word(mut out, n(16))
+    for _ in 0..2 { evm.push_number(mut out, n(0)) }
+    for i in 19..21 { evm.push_word(mut out, n(i)) }
+    out
+}
+
+priv fn block_of(fields: [u8]) -> Vec<u8> {
+    let parts = evm.as_list(fields)
+    parts.append_copy([0xc0, 0xc0, 0xc0])
+    evm.as_list(parts)
+}
+
+priv fn block_from(bytes: [u8]) -> Option<Block> {
+    try { .Some(read_block_with(bytes) { _ => [] }?) } catch {
+        evm.TooLong { } => .None
+        evm.NotRlp { } => .None
+    }
+}
+
+test "headers and blocks have two fields more" {
+    let fields = header_fields(1)
+    let older = fields.clone()
+    let list = access_list.AccessList { accounts: [] }
+    evm.push_word(mut fields, list.hash())
+    assert block_from(block_of(fields)) is .None
+    evm.push_number(mut fields, n(77))
+    let .Some(block) = block_from(block_of(fields)) else { assert false }
+    assert block.slot == 77 && block.access_list_hash == list.hash()
+    assert block.base.header.requests_hash == n(20) && block.base.header.number == 1
+    assert block.base.header.hash == evm.keccak(evm.as_list(fields))
+    assert read_accesses(block, [0xc0])? == list
+    assert (try { let _ = read_accesses(block, [0xc1])?; false } catch { why => why == .ListHash })
+
+    // A header of the fork before is none, and neither is one with a field too many.
+    assert block_from(block_of(older)) is .None
+    evm.push_number(mut fields, n(1))
+    assert block_from(block_of(fields)) is .None
+    assert block_from([0xc0]) is .None && block_from([]) is .None
+    assert block_from(Vec.zeroed_u8(MOST_BYTES + 1)) is .None
+}
+
+test "a list that the header means and that no block can have" {
+    let fields = header_fields(1)
+    evm.push_word(mut fields, evm.keccak([0xc1, 0xc0]))
+    evm.push_number(mut fields, n(77))
+    let .Some(block) = block_from(block_of(fields)) else { assert false }
+    assert (try { let _ = read_accesses(block, [0xc1, 0xc0])?; false } catch { why => why == .List { why: .Encoding } })
+}
+
+priv fn bare(address: u64) -> access_list.Account {
+    access_list.Account { address: n(address), written: [], read: [n(9)], balances: [], nonces: [], codes: [] }
+}
+
+test "a list leads to the state after" {
+    let some = state.Record { nonce: 1, balance: n(50), root: mpt.EMPTY_ROOT, code: state.NO_CODE }
+    // Account 1 is emptied, 2 is only read, and 3 is new with a code and a slot. Another slot of it ends as it began.
+    let one = bare(1)
+    one.balances = [access_list.Value { at: 1, value: n(7) }, access_list.Value { at: 2, value: n(0) }]
+    one.nonces = [access_list.Nonce { at: 1, nonce: 0 }]
+    let three = bare(3)
+    three.nonces = [access_list.Nonce { at: 1, nonce: 1 }]
+    three.codes = [access_list.Code { at: 1, code: [0xfe] }]
+    three.written = [
+        access_list.Slot { key: n(4), changes: [access_list.Value { at: 1, value: n(1) }, access_list.Value { at: 2, value: n(6) }] },
+        access_list.Slot { key: n(5), changes: [access_list.Value { at: 1, value: n(1) }, access_list.Value { at: 2, value: n(8) }] },
+    ]
+    let list = access_list.AccessList { accounts: [move one, bare(2), move three] }
+    let all = changes(
+        list, { address => if address == n(1) || address == n(2) { .Some(some) } else { .None } },
+        { _, key => if key == n(4) { n(6) } else { n(0) } },
+    )
+    assert all.accounts.len() == 2 && all.codes.len() == 1
+    assert all.accounts[0].key == state.account_key(n(1)) && all.accounts[0].before == .Some(some)
+    assert all.accounts[0].after is .None
+    let made = state.Record { nonce: 1, balance: n(0), root: mpt.EMPTY_ROOT, code: evm.keccak([0xfe]) }
+    assert all.accounts[1].before is .None && all.accounts[1].after == .Some(made)
+    assert all.accounts[1].slots == [state.SlotChange { key: state.slot_key(n(5)), before: n(0), after: n(8) }]
+    assert all.codes[0].bytes == [0xfe] && all.codes[0].hash == made.code
+}
