@@ -1,0 +1,164 @@
+/// The trie over a list leads from the encoding of each index to an item. As nobody chooses these keys, its form depends only on how
+/// long the list is: 1 to 127 come first, then 0, and then all others in their order, in groups of 256.
+namespace roots
+
+/// A key, as half-bytes
+@derive(Copy)
+priv struct Path { steps: [u8; 18], len: u64 }
+
+/// The key of the item that is number `at` in the order of the keys, and its index
+priv fn path_of(at: u64, many: u64) -> (Path, u64) {
+    let index = if at + 1 < std.num.min(many, 128) { at + 1 } else if at + 1 == std.num.min(many, 128) { 0 } else { at }
+    let steps: [u8; 18] = [0; 18]
+    if index > 0 && index < 128 {
+        steps[0] = (index >> 4).to_u8()
+        steps[1] = (index & 15).to_u8()
+        return (Path { steps, len: 2 }, index)
+    }
+    let size: u64 = 0
+    while size < 8 && index >> 8 * size != 0 { size += 1 }
+    steps[0] = 8
+    steps[1] = size.to_u8()
+    for i in 0..2 * size { steps[2 + i] = (index >> 4 * (2 * size - 1 - i) & 15).to_u8() }
+    (Path { steps, len: 2 + 2 * size }, index)
+}
+
+/// Whether a list with this many bytes, or a string if there are more than one, begins with one byte or more
+priv fn head_size(len: u64) -> u64 {
+    if len < 56 { return 1 }
+    let size: u64 = 1
+    let rest = len
+    while rest > 0 { size += 1; rest >>= 8 }
+    size
+}
+
+priv fn push_head(mut out: Vec<u8>, len: u64, short: u8) {
+    let size = head_size(len)
+    if size == 1 { out.push(short + len.to_u8()); return }
+    out.push(short + 54 + size.to_u8())
+    for i in 0..size - 1 { out.push((len >> 8 * (size - 2 - i)).to_u8()) }
+}
+
+/// The half-bytes from `from` to `to` in bytes, with a mark of whether a leaf follows, as a string
+priv fn push_steps(mut out: Vec<u8>, p: Path, from: u64, to: u64, is_leaf: bool) {
+    let mark: u8 = if is_leaf { 2 } else { 0 }
+    let (at, many) = (from, to - from)
+    if many / 2 > 0 { push_head(mut out, many / 2 + 1, 0x80) }
+    if many % 2 == 1 { out.push(mark + 1 << 4 | p.steps[at]); at += 1 } else { out.push(mark << 4) }
+    while at < to { out.push(p.steps[at] << 4 | p.steps[at + 1]); at += 2 }
+}
+
+/// The first item from `at` up to `to` whose key has a higher half-byte than `step` after its first `depth` ones
+priv fn first_above(step: u8, at: u64, to: u64, depth: u64, many: u64) -> u64 {
+    let (low, high) = (at, to)
+    while low < high {
+        let middle = (low + high) / 2
+        if path_of(middle, many).0.steps[depth] <= step { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// How many steps the keys from `from` up to `to` have in common, which are at least two
+priv fn shared_by(from: u64, to: u64, depth: u64, many: u64) -> u64 {
+    let (first, last) = (path_of(from, many).0, path_of(to - 1, many).0)
+    let shared = depth
+    while first.steps[shared] == last.steps[shared] { shared += 1 }
+    shared
+}
+
+/// A part of the trie that one task does: the items from `from` up to `to` in the order of their keys, which share `depth` steps
+@derive(Copy)
+priv struct Part { from: u64, to: u64, depth: u64 }
+
+/// The name of the node over a part. `names` are those of all parts with up to `most` items, in their order, and `next` is the place of the
+/// next one.
+priv fn name_of(items: Vec<Vec<u8>>, it: Part, names: Vec<Vec<u8>>, most: u64, mut next: u64) -> Vec<u8> {
+    if it.to - it.from <= most {
+        next += 1
+        return names[next - 1].clone()
+    }
+    // It is named by its hash, or stands there itself if it is short.
+    let node = node_of(items, it, names, most, mut next)
+    if node.len() < 32 { return node }
+    let out: Vec<u8> = Vec.with_capacity(33)
+    out.push(0xa0)
+    out.append_copy(std.slice.to_vec(std.crypto.keccak256(node)))
+    out
+}
+
+priv fn leaf_of(items: Vec<Vec<u8>>, it: Part) -> Vec<u8> {
+    let (path, index) = path_of(it.from, items.len())
+    let value: [u8] = items[index]
+    let is_byte = value.len() == 1 && value[0] < 0x80
+    let half = (path.len - it.depth) / 2
+    let size = (if half > 0 { 2 + half } else { 1 }) + value.len() + if is_byte { 0 } else { head_size(value.len()) }
+    let out: Vec<u8> = Vec.with_capacity(size + 9)
+    push_head(mut out, size, 0xc0)
+    push_steps(mut out, path, it.depth, path.len, true)
+    if !is_byte { push_head(mut out, value.len(), 0x80) }
+    out.append_copy(items[index])
+    out
+}
+
+priv fn node_of(items: Vec<Vec<u8>>, it: Part, names: Vec<Vec<u8>>, most: u64, mut next: u64) -> Vec<u8> {
+    if it.to - it.from == 1 { return leaf_of(items, it) }
+    let shared = shared_by(it.from, it.to, it.depth, items.len())
+    let own: Vec<u8> = Vec.with_capacity(540)
+    if shared > it.depth {
+        push_steps(mut own, path_of(it.from, items.len()).0, it.depth, shared, false)
+        own.append_move(name_of(items, Part { from: it.from, to: it.to, depth: shared }, names, most, mut next))
+    } else {
+        let at = it.from
+        for step in 0..16u8 {
+            let end = first_above(step, at, it.to, it.depth, items.len())
+            if end == at { own.push(0x80) } else { own.append_move(name_of(items, Part { from: at, to: end, depth: it.depth + 1 }, names, most, mut next)) }
+            at = end
+        }
+        // No key goes on where another one ends.
+        own.push(0x80)
+    }
+    let out: Vec<u8> = Vec.with_capacity(own.len() + 9)
+    push_head(mut out, own.len(), 0xc0)
+    out.append_move(move own)
+    out
+}
+
+/// The parts with up to `most` items, in the order in which `name_of` asks for them
+priv fn cut(it: Part, many: u64, most: u64, mut parts: Vec<Part>) {
+    if it.to - it.from <= most { parts.push(it); return }
+    let shared = shared_by(it.from, it.to, it.depth, many)
+    if shared > it.depth { cut(Part { from: it.from, to: it.to, depth: shared }, many, most, mut parts); return }
+    let at = it.from
+    for step in 0..16u8 {
+        let end = first_above(step, at, it.to, it.depth, many)
+        if end > at { cut(Part { from: at, to: end, depth: it.depth + 1 }, many, most, mut parts) }
+        at = end
+    }
+}
+
+/// The most items of a part. Those of whole nodes this small are cheap to put together, and there are enough of them for all cores.
+const PART: u64 = 16
+
+/// A list with fewer items isn't worth the tasks.
+const FEW: u64 = 64
+
+/// The root of the trie that leads from each index to an item
+pub fn root_of(items: Vec<Vec<u8>>) -> uint.U256 {
+    if items.is_empty() { return evm.keccak([0x80]) }
+    let (none, next): (Vec<Vec<u8>>, u64) = ([], 0)
+    evm.keccak(node_of(items, Part { from: 0, to: items.len(), depth: 0 }, none, 0, mut next))
+}
+
+/// The same on all cores
+pub fn root_with_tasks(items: Vec<Vec<u8>>) -> uint.U256 needs { std.tasks.Tasks } {
+    if items.len() < FEW { return root_of(items) }
+    let all = Part { from: 0, to: items.len(), depth: 0 }
+    let parts: Vec<Part> = []
+    cut(all, items.len(), PART, mut parts)
+    let names = std.tasks.par_map_dynamic(parts, 1) { it =>
+        let (none, next): (Vec<Vec<u8>>, u64) = ([], 0)
+        name_of(items, it, none, 0, mut next)
+    }
+    let next: u64 = 0
+    evm.keccak(node_of(items, all, names, PART, mut next))
+}

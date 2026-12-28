@@ -96,7 +96,7 @@ The token has to be HS256, and its signature is compared in constant time. The p
 | Bytes of a block | 8,388,608 (EIP-7934) | `vendor/evm`, `pkg/chain/build.blood` |
 | Invalid blocks that are remembered | 256 | `pkg/live/node.blood` |
 | Payloads that are being built | 16 | `pkg/rpc/desk.blood` |
-| Signers that are kept | 65,536, so 8 MiB. Those of transactions that the pool has refused aren't | `pkg/senders/table.blood` |
+| Signers that are kept | 65,536, which take 8 MiB. Those of a transaction and its authorizations get in when the pool takes it, or when it comes in a block from the consensus client or goes into one that is made here. What the pool refuses doesn't get in, and neither does what a contract asks. A new one takes the place of the older one of two | `pkg/senders/table.blood` |
 | Work ahead of the block | A quarter of its time, and three times its gas | `pkg/chain/ahead.blood` |
 
 Until the hash of a payload has been compared, only its own bytes are used: they are read, written as a block and hashed. The rest begins after that: the parent is looked for, the header is checked, then the transactions, and only then something runs. A wrong hash is `INVALID` and isn't remembered, since the hash that was named could be a good block's.

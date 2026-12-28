@@ -199,16 +199,17 @@ priv fn no_unknown(m: evm.Machine) fails { NotChecked } {
     if m.missing != 0 { fail NotChecked.Contracts { missing: m.missing } }
 }
 
-/// Runs a whole block, whose header has been compared with its parent's, and compares everything with the header but the
-/// root of the state. `early` gives what a transaction has left that ran ahead by itself, if somebody has run it, and how
-/// long that took, and `taken` is told if the block takes it. `ran`
-/// is told what the block itself has done, before its transactions (0) and with those that it had to run (one more than
+/// What a block came to, which nobody has compared with its header. Only `compare` gives what is in it.
+struct Uncompared { priv out: Outcome }
+
+/// Runs a whole block, whose header has been compared with its parent's. `early` gives what a transaction has left that ran
+/// ahead by itself, if somebody has run it, and how long that took, and `taken` is told if the block takes it. `ran` is told what the block itself has done, before its transactions (0) and with those that it had to run (one more than
 /// their number), and how much gas they took. If they had run ahead, it also gets what they left then.
 fn run_block(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, block: evm.Block, raw: Raw,
     mut count: Early, early: |u64| -> Option<(evm.Left, u64)>, taken: |evm.Left, u64| -> (),
     ran: |u64, u64, evm.World, Vec<evm.Code>, Option<evm.Left>| -> (), read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
-) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
+) -> Uncompared needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
     let header: view evm.Header = block.header
     let run = Run.begin(mut m, mut codes, mut w, rules, header, read)?
     ran(0, 0, w, codes, .None)
@@ -234,13 +235,19 @@ fn run_block(
             .Err(why) => fail Invalid { why: .Transaction { why } }
         }
     }
-    let out = run.end(mut m, mut codes, mut w, block.withdrawals, read)?
+    Uncompared { out: run.end(mut m, mut codes, mut w, block.withdrawals, read)? }
+}
+
+/// Compares what a block came to with everything that its header says, but the root of the state. (`run_block` can't do it
+/// itself, as `read` may not fail in something that needs `Tasks`.)
+fn compare(header: evm.Header, raw: Raw, move ran: Uncompared) -> Outcome needs { std.tasks.Tasks } fails { Invalid } {
+    let Uncompared { out } = move ran
     if header.gas_used != out.gas_used { fail Invalid { why: .GasUsed } }
     if header.blob_gas_used != out.blob_gas_used { fail Invalid { why: .BlobGasUsed } }
-    if header.transactions_root != evm.ordered_root(raw.transactions) { fail Invalid { why: .TransactionsRoot } }
-    if header.receipts_root != evm.ordered_root(out.receipts) { fail Invalid { why: .ReceiptsRoot } }
+    if header.transactions_root != roots.root_with_tasks(raw.transactions) { fail Invalid { why: .TransactionsRoot } }
+    if header.receipts_root != roots.root_with_tasks(out.receipts) { fail Invalid { why: .ReceiptsRoot } }
     if !std.slice.eq(header.bloom, out.bloom) { fail Invalid { why: .Bloom } }
-    if header.withdrawals_root != evm.ordered_root(raw.withdrawals) { fail Invalid { why: .WithdrawalsRoot } }
+    if header.withdrawals_root != roots.root_of(raw.withdrawals) { fail Invalid { why: .WithdrawalsRoot } }
     if header.requests_hash != evm.requests_hash(out.requests) { fail Invalid { why: .Requests } }
     out
 }
