@@ -20,9 +20,10 @@ chain.begin(mut s, state.first_changes(world, codes)?, header)?       // the fir
 
 let c = chain.Chain.new(chain.Network { chain_id, blobs }, secret)    // secret: 32 random bytes
 let header = c.put(mut s, block)?                     // a block's RLP: run it on the state after its parent, check it, keep it
+let built = c.build(mut s, parent, attributes, transactions)?         // a new block, for engine_getPayload; it isn't kept
 chain.go_to(mut s, hash)?                             // set the head to a block that is here
 
-s.knows(hash)?  s.header(hash)?  s.header_of(hash)?  s.block(hash)?  s.hash_at(number)?
+s.knows(hash)?  s.header(hash)?  s.header_of(hash)?  s.block(hash)?  s.receipts(hash)?  s.hash_at(number)?
 s.account(address)?  s.slot(address, key)?  s.code(hash)?             // in the state after the head
 s.account_at(block, address)?  s.slot_at(block, address, key)?        // after one of the last 1024 blocks before it
 

@@ -1,0 +1,215 @@
+/// Makes new blocks.
+namespace chain
+
+/// What the consensus client wants of a new block
+pub struct Attributes {
+    pub timestamp: u64
+    pub random: uint.U256
+    pub coinbase: uint.U256
+    pub beacon_root: uint.U256
+    pub withdrawals: Vec<evm.Withdrawal>
+    /// The gas limit to go to, as far as one block may
+    pub gas_limit: u64
+    pub extra: Vec<u8>
+}
+
+pub struct Built {
+    pub header: evm.Header
+    pub block: Vec<u8>
+    pub outcome: Outcome
+    /// What the coinbase gets for the transactions
+    pub fees: uint.U256
+    /// The places of the transactions that couldn't go into the block
+    pub left_out: Vec<u64>
+}
+
+/// A block may have this many bytes (EIP-7934).
+const MOST_BYTES: u64 = 8_388_608
+
+/// How many bytes come before a string or list of this size, if it has more than one byte
+priv fn prefix_of(size: u64) -> u64 {
+    if size < 56 { return 1 }
+    let many: u64 = 1
+    let rest = size
+    while rest > 0 {
+        many += 1
+        rest >>= 8
+    }
+    many
+}
+
+/// How many bytes a transaction takes in a block
+priv fn size_in_block(raw: [u8]) -> u64 { if kind_of(raw) == 0 { raw.len } else { raw.len + prefix_of(raw.len) } }
+
+/// How many bytes the transactions of a block with this header can have
+priv fn room_for_transactions(header: evm.Header, withdrawals: Vec<evm.Withdrawal>) -> u64 {
+    let full = header.clone()
+    full.bloom = Vec.zeroed_u8(256)
+    full.gas_used = header.gas_limit
+    full.blob_gas_used = 0xffff_ffff
+    let rest: u64 = 0
+    for it in withdrawals { rest += encode_withdrawal(it).len() }
+    let taken = encode_header(full).len() + 1 + prefix_of(rest) + rest + 2 * prefix_of(MOST_BYTES)
+    if taken > MOST_BYTES { 0 } else { MOST_BYTES - taken }
+}
+
+pub fn encode_header(h: evm.Header) -> Vec<u8> {
+    let out: Vec<u8> = []
+    evm.push_word(mut out, h.parent_hash)
+    evm.push_word(mut out, h.ommers_hash)
+    evm.push_bytes(mut out, evm.address_bytes(h.coinbase))
+    evm.push_word(mut out, h.state_root)
+    evm.push_word(mut out, h.transactions_root)
+    evm.push_word(mut out, h.receipts_root)
+    evm.push_bytes(mut out, h.bloom)
+    evm.push_number(mut out, h.difficulty)
+    for x in [h.number, h.gas_limit, h.gas_used, h.timestamp] { evm.push_number(mut out, uint.U256.from_u64(x)) }
+    evm.push_bytes(mut out, h.extra)
+    evm.push_word(mut out, h.random)
+    let nonce = h.nonce.to_be_bytes()
+    evm.push_bytes(mut out, nonce[24..32])
+    evm.push_number(mut out, h.base_fee)
+    evm.push_word(mut out, h.withdrawals_root)
+    evm.push_number(mut out, uint.U256.from_u64(h.blob_gas_used))
+    evm.push_number(mut out, uint.U256.from_u64(h.excess_blob_gas))
+    evm.push_word(mut out, h.beacon_root)
+    evm.push_word(mut out, h.requests_hash)
+    evm.as_list(out)
+}
+
+priv fn encode_withdrawal(it: evm.Withdrawal) -> Vec<u8> {
+    let out: Vec<u8> = []
+    evm.push_number(mut out, uint.U256.from_u64(it.index))
+    evm.push_number(mut out, uint.U256.from_u64(it.validator))
+    evm.push_bytes(mut out, evm.address_bytes(it.address))
+    evm.push_number(mut out, uint.U256.from_u64(it.amount))
+    evm.as_list(out)
+}
+
+/// The gas limit that comes closest to `goal` and may follow `parent`'s
+priv fn next_gas_limit(parent: u64, goal: u64) -> u64 {
+    let room = parent / 1024
+    if room < 2 { return parent }
+    if goal > parent { std.num.min(goal, parent + room - 1) } else { std.num.max(goal, parent - room + 1) }
+}
+
+/// Makes a block that comes after `parent`, with as many of these transactions as can go into it, in their order. It
+/// isn't put onto the store, but the store has the state after `parent` then.
+pub fn Chain.build(
+    mut c: Chain, mut s: store.Store, parent: uint.U256, attributes: Attributes, transactions: Vec<Vec<u8>>,
+) -> Built
+    needs { std.sys.Fs } fails { Invalid, NotChecked, kv.Error, store.Broken, store.OtherRoot } {
+    if !s.knows(parent)? { fail NotChecked.Parent }
+    let before = s.header_of(parent)?
+    let .Some(schedule) = c.network.schedule_at(attributes.timestamp) else { fail NotChecked.Fork }
+    let base_fee = evm.next_base_fee(before) ?? fail Invalid { why: .BaseFee }
+    let excess = evm.next_excess(schedule, before) ?? fail Invalid { why: .ExcessBlobGas }
+    if attributes.timestamp <= before.timestamp { fail Invalid { why: .Timestamp } }
+    go_to(mut s, parent)?
+    c.load_hashes(mut s)?
+    let rules = evm.Chain { chain_id: c.network.chain_id, schedule, hashes: c.hashes.clone() }
+    let header = evm.Header {
+        parent_hash: parent, ommers_hash: evm.keccak([0xc0]), coinbase: attributes.coinbase, state_root: uint.U256.ZERO,
+        transactions_root: uint.U256.ZERO, receipts_root: uint.U256.ZERO, bloom: [], difficulty: uint.U256.ZERO,
+        number: before.number + 1, gas_limit: next_gas_limit(before.gas_limit, attributes.gas_limit), gas_used: 0,
+        timestamp: attributes.timestamp, extra: attributes.extra.clone(), random: attributes.random,
+        nonce: uint.U256.ZERO, base_fee, withdrawals_root: uint.U256.ZERO, blob_gas_used: 0, excess_blob_gas: excess,
+        beacon_root: attributes.beacon_root, requests_hash: uint.U256.ZERO, hash: uint.U256.ZERO,
+    }
+
+    let wants: Vec<state.Want> = []
+    wants_of_header(mut wants, header)
+    for it in attributes.withdrawals { wants.push(account(it.address)) }
+    let read: Vec<Option<evm.Transaction>> = []
+    for raw in transactions {
+        let tx: Option<evm.Transaction> = try { .Some(evm.read_transaction(raw)?) } catch { _ => .None }
+        if tx is .Some(it) { wants_of_transaction(mut wants, it) }
+        read.push(move tx)
+    }
+
+    // Transactions that call a contract that the EVM lacks. Each costs another run.
+    let room = room_for_transactions(header, attributes.withdrawals)
+    let unknown: Vec<bool> = Vec.filled(transactions.len(), false)
+    let part = state.Part.new(c.secret)
+    loop {
+        let stopped: Option<u64> = .None
+        let problem: Option<evm.BadBlock> = .None
+        let taken: Vec<u64> = []
+        let outcome: Option<Outcome> = .None
+        let (_, w) = run_on(mut part, mut s, wants) { mut world, mut codes =>
+            c.machine.missing = 0
+            stopped = .None
+            problem = .None
+            taken = []
+            outcome = .None
+            try {
+                let run = Run.begin(mut c.machine, mut codes, mut world, rules, header)?
+                let bytes: u64 = 0
+                for i in 0..read.len() {
+                    let size = size_in_block(transactions[i])
+                    if unknown[i] || bytes + size > room { continue }
+                    let .Some(tx) = read[i] else { continue }
+                    let is_in = try {
+                        let _ = run.add(mut c.machine, mut codes, mut world, tx, kind_of(transactions[i]))?
+                        true
+                    } catch { _ => false }
+                    if c.machine.missing != 0 { stopped = .Some(i); break }
+                    if is_in { taken.push(i); bytes += size }
+                }
+                outcome = .Some(run.end(mut c.machine, mut codes, mut world, attributes.withdrawals)?)
+            } catch { why => { problem = .Some(why) } }
+        }?
+        if stopped is .Some(i) { unknown[i] = true; continue }
+        if problem is .Some(why) { fail Invalid { why } }
+        if c.machine.missing != 0 { fail NotChecked.Contracts { missing: c.machine.missing } }
+        let .Some(out) = move outcome else { fail NotChecked.Fork }
+
+        let changes = try { part.changes(w)? } catch { state.NotLoaded { } => fail store.Broken { what: .Changes } }
+        let sent: Vec<Vec<u8>> = []
+        let items: Vec<u8> = []
+        let left_out: Vec<u64> = []
+        let fees = uint.U256.ZERO
+        let earlier: u64 = 0
+        for i in 0..transactions.len() {
+            if !taken.contains(i) { left_out.push(i); continue }
+            let raw = transactions[i].clone()
+            if kind_of(raw) == 0 { items.append_copy(raw) } else { evm.push_bytes(mut items, raw) }
+            // What the receipts have used up to here, less what they had before
+            let used = gas_of(out.receipts[sent.len()])
+            if read[i] is .Some(tx) {
+                let room = tx.max_fee.wrapping_sub(base_fee)
+                let tip = if tx.max_tip.cmp(room) == .Less { tx.max_tip } else { room }
+                fees = fees.wrapping_add(tip.wrapping_mul(uint.U256.from_u64(used - earlier)))
+            }
+            earlier = used
+            sent.push(move raw)
+        }
+        let returned: Vec<Vec<u8>> = []
+        let withdrawal_items: Vec<u8> = []
+        for it in attributes.withdrawals {
+            let raw = encode_withdrawal(it)
+            withdrawal_items.append_copy(raw)
+            returned.push(move raw)
+        }
+        header.state_root = s.root_after(move changes)?
+        header.transactions_root = evm.ordered_root(sent)
+        header.receipts_root = evm.ordered_root(out.receipts)
+        header.withdrawals_root = evm.ordered_root(returned)
+        header.requests_hash = evm.requests_hash(out.requests)
+        header.bloom = out.bloom.clone()
+        header.gas_used = out.gas_used
+        header.blob_gas_used = out.blob_gas_used
+        let block = encode_header(header)
+        header.hash = evm.keccak(block)
+        block.append_copy(evm.as_list(items))
+        block.push(0xc0)
+        block.append_copy(evm.as_list(withdrawal_items))
+        return Built { header: move header, block: evm.as_list(block), outcome: move out, fees, left_out: move left_out }
+    }
+}
+
+/// The gas that a block had used after the transaction of this receipt
+priv fn gas_of(receipt: [u8]) -> u64 {
+    let list: [u8] = if receipt[0] < 0xc0 { receipt[1..receipt.len] } else { receipt }
+    try { evm.read_u64(list, evm.read_list(list)?[1])? } catch { evm.NotRlp { } => 0 }
+}

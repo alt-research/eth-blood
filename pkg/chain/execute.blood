@@ -1,0 +1,153 @@
+/// Runs a block step by step, and keeps what others want to know of it. `evm.Machine.apply_block` does the same in one
+/// step, but keeps nothing, and compares a root that is wrong if only a part of the state is there.
+namespace chain
+
+const SYSTEM: uint.U256 = uint.U256.from_limbs([0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff, 0xffff_ffff, 0])
+const SYSTEM_GAS: u64 = 30_000_000
+const BLOB_GAS: u64 = 0x2_0000
+const GWEI: u64 = 1_000_000_000
+
+/// What a block came to
+pub struct Outcome {
+    pub gas_used: u64
+    pub blob_gas_used: u64
+    /// The bytes of each receipt, as the block's trie holds them
+    pub receipts: Vec<Vec<u8>>
+    pub bloom: Vec<u8>
+    /// What the contracts ask of the beacon chain: deposits, withdrawals, and consolidations, without their numbers
+    pub requests: Vec<Vec<u8>>
+}
+
+/// A block on its way
+pub struct Run {
+    priv env: evm.Env
+    priv used: evm.Used
+    priv receipts: Vec<Vec<u8>>
+    priv logs: Vec<evm.Log>
+}
+
+/// The protocol's own call of a contract. It costs nobody anything.
+priv fn call_system(
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, mut env: evm.Env, to: uint.U256, move input: Vec<u8>,
+) -> evm.Ending {
+    env.origin = SYSTEM
+    env.gas_price = env.base_fee
+    env.blobs = []
+    let ending = m.execute(mut codes, env, mut w, evm.Message {
+        caller: SYSTEM, to: .Some(to), value: uint.U256.ZERO, input: move input, gas: SYSTEM_GAS,
+    })
+    w.settle()
+    w.next_transaction()
+    ending
+}
+
+/// Starts a block with this header, of which only what is known before the block runs counts.
+pub fn Run.begin(
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, header: evm.Header,
+) -> Run fails { evm.BadBlock } {
+    let .Some(price) = evm.blob_price(rules.schedule, header.excess_blob_gas) else { fail evm.BadBlock.ExcessBlobGas }
+    let env = evm.Env {
+        chain_id: rules.chain_id, coinbase: header.coinbase, gas_limit: header.gas_limit, number: header.number,
+        timestamp: header.timestamp, random: header.random, base_fee: header.base_fee, blob_base_fee: price,
+        blob_limit: rules.schedule.most, block_hashes: rules.hashes.clone(), blobs: [],
+    }
+    // Two contracts learn of the blocks before (EIP-4788, EIP-2935).
+    let _ = call_system(mut m, mut codes, mut w, mut env, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()))
+    let _ = call_system(mut m, mut codes, mut w, mut env, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()))
+    Run { env: move env, used: evm.Used { }, receipts: [], logs: [] }
+}
+
+/// The number of a transaction's type, by its first byte
+priv fn kind_of(raw: [u8]) -> u8 { if raw[0] >= 0xc0 { 0 } else { raw[0] } }
+
+/// Runs a transaction of the block. If it is refused, nothing has changed.
+pub fn Run.add(
+    mut r: Run, mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, tx: evm.Transaction, kind: u8,
+) -> evm.Receipt fails { evm.Refusal } {
+    let receipt = m.transact(mut codes, mut r.env, r.used, mut w, tx)?
+    r.used.gas += receipt.gas_used
+    if tx.blobs is .Some(blobs) { r.used.blob_gas += BLOB_GAS * blobs.hashes.len() }
+    let own = w.take_logs()
+    let fields: Vec<u8> = []
+    evm.push_number(mut fields, if receipt.is_ok { uint.U256.ONE } else { uint.U256.ZERO })
+    evm.push_number(mut fields, uint.U256.from_u64(r.used.gas))
+    evm.push_bytes(mut fields, evm.bloom_of(own))
+    fields.append_copy(evm.encode_logs(own))
+    let bytes: Vec<u8> = if kind == 0 { [] } else { [kind] }
+    bytes.append_copy(evm.as_list(fields))
+    r.receipts.push(move bytes)
+    r.logs.append_move(move own)
+    w.next_transaction()
+    receipt
+}
+
+/// What a contract asks of the beacon chain. The block isn't valid if the contract isn't there or fails.
+priv fn ask_queue(
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, mut env: evm.Env, queue: uint.U256,
+) -> Vec<u8> fails { evm.BadBlock } {
+    let at = w.find(queue)
+    if w.accounts[at].code == 0 { fail evm.BadBlock.SystemCall }
+    let ending = call_system(mut m, mut codes, mut w, mut env, queue, [])
+    if !ending.is_ok { fail evm.BadBlock.SystemCall }
+    std.mem.take(mut ending.output)
+}
+
+/// Does what comes after the last transaction.
+pub fn Run.end(
+    move r: Run, mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, withdrawals: Vec<evm.Withdrawal>,
+) -> Outcome fails { evm.BadBlock } {
+    let Run { env, used, receipts, logs } = move r
+    for it in withdrawals {
+        let at = w.find(it.address)
+        w.add_balance(at, uint.U256.from_u64(it.amount).wrapping_mul(uint.U256.from_u64(GWEI)))
+    }
+    w.settle()
+    let requests: Vec<Vec<u8>> = [evm.deposits_in(logs)?]
+    requests.push(ask_queue(mut m, mut codes, mut w, mut env, WITHDRAWAL_QUEUE)?)
+    requests.push(ask_queue(mut m, mut codes, mut w, mut env, CONSOLIDATION_QUEUE)?)
+    Outcome {
+        gas_used: used.gas, blob_gas_used: used.blob_gas, receipts: move receipts, bloom: evm.bloom_of(logs),
+        requests: move requests,
+    }
+}
+
+/// The bytes of a block's transactions and of its withdrawals, as its tries hold them
+priv struct Raw { transactions: Vec<Vec<u8>>, withdrawals: Vec<Vec<u8>>, header: Vec<u8> }
+
+/// Splits the bytes of a block that `evm.read_block` has taken.
+priv fn split(bytes: [u8]) -> Raw fails { evm.NotRlp } {
+    let parts = evm.read_list(bytes)?
+    if parts.len() != 4 { fail evm.NotRlp { } }
+    let raw = Raw { transactions: [], withdrawals: [], header: std.slice.to_vec(bytes[parts[0].start..parts[0].to]) }
+    for item in evm.read_items(bytes, parts[1])? {
+        // A transaction with a type is a string here, and one without is a list.
+        let from = if item.is_list { item.start } else { item.from }
+        raw.transactions.push(std.slice.to_vec(bytes[from..item.to]))
+    }
+    for item in evm.read_items(bytes, parts[3])? { raw.withdrawals.push(std.slice.to_vec(bytes[item.start..item.to])) }
+    raw
+}
+
+/// Runs a whole block, whose header has been compared with its parent's, and compares everything with the header but the
+/// root of the state.
+priv fn run_block(
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, block: evm.Block, raw: Raw,
+) -> Outcome fails { evm.BadBlock } {
+    let header: view evm.Header = block.header
+    let run = Run.begin(mut m, mut codes, mut w, rules, header)?
+    for i in 0..block.transactions.len() {
+        let kind = kind_of(raw.transactions[i])
+        try { let _ = run.add(mut m, mut codes, mut w, block.transactions[i], kind)? } catch {
+            why => fail evm.BadBlock.Transaction { why }
+        }
+    }
+    let out = run.end(mut m, mut codes, mut w, block.withdrawals)?
+    if header.gas_used != out.gas_used { fail evm.BadBlock.GasUsed }
+    if header.blob_gas_used != out.blob_gas_used { fail evm.BadBlock.BlobGasUsed }
+    if header.transactions_root != evm.ordered_root(raw.transactions) { fail evm.BadBlock.TransactionsRoot }
+    if header.receipts_root != evm.ordered_root(out.receipts) { fail evm.BadBlock.ReceiptsRoot }
+    if !std.slice.eq(header.bloom, out.bloom) { fail evm.BadBlock.Bloom }
+    if header.withdrawals_root != evm.ordered_root(raw.withdrawals) { fail evm.BadBlock.WithdrawalsRoot }
+    if header.requests_hash != evm.requests_hash(out.requests) { fail evm.BadBlock.Requests }
+    out
+}

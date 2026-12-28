@@ -42,7 +42,7 @@ pub fn Chain.new(move network: Network, secret: [u8; 32]) -> Chain {
 }
 
 /// The hashes that a block after this one can ask for
-priv fn Chain.load_hashes(mut c: Chain, mut s: store.Store) needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+pub fn Chain.load_hashes(mut c: Chain, mut s: store.Store) needs { std.sys.Fs } fails { kv.Error, store.Broken } {
     let head = s.head()
     if !c.hashes.is_empty() && c.hashes[0] == head.hash { return }
     let hashes: Vec<uint.U256> = []
@@ -61,7 +61,7 @@ pub fn begin(mut s: store.Store, move changes: state.Changes, header: Vec<u8>)
     let at: u64 = 0
     let first = evm.read_header(header, evm.read_item(header, mut at, header.len())?)?
     s.put(move changes, store.Next {
-        hash: first.hash, number: first.number, root: first.state_root, header: header.clone(), block: [],
+        hash: first.hash, number: first.number, root: first.state_root, header: header.clone(), block: [], receipts: [0xc0],
     })?
 }
 
@@ -78,6 +78,13 @@ pub fn go_to(mut s: store.Store, hash: uint.U256) needs { std.sys.Fs } fails { k
     }
     while s.head().hash != at { s.back()? }
     for i in 0..way.len() { s.again(way[way.len() - 1 - i])? }
+}
+
+/// The receipts of a block as one list. Those with a type are strings in it.
+priv fn encode_receipts(receipts: Vec<Vec<u8>>) -> Vec<u8> {
+    let items: Vec<u8> = []
+    for it in receipts { if it[0] >= 0xc0 { items.append_copy(it) } else { evm.push_bytes(mut items, it) } }
+    evm.as_list(items)
 }
 
 /// Puts a block onto the state after its parent. Whatever it fails with, the store has the state after some block that it
@@ -98,25 +105,24 @@ pub fn Chain.put(mut c: Chain, mut s: store.Store, bytes: [u8]) -> evm.Header
 
     let rules = evm.Chain { chain_id: c.network.chain_id, schedule, hashes: c.hashes.clone() }
     let part = state.Part.new(c.secret)
-    let (problem, w) = run_on(mut part, mut s, wants_of(block)) { mut world, mut codes =>
+    let raw = split(bytes)?
+    let outcome: Option<Outcome> = .None
+    let problem: Option<evm.BadBlock> = .None
+    let (_, w) = run_on(mut part, mut s, wants_of(block)) { mut world, mut codes =>
         c.machine.missing = 0
-        let problem: Option<evm.BadBlock> = .None
-        try { c.machine.apply_block(mut codes, mut world, rules, parent, block)? } catch {
+        outcome = .None
+        problem = .None
+        try { outcome = .Some(run_block(mut c.machine, mut codes, mut world, rules, block, raw)?) } catch {
             why => { problem = .Some(why) }
         }
-        problem
     }?
     if c.machine.missing != 0 { fail NotChecked.Contracts { missing: c.machine.missing } }
-    if problem is .Some(why) {
-        // The world has only a part of the state, so its root is wrong, and nothing before that was. The store compares
-        // the right one.
-        if why != .StateRoot { fail Invalid { why } }
-    }
+    if problem is .Some(why) { fail Invalid { why } }
+    let .Some(out) = outcome else { fail NotChecked.Fork }
     let changes = try { part.changes(w)? } catch { state.NotLoaded { } => fail store.Broken { what: .Changes } }
-    let first = evm.read_list(bytes)?[0]
     let next = store.Next {
         hash: header.hash, number: header.number, root: header.state_root,
-        header: std.slice.to_vec(bytes[first.start..first.to]), block: std.slice.to_vec(bytes),
+        header: std.mem.take(mut raw.header), block: std.slice.to_vec(bytes), receipts: encode_receipts(out.receipts),
     }
     try { s.put(move changes, next)? } catch {
         store.OtherRoot { .. } => fail Invalid { why: .StateRoot }
