@@ -138,7 +138,21 @@ There were two measurements, an hour apart, and in each the programs took turns.
 | Check, by a client that has none of them in its pool | 119 | 113 | 123 | 37.2 |
 | Choose, by that client | 13.0 | 12.0 | 5.7 | 0.5 |
 
-**The check is the step that is left.** Before transactions ran ahead, it had 637 million instructions for many senders: 59 % for the state's tries, 33 % to run the transactions, and 6 % for the roots of the lists. Transfers from one sender became slower with the change that runs transactions ahead and makes the tries on several cores: 51 to 60 ms instead of 27 to 29 (three times five rounds of each program, in turns). A transfer runs in a few microseconds, so there is little to win for another core. Blocks with contracts aren't in this table.
+**The check is the step that is left.** Here is where its time goes, with a clock around the steps of later the same day (5160b86, middle of nine blocks each, in milliseconds). The machine was busy, so these are shares and not records:
+
+| Step of the check | One sender | 2,857 senders |
+|---|---:|---:|
+| JSON, reading the block, hashes, signers | 13 | 13 |
+| Running, with transactions that run ahead on 9 other cores | 22 | 48 |
+| Roots of the lists, and comparing | 1.8 | 1.8 |
+| What has changed | 0 | 5.5 |
+| Encoding the receipts | 8 | 9 |
+| The tries, on all cores | 0.2 | 4.2 |
+| Encoding and writing the changes | 9 | 39 |
+| All | 54 | 120 |
+
+- **Transfers from one sender became slower** with the change that runs transactions ahead and makes the tries on several cores: 51 to 60 ms instead of 27 to 29 (three times five rounds of each program, in turns). A transfer runs in a few microseconds, so there is little to win for another core. Blocks with contracts aren't in this table.
+- **An address is hashed about six times** in a block with many senders: when the account is read, for what has changed, and for each row that is written. That is a sixth of the 313 million instructions of the thread that takes the block in.
 
 In what is left of a choice, a third is the store that takes the rows of the list of transactions, and a quarter is the pool, which forgets what the block has.
 
