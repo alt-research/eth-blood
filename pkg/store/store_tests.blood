@@ -258,3 +258,41 @@ test "damage in the middle of the log isn't taken for a power cut" {
         }
     }
 }
+
+test "a store that isn't whole says so, and works with what it got" {
+    provide { std.sys.MemFs } {
+        let model = new_model()
+        let full = Store.open("/full", kv.Config { })?
+        defer full.close_quiet()
+        for i in 0..6 { step(mut full, mut model, i, 61 + i)? }
+        // All nodes by their hashes, as a witness has them
+        let nodes: Map<uint.U256, Vec<u8>> = Map.new()
+        for table in [[0x41u8], [0x53u8]] {
+            let _ = full.db.scan_prefix_each(table) { _, bytes => let _ = nodes.insert(evm.keccak(bytes), std.slice.to_vec(bytes)) }?
+        }
+        let head = full.head()
+        {
+            let part = Store.open("/part", kv.Config { })?
+            defer part.close_quiet()
+            assert part.is_whole
+            part.start_at(head, full.header(head.hash)? ?? [])?
+            assert !part.is_whole && part.head() == head && part.knows(head.hash)?
+            assert part.examine()? == .Some("the root of the state")
+        }
+        let part = Store.open("/part", kv.Config { })?
+        defer part.close_quiet()
+        assert !part.is_whole && part.head() == head
+        let accounts = mpt.walk(head.root) { hash => nodes.get_cloned(hash) }?
+        part.fill(.None, accounts)?
+        let codes: Vec<state.NewCode> = []
+        for it in accounts {
+            let .Leaf { key, value } = it else { continue }
+            let r = state.read_record(value)?
+            part.fill(.Some(key), mpt.walk(r.root) { hash => nodes.get_cloned(hash) }?)?
+            if r.code != state.NO_CODE { codes.push(state.NewCode { hash: r.code, bytes: full.code(r.code)? }) }
+        }
+        assert !codes.is_empty() && part.examine()? == .Some("a code")
+        part.fill_codes(codes)?
+        assert (part.examine()? ?? "") == ""
+    }
+}

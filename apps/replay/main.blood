@@ -1,0 +1,96 @@
+/// `replay FOLDER FILE...` takes blocks that follow one another through the import and a database in FOLDER, which must
+/// not have one yet. The database gets the parts of the state that the witnesses have, each before its block. So this
+/// shows whether blocks come out as they should, and how long they take, but not how fast a disk with all of the state is.
+namespace replay
+
+/// How long the import of each block took, in tenths of a millisecond
+struct Times { all: Vec<u64>, gas: u64, runs: u64, back: u64 }
+
+fn follow(mut s: store.Store, paths: Vec<str>, mut times: Times) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, evm.Curves }
+    fails { std.sys.IoError, std.json.Bad, kv.Error, store.Broken, store.OtherRoot, mpt.BadNode, evm.NotRlp } {
+    let c = chain.Chain.new(chain.mainnet(), [7; 32])
+    let first = uint.U256.ZERO
+    let problem = ""
+    for path in paths {
+        let it = read_case(path)?
+        let parent = it.headers[0].clone()
+        if s.is_new() {
+            let head = store.Head { hash: parent.hash, number: parent.number, root: parent.state_root }
+            s.start_at(head, chain.encode_header(parent))?
+            first = parent.hash
+        }
+        if s.head().hash != parent.hash { problem = "$path: this isn't the next block"; break }
+        let is_longer = false
+        for h in it.headers { if s.hash_at(h.number)? is .None { s.fill_hash(h.number, h.hash)?; is_longer = true } }
+        // The old one doesn't know the new hashes.
+        if is_longer { c = chain.Chain.new(chain.mainnet(), [7; 32]) }
+        it.witness.fill(mut s)?
+
+        let start = std.sys.Clock.now()
+        let done: Option<evm.Header> = try { .Some(c.put(mut s, it.block)?) } catch {
+            chain.Invalid { why } => { problem = "$path: invalid: $why"; .None }
+            chain.NotChecked.Contracts { missing } => { problem = "$path: not checked: contracts $missing"; .None }
+            chain.NotChecked.Fork => { problem = "$path: not checked: another fork"; .None }
+            chain.NotChecked.Parent | chain.NotChecked.Assumed { .. } => { problem = "$path: not checked"; .None }
+            evm.TooLong { } => { problem = "$path: too long"; .None }
+            evm.BadSignature { } => { problem = "$path: a bad signature"; .None }
+            e => fail e
+        }
+        let time = (std.sys.Clock.now() - start) / 100_000
+        let .Some(header) = done else { break }
+        times.all.push(time)
+        times.gas += header.gas_used
+        times.runs += c.runs
+        std.sys.Stdio.write_out("${header.number} ${header.gas_used} gas, ${c.runs} runs, ${time / 10}.${time % 10} ms\n")?
+    }
+    if problem.is_empty() && !times.all.is_empty() {
+        // Back and on again, which has to give all roots once more. To take something out of a trie, a node may be needed
+        // that no witness had, so this ends somewhere on the way.
+        let last = s.head().hash
+        while s.head().hash != first {
+            try { s.back()? } catch { store.Broken { what } => { if what != .Node { fail store.Broken { what } }; break }, e => fail e }
+            times.back += 1
+        }
+        chain.go_to(mut s, last)?
+    }
+    problem
+}
+
+fn say(times: Times) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = times.all.clone()
+    if all.is_empty() { return }
+    all.sort()
+    let sum: u64 = 0
+    for it in all { sum += it }
+    let n = all.len()
+    let mean = sum / n
+    let middle = all[n / 2]
+    let late = all[n * 95 / 100]
+    std.sys.Stdio.write_out(
+        "$n blocks as their headers say, then ${times.back} back and on again. Import: mean ${mean / 10}.${mean % 10} ms, half under ${middle / 10}.${middle % 10} ms, 95 of 100 under ${late / 10}.${late % 10} ms, ${times.gas / (sum * 100 + 1)} million gas a second, ${times.runs / n} runs a block\n",
+    )?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: replay FOLDER FILE..."); return 2 }
+    let paths = args.slice(1, args.len())
+    let times = Times { all: [], gas: 0, runs: 0, back: 0 }
+    provide { bls12.Blst, kzg.Ckzg, precompiles.Native() } {
+        try {
+            let s = store.Store.open(args[0], kv.Config { })?
+            let problem = try { follow(mut s, paths, mut times)? } catch { e => { s.close_quiet(); fail e } }
+            s.close()?
+            if !problem.is_empty() { std.sys.Stdio.eprintln(problem); return 1 }
+            say(times)?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 2 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("a file isn't what it should be"); 2 }
+            store.Broken { what } => { std.sys.Stdio.eprintln("the database is broken: $what"); 1 }
+            store.OtherRoot { root } => { std.sys.Stdio.eprintln("the database comes to another root: $root"); 1 }
+            _ => { std.sys.Stdio.eprintln("the database or a witness can't be read"); 1 }
+        }
+    }
+}

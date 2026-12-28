@@ -54,6 +54,8 @@ This is right, but a block can make it slow. If each read depends on the one bef
 
 `Chain.check_alone` checks a block with the header of its parent and the nodes and codes that somebody sends along, which are known by their hashes. It is the same code as with a store but for where the state comes from. The EVM marks accounts as used without reading them, such as the precompiled contracts, and those aren't in a witness. Until it says which accounts it has read, such a block fails with `NotChecked.Assumed`, and `agrees` says whether all else came out right.
 
+`apps/replay` takes such blocks through the import and the database instead. Its store has only the parts of the state that the witnesses have (`Store.start_at`, `Store.fill`, `Witness.fill`). It keeps in mind that it isn't whole (`Store.is_whole`), and what it lacks counts as empty. That is fit for tests with real blocks, and for nothing else.
+
 ## The trie
 
 A trie in memory is a list of nodes that name each other by their places in the list. A node that isn't known has only its hash. `get`, `set` and `remove` fail with `Missing` when they come to one, before they have changed anything; the caller fetches the node, `reveal` checks its hash, and the call is made again. So the trie knows nothing of disks, and the same code will serve witnesses, where nodes are found by their hashes.

@@ -17,6 +17,8 @@ pub struct OtherRoot { pub root: uint.U256 }
 pub struct Head { pub hash: uint.U256, pub number: u64, pub root: uint.U256 }
 
 const VERSION: u64 = 1
+/// The version of a store that has only a part of a state
+const PARTIAL: u64 = 101
 
 /// Beyond this many nodes the trie in memory starts again from its root. A node takes 200 bytes and what its value takes.
 const MOST_NODES: u64 = 0x40_0000
@@ -29,6 +31,9 @@ pub linear struct Store {
     /// How many bytes of a batch that hadn't got to the disk in whole `open` has put aside. If there are any, the state
     /// may be that of the block before the last.
     pub put_aside: u64
+    /// Whether all of the state is here. If not, `Store.start_at` has made this store, and whatever isn't here is taken
+    /// for empty. No client may work with such a store.
+    pub is_whole: bool
 }
 
 /// Opens the database in this folder, or makes one. A new one has no state until `chain.begin`.
@@ -41,8 +46,8 @@ pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fai
         }
         it => fail it
     }
-    let head = try { read_head(mut db)? } catch { it => { db.close_quiet(); fail it } }
-    Store { db: move db, trie: mpt.Trie.new(head.root), head, put_aside }
+    let (head, is_whole) = try { read_head(mut db)? } catch { it => { db.close_quiet(); fail it } }
+    Store { db: move db, trie: mpt.Trie.new(head.root), head, put_aside, is_whole }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } fails { kv.Error } {
@@ -55,23 +60,26 @@ pub fn Store.close_quiet(move s: Store) needs { std.sys.Fs } {
     db.close_quiet()
 }
 
-priv fn read_head(mut db: kv.KvDb) -> Head needs { std.sys.Fs } fails { kv.Error, Broken } {
+priv fn read_head(mut db: kv.KvDb) -> (Head, bool) needs { std.sys.Fs } fails { kv.Error, Broken } {
     let .Some(bytes) = db.get(head_key())? else {
-        return Head { hash: uint.U256.ZERO, number: 0, root: mpt.EMPTY_ROOT }
+        return (Head { hash: uint.U256.ZERO, number: 0, root: mpt.EMPTY_ROOT }, true)
     }
     try {
         let i = evm.read_list(bytes)?
-        if i.len() != 4 || evm.read_u64(bytes, i[0])? != VERSION { fail evm.NotRlp { } }
-        Head {
+        if i.len() != 4 { fail evm.NotRlp { } }
+        let version = evm.read_u64(bytes, i[0])?
+        if version != VERSION && version != PARTIAL { fail evm.NotRlp { } }
+        let head = Head {
             hash: evm.read_exactly(bytes, i[1], 32)?, number: evm.read_u64(bytes, i[2])?,
             root: evm.read_exactly(bytes, i[3], 32)?,
         }
+        (head, version == VERSION)
     } catch { evm.NotRlp { } => fail Broken { what: .Head } }
 }
 
-priv fn encode_head(head: Head) -> Vec<u8> {
+priv fn encode_head(head: Head, is_whole: bool) -> Vec<u8> {
     let fields: Vec<u8> = []
-    evm.push_number(mut fields, uint.U256.from_u64(VERSION))
+    evm.push_number(mut fields, uint.U256.from_u64(if is_whole { VERSION } else { PARTIAL }))
     evm.push_word(mut fields, head.hash)
     evm.push_number(mut fields, uint.U256.from_u64(head.number))
     evm.push_word(mut fields, head.root)
@@ -306,8 +314,49 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
         }
     }
     batch.put(number_key(to.number), to.hash.to_be_bytes())
-    batch.put(head_key(), encode_head(to))
+    batch.put(head_key(), encode_head(to, s.is_whole))
     s.db.write_batch(batch)?
     s.head = to
     if trie.len() <= MOST_NODES { s.trie = move trie } else { s.trie = mpt.Trie.new(root) }
+}
+
+/// Starts a new store that isn't whole, with a head whose state isn't here. `Store.fill` brings the parts of it that are needed. This is
+/// for blocks that come with witnesses.
+pub fn Store.start_at(mut s: Store, head: Head, header: Vec<u8>) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    batch.put(header_key(head.hash), header)
+    batch.put(changes_key(head.hash), state.Changes { accounts: [], codes: [] }.encode())
+    batch.put(number_key(head.number), head.hash.to_be_bytes())
+    batch.put(head_key(), encode_head(head, false))
+    s.db.write_batch(batch)?
+    s.head = head
+    s.is_whole = false
+    s.trie = mpt.Trie.new(head.root)
+}
+
+/// Puts parts of the state after the head into a store that isn't whole: of the trie of accounts, or of the slots of the
+/// account with this key.
+pub fn Store.fill(mut s: Store, owner: Option<uint.U256>, parts: Vec<mpt.Seen>) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    for it in parts {
+        match it {
+            .Node { place, bytes } => batch.put(node_key(owner, place), bytes)
+            .Leaf { key, value } => batch.put(if owner is .Some(account) { slot_key(account, key) } else { account_key(key) }, value)
+        }
+    }
+    s.db.write_batch(batch)?
+}
+
+/// Puts codes into a store that isn't whole.
+pub fn Store.fill_codes(mut s: Store, codes: Vec<state.NewCode>) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    for it in codes { batch.put(code_key(it.hash), it.bytes) }
+    s.db.write_batch(batch)?
+}
+
+/// Tells a store that isn't whole the hash of an older block.
+pub fn Store.fill_hash(mut s: Store, number: u64, hash: uint.U256) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    batch.put(number_key(number), hash.to_be_bytes())
+    s.db.write_batch(batch)?
 }

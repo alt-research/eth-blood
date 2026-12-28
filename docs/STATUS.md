@@ -14,6 +14,7 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 | Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes. In 9 tests with a block of the largest size a transaction is left out, since the builder keeps a few bytes free |
 | Reorganizations | In the same tests a block without transactions is put beside each valid block, and then the block itself |
 | Real blocks of the main network, each with a witness and no state | 147 blocks from 26,687,119 on. All 147 come out as their headers say, with the root of the state. Yet none counts as valid: the EVM looks for accounts that it doesn't read, a witness lacks those, and nobody can tell the two apart yet |
+| The same 147 blocks, one after the other through the database, which gets the parts of the state from the witnesses (`apps/replay`) | All 147 come to the root that their headers say. Going back isn't possible there, since no witness has the nodes for it |
 | Speed | Bad for real blocks: about 1.2 s on average and up to 5 s, measured roughly, with 15 programs at a time. A transaction runs again for each thing that it finds only on its way, with all its precompiled contracts: 1,087 runs for a block on average |
 | Reading state that wasn't loaded | Noticed. With that rule taken out, 6,319 of the same tests fail |
 
@@ -24,7 +25,7 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 
 ### Not tested
 
-- A store larger than memory, or with more than a few thousand accounts
+- A store with the whole state of a large network: the largest one so far had 700 MB
 - Power cuts on a real disk
 
 ## Crypto: precompiled contracts on curves
