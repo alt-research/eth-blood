@@ -1,0 +1,165 @@
+/// `net.Seeker` with discovery v5
+namespace seek
+
+/// How often the protocol does what only the time brings. All times are in milliseconds.
+priv const TICK: u64 = 100
+/// How often this looks for random names, at first, and once there are enough nodes to call
+priv const SEARCH_TIME: u64 = 3000
+priv const CALM_SEARCH_TIME: u64 = 60_000
+priv const ENOUGH: u64 = 100
+/// How often it goes through those that have answered
+priv const ROUND_TIME: u64 = 1000
+/// When a node that was asked whether it is there can be asked again with the same record, and how many such are remembered
+priv const ASK_AGAIN: u64 = 600_000
+/// The same for one that hasn't answered. Packets get lost.
+priv const TRY_AGAIN: u64 = 30_000
+priv const MOST_ASKED: u64 = 4096
+/// Questions under way
+priv const MOST_PINGS: u64 = 32
+
+/// A node of an execution client that was asked whether it is there
+@derive(Copy)
+priv struct Ping { id: discv5.NodeId, call: net.Call, fork: wire.ForkId }
+
+/// When a node was asked last, and the number of the record that it had then, or 0 if it hasn't answered
+@derive(Copy)
+priv struct Asked { time: u64, number: u64 }
+
+priv linear struct Work {
+    d: discv5.Discovery
+    uses_v4: bool
+    pings: std.Map<u64, Ping>
+    asked: std.SecureMap<discv5.NodeId, Asked>
+    ticked: u64
+    rounded: u64
+    searched: u64
+}
+
+/// Holds the protocol between two calls. It is empty until it starts.
+pub struct Seek { priv work: std.sync.Shared<std.sync.Mutex<Option<Work>>> }
+
+pub fn Seek.new() -> Seek { Seek { work: std.sync.Shared.new_mutex<Option<Work>>(.None) } }
+
+/// Forgets all secrets.
+pub fn Seek.close(move s: Seek) needs { secp256k1.Native } {
+    let Seek { work } = move s
+    std.sync.Shared.release_mutex_with(move work) { move last => if move last is .Some(it) { close_work(move it) } }
+}
+
+priv fn close_work(move w: Work) needs { secp256k1.Native } {
+    let Work { d, .. } = move w
+    d.close()
+}
+
+priv fn Seek.keep(s: Seek, move w: Work) needs { secp256k1.Native } {
+    let old = move s.work.with_mutex { m => std.mem.replace(mut m, .Some(move w)) }
+    if move old is .Some(it) { close_work(move it) }
+}
+
+pub layer Fifth(s: Seek): net.Seeker needs { secp256k1.Native, std.sys.Random } {
+    fn start(it: net.Search) -> bool {
+        let .Some(w) = move begin(it) else { return false }
+        s.keep(move w)
+        true
+    }
+
+    fn go_on(move it: net.Brought) -> net.Sought {
+        let .Some(w) = move s.work.with_mutex { m => std.mem.replace(mut m, Option<Work>.None) } else { return net.Sought { going: [], met: [] } }
+        let out = w.go_on(move it)
+        s.keep(move w)
+        out
+    }
+}
+
+priv fn read(bytes: [u8]) -> Option<discv5.Record> needs { secp256k1.Native } {
+    try { .Some(discv5.Record.read(bytes)?) } catch { _ => .None }
+}
+
+priv fn begin(it: net.Search) -> Option<Work> needs { secp256k1.Native, std.sys.Random } {
+    let .Some(own) = read(it.record) else { return .None }
+    let (.Some(seed), .Some(other)) = (keys.draw(), keys.draw()) else { return .None }
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..16 { secret[i] = other[i] }
+    let config = discv5.Config { uses_v4: it.uses_v4, uses_v6: it.uses_v6, boot: [], follows_votes: false }
+    for bytes in it.first { if read(bytes) is .Some(record) { config.boot.push(record) } }
+    let .Some(key) = move secp256k1.SecretKey.read(it.secret) else { return .None }
+    let .Some(d) = move discv5.Discovery.new(move key, config, own.entries(), own.sequence(), seed) else { return .None }
+    .Some(Work {
+        d: move d, uses_v4: it.uses_v4, pings: std.Map.new(), asked: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(secret)), ticked: 0, rounded: 0,
+        searched: 0,
+    })
+}
+
+/// Where a node says it is
+priv fn Work.place_of(w: Work, r: discv5.Record, port: str) -> Option<std.sys.SocketAddr> {
+    if w.uses_v4 && r.address_v4(port) is .Some(at) { return .Some(at) }
+    r.address_v6(port)
+}
+
+priv fn fork_of(r: discv5.Record) -> Option<wire.ForkId> {
+    let .Some(value) = r.raw("eth") else { return .None }
+    try {
+        let l = wire.List.open(value)?
+        Option.Some(wire.ForkId.read(mut l)?)
+    } catch { wire.Bad { .. } => .None }
+}
+
+priv fn Work.go_on(mut w: Work, move it: net.Brought) -> net.Sought needs { secp256k1.Native, std.sys.Random } {
+    let now = it.now
+    // Each new record of `net` has the next number, and the same entries give the same signature, so both ways to find nodes tell the same.
+    if it.record is .Some(bytes) && read(bytes) is .Some(record) {
+        while w.d.record().sequence() < record.sequence() { if !w.d.set_entries(record.entries()) { break } }
+    }
+    for bytes in it.others { if read(bytes) is .Some(record) { w.d.add(now, record) } }
+    for p in it.packets { w.d.receive(now, p.from, p.bytes) }
+    if w.ticked + TICK <= now {
+        w.ticked = now
+        w.d.tick(now)
+    }
+    if w.searched + (if it.count < ENOUGH { SEARCH_TIME } else { CALM_SEARCH_TIME }) <= now {
+        w.searched = now
+        if keys.draw() is .Some(target) { let _ = w.d.lookup(now, discv5.NodeId { bytes: target }) }
+    }
+    if w.rounded + ROUND_TIME <= now {
+        w.rounded = now
+        // One that has found this node isn't among those that others name.
+        for record in w.d.nodes() { w.look_at(record, now) }
+    }
+    let met: Vec<net.Met> = []
+    for event in w.d.take_events() {
+        match event {
+            .Found { record } => w.look_at(record, now)
+            .Pong { number, at } => {
+                let ping = w.pings.lookup(number)
+                let _ = w.pings.remove(number)
+                if ping is .Some(p) { met.push(net.Met { call: p.call, fork: p.fork, seen: wire.Endpoint { ip: at.ip(), udp: at.port(), tcp: 0 } }) }
+            }
+            .Failed { number } => {
+                if w.pings.lookup(number) is .Some(p) { w.asked.insert(p.id, Asked { time: now - std.num.min(now, ASK_AGAIN - TRY_AGAIN), number: 0 }) }
+                let _ = w.pings.remove(number)
+            }
+            _ => {}
+        }
+    }
+    let going: Vec<net.Datagram> = []
+    for p in w.d.take_packets() { going.push(net.Datagram { to: p.to, bytes: p.bytes.clone() }) }
+    net.Sought { going: move going, met: move met }
+}
+
+/// Asks a node whether it is there, if it is one of an execution client that can be called. Anybody can make a record with any address in it, so
+/// nobody gets a call that hasn't answered from there. Most nodes in this network belong to consensus clients.
+priv fn Work.look_at(mut w: Work, record: discv5.Record, now: u64) {
+    let .Some(fork) = fork_of(record) else { return }
+    let (.Some(at), .Some(called)) = (w.place_of(record, "udp"), w.place_of(record, "tcp")) else { return }
+    if at.ip() != called.ip() || w.pings.len() >= MOST_PINGS { return }
+    let id = record.id()
+    if w.asked.get_cloned(id) is .Some(last) && last.time + ASK_AGAIN > now && (last.number == 0 || last.number >= record.sequence()) { return }
+    if w.asked.len() >= MOST_ASKED {
+        w.asked.retain { _id, last => last.time + ASK_AGAIN > now }
+        if w.asked.len() >= MOST_ASKED { return }
+    }
+    let .Some(number) = w.d.ping(now, record) else { return }
+    w.asked.insert(id, Asked { time: now, number: record.sequence() })
+    let call = net.Call { at: called, public: record.key().write_xy(), is_named: false }
+    let _ = w.pings.put(number, Ping { id, call, fork })
+}
