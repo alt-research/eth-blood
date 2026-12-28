@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [blobs] [abuse] [fuzz] [restart]
+    tools/drive.py ./ethblood [blocks] [blobs] [abuse] [fuzz] [busy] [restart]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1.
@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 GENESIS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "apps", "ethblood", "dev-genesis.json")
@@ -474,6 +475,56 @@ def fuzz(client, seconds=10):
     check("a block afterwards", True)
 
 
+def busy(client):
+    """Reads the last blocks while the client builds and imports a block that takes long."""
+    ask = client.public
+    first, at = client.first()
+    # JUMPDEST, 16 x (KECCAK256 of 512 bytes, POP), and again until the gas is gone
+    run = bytes.fromhex("5b" + "6102005f2050" * 16 + "5f56")
+    start = b"\x61" + len(run).to_bytes(2, "big") + b"\x80\x60\x0a\x5f\x39\x5f\xf3"
+    contract = "0x" + keccak(rlp([bytes.fromhex(ME[2:]), 0]))[12:].hex()
+    ask("eth_sendRawTransaction", transaction(0, b"", data=start + run, gas=300_000))
+    one = client.make(first, at + 12)
+    head, sent = one["executionPayload"]["blockHash"], keccak(bytes.fromhex(one["executionPayload"]["transactions"][0][2:])).hex()
+    for i in range(1, 4):
+        ask("eth_sendRawTransaction", transaction(i, bytes.fromhex(contract[2:]), gas=2**24))
+    waits = transaction(4, value=1)
+    root = "0x" + "%064x" % (at + 24)
+    attributes = {"timestamp": hex(at + 24), "prevRandao": root, "suggestedFeeRecipient": TO, "withdrawals": [], "parentBeaconBlockRoot": root}
+    order = client.choose(head, attributes)
+    built = {}
+
+    def get():
+        built.update(client.engine("engine_getPayloadV5", order))
+
+    def put():
+        built["status"] = client.engine("engine_newPayloadV4", built["executionPayload"], [], root, built["executionRequests"])
+
+    reads = [
+        ("eth_blockNumber",), ("eth_getBlockByNumber", "latest", True), ("eth_getBlockByHash", head, False), ("eth_getBlockReceipts", "0x1"),
+        ("eth_getTransactionReceipt", "0x" + sent), ("eth_getTransactionByHash", "0x" + sent), ("eth_getLogs", {"fromBlock": "0x0", "toBlock": "latest"}),
+        ("eth_chainId",), ("eth_syncing",), ("eth_gasPrice",),
+    ]
+    for what, work in (("built", get), ("imported", put)):
+        thread, begun = threading.Thread(target=work), time.time()
+        thread.start()
+        time.sleep(0.02)
+        slowest, count, all = (0, ""), 0, set()
+        while thread.is_alive():
+            for call in reads:
+                start = time.time()
+                answer = ask(*call)
+                if thread.is_alive():
+                    slowest = max(slowest, (time.time() - start, call[0]))
+                    all.add(call[0])
+                    count += answer is not None
+        took = time.time() - begun
+        check("a block with 50 million gas is %s in %.2f s, and %d reads meanwhile took at most %.3f s (%s)" % (what, took, count, *slowest),
+              len(all) == len(reads) and slowest[0] < max(0.05, took / 5), "too slow, or not all of them were answered")
+    check("the block is right", built["status"]["status"] == "VALID" and int(built["executionPayload"]["gasUsed"], 16) == 3 * 2**24, built.get("status"))
+    ask("eth_sendRawTransaction", waits)
+
+
 def restart(client):
     head, at = client.first()
     first = head
@@ -498,7 +549,7 @@ def restart(client):
         check("the block that wasn't chosen is still known", client.public("eth_getBlockByHash", aside, False) is not None)
 
 
-PARTS = {f.__name__: f for f in (blocks, blobs, abuse, fuzz, restart)}
+PARTS = {f.__name__: f for f in (blocks, blobs, abuse, fuzz, busy, restart)}
 
 
 def main():

@@ -86,7 +86,7 @@ priv fn kept_heads(x: Index, mut s: store.Store) -> rpc.Heads
 pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { std.sys.Fs } fails { rpc.Unavailable } {
     try {
         std.sys.Fs.make_dir_all(dir)?
-        let s = store.Store.open("$dir/state", kv.Config { })?
+        let s = store.Store.open("$dir/state", store.settings())?
         let x = try { open_index("$dir/index")? } catch { it => { s.close_quiet(); fail it } }
         let heads = try {
             if s.is_new() {
@@ -225,16 +225,30 @@ fn Node.remember_bad(mut n: Node, hash: uint.U256, latest_valid: Option<uint.U25
 /// Why the client couldn't check the block that it saw last, although it has the state for it. Empty if it could.
 pub fn Node.last_unchecked(n: Node) -> str { n.unchecked.clone() }
 
+/// A block that was read, with who has signed its transactions. That takes a good part of the time of an import, and nobody has to
+/// wait for it.
+pub struct Arrived { priv hash: uint.U256, priv parent: uint.U256, priv ready: Result<chain.Ready, str> }
+
+pub fn read_arrived(block: [u8]) -> Arrived needs { std.tasks.Tasks } fails { evm.NotRlp } {
+    let head: [u8] = rpc.header_bytes(block)?
+    let parent = rpc.read_header(head)?.parent_hash
+    let ready: Result<chain.Ready, str> = try { .Ok(chain.read_with_tasks(std.slice.to_vec(block))?) } catch {
+        evm.TooLong { } => .Err("the block is too long")
+        evm.NotRlp { } => .Err("the block can't be read")
+        evm.BadSignature { } => .Err("a transaction's signature is wrong")
+    }
+    Arrived { hash: evm.keccak(head), parent, ready: move ready }
+}
+
 /// Runs a block. What the client can't check fully isn't valid and not invalid.
-fn Node.import(mut n: Node, block: [u8]) -> rpc.Imported needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable } {
+fn Node.import(mut n: Node, move block: Arrived) -> rpc.Imported needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable } {
     n.unchecked = ""
-    let (hash, parent) = try {
-        let head: [u8] = rpc.header_bytes(block)?
-        (evm.keccak(head), rpc.read_header(head)?.parent_hash)
-    } catch { evm.NotRlp { } => return .Invalid { latest_valid: .None, why: "the header can't be read" } }
+    let Arrived { hash, parent, ready } = move block
     let why = try {
-        let _ = n.chain.put(mut n.store, block)?
-        return .Valid
+        match move ready {
+            .Ok(it) => { let _ = n.chain.put_ready(mut n.store, move it)?; return .Valid }
+            .Err(why) => why.clone()
+        }
     } catch {
         chain.Invalid { why } => "$why"
         chain.NotChecked.Parent => {
@@ -253,9 +267,7 @@ fn Node.import(mut n: Node, block: [u8]) -> rpc.Imported needs { std.sys.Fs, evm
             n.unchecked = "it calls precompiled contracts that this client lacks: ${names_of(missing)}"
             return .NotChecked(n.unchecked.clone())
         }
-        evm.TooLong { } => "the block is too long"
         evm.NotRlp { } => "the block can't be read"
-        evm.BadSignature { } => "a transaction's signature is wrong"
         _ => fail n.failed("block ${rpc.word(hash)} can't be written")
     }
     // Its parent was run, or the store wouldn't have looked at it.
@@ -263,6 +275,8 @@ fn Node.import(mut n: Node, block: [u8]) -> rpc.Imported needs { std.sys.Fs, evm
     n.remember_bad(hash, latest_valid)
     .Invalid { latest_valid, why: move why }
 }
+
+fn Node.rest(mut n: Node) needs { std.sys.Fs } fails { rpc.Unavailable } { n.store.rest() ?? fail n.failed("the state can't be written") }
 
 /// The nonces of all accounts that have transactions waiting, in the state that is in the store
 fn Node.nonces_in_state(mut n: Node) -> std.Map<uint.U256, u64> needs { std.sys.Fs } fails { rpc.Unavailable } {

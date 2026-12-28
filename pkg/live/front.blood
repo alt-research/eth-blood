@@ -1,0 +1,169 @@
+/// The head and the last blocks that lead to it, for everybody who only wants to read those. They have a lock of their own, which is
+/// held for a moment only, so such requests don't wait while the node runs a block.
+///
+/// Whoever holds this lock never asks for the node's. The other way round is fine.
+namespace live
+
+/// How many blocks are ready at most, and how many bytes they may have together
+const MOST_SHOWN: u64 = 128
+const MOST_SHOWN_BYTES: u64 = 0x400_0000
+
+priv struct Shown { hash: uint.U256, number: u64, block: Vec<u8>, receipts: Vec<Vec<u8>>, transactions: Vec<uint.U256> }
+
+priv fn Shown.size(it: Shown) -> u64 {
+    let sum = it.block.len()
+    for one in it.receipts { sum += one.len() }
+    sum
+}
+
+pub struct Front {
+    network: rpc.Network
+    priv heads: rpc.Heads
+    /// The last blocks up to the head, the oldest one first, without a gap
+    priv blocks: Vec<Shown>
+    priv places: std.Map<uint.U256, rpc.Found>
+    priv bytes: u64
+}
+
+fn Front.new(network: rpc.Network, heads: rpc.Heads) -> Front { Front { network: network.clone(), heads, blocks: [], places: std.Map.new(), bytes: 0 } }
+
+fn Front.heads(f: Front) -> rpc.Heads { f.heads }
+
+/// Whether this block is ready and leads to the head
+fn Front.has(f: Front, place: rpc.Place) -> bool { if f.at(place.number) is .Some(i) { f.blocks[i].hash == place.hash } else { false } }
+
+priv fn Front.at(f: Front, number: u64) -> Option<u64> {
+    if f.blocks.is_empty() { return .None }
+    let first = f.blocks[0].number
+    if number < first || number - first >= f.blocks.len() { .None } else { .Some(number - first) }
+}
+
+priv fn Front.index_of(f: Front, hash: uint.U256) -> Option<u64> {
+    for i in 0..f.blocks.len() { if f.blocks[i].hash == hash { return .Some(i) } }
+    .None
+}
+
+fn Front.knows(f: Front, hash: uint.U256) -> bool { f.index_of(hash) is .Some(_) }
+
+fn Front.block(f: Front, hash: uint.U256) -> Option<Vec<u8>> { if f.index_of(hash) is .Some(i) { .Some(f.blocks[i].block.clone()) } else { .None } }
+
+fn Front.header(f: Front, hash: uint.U256) -> Option<Vec<u8>> {
+    let .Some(i) = f.index_of(hash) else { return .None }
+    try { .Some(std.slice.to_vec(rpc.header_bytes(f.blocks[i].block)?)) } catch { evm.NotRlp { } => .None }
+}
+
+fn Front.receipts(f: Front, hash: uint.U256) -> Option<Vec<Vec<u8>>> {
+    if f.index_of(hash) is .Some(i) { .Some(f.blocks[i].receipts.clone()) } else { .None }
+}
+
+fn Front.hash_at(f: Front, number: u64) -> Option<uint.U256> { if f.at(number) is .Some(i) { .Some(f.blocks[i].hash) } else { .None } }
+
+fn Front.find(f: Front, transaction: uint.U256) -> Option<rpc.Found> { f.places.lookup(transaction) }
+
+priv fn Front.forget(mut f: Front, it: Shown) {
+    f.bytes -= it.size()
+    for hash in it.transactions { let _ = f.places.remove(hash) }
+}
+
+/// Moves to another head. `joined` are the blocks that lead to it from one that is here, the oldest one first, or from anywhere.
+fn Front.go_to(mut f: Front, heads: rpc.Heads, move joined: Vec<Shown>) {
+    f.heads = heads
+    let next = if joined.is_empty() { heads.head.number + 1 } else { joined[0].number }
+    while !f.blocks.is_empty() && f.blocks[f.blocks.len() - 1].number >= next {
+        let gone = f.blocks.try_pop() ?? break
+        f.forget(gone)
+    }
+    // What is left leads to the new ones only if there is no gap.
+    if !f.blocks.is_empty() && f.blocks[f.blocks.len() - 1].number + 1 != next {
+        let all = std.mem.take(mut f.blocks)
+        for it in all { f.forget(it) }
+    }
+    for i in 0..joined.len() {
+        let it: view Shown = joined[i]
+        f.bytes += it.size()
+        for k in 0..it.transactions.len() { let _ = f.places.put(it.transactions[k], rpc.Found { block: it.hash, index: k }) }
+    }
+    f.blocks.append_move(move joined)
+    while f.blocks.len() > MOST_SHOWN || f.bytes > MOST_SHOWN_BYTES && f.blocks.len() > 1 {
+        let gone = f.blocks.remove(0) ?? break
+        f.forget(gone)
+    }
+}
+
+/// Brings the front to the node's head.
+fn Node.show(mut n: Node, front: std.sync.Shared<std.sync.Mutex<Front>>) needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let heads = n.heads
+    let joined: Vec<Shown> = []
+    let at = heads.head
+    while joined.len() < MOST_SHOWN && !std.sync.Shared.with_mutex(front, { mut f => f.has(at) }) {
+        let block = n.block(at.hash)? ?? fail n.failed("no block ${rpc.word(at.hash)}")
+        let receipts = n.receipts(at.hash)? ?? fail n.failed("no receipts of block ${rpc.word(at.hash)}")
+        let (parent, transactions) = try {
+            let parts = rpc.read_parts(block)?
+            let hashes: Vec<uint.U256> = []
+            for it in parts.transactions { hashes.push(evm.keccak(rpc.transaction_bytes(block, it))) }
+            (rpc.read_header(rpc.header_bytes(block)?)?.parent_hash, move hashes)
+        } catch { evm.NotRlp { } => fail n.failed("block ${rpc.word(at.hash)} can't be read") }
+        joined.push(Shown { hash: at.hash, number: at.number, block: move block, receipts: move receipts, transactions: move transactions })
+        if at.number == 0 || !n.has(parent)? { break }
+        at = rpc.Place { hash: parent, number: at.number - 1 }
+    }
+    joined.reverse()
+    let news = move joined
+    std.sync.Shared.with_mutex(front) { mut f => f.go_to(heads, std.mem.take(mut news)) }
+}
+
+/// A node that was opened, ready for many callers at once, and its front. If the last blocks can't be read, the node remembers that it
+/// is broken, and says so to each caller.
+pub fn Node.share(move n: Node) -> (std.sync.Shared<std.sync.Mutex<Node>>, std.sync.Shared<std.sync.Mutex<Front>>) needs { std.sys.Fs } {
+    let front = std.sync.Shared.new_mutex(Front.new(n.options.network, n.heads))
+    try { n.show(front)? } catch { rpc.Unavailable { .. } => {} }
+    (std.sync.Shared.new_mutex(move n), move front)
+}
+
+priv fn a_shown(hash: u64, number: u64, size: u64) -> Shown {
+    Shown { hash: uint.U256.from_u64(hash), number, block: Vec.zeroed_u8(size), receipts: [], transactions: [uint.U256.from_u64(hash + 1000)] }
+}
+
+priv fn some_heads(hash: u64, number: u64) -> rpc.Heads {
+    rpc.Heads { head: rpc.Place { hash: uint.U256.from_u64(hash), number }, safe: .None, finalized: .None }
+}
+
+/// The front has exactly these blocks, and the place of the one transaction in each.
+priv fn holds(f: Front, hashes: [u64], first: u64) -> bool {
+    if f.blocks.len() != hashes.len() || f.places.len() != hashes.len() { return false }
+    let bytes: u64 = 0
+    for i in 0..hashes.len() {
+        let hash = uint.U256.from_u64(hashes[i])
+        if f.hash_at(first + i) != .Some(hash) || f.block(hash) is .None { return false }
+        if f.find(uint.U256.from_u64(hashes[i] + 1000)) != .Some(rpc.Found { block: hash, index: 0 }) { return false }
+        bytes += f.blocks[i].size()
+    }
+    f.bytes == bytes && f.hash_at(first + hashes.len()) is .None && (first == 0 || f.hash_at(first - 1) is .None)
+}
+
+test "the front follows the head" {
+    let blobs: Vec<rpc.Blobs> = []
+    let network = rpc.Network { chain_id: 1, shanghai: 0, cancun: 0, prague: 0, osaka: 0, amsterdam: 0, blobs: move blobs }
+    let f = Front.new(network, some_heads(1, 5))
+    f.go_to(some_heads(3, 7), [a_shown(1, 5, 10), a_shown(2, 6, 10), a_shown(3, 7, 10)])
+    assert holds(f, [1, 2, 3], 5)
+    // Another branch from block 5 on, and back to a block that is here
+    f.go_to(some_heads(12, 6), [a_shown(12, 6, 10)])
+    assert holds(f, [1, 12], 5) && f.heads() == some_heads(12, 6)
+    f.go_to(some_heads(1, 5), [])
+    assert holds(f, [1], 5)
+    // The same head once more, and blocks that don't follow
+    f.go_to(some_heads(1, 5), [])
+    assert holds(f, [1], 5)
+    f.go_to(some_heads(20, 9), [a_shown(20, 9, 10)])
+    assert holds(f, [20], 9)
+    // To a head before all that is here
+    f.go_to(some_heads(30, 3), [a_shown(30, 3, 10)])
+    assert holds(f, [30], 3)
+    // Large blocks and many blocks push the old ones out, but never the head.
+    f.go_to(some_heads(32, 5), [a_shown(31, 4, MOST_SHOWN_BYTES), a_shown(32, 5, MOST_SHOWN_BYTES + 1)])
+    assert holds(f, [32], 5)
+    for i in 0..200 { f.go_to(some_heads(40 + i, 6 + i), [a_shown(40 + i, 6 + i, 1)]) }
+    assert f.blocks.len() == MOST_SHOWN && f.places.len() == MOST_SHOWN && f.bytes == MOST_SHOWN && f.hash_at(205) == .Some(uint.U256.from_u64(239))
+}

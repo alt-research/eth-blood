@@ -1,4 +1,5 @@
-/// The node behind the server's interface. One thing at a time happens to the node, so all of it is behind one lock.
+/// The node behind the server's interface. One thing at a time happens to the node, so all of it is behind one lock. What most callers
+/// want, the head and the last blocks, is in front of it with a lock of its own (`front.blood`), so that they don't wait for a block.
 namespace live
 
 /// Does something with the node, unless its database has a fault.
@@ -10,22 +11,67 @@ priv fn with_node<T>(
     std.sync.Shared.with_mutex(shared, run)?
 }
 
-pub layer NodeChain(shared: std.sync.Shared<std.sync.Mutex<Node>>): rpc.Chain needs { std.sys.Fs, evm.Curves, BlobCheck } {
-    fn network() -> rpc.Network { std.sync.Shared.with_mutex(shared) { mut n => n.options.network.clone() } }
-    fn heads() -> rpc.Heads { std.sync.Shared.with_mutex(shared) { mut n => n.heads } }
+/// Does the database's housekeeping a moment after the head has moved, when the consensus client has its answer and the next block is
+/// some seconds away. It ends when the tasks around it are cancelled.
+pub fn keep_house(shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let before = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+    let is_due = false
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(200))
+        let now = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+        if now != before { before = now; is_due = true; continue }
+        if !is_due { continue }
+        is_due = false
+        // A fault here is remembered by the node, and everybody who asks for something hears of it.
+        try { with_node(shared) { mut n => n.rest()? }? } catch { rpc.Unavailable { .. } => {} }
+    }
+}
+
+pub layer NodeChain(shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>): rpc.Chain
+    needs { std.sys.Fs, std.tasks.Tasks, evm.Curves, BlobCheck } {
+    fn network() -> rpc.Network { std.sync.Shared.with_mutex(front) { mut f => f.network.clone() } }
+    fn heads() -> rpc.Heads { std.sync.Shared.with_mutex(front) { mut f => f.heads() } }
     fn progress() -> Option<rpc.Progress> { .None }
     fn peers() -> u64 { 0 }
     fn nodes() -> rpc.Nodes { rpc.Nodes { own: .None, others: [] } }
-    fn known(hash: uint.U256) -> rpc.Known fails { rpc.Unavailable } { with_node(shared) { mut n => n.known(hash)? }? }
-    fn block(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } { with_node(shared) { mut n => n.block(hash)? }? }
-    fn header(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } { with_node(shared) { mut n => n.header(hash)? }? }
-    fn hash_at(number: u64) -> Option<uint.U256> fails { rpc.Unavailable } { with_node(shared) { mut n => n.hash_at(number)? }? }
-    fn receipts(hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { rpc.Unavailable } { with_node(shared) { mut n => n.receipts(hash)? }? }
+    fn known(hash: uint.U256) -> rpc.Known fails { rpc.Unavailable } {
+        if std.sync.Shared.with_mutex(front, { mut f => f.knows(hash) }) { return .Valid }
+        with_node(shared) { mut n => n.known(hash)? }?
+    }
+    fn block(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } {
+        let ready = std.sync.Shared.with_mutex(front) { mut f => f.block(hash) }
+        if ready is .Some(_) { return ready }
+        with_node(shared) { mut n => n.block(hash)? }?
+    }
+    fn header(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } {
+        let ready = std.sync.Shared.with_mutex(front) { mut f => f.header(hash) }
+        if ready is .Some(_) { return ready }
+        with_node(shared) { mut n => n.header(hash)? }?
+    }
+    fn hash_at(number: u64) -> Option<uint.U256> fails { rpc.Unavailable } {
+        let (ready, last) = std.sync.Shared.with_mutex(front) { mut f => (f.hash_at(number), f.heads().head.number) }
+        if ready is .Some(_) || number > last { return ready }
+        with_node(shared) { mut n => n.hash_at(number)? }?
+    }
+    fn receipts(hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { rpc.Unavailable } {
+        let ready = std.sync.Shared.with_mutex(front) { mut f => f.receipts(hash) }
+        if ready is .Some(_) { return ready }
+        with_node(shared) { mut n => n.receipts(hash)? }?
+    }
     fn find(transaction: uint.U256) -> Option<rpc.Found> fails { rpc.Unavailable } {
+        let ready = std.sync.Shared.with_mutex(front) { mut f => f.find(transaction) }
+        if ready is .Some(_) { return ready }
         with_node(shared) { mut n => n.find(transaction)? }?
     }
-    fn import(block: [u8]) -> rpc.Imported fails { rpc.Unavailable } { with_node(shared) { mut n => n.import(block)? }? }
-    fn set_heads(heads: rpc.Heads) fails { rpc.Unavailable } { with_node(shared) { mut n => n.set_heads(heads)? }? }
+    fn import(block: [u8]) -> rpc.Imported fails { rpc.Unavailable } {
+        // Nobody waits while the block is read.
+        let read: Option<Arrived> = try { .Some(read_arrived(block)?) } catch { evm.NotRlp { } => fail cannot("the block can't be read") }
+        with_node(shared) { mut n => n.import(std.mem.replace(mut read, .None) ?? fail cannot("the block is gone"))? }?
+    }
+    fn set_heads(heads: rpc.Heads) fails { rpc.Unavailable } {
+        with_node(shared) { mut n => { n.set_heads(heads)?; n.show(front)? } }?
+    }
     /// Alone, the client has only the blocks that the consensus client gives it.
     fn seek(_named: rpc.Named) -> bool fails { rpc.Unavailable } { false }
     fn account(at: uint.U256, address: uint.U256) -> Option<rpc.Account> fails { rpc.Unavailable } {
