@@ -195,6 +195,8 @@ What it doesn't do yet:
 
 ### Blocks from before that state
 
+*Not in the client yet: the network's side is written and tested with a store in memory, and waits for the files that `pkg/store` gets for old blocks.*
+
 After such a sync, the client has no block from before the pivot. A consensus client that keeps no payloads asks for them with `engine_getPayloadBodiesByHash` and `ByRange`, and other nodes ask for bodies and receipts. So `pkg/past` fetches them, from the pivot back, while the client already follows the chain.
 
 **How far back.** As far as consensus clients have to serve blocks to each other: 33,024 epochs, or 14,299 once the finalized block is after Gloas, or what `--history` says. The store decides that (`store.oldest_wanted`), and drops what is older by the same number, so the two can't work against each other.
