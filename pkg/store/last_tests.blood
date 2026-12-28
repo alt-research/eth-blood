@@ -1,0 +1,166 @@
+/// Tests of what a store says when the end of its log is gone
+namespace store
+
+/// Copies a folder, with this file as `change` makes it, or without it if that gives nothing
+priv fn copy_with(from: str, to: str, name: str, change: |Vec<u8>| -> Option<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(to)? { std.sys.Fs.remove_tree(to)? }
+    std.sys.Fs.create_dir(to)?
+    for it in std.sys.Fs.list(from)? {
+        let bytes = std.sys.Fs.read("$from/${it.name}")?
+        if it.name == name { if change(bytes) is .Some(other) { std.sys.Fs.write("$to/${it.name}", other)? } } else { std.sys.Fs.write("$to/${it.name}", bytes)? }
+    }
+}
+
+priv fn first_bytes(bytes: Vec<u8>, count: u64) -> Option<Vec<u8>> { .Some(std.slice.to_vec(bytes[..std.num.min(count, bytes.len())])) }
+
+/// What a store is like that opens. The database refuses the other ones.
+@derive(Eq, Show)
+priv enum Opened { Refused, Open { head: u64, is_cut: bool, lost: Option<Lost> } }
+
+priv fn look_at(dir: str) -> Opened needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let s = try { Store.open(dir, kv.Config { })? } catch { kv.Error.Corrupt => return .Refused, it => fail it }
+    defer s.close_quiet()
+    .Open { head: s.head().number, is_cut: s.cut_off > 0 || s.put_aside > 0, lost: s.lost }
+}
+
+/// The store after `count` blocks with somebody who syncs. All but the last two are on the disk. Gives where the log ended after each batch.
+priv fn some_blocks(mut s: Store, mut model: Model, first: u64, count: u64, dir: str) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, evm.NotGiven, std.sys.IoError } {
+    let ends: Vec<(u64, u64)> = []
+    for i in first..first + count {
+        step(mut s, mut model, i, 77 + i)?
+        ends.push((log_of(dir)?.1, i))
+        // The choice of the head is a batch of its own.
+        let notes = Notes.new()
+        notes.put([0x68], [i.to_u8()])
+        s.write_notes(move notes)?
+        ends.push((log_of(dir)?.1, i))
+        if i + 3 == first + count { let _ = sync_log(s.db.inside)? }
+    }
+    ends
+}
+
+test "a log that ends at any byte: with the note, nothing is lost without a word" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", kv.Config { })?
+        defer s.close_quiet()
+        set_syncer(s.db.inside, true)
+        let model = new_model()
+        let ends = some_blocks(mut s, mut model, 0, 7, "/db")?
+        let (log, size) = log_of("/db")?
+        let id = std.sync.Shared.with_mutex(s.db.inside, { mut i => i.db[0].log_id().to_u64() })
+        // Batches 0 to 9 were synced: the last two blocks have two each.
+        let sure = ends[9].0
+        let silent: Vec<u64> = []
+        for cut in 0..size + 1 {
+            // Each byte near the end of a batch, and some others. All 3,000 take two minutes.
+            let is_near = cut < 48
+            for (end, _) in ends { if cut + 8 > end && cut < end + 48 { is_near = true } }
+            if !is_near && cut % 32 != 0 { continue }
+            // The last batch that is whole
+            let whole: Option<u64> = .None
+            for (end, block) in ends { if end <= cut { whole = .Some(block) } }
+            let is_end = cut == kv.internal.WAL_SEG_HEADER_LEN
+            for (end, _) in ends { if end == cut { is_end = true } }
+            for has_note in [true, false] {
+                // Without the note only the ends of batches and some other places are of interest.
+                if !has_note && !is_end && cut % 16 != 0 { continue }
+                copy_with("/db", "/cut", log) { it => first_bytes(it, cut) }?
+                if !has_note { std.sys.Fs.remove(last_file("/cut"))? }
+                let found = look_at("/cut")?
+                if cut < kv.internal.WAL_SEG_HEADER_LEN { assert found == .Refused; continue }
+                let lost = if has_note && cut < size { Option.Some { value: Lost { log: id, is_missing: false, block: 6, was_synced: cut < sure } } } else { Option<Lost>.None }
+                assert found == .Open { head: whole ?? 0, is_cut: !is_end, lost }
+                // It says so once.
+                if has_note && cut < size && is_end { assert look_at("/cut")? == .Open { head: whole ?? 0, is_cut: false, lost: .None } }
+                if !has_note && is_end { silent.push(cut) }
+            }
+        }
+        // Only a store without its note says nothing at the end of a batch. The last one is the whole log.
+        assert silent.len() == ends.len() + 1
+    }
+}
+
+test "of two logs the newer one is missing, or has no batch" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", kv.Config { })?
+        defer s.close_quiet()
+        set_syncer(s.db.inside, true)
+        let model = new_model()
+        let _ = some_blocks(mut s, mut model, 0, 4, "/db")?
+        // A table is on its way to a file, and the client ends before it is there.
+        let job = begin_log(s.db.inside)?
+        let ends = some_blocks(mut s, mut model, 4, 3, "/db") ?? []
+        let is_copied = try { copy_with("/db", "/two", "") { _it => .None }?; true } catch { _ => false }
+        let id = std.sync.Shared.with_mutex(s.db.inside, { mut i => i.db[0].log_id().to_u64() })
+        if move job is .Some(it) {
+            let work = std.sync.Shared.with_mutex(s.db.inside) { mut i => i.work.share() }
+            defer Work.release(move work)
+            change(s.db.inside, work, kv.FlushJob.run(move it))?
+        }
+        assert ends.len() == 6 && is_copied && s.head().number == 6
+        let (log, size) = log_of("/two")?
+        assert log == log_name(id)
+        for has_note in [true, false] {
+            for cut in 0..size + 2 {
+                let is_end = false
+                for (end, _) in ends { if cut >= end && cut <= end + 1 || cut + 1 == end { is_end = true } }
+                if cut > 40 && cut < size && !is_end && cut % 32 != 0 { continue }
+                copy_with("/two", "/cut", log) { it => if cut > size { .None } else { first_bytes(it, cut) } }?
+                if !has_note { std.sys.Fs.remove(last_file("/cut"))? }
+                let found = look_at("/cut")?
+                let whole: u64 = 3
+                if cut <= size { for (end, block) in ends { if end <= cut { whole = block } } }
+                let lost = if has_note && cut != size { Option.Some { value: Lost { log: id, is_missing: cut > size, block: 6, was_synced: cut > size || cut < ends[1].0 } } } else { Option<Lost>.None }
+                let is_cut = cut > kv.internal.WAL_SEG_HEADER_LEN && cut < size
+                if is_cut { for (end, _) in ends { if end == cut { is_cut = false } } }
+                assert found == .Open { head: whole, is_cut, lost }
+            }
+        }
+    }
+}
+
+test "a note that is damaged, old or missing changes nothing" (seed: u64) {
+    let seed = seed
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", kv.Config { })?
+        defer s.close_quiet()
+        set_syncer(s.db.inside, true)
+        let model = new_model()
+        let _ = some_blocks(mut s, mut model, 0, 3, "/db")?
+        let old = std.sys.Fs.read(last_file("/db"))?
+        let _ = some_blocks(mut s, mut model, 3, 3, "/db")?
+        assert last_in(std.sys.Fs.read(last_file("/db"))?) is .Some(it) && it.block == 5 && it.seq == std.sync.Shared.with_mutex(s.db.inside, { mut i => i.db[0].last_seq() })
+        let right = Opened.Open { head: 5, is_cut: false, lost: .None }
+        copy_with("/db", "/copy", "last") { _it => .Some(old.clone()) }?
+        assert look_at("/copy")? == right
+        for i in 0..60 {
+            copy_with("/db", "/copy", "last") { it =>
+                let bytes = it.clone()
+                if i % 3 == 0 { bytes.truncate(next(mut seed) % bytes.len()) } else {
+                    for _ in 0..1 + next(mut seed) % 4 { let at = next(mut seed) % bytes.len(); bytes[at] = bytes[at] ^ (1 + next(mut seed) % 255).to_u8() }
+                }
+                .Some(move bytes)
+            }?
+            assert look_at("/copy")? == right
+        }
+    }
+}
+
+test "of two notes the newer one counts, and the other one if that is damaged" {
+    let a = Last { log: 3, seq: 100, sure: 90, block: 7 }
+    let b = Last { log: 3, seq: 105, sure: 100, block: 8 }
+    for (first, second) in [(a, b), (b, a)] {
+        let file = first.write()
+        file.append_move(Vec.zeroed_u8(PLACE - NOTE))
+        file.append_move(second.write())
+        assert last_in(file) == .Some(b)
+        for i in 0..NOTE {
+            let bad = file.clone()
+            let at = if first == b { i } else { PLACE + i }
+            bad[at] = bad[at] ^ 1
+            assert last_in(bad) == .Some(a)
+        }
+        assert last_in(file[..PLACE + NOTE - 1]) == .Some(first)
+        assert last_in(file[..NOTE - 1]) == .None
+    }
+}

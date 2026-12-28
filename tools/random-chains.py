@@ -27,6 +27,7 @@ import json
 import lzma
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -1340,6 +1341,11 @@ def follow(root, key, nodes, goal):
 # Files that are changed
 
 
+def ends_of(folder):
+    """The database's logs, and the note of what was written last"""
+    return [os.path.join(at, name) for at, _, names in os.walk(folder) for name in sorted(names) if re.fullmatch(r"wal-[0-9a-f]{8}\.log|last", name)]
+
+
 def change(dice, folder):
     """Changes one file, and says how."""
     files = sorted(os.path.join(at, name) for at, _, names in os.walk(folder) for name in names)
@@ -1362,7 +1368,8 @@ def change(dice, folder):
             f.write(dice.randbytes(dice.randrange(1, 2000)))
     if what == "gone":
         os.remove(path)
-    return "%s: %s at %d of %d" % (os.path.relpath(path, folder), what, at, size)
+    name = os.path.relpath(path, folder)
+    return "%s: removed, with %d bytes" % (name, size) if what == "gone" else "%s: %s at %d of %d" % (name, what, at, size)
 
 
 def look_after(player, client, tree, dice, old, own):
@@ -1420,12 +1427,19 @@ def damage(tree, program, seed, rounds, folder, more=(), report=print):
     finally:
         client.end(dice.choice([signal.SIGTERM, signal.SIGKILL]))
     old, own, wrongs = player.heads[0], player.own, []
-    for i in range(rounds + 1):
+    # At last, each log is removed by itself, and so is the note that says how far they went.
+    ends = ends_of(folder + "/whole")
+    for i in range(rounds + 1 + len(ends)):
         copy = folder + "/changed"
         shutil.rmtree(copy, ignore_errors=True)
         shutil.copytree(folder + "/whole", copy)
         # The first copy stays as it is, so that a fault of the test shows.
-        what = change(dice, copy) if i else "nothing"
+        if i > rounds:
+            path = ends[i - rounds - 1].replace(folder + "/whole", copy)
+            what = "%s: removed, with %d bytes" % (os.path.relpath(path, copy), os.path.getsize(path))
+            os.remove(path)
+        else:
+            what = change(dice, copy) if i else "nothing"
         client = Client("ethblood", program, genesis_file, copy, more)
         player = Player(tree, client, Counter())
         player.is_damaged = True

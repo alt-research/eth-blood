@@ -155,12 +155,12 @@ test "no more than so many bytes wait for the disk" {
                 // 21 MB each, so three of them are 63 MB and may wait, and a fourth one makes them too many.
                 let batch = kv.WriteBatch.new()
                 for j in 0u8..21 { batch.put([i, k, j], part) }
-                d.write_soon(mut batch, false)?
+                d.write_soon(mut batch, .None)?
                 assert ahead(d.inside).1 == i.to_u64()
             }
             let last = kv.WriteBatch.new()
             last.put([i], [1])
-            d.write_soon(mut last, false)?
+            d.write_soon(mut last, .None)?
             assert ahead(d.inside).1 == i.to_u64() + 1
             assert sync_log(d.inside)?
         }
@@ -172,7 +172,7 @@ priv fn put_blocks(d: Disk, first: u8, count: u8) needs { std.sys.Fs } fails { k
     for i in first..first + count {
         let batch = kv.WriteBatch.new()
         batch.put([i], [i])
-        d.write_soon(mut batch, true)?
+        d.write_soon(mut batch, .Some(0))?
     }
 }
 
@@ -280,13 +280,20 @@ priv fn fail_soon(faults: std.sim.SimFsFaults, seed: u64, mut is_through: bool) 
     }
 }
 
+/// A fault of the note of the last batch doesn't stop anything. So a test that fails each write by turns has come to the end only after
+/// so many that did no harm.
+const CALM: u64 = 12
+
 test "the disk fails at any write or sync beside the blocks" {
     let bad = ""
     let is_through = false
     let at: u64 = 1
-    while !is_through {
+    let calm: u64 = 0
+    while calm < CALM {
+        is_through = false
         let faults = std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: at % 2 == 0 }
         if provide { std.sim.SimDisk } { fail_soon(faults, 5, mut is_through)? } is .Some(what) { bad.push("$at: $what\n") }
+        calm = if is_through { calm + 1 } else { 0 }
         at += 1
     }
     assert bad == ""
@@ -305,10 +312,12 @@ test "the disk is full at any time, or takes only a part of a write" {
     assert space > 30_000
     // A write that takes only half of its bytes counts as failed.
     let at: u64 = 1
-    is_through = false
-    while !is_through {
+    let calm: u64 = 0
+    while calm < CALM {
+        is_through = false
         let faults = std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: at }
         if provide { std.sim.SimDisk } { fail_soon(faults, 7, mut is_through)? } is .Some(what) { bad.push("$at short: $what\n") }
+        calm = if is_through { calm + 1 } else { 0 }
         at += 1
     }
     assert bad == ""
@@ -329,7 +338,7 @@ test "bytes in a block that look like a batch don't count" {
         let id = std.sync.Shared.with_mutex(d.inside) { mut i => i.db[0].log_id().to_u64() }
         let first = kv.WriteBatch.new()
         first.put([1], [1])
-        d.write_soon(mut first, true)?
+        d.write_soon(mut first, .Some(0))?
         let begins = log_of("/db")?.1
         // The batch in the middle has batches in it which say that all was synced. Only the secret is wrong.
         let inner = kv.WriteBatch.new()
@@ -340,10 +349,10 @@ test "bytes in a block that look like a batch don't count" {
         for _ in 0..20 { bytes.push_bytes(fake.view_of()) }
         let middle = kv.WriteBatch.new()
         middle.put([2], bytes)
-        d.write_soon(mut middle, true)?
+        d.write_soon(mut middle, .Some(0))?
         let last = kv.WriteBatch.new()
         last.put([3], [3])
-        d.write_soon(mut last, true)?
+        d.write_soon(mut last, .Some(0))?
         let (log, _) = log_of("/db")?
         // Either the sector with the header of the batch in the middle is lost, or the one after it.
         for from in [begins, (begins / SECTOR + 1) * SECTOR] {
@@ -367,7 +376,7 @@ test "a sector that is lost among zeros counts as lost" {
         let begins = log_of("/db")?.1
         let zeros = kv.WriteBatch.new()
         zeros.put([2], Vec.zeroed_u8(3000))
-        d.write_soon(mut zeros, true)?
+        d.write_soon(mut zeros, .Some(0))?
         put_blocks(d, 3, 1)?
         let (log, _) = log_of("/db")?
         // With these 512 bytes gone, all numbers and the checksum are still right. Only the mark of the sector is missing.
@@ -470,11 +479,13 @@ test "no new log begins after a sync that has failed" {
     let bad = ""
     let right: u64 = 0
     let at: u64 = 1
-    loop {
+    let calm: u64 = 0
+    while calm < CALM {
+        calm += 1
         match provide { std.sim.SimDisk, std.tasks.PoolTasks } { flush_beside_sync(at) } {
-            .Earlier => {}
-            .Synced => { break }
-            .Right => { right += 1 }
+            .Earlier => { calm = 0 }
+            .Synced => {}
+            .Right => { right += 1; calm = 0 }
             .Wrong(what) => bad.push("$at: $what\n")
         }
         at += 1

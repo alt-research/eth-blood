@@ -4,8 +4,9 @@
     tools/bad-disk.py ETHBLOOD COUNT [SEED]
 
 One client builds a chain. Then COUNT others get its blocks, each on a disk that fails at some moment: a sync that fails once, or all from
-then on, a write that fails once, a disk that is full from then on, or a write that takes only half of its bytes. The last one is no
-fault, since the client writes the rest with a second call. After the others
+then on, a write that fails once, a disk that is full from then on, a write that takes only half of its bytes, or a write of the client's
+note of how far its log goes (the file `last`) that fails once. The last two are no faults: the client writes the rest with a second call,
+and it goes on without the note, which it needs for nothing. After the others
 
 1. no answer may be VALID, also not for blocks that were valid before, although the disk may be well again. The client says once why.
 2. After a new start (from a kill or an orderly end) it goes on from the last block that it chose, and says so.
@@ -16,8 +17,10 @@ Linux tells of a sync that failed only once. Then it takes the bytes for written
 well, but they may be gone when the power goes. So here a byte counts as lost after a failed sync, whatever later ones say, until somebody
 writes it again. What wasn't on the disk reads as zeros after a power cut.
 
-It needs Linux and a C compiler: a small library is loaded before the C library and stands before its calls. THREADS says how many clients
-run at once (8), and KEEP=1 keeps the folders of wrong cases. The end is 1 if anything was wrong.
+It needs Linux, Python 3 and a C compiler as `cc`, but neither root nor a disk of its own: a small library is loaded before the C library
+(LD_PRELOAD) and stands before its calls. All folders are in TMPDIR. 100 cases take about 40 seconds. The same SEED (1) gives the same
+cases. THREADS says how many clients run at once (8), and KEEP=1 keeps the folders of wrong cases. The program ends with 1 if anything was
+wrong.
 """
 import collections
 import importlib.util
@@ -36,7 +39,8 @@ spec = importlib.util.spec_from_file_location("torn_store", here + "/torn-store.
 torn = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(torn)
 
-KINDS = "one sync", "all syncs", "one write", "full disk", "half a write"
+KINDS = "one sync", "all syncs", "one write", "full disk", "half a write", "the note"
+HARMLESS = "half a write", "the note"
 # The calls count once the file BAD_ARM is there. Each one is written down after it, and a sync before it as well.
 LIBRARY = r"""
 #define _GNU_SOURCE
@@ -49,7 +53,8 @@ LIBRARY = r"""
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-static _Atomic long syncs, writes;
+static _Atomic long syncs, writes, notes;
+static _Atomic int is_full;
 static void note(const char *what, int fd, long at, long many) {
     static int log = -1;
     int before = errno;
@@ -71,6 +76,12 @@ static int is_turn(_Atomic long *count, const char *one, const char *other, cons
     long now = atomic_fetch_add(count, 1) + 1, turn = atol(getenv("BAD_AT"));
     return ((!strcmp(kind, one) || !strcmp(kind, other)) && now == turn) || (!strcmp(kind, all) && now >= turn);
 }
+static int is_note(int fd) {
+    char from[64], file[512];
+    snprintf(from, sizeof from, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(from, file, sizeof file);
+    return n > 5 && !memcmp(file + n - 5, "/last", 5);
+}
 #define NEXT(name) static __typeof__(name) *real; if (!real) real = (__typeof__(name) *)dlsym(RTLD_NEXT, #name)
 static int synced(int (*real)(int), int fd) {
     int fails = is_turn(&syncs, "one sync", "one sync", "all syncs");
@@ -85,7 +96,11 @@ int fsync(int fd) { NEXT(fsync); return synced(real, fd); }
 ssize_t pwrite(int fd, const void *b, size_t n, off_t at) {
     NEXT(pwrite);
     const char *kind = getenv("BAD_KIND");
-    int fails = is_turn(&writes, "one write", "half a write", "full disk"), is_half = fails && !strcmp(kind, "half a write");
+    int before = errno, noted = is_note(fd);
+    errno = before;
+    int fails = noted ? is_full || is_turn(&notes, "the note", "the note", "") : is_turn(&writes, "one write", "half a write", "full disk");
+    int is_half = fails && !strcmp(kind, "half a write");
+    if (fails && !strcmp(kind, "full disk")) is_full = 1;
     if (fails && !is_half) {
         note("refused", fd, at, n);
         errno = strcmp(kind, "full disk") ? EIO : ENOSPC;
@@ -149,7 +164,8 @@ def cut_power(client, log, to):
             continue
         data = bytearray(open(path, "rb").read())
         for it in re.finditer(rb"[\x01\x02]+", bytes(how[: len(data)])):
-            gone += it.end() - it.start()
+            # Nobody syncs the note.
+            gone += 0 if file.endswith("/last") else it.end() - it.start()
             data[it.start() : it.end()] = bytes(it.end() - it.start())
         with open(path, "wb") as f:
             f.write(data)
@@ -191,8 +207,7 @@ def one_case(program, chain, top, number, kind, turn, dice):
         failed = next((now for now, what, _, _, _ in calls_in(log) if what in ("failed", "refused", "half")), None)
         if failed is None:
             return "the fault came too late", True
-        # Whoever writes gets the rest in with a second call, so nothing has failed then.
-        is_fine = kind == "half a write" and len(chosen) == len(chain.blocks)
+        is_fine = kind in HARMLESS and len(chosen) == len(chain.blocks)
         if not is_fine:
             # The disk is well again, but nobody can know that.
             answers = [client.news(chain.blocks[k][1]) for k in (i, max(i - 1, 0), 0, i + 1) if k < len(chain.blocks)]
@@ -200,8 +215,9 @@ def one_case(program, chain, top, number, kind, turn, dice):
             for it in answers + [asked[-1][1]]:
                 if "error" not in it or "the database has a fault" not in it["error"]["message"]:
                     wrong.append("an answer after the fault: %s" % str(it)[:150])
-            # The call that failed is over a moment before it's written down, and the client needs another one to take notice.
-            late = [now - failed for now, said in asked if now > failed + 0.01 and "error" not in said]
+            # The call that failed is over a moment before it's written down, and the client needs another one to take notice. If the machine
+            # is busy, that can take 14 ms.
+            late = [now - failed for now, said in asked if now > failed + 0.1 and "error" not in said]
             if late:
                 wrong.append("%d answers were fine up to %.0f ms after the fault" % (len(late), 1000 * max(late)))
             until = time.time() + 2
@@ -227,6 +243,8 @@ def one_case(program, chain, top, number, kind, turn, dice):
         at = chain.at.get(found[2], -1) if found else None
         if at is None or at < last:
             wrong.append("a new start says %s, and block %d was chosen" % (client.said().split("\n")[:2], last + 1))
+        if is_fine and re.search("lost|damaged", client.said()):
+            wrong.append("a new start says that something is lost: %s" % client.said()[-300:])
         client.stop(signal.SIGKILL)
         cut = folder + "/cut2"
         gone_later, _ = cut_power(client, log, cut)

@@ -61,14 +61,16 @@ fn read_secret(dir: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoE
     .Some(std.bytes.load_u64_be(bytes, 0))
 }
 
-/// Puts a batch into the log and into memory. It gets synced as the settings say, unless somebody else does that soon.
-fn Database.write(mut i: Database, mut batch: kv.WriteBatch, is_soon: bool, is_block: bool) needs { std.sys.Fs } fails { kv.Error } {
+/// Puts a batch into the log and into memory, with the number of the block if it is one. It gets synced as the settings say, unless
+/// somebody else does that soon.
+fn Database.write(mut i: Database, mut batch: kv.WriteBatch, is_soon: bool, block: Option<u64>) needs { std.sys.Fs } fails { kv.Error } {
     batch.put(LOG_KEY, Mark { log: i.db[0].log_id().to_u64(), sure: i.db[0].sure_seq(), secret: i.ahead.secret ?? 0 }.write())
     if is_soon && i.ahead.has_syncer {
         i.db[0].write_batch_with(batch, .Written)?
-        i.ahead.batches.push(Waiting { seq: i.db[0].last_seq(), size: batch.byte_len(), is_block })
+        i.ahead.batches.push(Waiting { seq: i.db[0].last_seq(), size: batch.byte_len(), is_block: block is .Some(_) })
         std.sync.Shared.with(i.work.written) { w => w.release(1) }
     } else { i.db[0].write_batch(batch)? }
+    i.last.note(i.db[0], block)
 }
 
 /// How many blocks may not be on the disk yet
@@ -91,7 +93,7 @@ priv fn Database.is_far_ahead(i: Database) -> bool {
 }
 
 /// Writes a batch, all of it or nothing, and doesn't wait for the disk. If too much waits for it already, this syncs that first.
-fn Disk.write_soon(d: Disk, mut batch: kv.WriteBatch, is_block: bool) needs { std.sys.Fs } fails { kv.Error } {
+fn Disk.write_soon(d: Disk, mut batch: kv.WriteBatch, block: Option<u64>) needs { std.sys.Fs } fails { kv.Error } {
     make_room(d.inside)?
     let is_far = std.sync.Shared.with_mutex(d.inside) { mut i =>
         i.forget_synced()
@@ -107,7 +109,7 @@ fn Disk.write_soon(d: Disk, mut batch: kv.WriteBatch, is_block: bool) needs { st
         std.sync.Shared.with_mutex(d.inside) { mut i => i.ahead.has_waiter = false }
         let _ = done?
     }
-    std.sync.Shared.with_mutex(d.inside) { mut i => i.write(mut batch, true, is_block)? }
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.write(mut batch, true, block)? }
 }
 
 /// Syncs what is in the log, without the lock of the database. Says whether there was anything.
@@ -134,6 +136,7 @@ priv fn sync_log_if(
         between()
         std.sync.Shared.with_mutex(states) { mut i =>
             i.db[0].end_sync(move job)?
+            i.last.note(i.db[0], .None)
             i.forget_synced()
         }
         true

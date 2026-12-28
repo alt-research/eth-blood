@@ -77,6 +77,25 @@ priv fn kept_heads(x: Index, mut s: store.Store, mut notes: Vec<str>) -> rpc.Hea
     out
 }
 
+/// What is missing at the end of the store, for the user, or nothing. `here` is the last block that it has, and `on` the one from which the
+/// client goes on.
+fn what_is_lost(put_aside: u64, cut_off: u64, lost: Option<store.Lost>, here: u64, on: u64) -> Option<str> {
+    let how = if put_aside > 0 {
+        "the log had a gap, and the $put_aside bytes behind it were put aside"
+    } else if cut_off > 0 {
+        "the log ended within a batch, and its last $cut_off bytes were cut off"
+    } else if lost is .Some(it) {
+        "the log ${store.log_name(it.log)} ${if it.is_missing { "is missing" } else { "ends too early" }}"
+    } else { return .None }
+    let .Some(it) = lost else { return .Some("$how. The last blocks may be lost, and the client goes on from block $on") }
+    let what = if it.block > here + 1 {
+        "Blocks ${here + 1} to ${it.block} are lost"
+    } else if it.block == here + 1 { "Block ${it.block} is lost" } else { "What was written last is lost" }
+    // The power can't take what was on the disk.
+    let more = if it.was_synced { ", also what had been on the disk already, so the disk may be damaged" } else { "" }
+    .Some("$how. $what$more. The client goes on from block $on, and gets the later ones again from the consensus client")
+}
+
 /// Opens the node's folder. A new one gets the state of the network's first block.
 pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { std.sys.Fs, std.tasks.Tasks } fails { rpc.Unavailable } {
     try {
@@ -88,10 +107,7 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
         let x = try { open_index(mut s)? } catch { it => { s.close_quiet(); fail it } }
         let notes: Vec<str> = []
         let is_new = s.is_new()
-        // The last blocks weren't on the disk yet when the power went. The consensus client gives them again.
-        let on = "The last blocks may be lost, and the client goes on from block ${s.head().number}"
-        if s.put_aside > 0 { notes.push("the log had a gap, and the ${s.put_aside} bytes behind it were put aside. $on") }
-        if s.cut_off > 0 { notes.push("the log ended within a batch, and its last ${s.cut_off} bytes were cut off. $on") }
+        let here = s.head().number
         if x.tip is .None && !s.is_new() && s.head().number > first.number {
             notes.push("the index was lost and is made anew. The last choice of the head, the safe and the finalized block is lost with it")
         }
@@ -104,6 +120,7 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
             }
             if s.hash_at(first.number)? != .Some(evm.keccak(first.header)) { fail rpc.Unavailable { why: "this folder belongs to another network" } }
             let kept = kept_heads(x, mut s, mut notes)?
+            if what_is_lost(s.put_aside, s.cut_off, s.lost, here, kept.head.number) is .Some(it) { notes.push(it) }
             let _ = x.go_to(mut s, kept)?
             s.remember(options.states)
             s.hold(kept.head.hash)

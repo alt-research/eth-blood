@@ -184,7 +184,7 @@ tools/random-chains.py run ETHBLOOD RATTLE FIRST_SEED COUNT --beside RATTLE  # n
 - safe and finalized blocks that move along, or don't fit the head
 - blocks that the client has to build on a head
 - `--kills N`: SIGTERM and SIGKILL between calls, in the middle of them, during the start, and while the database is tidied up. Then the client starts again with the same files
-- `--damage N`: after a part of the plan, one file of the database gets a changed bit, byte or sector, is cut, gets longer, or is gone. This is done N times, each time with a new copy
+- `--damage N`: after a part of the plan, one file of the database gets a changed bit, byte or sector, is cut, gets longer, or is gone. This is done N times, each time with a new copy. At last each log and the note of how far they go are removed, one at a time
 
 A model in the tool, written after the [Engine API's specification](https://github.com/ethereum/execution-apis/tree/main/src/engine), says which answers are right. Between the steps the tool asks for blocks, balances, slots, proofs, receipts, logs, transactions and calls, at the head, at older blocks and on both sides of a branch, and it asks while blocks are imported too. `--test-tables` makes the client's database save and merge its small files all the time, so that a short chain reaches this code as well.
 
@@ -231,6 +231,8 @@ What became of the 2,000 changed files:
 | answered wrongly, or lost something without a word | 0 |
 
 The last row wasn't always 0. In the first runs a changed `index` made the client forget the safe and the finalized block, and sometimes the head, without a word: 14 times in 80 changes. Now it says so.
+
+At first the tool only removed a file by chance, and nobody noticed that a missing log could cost blocks without a word, namely the newer one of two. One of the first runs with other seeds found it (seed 371429). Since then the client has a note of how far its log goes, and the tool removes each log in turn. 29 December 2026, seeds 62 to 71 with 45 changes for each of four chains, 1,888 in all: 1,147 didn't start and said why, 483 weren't affected, 232 gave an error, 26 came back with another head or without the safe or finalized block and said so, and none was wrong. The client without the note was wrong in the same place again with seed 65.
 
 ### Which faults it finds
 
@@ -292,9 +294,9 @@ tools/torn-store.py logs ETHBLOOD COUNT [SEED]
 tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
 ```
 
-`cuts` has strace write down every call of a client that changes a file: its first start, 64 blocks, a kill, stops and more starts, with small tables, so that the database saves and merges its files all the time. That is about 10,000 calls, 180 of them in the first start. Then it picks a call, and makes the folder as a disk could have it if the power went away right there: what was synced is there, and of all else any part, by pages of 4 KiB or sectors of 512 bytes. Of the changes of names in a folder that weren't synced any number of the last ones may be missing. Every fourth cut is in the first start, and another fourth right before or after a call that makes, renames or removes a file. After it, a client has to start, know the right state, go on with six blocks, and look at everything with `--examine on`. A block has to be there if a sync of the log that began after its choice as the head had ended before the cut. The tool sees that in the calls and doesn't ask the client. Others may be missing, but never more than 16 ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)), and at no call of all may more than 16 wait for a sync. A sixth of the cuts leaves out one write in the middle of what wasn't synced and keeps all after it (`hole`), and then the client also has to say that something is lost. Another sixth (`names`) lets any of the changes of names be missing, not only the last ones. ext4 isn't that bad, but nothing promises it. Most disks sync faster than blocks come here, so nearly nothing would be waiting: strace holds each sync of the log back by 0, 0.1, 0.7 and 3 seconds, one of these for each start, and every fourth cut is where blocks wait. The start with 3 seconds gets 28 blocks and no table that becomes a file, so that a client without a limit has more than 16 waiting. Before that, the tool checks itself: all calls, one after the other, have to give the folder that the real client left.
+`cuts` has strace write down every call of a client that changes a file: its first start, 64 blocks, a kill, stops and more starts, with small tables, so that the database saves and merges its files all the time. That is about 10,000 calls, 180 of them in the first start. Then it picks a call, and makes the folder as a disk could have it if the power went away right there: what was synced is there, and of all else any part, by pages of 4 KiB or sectors of 512 bytes. Of the changes of names in a folder that weren't synced any number of the last ones may be missing. Every fourth cut is in the first start, and another fourth right before or after a call that makes, renames or removes a file. After it, a client has to start, know the right state, go on with six blocks, and look at everything with `--examine on`. A block has to be there if a sync of the log that began after its choice as the head had ended before the cut. The tool sees that in the calls and doesn't ask the client. Others may be missing, but never more than 16 ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)), and at no call of all may more than 16 wait for a sync. A sixth of the cuts leaves out one write in the middle of what wasn't synced and keeps all after it (`hole`), and then the client also has to say that something is lost. So it has to whenever its note of what was written last (`last`) speaks of later blocks than it has. Another sixth (`names`) lets any of the changes of names be missing, not only the last ones. ext4 isn't that bad, but nothing promises it. Most disks sync faster than blocks come here, so nearly nothing would be waiting: strace holds each sync of the log back by 0, 0.1, 0.7 and 3 seconds, one of these for each start, and every fourth cut is where blocks wait. The start with 3 seconds gets 28 blocks and no table that becomes a file, so that a client without a limit has more than 16 waiting. Before that, the tool checks itself: all calls, one after the other, have to give the folder that the real client left.
 
-`logs` cuts the end off one of the database's logs, at any byte that was synced, too. A power cut can't do that. The client may start with an older head if it says so, or refuse.
+`logs` cuts the end off one of the database's logs or removes it, at any byte that was synced, too. A power cut can't do that. The client may start with an older head if it says so, wherever the cut is, or refuse.
 
 `mixed` puts files of two moments into one folder, all of them or just one, or changes two files. The client may refuse to start if it says why, and it may come back with an older head.
 
@@ -310,7 +312,7 @@ tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
 | One of these for each file by itself | 360 | 41 | 53 | 0 |
 | Everything | 135 | 0 | 0 | 0 |
 
-One block was gone 136 times, 2 to 4 were 43 times, and 5 to 16 were 90 times. "Without a word" is a log that ends exactly between two batches, which nobody can see: "nothing" and "some of the calls" always leave one like that, if they leave less than all.
+One block was gone 136 times, 2 to 4 were 43 times, and 5 to 16 were 90 times. "Without a word" is a log that ends exactly between two batches: "nothing" and "some of the calls" always leave one like that, if they leave less than all. That client had no note yet of how far its log goes. The one that has it was cut 800 times with seeds 61 and 62: 635 times nothing was lost, 122 times it said so, and 43 times the note was lost together with the blocks, which nobody can see. None was wrong.
 
 With blocks that also run ahead on several cores, 900 more with seeds 41 to 43 were right too, 203 of them without the last blocks. Before all that, 6,000 cuts of clients that synced each block before its answer lost nothing at all.
 
@@ -334,7 +336,16 @@ With blocks that also run ahead on several cores, 900 more with seeds 41 to 43 w
 
 The right client had 4,000 cuts with seeds 701 to 704 later that day, 673 of them with `names`, and none was wrong. In 850 the last blocks were gone: one in 331, 2 to 4 in 174, and 5 to 16 in 345. 900 cut logs and 300 mixed folders were right too. With the longer start, 1,000 more cuts, 300 logs and 100 mixed folders were right.
 
-400 cut or missing logs gave no wrong answer. 170 were refused, 116 came back with an older head and said so, 30 did without a word, since the cut was exactly between two batches, and 84 had lost nothing.
+500 cut or missing logs gave no wrong answer either (seed 63):
+
+| | Nothing was lost | An older head, and it said so | Didn't start, and said why |
+|---|---:|---:|---:|
+| The newest log is cut | 180 | 75 | 26 |
+| The newest log is gone | 42 | 0 | 14 |
+| The older one of two is cut | 28 | 0 | 86 |
+| The older one is gone | 13 | 0 | 36 |
+
+Before there was a note of how far the log goes, 9 of 149 cuts of the newest log cost blocks without a word. `pkg/store/last_tests.blood` cuts a log at each byte near the ends of its batches and at some others, and all of its 3,000 bytes once: with the note nothing is lost in silence, and without it just the ends of batches are.
 
 | Mixed: the client | One that synced each block first | This one |
 |---|---:|---:|
@@ -352,7 +363,7 @@ The right client had 4,000 cuts with seeds 701 to 704 later that day, 673 of the
 tools/bad-disk.py ETHBLOOD COUNT [SEED]
 ```
 
-The blocks of a chain go to a client below which the disk fails at some moment: a small library stands before the C library's `pwrite`, `fdatasync` and `fsync`. A sync fails once, or all from then on, a write fails, the disk is full, or a write takes only half of its bytes. After that no answer may be `VALID`, although the disk may work again, and the client has to say once why. Then it ends by a kill or in an orderly way, and starts again: it has to go on from the last block that it chose, and to say so. The power goes twice, right before that new start and right after it. What the disk never got reads as zeros then. A byte counts as lost after a sync that failed, whatever later syncs say, until somebody writes it again, since that is what Linux does. After a loss of power the client has to have all blocks that a sync had covered, and after the new start also the one that it said it goes on from. It has to go on with the next blocks, and `--examine on` has to be content.
+The blocks of a chain go to a client below which the disk fails at some moment: a small library stands before the C library's `pwrite`, `fdatasync` and `fsync`. A sync fails once, or all from then on, a write fails, the disk is full, or a write takes only half of its bytes. Or a write of the client's note fails, which may change nothing at all. After the others no answer may be `VALID`, although the disk may work again, and the client has to say once why. Then it ends by a kill or in an orderly way, and starts again: it has to go on from the last block that it chose, and to say so. The power goes twice, right before that new start and right after it. What the disk never got reads as zeros then. A byte counts as lost after a sync that failed, whatever later syncs say, until somebody writes it again, since that is what Linux does. After a loss of power the client has to have all blocks that a sync had covered, and after the new start also the one that it said it goes on from. It has to go on with the next blocks, and `--examine on` has to be content.
 
 | 29 December 2026, 400 cases with seed 2 | Cases | Of these, the disk lacked bytes before the new start | Wrong |
 |---|---:|---:|---:|
@@ -361,6 +372,8 @@ The blocks of a chain go to a client below which the disk fails at some moment: 
 | One write fails | 80 | 0 | 0 |
 | The disk is full from then on | 80 | 0 | 0 |
 | Half a write: the client writes the rest with a second call, and all goes on | 80 | 23 | 0 |
+
+With seed 67, 600 more cases ran on the client that has a note of how far its log goes. In 100 of them a write of that note failed: all blocks came through, and the next start didn't call anything lost. None of the 600 was wrong, and in 150 the disk lacked bytes before the new start.
 
 The version before this test still called a block valid after the fault if it had been valid before and was among the last ones, and it said nothing on stderr. A version that doesn't write anything again at its start is wrong in 15 of 100 cases: a loss of power after the new start took up to three blocks that it had gone on from, and one folder didn't open anymore.
 

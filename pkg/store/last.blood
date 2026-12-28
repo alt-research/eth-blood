@@ -1,0 +1,107 @@
+/// A note of what was written last, in a file of its own. A log can't say that its end is missing: if it ends between two batches it looks
+/// whole, and while there are two logs, the older one looks whole without the newer one. So after each batch the store notes how far the
+/// log goes. If the database has less than that when it opens, something is lost.
+///
+/// The note only ever adds a word for the user. It doesn't decide what counts, and a store whose note is missing, damaged or old opens as
+/// any other. Nobody syncs it. A loss of power may take the last batches and their note with them, and then nothing says so. If only the
+/// batches are lost, it does.
+///
+/// The order is: whatever a batch points to, then the batch, then its note. So a note never speaks of something that wasn't there.
+namespace store
+
+/// There are two places, which take turns. If one is damaged or only half written, the other has the note before.
+priv const PLACE: u64 = 512
+priv const NOTE: u64 = 40
+
+/// The newest log, the last entry in it, the last one that was surely on the disk, and the block that ran last
+@derive(Copy, Eq, Show)
+struct Last { log: u64 = 0, seq: u64 = 0, sure: u64 = 0, block: u64 = 0 }
+
+fn Last.write(it: Last) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in [it.log, it.seq, it.sure, it.block] { out.push_u64_be(part) }
+    out.push_u64_be(std.hash.fnv1a(out))
+    out
+}
+
+fn read_last(bytes: [u8]) -> Option<Last> {
+    if bytes.len < NOTE || std.hash.fnv1a(bytes[..NOTE - 8]) != std.bytes.load_u64_be(bytes, NOTE - 8) { return .None }
+    let words = [0u64; 4]
+    for i in 0..4 { words[i] = std.bytes.load_u64_be(bytes, 8 * i) }
+    .Some(Last { log: words[0], seq: words[1], sure: words[2], block: words[3] })
+}
+
+/// The newer of the two
+fn last_in(file: [u8]) -> Option<Last> {
+    let first = read_last(file)
+    let second = if file.len > PLACE { read_last(file[PLACE..]) } else { Option<Last>.None }
+    if first is .Some(a) && second is .Some(b) { return if a.seq > b.seq || a.seq == b.seq && a.sure >= b.sure { first } else { second } }
+    if first is .None { second } else { first }
+}
+
+fn last_file(dir: str) -> str { "$dir/last" }
+
+/// The file, open. None once it couldn't be written: the store goes on without it.
+linear struct LastFile { priv fd: Option<std.os.Fd>, priv last: Last, priv is_second: bool }
+
+fn LastFile.none() -> LastFile { LastFile { fd: Option<std.os.Fd>.None, last: Last { }, is_second: false } }
+
+/// Begins the file anew with this note in both places, since an old one of something that is lost would say so again after each start.
+fn LastFile.open(dir: str, last: Last) -> LastFile needs { std.sys.Fs } {
+    let note = last.write()
+    let both = note.clone()
+    both.append_move(Vec.zeroed_u8(PLACE - NOTE))
+    both.append_move(move note)
+    try {
+        if last_in(std.sys.Fs.read(last_file(dir)) ?? []) != .Some(last) { std.sys.Fs.write_durable(last_file(dir), both, .Stable)? }
+        LastFile { fd: .Some(std.sys.Fs.open(last_file(dir), .ReadWrite)?), last, is_second: false }
+    } catch { std.sys.IoError { .. } => LastFile.none() }
+}
+
+/// Notes what is in the database now. That is one write of a few bytes to a file that is open already.
+fn LastFile.note(mut f: LastFile, db: kv.KvDb, block: Option<u64>) needs { std.sys.Fs } {
+    let last = Last { log: db.log_id().to_u64(), seq: db.last_seq(), sure: db.sure_seq(), block: block ?? f.last.block }
+    if last == f.last { return }
+    let is_done = if f.fd is .Some(fd) {
+        (std.sys.Fs.write_at(fd, if f.is_second { PLACE } else { 0 }, last.write()) ?? 0) == NOTE
+    } else { return }
+    f.last = last
+    f.is_second = !f.is_second
+    if !is_done { f.stop() }
+}
+
+fn LastFile.stop(mut f: LastFile) needs { std.sys.Fs } {
+    if move std.mem.replace(mut f.fd, Option<std.os.Fd>.None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+fn LastFile.close(move f: LastFile) needs { std.sys.Fs } {
+    f.stop()
+    let LastFile { fd, .. } = move f
+    if move fd is .Some(it) { std.sys.Fs.close_quiet(move it) }
+}
+
+/// What isn't here anymore, although it was
+@derive(Copy, Eq, Show)
+pub struct Lost {
+    /// The log that had it
+    pub log: u64
+    /// Whether that log is missing. Otherwise it ends too early.
+    pub is_missing: bool
+    /// The block that had run last
+    pub block: u64
+    /// Whether some of it had been on the disk. Then it wasn't the power.
+    pub was_synced: bool
+}
+
+/// Begins the notes of a store that has just been opened, with this block as its head. `last` is what the notes said until now, and
+/// `is_missing` whether the log that they name wasn't there. Gives what is lost.
+fn Disk.begin_notes(d: Disk, dir: str, block: u64, last: Option<Last>, is_missing: bool) -> Option<Lost> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(d.inside) { mut i =>
+        let seq = i.db[0].last_seq()
+        let now = Last { log: i.db[0].log_id().to_u64(), seq, sure: i.db[0].sure_seq(), block }
+        let old = std.mem.replace(mut i.last, LastFile.open(dir, now))
+        old.close()
+        if last is .Some(it) && it.seq > seq { return .Some(Lost { log: it.log, is_missing, block: it.block, was_synced: it.sure > seq }) }
+        .None
+    }
+}

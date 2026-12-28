@@ -16,17 +16,18 @@ client leaves out the sync of a folder.
 
 A client answers before a block is synced, so a cut may cost the last blocks. After each cut the client has to start, know the right
 state, and go on with the next blocks. No block may be gone that was the head when a sync of the log began which ended before the cut:
-the calls say so, not the client. At most 16 blocks may be gone (MOST_LOST), and at no call may
-more than that wait for a sync, whether a cut comes there or not. And if a write in the middle was missing and blocks are
-gone, the client has to say that something is lost. The other ways can leave a log that ends between two batches, which nobody can see, so
-there the lines only count how often it said so. The blocks are small: that no more than 64 MB wait is a test of pkg/store.
+the calls say so, not the client. At most 16 blocks may be gone (MOST_LOST), and at no call may more than that wait for a sync, whether
+a cut comes there or not. The client has to say that something is lost if a write in the middle was missing and blocks are gone, and also
+if its note of what was written last speaks of later blocks. If the note was lost with them, nobody can see that, so the lines count how
+often it said so. The blocks are small: that no more than 64 MB wait is a test of pkg/store.
 
 This needs Linux and strace, but no root and no disk of its own. What a drive loses although it has called it written isn't covered.
 
-`logs` cuts off the end of one of the database's logs at any byte, with everything else as it was at some moment. There can be two: the
-older one while its table goes to a file, and a newer one for what comes meanwhile. The older one was on the disk before anything
-went into the newer one, so if it isn't whole, the client has to refuse, and leave it as it is. If the newest one is cut, the client
-has to start, and to say that something is lost if it is.
+`logs` cuts off the end of one of the database's logs at any byte, or removes it, with everything else as it was at some moment. There can
+be two: the older one while its table goes to a file, and a newer one for what comes meanwhile. The older one was on the disk before
+anything went into the newer one, so if it isn't whole, the client has to refuse, and leave it as it is. If the newest one is cut or
+gone, the client has to say that something is lost if it is, wherever the cut is. It starts, unless its list of files says that the log
+goes on.
 
 `mixed` puts files of two moments together, or changes two files. Then the client may refuse to start if it says why, and it may
 come back with an older head. What it may never do is to give a wrong answer or to call a right block invalid.
@@ -488,6 +489,23 @@ def in_turns(jobs, finish):
             finish(*it.result())
 
 
+def last_noted(folder):
+    """The block that the client's note of what was written last speaks of, or None"""
+    try:
+        data = open(folder + "/data/state/last", "rb").read()
+    except OSError:
+        return None
+    best = None
+    for at in (0, 512):
+        words = [int.from_bytes(data[at + i : at + i + 8], "big") for i in range(0, 40, 8)]
+        sum_of = 0xCBF29CE484222325
+        for b in data[at : at + 32]:
+            sum_of = (sum_of ^ b) * 0x100000001B3 % 2**64
+        if len(data) >= at + 40 and sum_of == words[4] and (best is None or words[1:3] > best[1:3]):
+            best = words
+    return best and best[3]
+
+
 def chosen_before(chain, now):
     return max([k for k, block in enumerate(chain.blocks) if block[3] < now], default=-1)
 
@@ -536,6 +554,7 @@ def cuts(program, count, dice, top):
     counts, wrong, two, gone, number = collections.Counter(), 0, collections.Counter(), collections.Counter(), 0
 
     def one(number, how, had, safe, is_holed):
+        noted = last_noted(top + "/cut%d" % number)
         what, first = chain.judge(program, top + "/cut%d" % number, 6)
         if first is None:
             return number, how, what, 0, False
@@ -546,6 +565,9 @@ def cuts(program, count, dice, top):
             what += ", but %d blocks are gone" % (had - first)
         elif had > first and is_holed and not speaks:
             what += ", but blocks are gone behind a hole, and it says nothing"
+        elif noted is not None and noted > first + 2 and not speaks:
+            # `first` counts from 0, so its number is one more. The block after it was chosen before the one after that was written.
+            what += ", but its note knows of block %d, and it says nothing" % noted
         elif what == "all right" and had > first:
             what += ", without the last blocks" + (", as it says" if speaks else "")
         return number, how, what, had - first, what.startswith("all right") and ", but" not in what
@@ -613,11 +635,11 @@ def logs(program, count, dice, top):
     print("%d moments with one log, %d with two" % (len(single), len(double)))
     plan = collections.defaultdict(list)
     for i in range(count):
-        which = ("newest", "older", "older gone")[dice.choice((0, 0, 0, 1, 1, 2))] if double and i % 4 else "newest"
+        which = ("newest", "older", "older gone", "newest gone")[dice.choice((0, 0, 0, 1, 1, 2, 3))] if double and i % 4 else "newest"
         plan[dice.choice(double if double and (which != "newest" or i % 2) else single)].append(which)
     counts, wrong, number = collections.Counter(), 0, 0
 
-    def one(number, which, name, at, had, is_end, is_listed):
+    def one(number, which, name, at, had, is_listed):
         folder = top + "/log%d" % number
         before = files_in(folder)
         what, first = chain.judge(program, folder, 6)
@@ -625,15 +647,14 @@ def logs(program, count, dice, top):
         lost = had - first if first is not None else 0
         speaks = re.search(r"lost|put aside|damaged", said) is not None
         is_right, starts = False, not what.startswith("doesn't start")
-        if which == "newest":
+        if which in ("newest", "newest gone"):
             is_right = what == "all right" and (lost <= 0 or speaks)
             if what == "all right" and lost > 0:
                 what = "an older head, " + ("and it says so" if speaks else "without a word")
-                # Nobody can see that a log goes on after the end of a batch.
-                if not speaks and is_end:
-                    what, is_right = what + ", cut between two batches", True
             elif not starts and is_listed:
                 what, is_right = what + ", as the list says that the log goes on", True
+            elif not starts and at < HEAD:
+                what, is_right = what + ", since the log hasn't even its head", True
         elif not starts:
             is_right = now.get(name) == before.get(name)
             what += "" if is_right else ", but the log isn't what it was"
@@ -651,18 +672,19 @@ def logs(program, count, dice, top):
                 folder = top + "/log%d" % number
                 disk.write(folder, dice, "all")
                 both = logs_in(files_in(folder))
-                name = both[-1] if which == "newest" else both[-2]
+                name = both[-1] if which.startswith("newest") else both[-2]
                 size = os.path.getsize(folder + "/" + name)
-                at = dice.randrange(HEAD, size)
+                at = dice.randrange(HEAD, size) if dice.random() < 0.9 else dice.randrange(HEAD + 1)
                 if dice.random() < 0.2:
                     at = dice.choice(sorted(it for it in ends[os.path.basename(name)] if HEAD <= it < size) or [at])
-                if which == "older gone":
+                if which.endswith("gone"):
+                    at = 0
                     os.remove(folder + "/" + name)
                 else:
                     os.truncate(folder + "/" + name, at)
                 short = os.path.basename(name)
                 said = [sizes for when, sizes in least if when <= seen][-1].get(short, 0)
-                yield one, number, which, name, at, chosen_before(chain, now), at in ends[short] or at == HEAD, at < said
+                yield one, number, which, name, at, chosen_before(chain, now), at < said
                 number += 1
 
     def finish(number, kind, what, is_right, where):
