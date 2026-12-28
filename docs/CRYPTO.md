@@ -21,7 +21,32 @@
 
 Every function on the way from `main` to the EVM has `needs { evm.Curves }`. That is how Blood shows that a program can reach native code.
 
-The trusted setup takes about two seconds to load. `Native` loads it for the first proof. The client calls `precompiles.are_ready` at its start, which loads it and tries one right and one wrong proof. If these don't get the right answers, the client doesn't start.
+## The trusted setup
+
+One setup serves the whole program: `kzg_setup.One`, from `pkg/kzg_setup`, gives shares of it to the point evaluation and to the checks of blobs for the pool. The first who asks loads it, and those who ask meanwhile wait. Later only taking a share needs a lock, and no proof is checked under it, so a block doesn't wait for the blobs of the pool.
+
+Loading takes 2.6 s of one core, and the client does it beside the rest of its start. Before, there were two setups, loaded one after the other before anything else:
+
+| On the same machine, a new folder | Before | Now |
+|---|---|---|
+| Until the ports answer | 5.4 s | 0.05 s |
+| Until a call with a KZG proof has its answer | 5.4 s | 2.6 s |
+| CPU time of the start | 5.3 s | 2.65 s |
+
+Once the setup is there, the client tries one right and one wrong proof. If one of these answers is wrong, or the setup can't be loaded, it says so and ends, also when its ports are open by then. Calls that wait at that moment get no answer. Without a setup, the point evaluation is `Unknown` and a blob "not checked", never valid or invalid.
+
+Where the time goes, in c-kzg-4844 v2.1.8:
+
+| Part | Time |
+|---|---|
+| A transform of the points of G1, for making the proofs of cells | 2,437 ms |
+| 8,192 points of G1 from their bytes, with a check that they are on the curve | 146 ms |
+| 65 points of G2, the check of the setup's form, the roots of unity | 5 ms |
+| The table for faster proofs | none, as we ask for none |
+
+So 93 % goes into something that this client never uses, since it only checks proofs. c-kzg-4844 has no way to leave it out. The library doesn't check that the points are in their group (0.5 s for all). The hash of the file in the code makes up for that.
+
+Geth loads its setup once, in a goroutine beside the start, and ends if that fails. Reth loads it once, in a task in the background when it makes the pool, so that neither the first block nor the first blob has to wait. For the point evaluation alone, revm can do without c-kzg-4844: with blst it needs just one point of the setup.
 
 ## Why blst for BLS12-381, and Blood for bn254
 
@@ -41,7 +66,7 @@ Predicates of blst return a C `int`, and any value but 0 is yes. Functions that 
 
 `tools/get_blst.sh` fetches blst at a fixed commit, and compiles `sums.c` against its header, so that a change of a type or a size shows up there. `tools/get_ckzg.sh` does the same for c-kzg-4844. Both scripts come from eth-cl-blood.
 
-`tools/kzg.sh check CLONE` says whether `vendor/kzg` is just what eth-cl-blood has at the commit in `vendor/kzg.commit`. Its trusted setup has a hash in the code. All 8,257 points were compared with `presets/mainnet/trusted_setups/trusted_setup_4096.json` of consensus-specs v1.7.3 (SHA-256 `f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f`), and they are the same.
+`tools/kzg.sh check CLONE` says whether `vendor/kzg` is just what eth-cl-blood has at the commit in `vendor/kzg.commit`, with `vendor/kzg.patch`. This patch takes one word away: `Setup` isn't `linear` any more, since Blood lets no threads share a linear struct. It still can't be copied or freed twice, but the compiler no longer notices if it is never freed. Its trusted setup has a hash in the code. All 8,257 points were compared with `presets/mainnet/trusted_setups/trusted_setup_4096.json` of consensus-specs v1.7.3 (SHA-256 `f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f`), and they are the same.
 
 ## bn254
 

@@ -1,18 +1,14 @@
 namespace blob_proofs
 
-/// The trusted setup. Loading it takes a while, so this waits for the first blob. `pkg/precompiles` has another one.
-priv linear struct Loaded { priv setup: Option<kzg.Setup> }
-
-pub layer Ckzg(): live.BlobCheck needs { kzg.Ckzg } {
-    let loaded: std.sync.Mutex<Loaded> = std.sync.Mutex.new(Loaded { setup: .None })
-    defer put_away(move loaded)
-
-    fn check(blobs: Vec<live.Blob>) -> Option<bool> { loaded.with { mut it => it.check(blobs) } }
-}
-
-priv fn put_away(move loaded: std.sync.Mutex<Loaded>) needs { kzg.Ckzg } {
-    let Loaded { setup } = std.sync.Mutex.into_inner(move loaded)
-    if move setup is .Some(it) { it.free() }
+/// The first check waits until the trusted setup is there.
+pub layer Ckzg(): live.BlobCheck needs { kzg.Ckzg, kzg_setup.Source } {
+    fn check(blobs: Vec<live.Blob>) -> Option<bool> {
+        let taken = kzg_setup.Source.take()
+        let .Some(setup) = (move taken) else { return .None }
+        let answer = setup.with { it => check_all(it, blobs) }
+        kzg_setup.give_back(move setup)
+        answer
+    }
 }
 
 priv fn part_48(bytes: [u8]) -> [u8; 48] {
@@ -21,13 +17,7 @@ priv fn part_48(bytes: [u8]) -> [u8; 48] {
     out
 }
 
-priv fn Loaded.check(mut loaded: Loaded, blobs: Vec<live.Blob>) -> Option<bool> needs { kzg.Ckzg } {
-    if loaded.setup is .None {
-        let setup = try { kzg.Setup.load(0)? } catch { _ => return .None }
-        let nothing = std.mem.replace(mut loaded.setup, .Some(move setup))
-        if move nothing is .Some(it) { it.free() }
-    }
-    let .Some(setup) = loaded.setup else { return .None }
+priv fn check_all(setup: kzg.Setup, blobs: Vec<live.Blob>) -> Option<bool> needs { kzg.Ckzg } {
     let commitments: Vec<[u8; 48]> = []
     let indices: Vec<u64> = []
     let proofs: Vec<[u8; 48]> = []
@@ -65,7 +55,7 @@ pub fn make_blob(bytes: Vec<u8>) -> live.Blob needs { kzg.Ckzg } fails { kzg.Err
 }
 
 test "right and wrong proofs" {
-    provide { kzg.Ckzg, Ckzg() } {
+    provide { kzg.Ckzg, kzg_setup.One(), Ckzg() } {
         let bytes = Vec.zeroed_u8(kzg.BYTES_PER_BLOB)
         for i in 0..4096 { bytes[i * 32 + 31] = (i * 7 % 256).to_u8() }
         let right = make_blob(bytes.clone())?
@@ -89,8 +79,18 @@ test "right and wrong proofs" {
     }
 }
 
+/// As if the trusted setup couldn't be loaded
+priv layer NoSetup(): kzg_setup.Source { fn take() -> Option<std.sync.Shared<kzg.Setup>> { .None } }
+
+test "without the trusted setup nobody knows" {
+    provide { kzg.Ckzg, NoSetup(), Ckzg() } {
+        assert live.BlobCheck.check([]) is .None
+        assert live.BlobCheck.check([live.Blob { blob: [], commitment: [], proofs: [] }]) is .None
+    }
+}
+
 test "the cells that the Engine API makes itself are those of c-kzg" {
-    provide { kzg.Ckzg, Ckzg() } {
+    provide { kzg.Ckzg, kzg_setup.One(), Ckzg() } {
         let setup = kzg.Setup.load(0)?
         verify.property(seed: 7, trials: 6) { mut t =>
             let bytes = Vec.zeroed_u8(kzg.BYTES_PER_BLOB)

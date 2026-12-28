@@ -53,7 +53,7 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **A block after a call can't stand in the head of `if`, `while` or `for`**: `if o.look { d => d.x }` needs parentheses, `if (o.look { d => d.x })`.
 - **`kv.KvDb.scan_at` can't stop early**, and there is no `scan_each_while` for a snapshot. `pkg/store/ranges.blood` first asks the present state how far a part goes.
 - **An error that a closure's type leaves open (`fails E`) can't be caught**, only handed on with `?`, not even beside other types that are named in the `catch`. So `fn f(read: |u64| -> () fails E) -> bool { try { read(1)?; true } catch { _ => false } }` is refused. Do without `E` if the function has to catch, or let the closure give back a `Result`.
-- **A struct that is declared `linear` is never `Shareable`**, so a layer of a shareable service can't get one, whatever is in it. Without the word it can, though the struct is linear anyway through its field, and the compiler still insists that it is closed. A bare `std.sync.Shared<std.sync.Mutex<T>>` can be given to it as well.
+- **A struct that is declared `linear` is never `Shareable`**, so a layer of a shareable service can't get one, whatever is in it. Without the word it can, though the struct is linear anyway through its field, and the compiler still insists that it is closed. A bare `std.sync.Shared<std.sync.Mutex<T>>` can be given to it as well. If no field is linear either, as in `kzg.Setup`, nobody notices any more that the struct is never freed.
 
   ```
   pub shareable service Count { fn next() -> u64 }

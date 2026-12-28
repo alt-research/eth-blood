@@ -1,21 +1,16 @@
 /// Answers for the EVM: from blst and c-kzg-4844, and from our own packages for bn254 and P-256
 namespace precompiles
 
-/// The trusted setup for KZG proofs. Loading it takes seconds, so this waits for the first proof.
-priv linear struct Loaded { priv setup: Option<kzg.Setup> }
-
-/// A client had better call `are_ready` at its start, so that no block has to wait for the trusted setup.
-pub layer Native(): evm.Curves needs { bls12.Blst, kzg.Ckzg } {
-    let loaded: std.sync.Mutex<Loaded> = std.sync.Mutex.new(Loaded { setup: .None })
-    defer put_away(move loaded)
-
+/// The first point evaluation waits until the trusted setup is there. A client had better call `are_ready` beside its start,
+/// so that no block has to.
+pub layer Native(): evm.Curves needs { bls12.Blst, kzg.Ckzg, kzg_setup.Source } {
     fn run(number: u64, input: [u8]) -> evm.Answer {
         match number {
             6 => point(bn254.add(input))
             7 => point(bn254.multiply(input))
             // A wrong signature isn't a failure. It has no output.
             0x100 => .Output { bytes: if p256.is_signed(input) { word(true) } else { [] } }
-            10 => loaded.with { mut it => it.check_point(input) }
+            10 => check_point(input)
             11 => answer(bls12.add_g1(input))
             12 => answer(bls12.sum_g1(input))
             13 => answer(bls12.add_g2(input))
@@ -26,11 +21,6 @@ pub layer Native(): evm.Curves needs { bls12.Blst, kzg.Ckzg } {
             _ => .Unknown
         }
     }
-}
-
-priv fn put_away(move loaded: std.sync.Mutex<Loaded>) needs { kzg.Ckzg } {
-    let Loaded { setup } = std.sync.Mutex.into_inner(move loaded)
-    if move setup is .Some(it) { it.free() }
 }
 
 priv fn answer(output: Option<Vec<u8>>) -> evm.Answer {
@@ -72,27 +62,28 @@ priv const PROVED: [u8; 64] = [
 
 /// The KZG point evaluation (EIP-4844): whether the blob behind a versioned hash has the value y at z. The input is that
 /// hash, z, y, the commitment and the proof.
-priv fn Loaded.check_point(mut loaded: Loaded, input: [u8]) -> evm.Answer needs { kzg.Ckzg } {
+priv fn check_point(input: [u8]) -> evm.Answer needs { kzg.Ckzg, kzg_setup.Source } {
     if input.len() != 192 { return .Refused }
     let commitment = part_48(input[96..144])
     let hash = std.crypto.sha256(commitment)
     hash[0] = 1
     if !std.slice.eq(hash, input[0..32]) { return .Refused }
-    if loaded.setup is .None {
-        // Whatever goes wrong here, it isn't the block's fault.
-        let setup = try { kzg.Setup.load(0)? } catch { _ => return .Unknown }
-        let nothing = std.mem.replace(mut loaded.setup, .Some(move setup))
-        if move nothing is .Some(it) { it.free() }
-    }
-    let .Some(setup) = loaded.setup else { return .Unknown }
     let z = part_32(input[32..64])
     let y = part_32(input[64..96])
     let proof = part_48(input[144..192])
-    let is_right = try { kzg.verify_kzg_proof(setup, commitment, z, y, proof)? } catch {
-        kzg.Error.BadInput => return .Refused
-        kzg.Error.Broken => return .Unknown
+    // If the setup isn't there, or the library is at fault, that isn't the block's fault.
+    let taken = kzg_setup.Source.take()
+    let .Some(setup) = (move taken) else { return .Unknown }
+    let answer: evm.Answer = setup.with { it =>
+        try {
+            if kzg.verify_kzg_proof(it, commitment, z, y, proof)? { .Output { bytes: std.slice.to_vec(PROVED) } } else { .Refused }
+        } catch {
+            kzg.Error.BadInput => .Refused
+            kzg.Error.Broken => .Unknown
+        }
     }
-    if is_right { .Output { bytes: std.slice.to_vec(PROVED) } } else { .Refused }
+    kzg_setup.give_back(move setup)
+    answer
 }
 
 /// A proof for the polynomial X at 0: its versioned hash, z, y, the commitment, which is the setup's second point, and the

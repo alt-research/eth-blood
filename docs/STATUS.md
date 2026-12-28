@@ -47,6 +47,7 @@ All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work and 
 | Comparison with eth-rattle | 480,000 random inputs, 100,000 for each of 6, 7 and 0x100 and 20,000 for each of the others, about a third of them damaged on purpose: the same output and gas for all |
 | Comparison of 6, 7 and 0x100 with the EVM's own plain code | The same 300,000 inputs: the same output and gas for all |
 | Speed on mainnet's inputs, before and after | A multiple on bn254 187 and 34 µs, a sum 21 and 2.2 µs, a signature on P-256 499 and 59 µs. All three are faster than eth-rattle's |
+| Start of the client | One trusted setup instead of two, loaded beside the rest: the ports answer after 0.05 s instead of 5.4 s |
 
 Each case with an output ran with just enough gas, with less and with more. `contracts check` does that.
 

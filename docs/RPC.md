@@ -163,7 +163,7 @@ A block that arrives is read, and its signatures are checked on all cores, befor
 
 - Reads and blocks wait for each single step of the housekeeping. With 400 blocks in a row that write about 2,200 new slots each, on a server with 128 snapshots, one `eth_getBalance` of 100 took longer than 12 ms, one of 1,000 longer than 27 ms, and the longest one 2.2 s. On a laptop with 3 snapshots the longest one took 0.4 s. With usual blocks nobody noticed it.
 - The search for blocks and transactions that aren't among the last ones, or nowhere at all, waits for the node. So does a proof for a block before the kept ones: 0.3 s for one that lies 127 blocks back.
-- The start takes about 2 s longer than it had to, since two trusted setups are loaded: one for the EVM's contract and one for the proofs of blobs. The proofs of six blobs take 0.03 s then.
+- The trusted setup is there 2.6 s after the start. Until then, a block with a point evaluation and a transaction with blobs wait for it. The proofs of six blobs take 0.03 s then.
 - Only networks that begin with Osaka. A genesis file with a later start of Osaka is refused.
 - A block on an old parent moves the state back to it, however far that is, at about 4.5 ms for each block on a laptop. 1,200 blocks back and forward again work. -38006 for reorganizations that are too deep isn't used.
 

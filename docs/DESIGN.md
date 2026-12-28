@@ -8,6 +8,7 @@
 | `pkg/signer` | Who has signed a transaction: secp256k1, about six times as fast as the EVM's plain way | none |
 | `pkg/bn254`, `pkg/p256`, `pkg/inverse` | Precompiled contracts on curves, faster than the EVM's plain way ([CRYPTO.md](CRYPTO.md)) | none |
 | `pkg/precompiles`, `pkg/bls12`, `vendor/kzg` | Those that need native code, and the EVM's way to all of them | native code |
+| `pkg/kzg_setup` | The trusted setup for KZG proofs, one for the whole program | native code |
 | `pkg/mpt` | Merkle Patricia tries that change a little at a time | none |
 | `pkg/state` | Accounts and slots as the tries hold them, and what a block changes in them | none |
 | `pkg/store` | State and blocks on disk | files |
