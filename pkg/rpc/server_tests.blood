@@ -638,3 +638,83 @@ test "whatever goes through many blocks ends when nobody waits for it" {
         }
     }
 }
+
+/// Blocks 5 to 16 after a sync that began with the state after block 10: of those before it there are only headers, and it has no receipts.
+priv fn synced_blocks() -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    let parent = uint.U256.from_u64(1)
+    for i in 5..=16 {
+        let h = read_header(header_bytes(script_block(400 + i, 0, parent)) ?? []) ?? return []
+        h.number = i
+        h.gas_used = 21000
+        let bytes = h.encode()
+        parent = evm.keccak(bytes)
+        let none: Vec<Vec<u8>> = []
+        all.push(as_block(bytes, [], .Some(move none)))
+    }
+    all
+}
+
+priv layer Synced(): Chain needs { Chain } {
+    let all: Vec<Vec<u8>> = synced_blocks()
+    fn oldest() -> u64 { 10 }
+    fn heads() -> Heads { Heads { head: Place { hash: script_hash(all[11]), number: 16 }, safe: .None, finalized: .None } }
+    fn known(hash: uint.U256) -> Known fails { Unavailable } { if place_of(all, hash) is .Some(_) { .Valid } else { .Unknown } }
+    fn block(hash: uint.U256) -> Option<Vec<u8>> fails { Unavailable } {
+        if place_of(all, hash) is .Some(i) { if i >= 5 { return .Some(all[i].clone()) } }
+        .None
+    }
+    fn header(hash: uint.U256) -> Option<Vec<u8>> fails { Unavailable } {
+        if place_of(all, hash) is .Some(i) { .Some(std.slice.to_vec(header_bytes(all[i]) ?? [])) } else { .None }
+    }
+    fn hash_at(number: u64) -> Option<uint.U256> fails { Unavailable } { if number >= 5 && number <= 16 { .Some(script_hash(all[number - 5])) } else { .None } }
+    fn receipts(hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { Unavailable } {
+        let none: Vec<Vec<u8>> = []
+        if place_of(all, hash) is .Some(i) { if i > 5 { return .Some(move none) } }
+        .None
+    }
+    ..
+}
+
+priv fn place_of(all: Vec<Vec<u8>>, hash: uint.U256) -> Option<u64> {
+    for i in 0..all.len() { if script_hash(all[i]) == hash { return .Some(i) } }
+    .None
+}
+
+test "blocks before the first one that a sync has brought are pruned, not unknown" {
+    provide { Script(script_block(400, 0, uint.U256.ZERO), 200), Desk.Live, Echo, Patient } {
+        provide { Synced() } {
+            let pruned = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":4444,\"message\":\"pruned history unavailable\"},\"id\":1}"
+            let all = synced_blocks()
+            for (method, params) in [
+                ("eth_getBlockByNumber", "[\"0x0\",false]"), ("eth_getBlockByNumber", "[\"0x4\",false]"), ("eth_getBlockByNumber", "[\"0x9\",true]"),
+                ("eth_getBlockByHash", "[\"${word(script_hash(all[4]))}\",false]"), ("eth_getBlockReceipts", "[\"0x9\"]"), ("eth_getBlockReceipts", "[\"0xa\"]"),
+                ("eth_getBlockTransactionCountByNumber", "[\"0x4\"]"), ("eth_getTransactionByBlockNumberAndIndex", "[\"0x9\",\"0x0\"]"),
+                ("eth_getLogs", "[{\"fromBlock\":\"0x0\"}]"), ("eth_getLogs", "[{\"fromBlock\":\"0x9\",\"toBlock\":\"latest\"}]"),
+                ("eth_feeHistory", "[\"0x5\",\"0xa\",[50]]"),
+            ] { assert ask_public(method, params) == pruned }
+            // What is here gets its usual answer, and what nobody knows is unknown.
+            for (method, params) in [
+                ("eth_getBlockByNumber", "[\"0xa\",true]"), ("eth_getBlockByNumber", "[\"latest\",true]"), ("eth_getHeaderByNumber", "[\"0x9\"]"),
+                ("eth_getBlockReceipts", "[\"0xb\"]"), ("eth_getLogs", "[{\"fromBlock\":\"0xb\"}]"), ("eth_gasPrice", "[]"), ("eth_maxPriorityFeePerGas", "[]"),
+            ] {
+                let text = ask_public(method, params)
+                assert text.contains("\"result\":") && !text.contains("\"result\":null")
+            }
+            for (method, params) in [("eth_getBlockByNumber", "[\"0x11\",false]"), ("eth_getBlockByHash", "[\"${word(uint.U256.from_u64(77))}\",false]")] {
+                assert ask_public(method, params).contains("\"result\":null")
+            }
+            // From the head back to the first block with receipts
+            assert ask_public("eth_feeHistory", "[\"0x400\",\"latest\",[50]]").contains("\"oldestBlock\":\"0xb\"")
+            // A finalized block from before the sync is taken, and isn't noted. One of another branch still is a mistake.
+            let head = script_hash(all[11])
+            let (status, heads) = weigh(Named { head, safe: uint.U256.from_u64(77), finalized: uint.U256.from_u64(78) })?
+            assert status is .Valid(_) && heads == .Some(Heads { head: Place { hash: head, number: 16 }, safe: .None, finalized: .None })
+            assert weigh(Named { head, safe: script_hash(all[7]), finalized: script_hash(all[1]) })?.1 is .Some(it) && it.finalized == .Some(Place { hash: script_hash(all[1]), number: 6 })
+            assert (try { weigh(Named { head: script_hash(all[7]), safe: script_hash(all[9]), finalized: uint.U256.ZERO })?; false } catch { jsonrpc.RpcError { .. } => true, it => fail it })
+        }
+        // A chain that is whole knows all of its blocks, so there it is a mistake.
+        let head = Chain.heads().head.hash
+        assert (try { weigh(Named { head, safe: uint.U256.ZERO, finalized: uint.U256.from_u64(78) })?; false } catch { jsonrpc.RpcError { .. } => true, it => fail it })
+    }
+}

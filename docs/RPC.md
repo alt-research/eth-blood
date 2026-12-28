@@ -100,6 +100,8 @@ was damaged. The index holds nothing but what the blocks say and the last choice
 client runs, it leaves the file `index-damaged` beside it, and the next start makes a new one. A damaged state isn't repaired: the client doesn't start, or
 it answers with errors. `tools/random-chains.py play ... --damage 40` changes the files 40 times for each chain and looks at that.
 
+After a sync that began with a state ([NET.md](NET.md)), the client has no bodies and receipts of the blocks before. Whoever asks for one gets the error 4444 "pruned history unavailable", as EIP-4444 and execution-apis want it, and never `null`, which would say that there is no such block. A search for logs that begins before is refused too, since a list with a gap would look whole. `eth_feeHistory` begins with the first block that has its receipts. If the consensus client names a safe or finalized block that isn't here at all, it is taken and not noted, as long as the head is known. In a chain that is whole, that is an error (-38002).
+
 A block to be built is only noted at `forkchoiceUpdated`, and built at the first `getPayload`, so it has all transactions that came until then. A second `getPayload` gives the same block. The last 16 orders are kept.
 
 ## Transactions that wait

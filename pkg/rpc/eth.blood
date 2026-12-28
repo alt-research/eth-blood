@@ -6,6 +6,21 @@ pub const CLIENT: str = "eth-blood/v0.1.0"
 
 priv fn plain(move why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(-32000, move why) }
 
+/// What a client says of blocks that it doesn't keep (EIP-4444), and the code for that
+const PRUNED: str = "pruned history unavailable"
+const PRUNED_CODE: i32 = 4444
+
+/// The error for a block that isn't here, or whose receipts aren't
+priv fn missing(hash: uint.U256, what: str) -> Unavailable needs { Chain } {
+    let oldest = Chain.oldest()
+    let header = Chain.header(hash) ?? .None
+    if oldest > 0 && header is .Some(it) {
+        let number = try { read_header(it)?.number } catch { evm.NotRlp { } => std.u64.MAX }
+        if number <= oldest { return Unavailable { why: PRUNED.clone() } }
+    }
+    Unavailable { why: what.clone() }
+}
+
 /// The hash of a block that a caller means, if it is here and was run
 priv fn find_block(which: Which) -> Option<uint.U256> needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
     let heads = Chain.heads()
@@ -14,7 +29,12 @@ priv fn find_block(which: Which) -> Option<uint.U256> needs { Chain } fails { js
         .Safe => if heads.safe is .Some(it) { .Some(it.hash) } else { fail plain("safe block not found") }
         .Finalized => if heads.finalized is .Some(it) { .Some(it.hash) } else { fail plain("finalized block not found") }
         .Earliest => Chain.hash_at(0)?
-        .Number(number) => if number > heads.head.number { .None } else { Chain.hash_at(number)? }
+        .Number(number) => {
+            if number > heads.head.number { return .None }
+            let found = Chain.hash_at(number)?
+            if found is .None && number < Chain.oldest() { fail jsonrpc.RpcError.new(PRUNED_CODE, PRUNED.clone()) }
+            found
+        }
         .Hash { hash, is_canonical } => {
             if !(Chain.known(hash)? is .Valid) { return .None }
             if is_canonical {
@@ -33,7 +53,7 @@ priv fn find_state(v: Option<view std.json.Value>) -> uint.U256 needs { Chain } 
 }
 
 priv fn block_of(hash: uint.U256) -> Vec<u8> needs { Chain } fails { Unavailable } {
-    Chain.block(hash)? ?? fail Unavailable { why: "block ${word(hash)} isn't here" }
+    Chain.block(hash)? ?? fail missing(hash, "block ${word(hash)} isn't here")
 }
 
 pub fn header_of(hash: uint.U256) -> Header needs { Chain } fails { Unavailable } {
@@ -58,7 +78,7 @@ priv fn blob_price_in(h: Header) -> uint.U256 needs { Chain } {
 priv fn each_receipt(
     hash: uint.U256, block: [u8], each: |Receipt, [u8], u64, u64, u64| -> () fails E,
 ) needs { Chain } fails { E, Unavailable, evm.NotRlp } {
-    let all = Chain.receipts(hash)? ?? fail Unavailable { why: "the receipts of block ${word(hash)} aren't here" }
+    let all = Chain.receipts(hash)? ?? fail missing(hash, "the receipts of block ${word(hash)} aren't here")
     let parts = read_parts(block)?
     if all.len() != parts.transactions.len() { fail Unavailable { why: "the receipts of block ${word(hash)} are broken" } }
     let gas: u64 = 0
