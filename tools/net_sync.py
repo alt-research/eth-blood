@@ -54,15 +54,17 @@ class Node(Client):
             + self.options,
             stderr=open(self.folder + "/log.txt", "a"),
         )
+        self.wait_for_start(public)
+        self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
+        self.engine, self.public = Line(engine, self.key), Line(public)
+
+    def wait_for_start(self, public):
         for _ in range(200):
             time.sleep(0.05)
             try:
-                Port(public)("eth_chainId")
-                break
+                return Port(public)("eth_chainId")
             except OSError:
                 assert self.process.poll() is None, tail(self)
-        self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
-        self.engine, self.public = Line(engine, self.key), Line(public)
 
     def name(self):
         return self.public("admin_nodeInfo")["enode"].split("?")[0]
@@ -90,6 +92,24 @@ class Node(Client):
         return took
 
 
+class Other(Node):
+    """eth-rattle's client"""
+
+    def start(self):
+        engine, public, secret = free_port(), free_port(), self.folder + "/jwt.hex"
+        with open(secret, "w") as f:
+            f.write("5e" * 32)
+        self.process = subprocess.Popen(
+            [self.program, "--genesis", GENESIS, "--data", self.folder + "/data", "--jwt", secret]
+            + ["--engine", "127.0.0.1:%d" % engine, "--rpc", "127.0.0.1:%d" % public, "--listen", "127.0.0.1:%d" % self.listen]
+            + self.options,
+            stderr=open(self.folder + "/log.txt", "a"),
+            stdout=subprocess.DEVNULL,
+        )
+        self.wait_for_start(public)
+        self.engine, self.public = Line(engine, b"\x5e" * 32), Line(public)
+
+
 def wait(holds, seconds):
     begun = time.time()
     while time.time() - begun < seconds:
@@ -115,10 +135,10 @@ class Town:
     def __init__(self, program, folder):
         self.program, self.folder, self.all = program, folder, []
 
-    def node(self, *options):
+    def node(self, *options, other=None):
         folder = "%s/%d" % (self.folder, len(self.all))
         os.mkdir(folder)
-        self.all.append(Node(self.program, folder, *options))
+        self.all.append(Other(other, folder, *options) if other else Node(self.program, folder, *options))
         return self.all[-1]
 
     def leave(self, *nodes):
@@ -425,6 +445,35 @@ def stops(town, source, chain):
     town.leave(middle, new)
 
 
+def beside(town, program, source, chain, nonce):
+    """eth-rattle gets all blocks from eth-blood, and then a new eth-blood gets them from eth-rattle."""
+    a = town.node("--peers", source.name(), other=program)
+    check("eth-rattle connects", wait(lambda: int(a.public("net_peerCount"), 16) == 1, 20) is not None, tail(a))
+    a.give(chain[-1])
+    a.point(hash_of(chain[-1]))
+    took = a.reach(chain[-1], 90)
+    check("eth-rattle fetches %d blocks from eth-blood, in %s s" % (LENGTH, took), took is not None, tail(a))
+    if took is None:
+        return town.leave(a)
+    new = town.node("--peers", a.name())
+    check("eth-blood connects", wait(lambda: new.public("net_peerCount") == "0x1", 20) is not None, tail(new))
+    print("        " + str([(it["name"], it["caps"]) for it in new.public("admin_peers")]))
+    new.give(chain[-1])
+    new.point(hash_of(chain[-1]))
+    took = new.reach(chain[-1], 90)
+    check("eth-blood fetches them from eth-rattle, in %s s" % took, took is not None, tail(new))
+    time.sleep(1)
+    for client, to, what in (new, a, "eth-rattle"), (a, new, "eth-blood"):
+        hash = client.public("eth_sendRawTransaction", transaction(nonce, value=9))
+        took = wait(lambda: to.public("eth_getTransactionByHash", hash), 15)
+        check("a transaction goes to %s, in %s s" % (what, took), took is not None, (tail(new), tail(a)))
+        nonce += 1
+    blob = a.public("eth_sendRawTransaction", drive.with_blobs(nonce, 2))
+    took = wait(lambda: new.public("eth_getTransactionByHash", blob), 15)
+    check("one with blobs goes to eth-blood, in %s s" % took, took is not None, (tail(new), tail(a)))
+    town.leave(a, new)
+
+
 def main():
     args, options, parts = sys.argv[1:], {}, []
     program = os.path.abspath(args.pop(0))
@@ -445,7 +494,7 @@ def main():
             other, _ = build(source, hash_of(half), time_of(half) + 1, 60, 0, sent=0)
             source.choose(hash_of(chain[-1]))
             print("built %d blocks in %.1f s" % (LENGTH + 60, time.time() - begun))
-            peer = options.get("--peer")
+            peer, other_one = options.get("--peer"), options.get("--other")
             raws = [source.public("debug_getRawBlock", it["executionPayload"]["blockNumber"]) for it in chain]
             for name, run in [
                 ("fetch", lambda: fetch(town, source, chain)),
@@ -458,6 +507,7 @@ def main():
                 ("stops", lambda: stops(town, source, chain)),
                 ("lies", peer and (lambda: lies(town, peer, source, chain, raws))),
                 ("invalid", peer and (lambda: invalid(town, peer, source, chain, raws))),
+                ("beside", other_one and (lambda: beside(town, other_one, source, chain, nonce))),
                 ("sent", lambda: sent(town, source, chain, nonce)),
             ]:
                 if parts and name not in parts:
@@ -466,7 +516,7 @@ def main():
                 if run:
                     run()
                 else:
-                    skip("without --peer")
+                    skip(name + ", since its program isn't given")
         finally:
             town.leave()
     print("%d failed, %d skipped" % (drive.failed, skipped))

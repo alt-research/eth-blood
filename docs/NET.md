@@ -167,7 +167,7 @@ The rest are nodes with each other: in memory, on a simulated network that cuts,
 
 ### Clients with each other
 
-`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. With `--peer`, the program of `apps/peer`, other nodes lie: about headers or bodies, about having blocks, by silence, and with a whole chain whose hashes fit but which has an invalid block. It also sends transactions with and without blobs from one client to the other.
+`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. With `--peer`, the program of `apps/peer`, other nodes lie: about headers or bodies, about having blocks, by silence, and with a whole chain whose hashes fit but which has an invalid block. It also sends transactions with and without blobs from one client to the other, and reads blocks from files with `--import`. With `--other`, eth-rattle's client, it does the same beside that one, in both directions.
 
 ### Beside eth-rattle
 
