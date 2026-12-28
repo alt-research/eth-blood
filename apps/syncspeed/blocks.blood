@@ -1,14 +1,22 @@
 /// The other node gets a block now and then, so the state that it serves changes while the sync runs, as on a real network.
 namespace syncspeed
 
-/// How the state changes: so many blocks a second, each with so many slots and so many accounts without slots
+/// How the state changes: so many blocks during the fill, each with so many slots and so many accounts without slots
 @derive(Copy)
 struct Pace { blocks: u64, slots: u64, accounts: u64 }
 
 const STILL: Pace = Pace { blocks: 0, slots: 0, accounts: 0 }
 
 /// All states since the start, the newest last, and how many nodes the blocks have changed in all
-struct Moves { roots: Vec<uint.U256>, nodes: u64, longest: u64, is_slow: bool, is_over: bool, why: str }
+struct Moves {
+    roots: Vec<uint.U256>
+    nodes: u64
+    /// How many blocks there have to be by now
+    wanted: u64
+    is_slow: bool
+    is_over: bool
+    why: str
+}
 
 /// Slots of one account in a row, as a transaction changes them
 priv const SLOTS_AT_ONCE: u64 = 12
@@ -95,31 +103,27 @@ priv fn go_on(mut s: store.Store, p: Pace, mut d: Dice, number: u64) -> u64
 /// Nodes keep the states after so many blocks.
 const STATES: u64 = 128
 
-/// Makes blocks until it is over, as a task of its own. After the fill they come as slowly as on a real network, so the fill can have
-/// as many of them as one that takes hours, and the healing has to do as much as after such a one.
+/// Makes blocks until it is over, as a task of its own. During the fill there are as many as `Pace` says, spread evenly over all accounts.
+/// So a fill of minutes leaves as much to the healing as one of hours does. After it one comes every 12 seconds, as on a real network.
 fn make_blocks(s: std.sync.Shared<std.sync.Mutex<store.Store>>, p: Pace, moves: std.sync.Shared<std.sync.Mutex<Moves>>) needs { std.sys.Fs, std.sys.Clock } {
     let d = Dice { state: 5 }
-    let (next, number) = (now(), 1u64)
-    while !moves.with_mutex({ m => m.is_over }) {
-        if now() < next {
+    let last = now()
+    while p.blocks > 0 {
+        let (is_over, is_due, number) = moves.with_mutex { m => (m.is_over, m.roots.len() <= m.wanted || m.is_slow && now() > last + 12_000_000_000, m.roots.len() + 1) }
+        if is_over { return }
+        if !is_due {
             std.sys.Clock.sleep(std.time.nanos(1_000_000))
             continue
         }
-        let start = now()
-        number += 1
-        let is_slow = moves.with_mutex { m => m.is_slow }
-        next += if is_slow { 12_000_000_000 } else { 1_000_000_000 / p.blocks }
+        last = now()
         let why = try {
             let (count, root) = std.sync.Shared.with_mutex(s) { mut it => (go_on(mut it, p, mut d, number)?, it.head().root) }
             moves.with_mutex { mut m =>
                 m.nodes += count
                 m.roots.push(root)
-                m.longest = std.num.max(m.longest, now() - start)
             }
             ""
         } catch { Wrong { why } => why, store.OtherRoot { .. } => "the source comes to another root", _ => "the source fails" }
-        // The others need the source too.
-        next = std.num.max(next, now() + (now() - start))
         if why != "" {
             moves.with_mutex { mut m => m.why = why.clone() }
             return

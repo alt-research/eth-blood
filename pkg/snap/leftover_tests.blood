@@ -4,9 +4,9 @@ namespace snap
 
 /// What the second state lacks, or has in another way
 @derive(Copy, Eq, Show)
-priv enum Loss { FirstSlot, MiddleSlot, LastSlot, AllSlots, Accounts, OtherValue, NewSlots }
+priv enum Loss { FirstSlot, FirstHalf, MiddleSlot, LastSlot, AllSlots, Accounts, OtherValue, NewSlots }
 
-priv const LOSSES: [Loss; 7] = [.FirstSlot, .MiddleSlot, .LastSlot, .AllSlots, .Accounts, .OtherValue, .NewSlots]
+priv const LOSSES: [Loss; 8] = [.FirstSlot, .FirstHalf, .MiddleSlot, .LastSlot, .AllSlots, .Accounts, .OtherValue, .NewSlots]
 
 /// The first and the last account that there can be, and two between them
 priv fn owners() -> Vec<uint.U256> {
@@ -16,7 +16,7 @@ priv fn owners() -> Vec<uint.U256> {
 priv fn slot_number(i: u64) -> uint.U256 { uint.U256.from_u64(i).shl(248).bit_or(uint.U256.from_u64(i * i)) }
 
 /// Each of the four has slots over the whole width, also the first and the last one that there can be. For two of them they don't fit
-/// one answer. An account beside each has a code that others wait for.
+/// one answer. Each has a code, and so has an account beside it.
 priv fn small_world() -> World {
     let w = World { people: std.BTreeMap.new(), codes: [[0x5b, 1], [0x5b, 2], [0x5b, 3], [0x5b, 4]], seed: 1 }
     let count: u64 = 0
@@ -26,7 +26,7 @@ priv fn small_world() -> World {
         for i in 0..256 / step + 1 { slots.insert(slot_number(i * step % 256), state.encode_value(uint.U256.from_u64(9))) }
         slots.insert(uint.U256.ZERO, [7])
         slots.insert(uint.U256.MAX, [7])
-        w.people.insert(owner, Citizen { nonce: 1, code: .None, slots: move slots })
+        w.people.insert(owner, Citizen { nonce: 1, code: .Some(3 - count), slots: move slots })
         let beside = if owner == uint.U256.MAX { owner.wrapping_sub(uint.U256.ONE) } else { owner.wrapping_add(uint.U256.ONE) }
         w.people.insert(beside, Citizen { nonce: 1, code: .Some(count), slots: std.BTreeMap.new() })
         count += 1
@@ -39,6 +39,8 @@ priv fn World.lose(mut w: World, what: Loss) {
         let .Some(it) = w.people.remove(owner) else { continue }
         match what {
             .FirstSlot => { let _ = it.slots.remove(uint.U256.ZERO) }
+            // What is left makes the right root by itself, whatever is before it.
+            .FirstHalf => for (key, _) in it.slots.entries_cloned() { if key.bit_len() < 256 { let _ = it.slots.remove(key) } }
             .MiddleSlot => for i in 0..256 { if i % 5 == 0 { let _ = it.slots.remove(slot_number(i)) } }
             .LastSlot => { let _ = it.slots.remove(uint.U256.MAX) }
             .AllSlots => it.slots = std.BTreeMap.new()
@@ -70,8 +72,9 @@ priv fn open_small() -> Sync needs { Stock } fails { Trouble } {
     s
 }
 
-/// Goes on with this state from nodes that answer at once. One answer or one run counts as a step. Ends after `most` of them, or when
-/// all is done, and says how many are left then. `is_end` says that the program ends there.
+/// Goes on with this state from nodes that answer at once, but give codes only when there is nothing else to do. One answer or one run
+/// counts as a step. Ends after `most` of them, or when all is done, and says how many are left then. `is_end` says that the program ends
+/// there.
 priv fn Sync.go_on(mut s: Sync, to: Side, most: u64, is_end: bool, mut now: u64) -> u64 needs { Stock } fails { Trouble, wire.Bad } {
     let chain = empty_chain()
     chain.states.push(to.ideal.as_state(to.root))
@@ -79,6 +82,7 @@ priv fn Sync.go_on(mut s: Sync, to: Side, most: u64, is_end: bool, mut now: u64)
     defer std.sync.Shared.release_mutex(move nodes)
     s.aim(Target { number: 1, hash: to.root, root: to.root })
     let left = most
+    let late: Vec<Order> = []
     while s.phase() != .Over {
         now += 1
         let has_more = try {
@@ -105,7 +109,10 @@ priv fn Sync.go_on(mut s: Sync, to: Side, most: u64, is_end: bool, mut now: u64)
             Wrong { why } => fail Trouble { why: "wrong: $why" }
             it => fail it
         }
-        for it in move s.ask(now) {
+        let orders: Vec<Order> = []
+        for it in move s.ask(now) { if it.question is .Codes(_) { late.push(move it) } else { orders.push(move it) } }
+        if orders.is_empty() && !has_more || left == 0 { orders.append_move(std.mem.take(mut late)) }
+        for it in move orders {
             if left == 0 {
                 s.fail_question(it.id)
                 continue
@@ -192,8 +199,8 @@ test "some of these stops in the client's own database" {
     }
 }
 
-/// The same without a stop: the other state comes while the program runs.
-test "another state at any step, without a stop" {
+/// The same without a stop: the other state comes while the program runs. Then some of what goes is in the run that isn't full yet.
+priv fn change_at_any_step(run_size: u64) -> u64 fails { Trouble, wire.Bad, mpt.Missing } {
     let old = side(.None)?
     let changes: u64 = 0
     for what in LOSSES {
@@ -204,6 +211,7 @@ test "another state at any step, without a stop" {
             let is_through = provide { Stock.Shelf(shelf.share()) } {
                 let now: u64 = 0
                 let s = open_small()?
+                s.build.run_size = run_size
                 let _ = s.go_on(old, steps, false, mut now)?
                 if s.can_move() {
                     let _ = s.go_on(new, 100_000, false, mut now)?
@@ -215,5 +223,31 @@ test "another state at any step, without a stop" {
             changes += 1
         }
     }
-    assert changes > 150
+    changes
+}
+
+test "another state at any step, without a stop" {
+    assert change_at_any_step(0x300)? > 150
+    assert change_at_any_step(0x1800)? > 150
+}
+
+/// Hashes hardly ever do that. But without it, the next question would go from a key back to one before it.
+test "the last key of a range is there, and so nothing is missing in it" {
+    let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { Stock.Shelf(shelf.share()) } {
+        let r = state.Record { nonce: 1, balance: uint.U256.ONE, root: mpt.EMPTY_ROOT, code: state.NO_CODE }
+        let f = Fill.new(START)
+        f.part_size = 100
+        f.take_accounts(1, uint.U256.ZERO, [wire.Leaf { key: uint.U256.ONE.shl(250).to_be_bytes(), value: r.encode() }], true)?
+        f.add_unit()
+        let (from, end) = (f.units[1].from, f.units[1].end)
+        assert end.lt(uint.U256.MAX) && !f.units[1].is_known
+        f.take_accounts(2, from, [wire.Leaf { key: end.to_be_bytes(), value: r.encode() }], true)?
+        assert f.units[1].is_known
+    }
+    let l = no_large()
+    l.pieces.push(Piece { next: uint.U256.ZERO, end: uint.U256.from_u64(9), leaves: [], is_done: false, is_asked: true })
+    let _ = l.take(uint.U256.ZERO, [wire.Leaf { key: uint.U256.from_u64(9).to_be_bytes(), value: [1] }], true)
+    assert l.pieces[0].is_done
 }
