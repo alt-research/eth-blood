@@ -13,6 +13,8 @@ priv struct Waiting {
     /// The most that it pays for a unit of blob gas
     max_blob_fee: uint.U256
     blobs: Vec<Blob>
+    /// How long it is with its blobs
+    size: u64 = 0
 }
 
 pub struct Pool {
@@ -36,6 +38,37 @@ pub fn Pool.len(p: Pool) -> u64 { p.all.len() }
 pub fn Pool.get(p: Pool, hash: uint.U256) -> Option<Vec<u8>> {
     for it in p.all { if it.hash == hash { return .Some(it.raw.clone()) } }
     .None
+}
+
+/// A transaction as nodes pass it on
+fn Pool.whole(p: Pool, hash: uint.U256) -> Option<Vec<u8>> {
+    for it in p.all { if it.hash == hash { return .Some(it.whole()) } }
+    .None
+}
+
+priv fn Waiting.whole(w: Waiting) -> Vec<u8> {
+    if w.blobs.is_empty() { return w.raw.clone() }
+    let (blobs, commitments, proofs): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for it in w.blobs {
+        evm.push_bytes(mut blobs, it.blob)
+        evm.push_bytes(mut commitments, it.commitment)
+        for proof in it.proofs { evm.push_bytes(mut proofs, proof) }
+    }
+    let items = std.slice.to_vec(w.raw[1..])
+    rpc.push_u64(mut items, 1)
+    items.append_copy(evm.as_list(blobs))
+    items.append_copy(evm.as_list(commitments))
+    items.append_copy(evm.as_list(proofs))
+    let out: Vec<u8> = [3]
+    out.append_copy(evm.as_list(items))
+    out
+}
+
+/// All of them, as other nodes hear of them
+fn Pool.waits(p: Pool) -> Vec<rpc.Waits> {
+    let all: Vec<rpc.Waits> = []
+    for it in p.all { all.push(rpc.Waits { hash: it.hash, kind: if it.raw[0] < 0xc0 { it.raw[0] } else { 0 }, size: it.size }) }
+    all
 }
 
 /// The first nonce from `nonce` on that no transaction here has
@@ -173,16 +206,16 @@ priv fn read_new(sent_bytes: [u8], network: rpc.Network, gas_limit: u64) -> (Wai
     let raw: [u8] = if sent_bytes[0] == 3 { own[..] } else { sent_bytes }
     if raw.len() > MOST_BYTES { fail rpc.Refused { why: "oversized data: transaction size ${raw.len()}, limit $MOST_BYTES" } }
     if raw[0] > 4 && raw[0] < 0xc0 { fail rpc.Refused { why: "transaction type not supported" } }
-    let sent = try { rpc.read_sent(raw)? } catch { evm.NotRlp { } => fail rpc.Refused { why: "rlp: this isn't a transaction" } }
+    let sent = try { rpc.read_sent(raw)? } catch { evm.NotRlp { } => fail never("rlp: this isn't a transaction") }
     let tx = try { evm.read_transaction(raw)? } catch {
-        evm.NotRlp { } => fail rpc.Refused { why: "rlp: this isn't a transaction" }
-        evm.BadSignature { } => fail rpc.Refused { why: "invalid sender" }
+        evm.NotRlp { } => fail never("rlp: this isn't a transaction")
+        evm.BadSignature { } => fail never("invalid sender")
     }
     let .Some(chain_id) = sent.chain_id else {
         fail rpc.Refused { why: "only replay-protected (EIP-155) transactions allowed over RPC" }
     }
     let own = uint.U256.from_u64(network.chain_id)
-    if chain_id != own { fail rpc.Refused { why: "invalid chain id for signer: have $chain_id want $own" } }
+    if chain_id != own { fail never("invalid chain id for signer: have $chain_id want $own") }
     let tip = sent.max_tip ?? sent.max_fee
     if sent.max_fee.lt(tip) {
         fail rpc.Refused {
@@ -197,7 +230,7 @@ priv fn read_new(sent_bytes: [u8], network: rpc.Network, gas_limit: u64) -> (Wai
         fail rpc.Refused { why: "max initcode size exceeded: code size ${tx.input.len()}, limit 49152" }
     }
     let (base, floor) = evm.base_costs(tx)
-    if tx.gas < base { fail rpc.Refused { why: "intrinsic gas too low: gas ${tx.gas}, minimum needed $base" } }
+    if tx.gas < base { fail never("intrinsic gas too low: gas ${tx.gas}, minimum needed $base") }
     if tx.gas < floor { fail rpc.Refused { why: "insufficient gas for floor data gas cost: gas ${tx.gas}, minimum needed $floor" } }
     if tx.authorizations is .Some(list) {
         if list.is_empty() { fail rpc.Refused { why: "set code tx must have at least one authorization tuple" } }
@@ -211,6 +244,7 @@ priv fn read_new(sent_bytes: [u8], network: rpc.Network, gas_limit: u64) -> (Wai
     let new = Waiting {
         hash: sent.hash, sender: tx.sender, nonce: tx.nonce, gas: tx.gas, max_fee: sent.max_fee, max_tip: tip,
         raw: std.slice.to_vec(raw), max_blob_fee: sent.max_blob_fee ?? uint.U256.ZERO, blobs: move blobs,
+        size: sent_bytes.len(),
     }
     (move new, move tx)
 }
@@ -245,7 +279,7 @@ test "the pool gives an account's transactions in order, and the dearest first" 
 }
 
 priv fn why_not(mut p: Pool, hash: u64, fee: u64) -> str {
-    try { p.add(a_waiting(hash, 7, 1, fee))?; "" } catch { rpc.Refused { why } => why.clone() }
+    try { p.add(a_waiting(hash, 7, 1, fee))?; "" } catch { rpc.Refused { why, .. } => why.clone() }
 }
 
 test "a transaction takes another one's place if it pays a tenth more" {

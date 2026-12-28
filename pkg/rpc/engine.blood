@@ -187,7 +187,7 @@ priv fn update_forkchoice(
     let safe = read_word(need(state, "safeBlockHash")?, "safeBlockHash")?
     let finalized = read_word(need(state, "finalizedBlockHash")?, "finalizedBlockHash")?
     let id: Option<u64> = .None
-    let status = choose(head, safe, finalized)?
+    let status = choose(Named { head, safe, finalized })?
     if status.0 is .Valid(_) && status.1 && p.get(1) is .Some(v) { id = .Some(order_block(v, version, head)?) }
     w.begin_object()
     w.key("payloadStatus")
@@ -197,28 +197,41 @@ priv fn update_forkchoice(
 }
 
 /// Makes a block the head if that is right. Says whether a block may be built on it.
-priv fn choose(
-    head: uint.U256, safe: uint.U256, finalized: uint.U256,
-) -> (Status, bool) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
-    if head.is_zero() { return (.Invalid { latest_valid: .None, why: "the head is the zero hash" }, false) }
+priv fn choose(named: Named) -> (Status, bool) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    let (status, heads) = weigh(named)?
+    if status is .Syncing && Chain.seek(named)? {
+        let (later, found) = weigh(named)?
+        status = move later
+        heads = found
+    }
+    let .Some(new) = heads else { return (status, false) }
+    Chain.set_heads(new)?
+    (status, true)
+}
+
+/// What to say to a choice of the consensus client, and what the heads become by it, if they change. A choice whose head isn't
+/// here is weighed again once it is.
+pub fn weigh(named: Named) -> (Status, Option<Heads>) needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    let Named { head, safe, finalized } = named
+    if head.is_zero() { return (.Invalid { latest_valid: .None, why: "the head is the zero hash" }, .None) }
     match Chain.known(head)? {
-        .Unknown | .NotChecked => return (.Syncing, false)
-        .Invalid(latest_valid) => return (.Invalid { latest_valid, why: "the block or one before it is invalid" }, false)
+        .Unknown | .NotChecked => return (.Syncing, .None)
+        .Invalid(latest_valid) => return (.Invalid { latest_valid, why: "the block or one before it is invalid" }, .None)
         .Valid => {}
     }
     let old = Chain.heads()
     let number = header_of(head)?.number
     // Going back behind a finalized block makes no sense, and is no error either.
     if old.finalized is .Some(last) && number < last.number && Chain.hash_at(number)? == .Some(head) {
-        return (.Valid(head), false)
+        return (.Valid(head), .None)
     }
     let new_finalized = named_place(finalized, head, "finalized")?
     let new_safe = named_place(safe, head, "safe")?
-    Chain.set_heads(Heads {
+    let heads = Heads {
         head: Place { hash: head, number }, safe: if new_safe is .Some(_) { new_safe } else { old.safe },
         finalized: if new_finalized is .Some(_) { new_finalized } else { old.finalized },
-    })?
-    (.Valid(head), true)
+    }
+    (.Valid(head), .Some(heads))
 }
 
 priv fn get_payload(
