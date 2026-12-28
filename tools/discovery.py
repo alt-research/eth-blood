@@ -97,9 +97,10 @@ def meet(folder, version, first, others, seconds=90):
             time.sleep(0.5)
         counts = [len(it.peers()) for it in all_nodes]
         places = {it["network"]["remoteAddress"].rsplit(":", 1)[0] for one in all_nodes for it in one.ask("admin_peers")}
+        # Whoever has both addresses of a Geth may call it at either.
         own = all_nodes[0].place()
         with_geth = any(isinstance(it, Geth) for it in all_nodes)
-        check("%s: at %s" % (name, " and ".join(sorted(places))), own in places if with_geth else places == {own}, places)
+        check("%s: at %s" % (name, " and ".join(sorted(places))), places <= {own, "127.0.0.1"} if with_geth else places == {own}, places)
         check("%s: all connected with all, after %.1f s" % (name, time.time() - begun), counts == [len(others)] * len(all_nodes), counts)
     finally:
         for it in all_nodes:
