@@ -18,7 +18,7 @@ export LIBRARY_PATH="$PWD/.native/ckzg:$PWD/.native/blst:$PWD/.native/secp256k1"
 blood build ethblood.main -o ethblood
 ```
 
-`blood check` needs none of them. [docs/CRYPTO.md](docs/CRYPTO.md) says what they are for.
+`blood check` needs none of them. [docs/CRYPTO.md](docs/CRYPTO.md) says what they are for. [docs/RPC.md](docs/RPC.md) says how to start the client and what a consensus client can do with it.
 
 ## License
 

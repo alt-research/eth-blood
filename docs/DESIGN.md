@@ -10,6 +10,7 @@
 | `pkg/state` | The part of a state that a block needs, and what the block changes in it | none |
 | `pkg/store` | State and blocks on disk | files |
 | `pkg/chain` | Which blocks are valid; puts them onto the store and moves the head | files |
+| `pkg/rpc`, `pkg/live`, `pkg/blob_proofs`, `pkg/rpc_server` | Engine API and JSON-RPC on top of `pkg/chain` ([RPC.md](RPC.md)) | files, network, clock, native code |
 
 ## The interface
 

@@ -43,6 +43,31 @@ Each case with an output ran with just enough gas, with less and with more. `con
 
 Not done: nobody has audited `pkg/bn254`, and no fuzzing against other implementations ran.
 
+## Engine API and JSON-RPC
+
+A consensus client can drive eth-blood over the Engine API on a network that begins with Osaka, but no real one has done it yet. The client doesn't fetch blocks from other nodes. [RPC.md](RPC.md) has the methods, the limits and the gaps.
+
+| What | State |
+|---|---|
+| Official Engine tests through the handlers and the database (tests@v21.0.3) for Osaka, BPO1, BPO2 and the changes between them | 17,911 passed, 0 failed, 0 skipped |
+| The same for reorganizations, Osaka | 83 passed, 0 failed, 0 skipped |
+| Examples of execution-apis (commit 074c220c), 470 files | 169 passed, 0 failed, 301 skipped: 283 want methods that this client doesn't have (148 `debug_trace*`, 107 `eth_simulateV1`, 14 `eth_createAccessList`, 14 others), 14 call in blocks of older forks, and 4 have Amsterdam's gas |
+| The real program over its two ports (`tools/drive.py`) | 63 checks passed: building blocks, branches, blobs, hostile requests, about 88,000 changed requests, and 5 kills with SIGKILL |
+| Tests of the packages | 24 passed, 0 failed, with those of `pkg/store` |
+
+A block that needs something that this client lacks gets `SYNCING`, never `VALID`.
+
+### Next
+
+1. A real consensus client, then hive
+2. Blocks and transactions from other nodes, through `pkg/net`
+3. Reads that don't wait for the import of a block
+
+### Not tested
+
+- A consensus client, hive, and any network
+- Long runs, a large state, and speed
+
 ## Runner of the official tests
 
 [TESTS.md](TESTS.md) says how to use it, what it compares and what it has found.

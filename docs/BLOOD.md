@@ -19,3 +19,8 @@ Version 0.0.25. Each of these is something that the compiler has said.
       sum + look(1)       // refused here
   }
   ```
+- **A closure that captures something can't be kept in a `let`.** Write it where it is passed on, or make it a function.
+- **`pkg/http` has no `serve` that takes a `HeadGate`.** Who wants to look at the head before the body is read has to write the loop around `Reactor.dispatch_service_gated_sockets`.
+- **A reactor with one route hands on every request**, whatever its path and method. With `b.add(.Post, "/", 1)` alone, `PUT /x` arrives in `App.handle` as if it were `POST /`. Look at both yourself.
+- **`pkg/jsonrpc`'s `Server` takes a pure handler**, so its methods can't use a service. Its parser and its errors are fine without it.
+- **A package that provides a layer on another one's C code needs `ffi: Ffi { symbols: [] }`**, though it has no C code itself.
