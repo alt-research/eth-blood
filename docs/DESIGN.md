@@ -34,7 +34,7 @@ let (out, world) = chain.run_on(mut part, mut s, wants) { mut world, mut codes =
 `Chain.put` fails with
 
 - `Invalid { why }`: the block breaks a rule. `BadSignature`, `NotRlp` and `TooLong` mean that its bytes do.
-- `NotChecked`: nobody may call this block valid or invalid. Its parent isn't here (`Parent`), its fork isn't one of this client's (`Fork`), or it calls a precompiled contract that the EVM lacks (`Contracts`).
+- `NotChecked`: nobody may call this block valid or invalid. Its parent isn't here (`Parent`), its fork isn't one of this client's (`Fork`), it calls a precompiled contract that the EVM lacks (`Contracts`), or a witness lacks something that the EVM looked for (`Assumed`).
 - `kv.Error`, `Broken`, `OtherRoot`: the database has a fault. After an error in writing it has to be opened again.
 
 `put` moves the state to the block that it puts, even if that isn't the head of the chain that the consensus client has chosen. So the head for JSON-RPC has to be kept beside it for now.
@@ -48,6 +48,10 @@ evm-blood is a private repository, and the machines that build this one have no 
 The EVM wants all state in memory, and takes for empty what isn't there, without a word. It does put everything that it looks for into its `World`, behind what was there before. So `state.Part` gives it a world with what a block names, and looks after the run at what has been added. If the database has any of that, the run was wrong: it is loaded, and the block runs again. A result counts only if the last run has read nothing that wasn't loaded.
 
 This is right, but a block can make it slow. If each read depends on the one before, each run finds only one more, so a block of 60 million gas could ask for thousands of runs. The EVM will ask for state while it runs instead. Until then this client isn't fit for a public network.
+
+## Blocks with witnesses
+
+`Chain.check_alone` checks a block with the header of its parent and the nodes and codes that somebody sends along, which are known by their hashes. It is the same code as with a store but for where the state comes from. The EVM marks accounts as used without reading them, such as the precompiled contracts, and those aren't in a witness. Until it says which accounts it has read, such a block fails with `NotChecked.Assumed`, and `agrees` says whether all else came out right.
 
 ## The trie
 
