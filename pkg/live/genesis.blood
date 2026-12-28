@@ -2,7 +2,14 @@
 namespace live
 
 /// The first block with its state
-pub struct First { pub number: u64, pub header: Vec<u8>, pub world: evm.World, pub codes: Vec<evm.Code> }
+pub struct First {
+    pub number: u64
+    pub header: Vec<u8>
+    pub world: evm.World
+    pub codes: Vec<evm.Code>
+    /// Whether accounts with nothing in them count, as before EIP-158
+    pub has_empty: bool = false
+}
 
 /// The file isn't as it has to be, or this client can't start such a network.
 pub struct BadGenesis { pub why: str }
@@ -53,6 +60,12 @@ priv fn schedule_in(config: std.json.Value, name: str) -> Option<evm.Schedule> f
     })
 }
 
+/// The names of the forks that began at a block's number, as Geth has them. The oldest ones are first.
+priv const OLD_FORKS: [str; 15] = [
+    "homestead", "daoFork", "eip150", "eip155", "eip158", "byzantium", "constantinople", "petersburg", "istanbul", "muirGlacier", "berlin",
+    "london", "arrowGlacier", "grayGlacier", "mergeNetsplit",
+]
+
 /// The rules of a network, from the member `config`
 pub fn read_network(config: std.json.Value) -> rpc.Network fails { BadGenesis } {
     let n = rpc.Network {
@@ -79,6 +92,12 @@ pub fn read_network(config: std.json.Value) -> rpc.Network fails { BadGenesis } 
         n.blobs.push(rpc.Blobs { from, schedule: schedule_in(config, name)? ?? fail bad("no blobSchedule for $name") })
     }
     n.blobs.sort_by { x, y => x.from.cmp(y.from) }
+    for name in OLD_FORKS {
+        let block = u64_in(config, "${name}Block", rpc.NEVER)?
+        if block != rpc.NEVER { n.old_forks.push(block) }
+    }
+    n.old_forks.sort()
+    n.old_forks.dedup()
     // Without a target, a step or a limit there would be divisions by zero later.
     for it in n.blobs { if it.schedule.fraction == 0 || it.schedule.most < it.schedule.target { fail bad("a blobSchedule can't be right") } }
     n
@@ -116,29 +135,70 @@ pub fn read_accounts(v: std.json.Value, mut codes: Vec<evm.Code>, secret: [u8; 3
     w
 }
 
-/// Reads such a file. Only a network that starts with Osaka can be run, since the EVM has no rules before.
+priv fn in_order(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(i) }
+    out
+}
+
+/// The root of a first state, whose accounts and slots are in any order
+priv fn root_of(changes: state.Changes) -> uint.U256 {
+    let accounts = mpt.Builder.new()
+    let order = in_order(changes.accounts.len())
+    order.sort_by { x, y => changes.accounts[x].key.cmp(changes.accounts[y].key) }
+    for at in order {
+        let own: view state.AccountChange = changes.accounts[at]
+        let .Some(record) = own.after else { continue }
+        let slots = mpt.Builder.new()
+        let slot_order = in_order(own.slots.len())
+        slot_order.sort_by { x, y => own.slots[x].key.cmp(own.slots[y].key) }
+        for i in slot_order { slots.add(own.slots[i].key, state.encode_value(own.slots[i].after), false) }
+        record.root = slots.finish()
+        accounts.add(own.key, record.encode(), false)
+    }
+    accounts.finish()
+}
+
+/// Reads such a file. Only a network that begins with Osaka can be run from its first block on, since the EVM has no rules before.
 pub fn read_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fails { BadGenesis } {
+    let (network, first) = read_any_genesis(text, secret)?
+    let time = (rpc.read_header(first.header) ?? fail bad("the first header isn't one")).timestamp
+    if network.fork_at(time) != .Osaka { fail bad("this client can only run networks that begin with Osaka") }
+    if network.schedule_at(time) is .None { fail bad("no blobSchedule for the first block") }
+    (move network, move first)
+}
+
+/// Reads the file of any network, for a client that gets a later state from others.
+pub fn read_any_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fails { BadGenesis } {
     let v = std.json.decode_value_bytes(text, 32) ?? fail bad("this isn't JSON")
-    let network = read_network(member_in(v, "config") ?? fail bad("no config"))?
+    let config = member_in(v, "config") ?? fail bad("no config")
+    let network = read_network(config)?
     let timestamp = u64_in(v, "timestamp", 0)?
-    if network.fork_at(timestamp) != .Osaka { fail bad("this client can only run networks that begin with Osaka") }
-    if network.schedule_at(timestamp) is .None { fail bad("no blobSchedule for the first block") }
+    // Older headers are shorter.
+    let (is_shanghai, is_cancun, is_prague) = (timestamp >= network.shanghai, timestamp >= network.cancun, timestamp >= network.prague)
+    let is_london = is_shanghai || u64_in(config, "londonBlock", rpc.NEVER)? == 0
     let codes: Vec<evm.Code> = [evm.Code.empty()]
     let world = read_accounts(member_in(v, "alloc") ?? fail bad("no alloc"), mut codes, secret)?
     let number = u64_in(v, "number", 0)?
+    // Only since EIP-158 there are no accounts with nothing in them.
+    let has_empty = !is_london && u64_in(config, "eip158Block", rpc.NEVER)? > number
+    let changes = state.first_changes_of(world, codes, has_empty)
     let header = rpc.Header {
         parent_hash: number_in(v, "parentHash")? ?? uint.U256.ZERO, ommers_hash: rpc.NO_OMMERS,
-        coinbase: number_in(v, "coinbase")? ?? uint.U256.ZERO, state_root: evm.state_root(codes, world),
+        coinbase: number_in(v, "coinbase")? ?? uint.U256.ZERO, state_root: root_of(changes),
         transactions_root: rpc.NO_TRIE, receipts_root: rpc.NO_TRIE, bloom: Vec.zeroed_u8(256),
         difficulty: number_in(v, "difficulty")? ?? uint.U256.ZERO, number, gas_limit: u64_in(v, "gasLimit", 0)?,
         gas_used: u64_in(v, "gasUsed", 0)?, timestamp, extra: data_in(v, "extraData")?,
         random: number_in(v, "mixHash")? ?? uint.U256.ZERO, nonce: u64_in(v, "nonce", 0)?,
-        base_fee: .Some(number_in(v, "baseFeePerGas")? ?? uint.U256.from_u64(1_000_000_000)), withdrawals_root: .Some(rpc.NO_TRIE),
-        blob_gas_used: .Some(u64_in(v, "blobGasUsed", 0)?), excess_blob_gas: .Some(u64_in(v, "excessBlobGas", 0)?),
-        beacon_root: .Some(number_in(v, "parentBeaconBlockRoot")? ?? uint.U256.ZERO), requests_hash: .Some(rpc.hash_requests([])),
+        base_fee: if is_london { .Some(number_in(v, "baseFeePerGas")? ?? uint.U256.from_u64(1_000_000_000)) } else { .None },
+        withdrawals_root: if is_shanghai { .Some(rpc.NO_TRIE) } else { .None },
+        blob_gas_used: if is_cancun { .Some(u64_in(v, "blobGasUsed", 0)?) } else { .None },
+        excess_blob_gas: if is_cancun { .Some(u64_in(v, "excessBlobGas", 0)?) } else { .None },
+        beacon_root: if is_cancun { .Some(number_in(v, "parentBeaconBlockRoot")? ?? uint.U256.ZERO) } else { .None },
+        requests_hash: if is_prague { .Some(rpc.hash_requests([])) } else { .None },
         access_list_hash: .None, slot: .None,
     }
-    (move network, First { number, header: header.encode(), world: move world, codes: move codes })
+    (move network, First { number, header: header.encode(), world: move world, codes: move codes, has_empty })
 }
 
 test "a genesis file as ethpandaops' generator writes it" {
@@ -159,4 +219,21 @@ test "blobs in a genesis file with Amsterdam" {
         assert (n.schedule_at(time) ?? evm.OSAKA).most == plain && (m.schedule_at(time) ?? evm.OSAKA).most == own
     }
     assert n.fork_at(14) == .Osaka && n.fork_at(15) == .Amsterdam && !n.builds_amsterdam
+}
+
+test "the first block of a network from before all forks" {
+    // Two accounts, one of them with nothing in it. EIP-158 came later, so both count.
+    let alloc = "{\"${"11".repeat(20)}\":{\"balance\":\"5\"},\"${"22".repeat(20)}\":{\"balance\":\"0x0\"}}"
+    let forks = "\"chainId\":1,\"homesteadBlock\":1150000,\"daoForkBlock\":1920000,\"eip155Block\":2675000,\"eip158Block\":EIP158,\"londonBlock\":12965000,\"shanghaiTime\":1681338455,\"osakaTime\":1764798551"
+    let text = "{\"config\":{$forks},\"nonce\":\"0x42\",\"timestamp\":\"0x0\",\"gasLimit\":\"0x1388\",\"difficulty\":\"0x400000000\",\"alloc\":$alloc}"
+    let (network, first) = read_any_genesis(std.bytes.of_str(text.replace("EIP158", "2675000")), [1; 32])?
+    let header = rpc.read_header(first.header)?
+    assert network.old_forks == [1150000, 1920000, 2675000, 12965000] && first.has_empty
+    assert header.base_fee is .None && header.withdrawals_root is .None && header.difficulty == uint.U256.from_u64(0x4_0000_0000)
+    // Without the empty one, the root is another.
+    let (_, later) = read_any_genesis(std.bytes.of_str(text.replace("EIP158", "0")), [1; 32])?
+    assert !later.has_empty && rpc.read_header(later.header)?.state_root != header.state_root
+    // Such a network can't be run from its first block on.
+    let is_refused = try { let _ = read_genesis(std.bytes.of_str(text.replace("EIP158", "0")), [1; 32])?; false } catch { BadGenesis { why } => why.contains("begin with Osaka") }
+    assert is_refused
 }

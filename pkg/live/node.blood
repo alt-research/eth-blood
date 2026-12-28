@@ -91,7 +91,7 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
         }
         let heads = try {
             if s.is_new() {
-                s.put(state.first_changes(first.world, first.codes), store.Next {
+                s.put(state.first_changes_of(first.world, first.codes, first.has_empty), store.Next {
                     hash: evm.keccak(first.header), number: first.number, root: rpc.read_header(first.header)?.state_root,
                     header: first.header.clone(), block: [], receipts: [0xc0],
                 })?
@@ -134,8 +134,12 @@ pub fn Node.close(move n: Node) needs { std.sys.Fs } {
 
 fn cannot(move why: str) -> rpc.Unavailable { rpc.Unavailable { why } }
 
+fn unfinished() -> rpc.Unavailable { cannot("missing trie node: the state is still on its way from other nodes") }
+
 /// The database couldn't do what it has to be able to do. Whatever is on the disk, only opening it again can tell.
 fn Node.failed(mut n: Node, what: str) -> rpc.Unavailable {
+    // Nothing is wrong with a database whose state is still on its way.
+    if n.store.is_filling { return unfinished() }
     n.is_broken = true
     cannot("the database has a fault: $what. The client has to start again")
 }
@@ -180,7 +184,12 @@ fn Node.settle(mut n: Node) needs { std.sys.Fs } fails { rpc.Unavailable } {
 
 fn Node.known(mut n: Node, hash: uint.U256) -> rpc.Known needs { std.sys.Fs } fails { rpc.Unavailable } {
     for it in n.bad { if it.hash == hash { return .Invalid(it.latest_valid) } }
-    if n.has(hash)? { .Valid } else { .Unknown }
+    if n.has(hash)? { return .Valid }
+    if n.store.is_filling || n.store.oldest == 0 { return .Unknown }
+    // The headers before the oldest block are linked to it, but their states are gone.
+    let bytes = n.header(hash)? ?? return .Unknown
+    let number = (rpc.read_header(bytes) ?? return .Unknown).number
+    if number < n.store.oldest && n.number_in_store(number)? == .Some(hash) { .Valid } else { .Unknown }
 }
 
 /// A block's bytes. The store keeps no bytes of the first one, but its header says all.
@@ -247,6 +256,7 @@ pub fn read_arrived(block: [u8]) -> Arrived needs { std.tasks.Tasks } fails { ev
 /// Runs a block. What the client can't check fully isn't valid and not invalid.
 fn Node.import(mut n: Node, move block: Arrived) -> rpc.Imported needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable } {
     n.unchecked = ""
+    if n.store.is_filling { return .NotChecked("the state is still on its way from other nodes") }
     let Arrived { hash, parent, ready } = move block
     let why = try {
         match move ready {
@@ -297,6 +307,8 @@ fn Node.nonces_in_state(mut n: Node) -> std.Map<uint.U256, u64> needs { std.sys.
 
 fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, BlobCheck } fails { rpc.Unavailable } {
     if heads == n.heads { return }
+    // To go back behind the oldest state isn't possible, and a client may skip a step back.
+    if heads.head.number < n.store.oldest { return }
     let is_new = heads.head.hash != n.heads.head.hash
     n.heads = heads
     if is_new {
