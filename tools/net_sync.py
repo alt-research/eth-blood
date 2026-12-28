@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Lets real ethblood programs fetch chains from each other, and from another client if there is one.
 
-    tools/net_sync.py ./ethblood [--peer ./peer] [--other CLIENT] [part ..]
+    tools/net_sync.py ./ethblood [--peer ./peer] [--other CLIENT] [--at-once N] [part ..]
 
 Each client has a folder of its own and listens at 127.0.0.1 only. A new one gets nothing but the newest head, as from a
 consensus client, and has to come out at the same state root as the one that has built the chain. `--peer` is the program of
 apps/peer, which plays the node that lies. `--other` is eth-rattle's client. A part whose program is missing is skipped, and
-says so.
+says so. With `--at-once`, N parts run at the same time, each with clients, folders and ports of its own.
 """
+import concurrent.futures
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -568,11 +570,42 @@ def beside(town, program, source, chain, nonce):
     town.leave(a, new)
 
 
+PARTS = "fetch named moving held branches killed imported stops lies invalid beside states busy snap sent".split()
+
+
+def at_once(count, arguments, parts):
+    """Runs each part in a process of its own, prints what each says when it ends, and adds up."""
+
+    def run(part):
+        begun = time.time()
+        out = subprocess.run([sys.executable, "-B", os.path.abspath(__file__)] + arguments + [part], capture_output=True, text=True)
+        return part, time.time() - begun, out
+
+    failed, left_out, fine = 0, 0, 0
+    with concurrent.futures.ThreadPoolExecutor(count) as pool:
+        for part, took, out in pool.map(run, parts):
+            print("%s-- after %.1f s\n" % (out.stdout, took), flush=True)
+            last = re.search(r"^(\d+) failed, (\d+) skipped$", out.stdout, re.M)
+            if last is None:
+                print("FAILED  %s came to no end: %s" % (part, out.stderr[-3000:]))
+            failed += int(last[1]) if last else 1
+            left_out += int(last[2]) if last else 0
+            fine += len(re.findall(r"^ok ", out.stdout, re.M))
+    print("%d ok, %d failed, %d skipped" % (fine, failed, left_out))
+    sys.exit(1 if failed else 0)
+
+
 def main():
     args, options, parts = sys.argv[1:], {}, []
     program = os.path.abspath(args.pop(0))
     while args:
         it = args.pop(0)
+        if it == "--at-once":
+            count = int(args.pop(0))
+            arguments = [program] + [word for pair in options.items() for word in pair]
+            while args and args[0].startswith("--"):
+                arguments += [args.pop(0), os.path.abspath(args.pop(0))]
+            at_once(count, arguments, parts + args or PARTS)
         if it.startswith("--"):
             options[it] = os.path.abspath(args.pop(0))
         else:
