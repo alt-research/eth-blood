@@ -35,3 +35,22 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 |---|---|
 | 8, bn254 pairing | Works. All official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3) that call no other missing contract pass on the EVM alone: 29,567 passed, 0 failed |
 | 10, KZG point evaluation, and 11 to 17, BLS12-381 | Missing: 2,964 of these tests aren't checked for that reason |
+
+## Runner of the official tests
+
+[TESTS.md](TESTS.md) says how to use it, what it compares and what it has found.
+
+| What | State |
+|---|---|
+| State tests, tests of blocks, tests with payloads of the Engine API | Works, on the EVM alone and through the import and the database. Osaka, BPO1 and BPO2 of tests@v21.0.3: 46,018 passed, 0 failed, 4,458 skipped, since they call contracts that the EVM lacks |
+| Whether it can fail | 36 changed tests and 11 broken clients: all noticed |
+
+### Next
+
+1. Mainnet blocks with witnesses
+2. The official tests with choices of the head (`reorg`), 83 for Osaka
+
+### Not tested
+
+- The Engine API and JSON-RPC themselves: the runner makes blocks out of the payloads
+- Forks before Osaka, and Amsterdam
