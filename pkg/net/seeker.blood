@@ -1,0 +1,87 @@
+/// A second way to find nodes, at the same port as discovery v4: discovery v5. `Table` stays the one that knows this node's address and
+/// makes its record. The other one is a service, so that nothing here needs its code.
+namespace net
+
+/// How long one that was found waits here at most, by number
+priv const MOST_MET: u64 = 64
+
+/// What the second search starts with
+pub struct Search {
+    /// The node's secret key
+    pub secret: [u8; 32]
+    /// This node's record and those where the search begins
+    pub record: Vec<u8>
+    pub first: Vec<Vec<u8>>
+    /// Which kinds of addresses this node can send to
+    pub uses_v4: bool
+    pub uses_v6: bool
+}
+
+/// A packet that has come
+pub struct Arrived { pub from: std.sys.SocketAddr, pub bytes: Vec<u8> }
+
+/// What the second search has to know, each time that something has happened, and at least ten times a second
+pub struct Brought {
+    /// In milliseconds
+    pub now: u64
+    /// How many nodes this one could call
+    pub count: u64
+    pub packets: Vec<Arrived>
+    /// This node's record, if it is a new one
+    pub record: Option<Vec<u8>>
+    /// Records of nodes that have answered in discovery v4
+    pub others: Vec<Vec<u8>>
+}
+
+/// A node that has answered from where its record says that it is
+@derive(Copy)
+pub struct Met {
+    pub call: Call
+    pub fork: wire.ForkId
+    /// Where this node is, as the other one sees it
+    pub seen: wire.Endpoint
+}
+
+/// What the second search wants
+pub struct Sought { pub going: Vec<Datagram>, pub met: Vec<Met> }
+
+pub service Seeker {
+    /// Says no if something here can't be used.
+    fn start(it: Search) -> bool
+    fn go_on(move it: Brought) -> Sought
+}
+
+/// Nobody looks a second time.
+pub layer Seeker.Nobody: Seeker {
+    fn start(it: Search) -> bool { false }
+    fn go_on(move it: Brought) -> Sought { Sought { going: [], met: [] } }
+}
+
+/// Starts the second search with these records. Its packets come from now on, and `Host.seek` has to be called.
+pub fn Host.start_seeking(mut h: Host, first: Vec<Vec<u8>>) -> bool needs { Chain, Seeker, keys.Curve } {
+    if h.packets < 0 { return false }
+    h.table.renew(Chain.status().fork)
+    let ip = h.listens
+    let is_any = ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED)
+    let it = Search {
+        secret: h.table.own.reveal(), record: h.table.record.clone(), first: first.clone(), uses_v4: ip is .V4(_) || is_any, uses_v6: ip is .V6(_),
+    }
+    h.told = h.table.number
+    h.is_seeking = Seeker.start(it)
+    h.is_seeking
+}
+
+/// Lets the second search do what is due, if there is one. This belongs after each `step`.
+pub fn Host.seek(mut h: Host) needs { Seeker, std.sys.Clock, std.sys.Net } {
+    if !h.is_seeking { return }
+    let is_new = h.table.number != h.told && !h.table.record.is_empty()
+    if is_new { h.told = h.table.number }
+    let it = Brought {
+        now: read_clock().0, count: h.node.contact_count(), packets: std.mem.take(mut h.others),
+        record: if is_new { .Some(h.table.record.clone()) } else { .None }, others: std.mem.take(mut h.table.read),
+    }
+    let got = Seeker.go_on(move it)
+    // The other protocol doesn't know whom this node may talk to.
+    for one in got.going { if h.table.allows(one.to.ip()) { h.send_packet(one) } }
+    for one in got.met { if h.table.met.len() < MOST_MET { h.table.met.push(one) } }
+}

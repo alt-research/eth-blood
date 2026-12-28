@@ -20,6 +20,11 @@ pub struct Host {
     pub table: Table
     /// Whether to look for other nodes. If not, the table does nothing.
     priv is_finding: bool
+    /// Whether there is a second search beside the table, the packets that wait for it, and the number of the last record that it has
+    priv is_seeking: bool
+    priv others: Vec<Arrived>
+    priv told: u64
+    priv listens: std.sys.IpAddr
     priv poll: std.sys.Poller
     /// Descriptors, or -1
     priv listener: i32
@@ -46,6 +51,8 @@ pub struct Plan {
     pub outside: Option<std.sys.IpAddr>
     /// Whether to look for other nodes, at the same port, starting with these
     pub is_finding: bool
+    /// Whether discovery v4 is only there for the record, since another search does the work
+    pub is_quiet: bool = false
     pub first: Vec<wire.Neighbor>
     /// Nodes to stay connected with
     pub named: Vec<wire.Neighbor>
@@ -74,12 +81,14 @@ pub fn Host.open(own: keys.Key, move plan: Plan) -> Host
     }
     plan.settings.port = port
     let at = wire.Endpoint { ip: plan.outside ?? plan.listen.ip(), udp: port, tcp: port }
-    let Plan { settings, listen: _, outside: _, is_finding, first, named } = plan
+    let listens = plan.listen.ip()
+    let Plan { settings, listen: _, outside: _, is_finding, is_quiet, first, named } = plan
     let reach = settings.reach
     let .Some(node) = Node.new(move copy, move settings, now) else { fail NoStart { why: "no random numbers" } }
     let .Some(table) = Table.new(own, move first, at, reach, now, date) else { fail NoStart { why: "no random numbers" } }
+    table.is_quiet = is_quiet
     let h = Host {
-        node: move node, table: move table, is_finding, poll: move poll, listener, packets, socks: [], last_conn: 0,
+        node: move node, table: move table, is_finding, is_seeking: false, others: [], told: 0, listens, poll: move poll, listener, packets, socks: [], last_conn: 0,
         events: [], buffer: std.bytes.Bytes.with_capacity(READ_SIZE), ticked: 0,
     }
     for it in named { h.node.add_contact(it.public, std.sys.SocketAddr.from_ip(it.at.ip, it.at.tcp), true) }
@@ -139,6 +148,7 @@ pub fn Host.step(mut h: Host, wait: u64)
         h.node.tick(now)
         if h.is_finding { h.table.tick(now, date, Chain.status().fork, h.node.contact_count()) }
     }
+    h.table.take_met()
     for i in 0..h.events.len() {
         let e = h.events[i]
         if e.token.raw == LISTENER { h.accept() } else if e.token.raw == PACKETS { h.take_packets() } else if e.token.raw != WAKER {
@@ -272,12 +282,15 @@ priv fn Host.take_packets(mut h: Host) needs { Chain, keys.Curve, std.sys.Net } 
             }
         }
         let .Some(from) = got else { return }
-        h.table.take(h.buffer.view_of(), from)
+        let bytes = h.buffer.view_of()
+        if wire.is_v4(bytes) { h.table.take(bytes, from) } else if h.is_seeking && h.others.len() < PACKETS_AT_ONCE && h.table.allows(from.ip()) {
+            h.others.push(Arrived { from, bytes: std.slice.to_vec(bytes) })
+        }
     }
 }
 
 /// A packet can get lost on its way too, so nobody minds if it can't be sent.
-priv fn Host.send_packet(mut h: Host, it: Datagram) needs { std.sys.Net } {
+fn Host.send_packet(mut h: Host, it: Datagram) needs { std.sys.Net } {
     if h.packets < 0 { return }
     with_fd(h.packets) { fd =>
         try { let _ = std.sys.Net.send_to(fd, it.to, it.bytes)? } catch { std.sys.IoError { .. } => {} }

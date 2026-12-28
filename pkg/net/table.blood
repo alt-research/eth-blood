@@ -17,6 +17,8 @@ priv const PINGED_AT_ONCE: u64 = 30
 /// Missing answers in a row until a node is forgotten, and until its record is
 priv const MOST_FAILURES: u64 = 3
 priv const MOST_ASKS: u64 = 5
+/// Records that wait for somebody who wants them
+priv const MOST_READ: u64 = 64
 /// Nodes that others tell of have higher ports than this. At the lower ones are services that aren't meant.
 priv const LOWEST_PORT: u16 = 1024
 /// Packets from one address, and from all, that are looked at in one second. Each costs a signature.
@@ -89,6 +91,11 @@ pub struct Table {
     pub going: Vec<Datagram>
     /// Nodes on the same chain
     pub found: Vec<Call>
+    /// What others have found, and records of nodes that are really there, for them
+    met: Vec<Met>
+    read: Vec<Vec<u8>>
+    /// Whether this one only keeps the record, and says nothing
+    is_quiet: bool
     priv counts: std.SecureMap<Vec<u8>, u64>
     priv count_all: u64
     priv counted: u64
@@ -119,6 +126,7 @@ pub fn Table.new(
         is_told: can_be_private(at.ip), votes: [], record: [],
         // After a restart it has to be higher than before.
         number: date, fork: .None, nodes: [], first: move first, going: [], found: [],
+        met: [], read: [], is_quiet: false,
         counts: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(secret)), count_all: 0, counted: now, now, date,
         checked: 0, searched: 0, recorded: 0,
     })
@@ -197,6 +205,7 @@ pub fn Table.tick(mut t: Table, now: u64, date: u64, fork: wire.ForkId, count: u
         t.recorded = t.now
         t.renew(fork)
     }
+    if t.is_quiet { return }
     if t.checked == 0 || t.checked + ROUND_TIME <= t.now {
         t.checked = t.now
         t.check()
@@ -288,11 +297,21 @@ priv fn Table.has_time_for(mut t: Table, ip: std.sys.IpAddr) -> bool {
     true
 }
 
+/// Whether this node may send packets to an address, or take some from there
+fn Table.allows(t: Table, ip: std.sys.IpAddr) -> bool { t.reach.allows(ip, t.first.any({ it => it.at.ip == ip })) }
+
+/// Decides about the nodes that others have found.
+fn Table.take_met(mut t: Table) needs { Chain } {
+    for it in std.mem.take(mut t.met) {
+        t.vote(it.call.at.ip(), it.seen)
+        if Chain.accepts(it.fork) { t.found.push(it.call) }
+    }
+}
+
 /// Takes a packet.
 pub fn Table.take(mut t: Table, bytes: [u8], from: std.sys.SocketAddr) needs { Chain, keys.Curve } {
     let ip = from.ip()
-    let is_first = t.first.any { it => it.at.ip == ip }
-    if from.port() == 0 || !t.reach.allows(ip, is_first) || !t.has_time_for(ip) { return }
+    if t.is_quiet || from.port() == 0 || !t.allows(ip) || !t.has_time_for(ip) { return }
     let got: Option<wire.Received> = try { .Some(wire.Received.decode(bytes)?) } catch { wire.Bad { .. } => .None }
     let .Some(it) = got else { return }
     let until = match it.packet {
@@ -400,6 +419,7 @@ priv fn Table.take_record(mut t: Table, i: u64, ask: [u8; 32], bytes: Vec<u8>) n
     if record.public != t.nodes[i].public { return }
     // It may be a newer one than it said, or an older one, and then there is nothing to ask for either.
     t.nodes[i].record = std.num.max(record.number, t.nodes[i].newest)
+    if t.read.len() < MOST_READ { t.read.push(bytes.clone()) }
     let (.Some(fork), .Some(at)) = (record.fork(), record.endpoint()) else { return }
     if at.tcp == 0 || !Chain.accepts(fork) { return }
     // The address is the one that has answered, whatever the record says.

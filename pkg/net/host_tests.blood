@@ -186,3 +186,84 @@ test "nodes that know only one of them get connected with all" {
         for i in 0..6 { provide { Chain.Memory(state.share()) } { hosts[i].close() } }
     }
 }
+
+/// What the second search has got, for the test below, and what it wants
+priv struct Fake { starts: Vec<Vec<u8>>, records: Vec<Vec<u8>>, packets: u64, others: u64, count: u64, going: Vec<Datagram>, met: Vec<Met> }
+
+priv layer FakeSeeker(move fake: std.sync.Shared<std.sync.Mutex<Fake>>): Seeker {
+    fn start(it: Search) -> bool {
+        fake.with_mutex { f => f.starts.push(it.record.clone()) }
+        true
+    }
+
+    fn go_on(move it: Brought) -> Sought {
+        fake.with_mutex { f =>
+            f.packets += it.packets.len()
+            f.others += it.others.len()
+            f.count = it.count
+            if it.record is .Some(record) { f.records.push(record.clone()) }
+            Sought { going: std.mem.take(mut f.going), met: std.mem.take(mut f.met) }
+        }
+    }
+}
+
+test "a second search shares the port, the record and what it finds" {
+    provide {
+        testcurve.Slow, Callers.Machine, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(),
+        std.sim.NetEnv, std.sim.SimRandom,
+    } {
+        std.sim.Env.seed(3)
+        std.sim.Env.advance_ns(1_800_000_000_000_000_000)
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(61, 2, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        let fake = std.sync.Shared.new_mutex<Fake>(Fake { starts: [], records: [], packets: 0, others: 0, count: 0, going: [], met: [] })
+        defer std.sync.Shared.release_mutex(move fake)
+        let a = Host.open(some_key(1)?, some_plan(0, true, [], []))?
+        let b = Host.open(some_key(2)?, some_plan(0, true, [neighbor(a)], []))?
+        provide { Chain.Memory(state.share()), FakeSeeker(fake.share()) } {
+            assert a.start_seeking([])
+            // It gets the record that discovery v4 gives to others.
+            assert fake.with_mutex { f => f.starts.len() == 1 && f.starts[0] == a.table.record && !f.starts[0].is_empty() }
+            let to = std.sys.SocketAddr.localhost(a.port())
+            for _ in 0..400 {
+                a.step(5)
+                b.step(5)
+                a.seek()
+            }
+            // Both know each other by discovery v4, whose packets aren't for the second search.
+            assert a.table.count() == 1
+            assert fake.with_mutex { f => f.packets == 0 && f.others == 1 && f.records.is_empty() }
+            b.send_packet(Datagram { to, bytes: std.slice.to_vec(std.crypto.keccak256([1])) })
+            b.send_packet(Datagram { to, bytes: Vec.filled(200, 7) })
+            for _ in 0..4 {
+                a.step(5)
+                a.seek()
+            }
+            assert fake.with_mutex { f => f.packets == 2 }
+            // Of two nodes, one is on this chain.
+            let (own, other) = (Chain.status().fork, wire.ForkId { hash: 1, next: 0 })
+            let seen = wire.Endpoint { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), udp: a.port(), tcp: 0 }
+            for (i, fork) in [(3u8, own), (4, other)] {
+                let call = Call { at: std.sys.SocketAddr.localhost(4000 + i.to_u16()), public: some_key(i)?.public, is_named: false }
+                fake.with_mutex { f => f.met.push(Met { call, fork, seen }) }
+            }
+            let count = a.node.contact_count()
+            for _ in 0..4 {
+                a.seek()
+                a.step(5)
+            }
+            assert a.node.contact_count() == count + 1
+            assert a.node.contacts.any({ it => it.at.port() == 4003 }) && !a.node.contacts.any({ it => it.at.port() == 4004 })
+            // A new record goes there once.
+            a.table.record = []
+            a.table.recorded = 0
+            for _ in 0..60 {
+                a.step(5)
+                a.seek()
+            }
+            assert fake.with_mutex { f => f.records.len() == 1 && f.records[0] == a.table.record && f.records[0] != f.starts[0] }
+            a.close()
+            b.close()
+        }
+    }
+}
