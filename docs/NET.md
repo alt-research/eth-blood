@@ -220,6 +220,7 @@ In the first run this client failed 7 of these tests that Geth passed. What was 
 - A node could announce a wrong size nine times. Now the first time ends the connection, and somebody else is asked for that transaction.
 - Wrong blobs with a right transaction made this node refuse that transaction for a minute, from everybody. So one node could keep it out. Now the node with the wrong blobs has to go, and somebody else is asked.
 - The empty code wasn't answered.
+- It counted accounts in a longer form than the one it sends, so it gave about half as many as Geth for the same limit.
 - Of an account, 64 transactions could wait at most, however empty the pool was.
 
 Reading Geth's code for the comparison showed one more: the answer for nodes of a state that isn't here was a list of empty strings, for which Geth would have ended the connection. Now it is an empty list.
