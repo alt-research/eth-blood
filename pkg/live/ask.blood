@@ -1,0 +1,187 @@
+/// Questions about the state after a block, and messages that nobody signed. They read one of the last states that the store keeps, so
+/// they don't wait while the node runs a block, and see nothing of it.
+namespace live
+
+fn no_state() -> rpc.Unavailable { cannot("missing trie node: the state of that block isn't here") }
+
+/// A fault of the database is only told, since the node finds out by itself if it can go on.
+priv fn faulty(what: store.What) -> rpc.Unavailable { cannot("the database has a fault, for the state after that block: $what") }
+
+fn as_account(it: state.Record) -> rpc.Account { rpc.Account { nonce: it.nonce, balance: it.balance, root: it.root, code: it.code } }
+
+fn account_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U256, address: uint.U256) -> Option<rpc.Account> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    try {
+        store.state_at(states, at) { v => if store.account_in(states, v, address)? is .Some(it) { .Some(as_account(it)) } else { .None } }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+    }
+}
+fn slot_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U256, address: uint.U256, key: uint.U256) -> uint.U256 needs { std.sys.Fs } fails { rpc.Unavailable } {
+    try {
+        store.state_at(states, at) { v => store.slot_in(states, v, address, key)? }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+    }
+}
+fn code_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U256, address: uint.U256) -> Vec<u8> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    try {
+        store.state_at(states, at) { v => if store.account_in(states, v, address)? is .Some(it) { store.code_of(states, it.code)? } else { [] } }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+    }
+}
+/// The nodes on the way to a key: just those that the trie asks for, since it asks for each node that has a hash.
+priv fn way_to(root: uint.U256, key: uint.U256, read: |mpt.Place| -> Vec<u8> fails E) -> Vec<Vec<u8>> fails { E, mpt.BadNode } {
+    let nodes: Vec<Vec<u8>> = []
+    let trie = mpt.Trie.new(root)
+    loop {
+        let missing = try {
+            let _ = trie.get(key)?
+            return nodes
+        } catch { it => it }
+        let bytes = read(missing.place)?
+        trie.reveal(missing, bytes)?
+        nodes.push(move bytes)
+    }
+}
+
+/// An account and some of its slots with their proofs. `read` gives nodes, and `slot` values.
+fn prove_with(
+    root: uint.U256, address: uint.U256, record: Option<state.Record>, keys: Vec<uint.U256>,
+    slot: |uint.U256| -> uint.U256 fails E, read: |Option<uint.U256>, mpt.Place| -> Vec<u8> fails E,
+) -> rpc.Proof fails { E, mpt.BadNode } {
+    let owner = state.account_key(address)
+    let slots: Vec<rpc.SlotProof> = []
+    for key in keys {
+        let one = rpc.SlotProof { key, value: uint.U256.ZERO, nodes: [] }
+        if record is .Some(it) {
+            one.value = slot(key)?
+            one.nodes = way_to(it.root, state.slot_key(key)) { place => read(.Some(owner), place)? }?
+        }
+        slots.push(move one)
+    }
+    let account: Option<rpc.Account> = if record is .Some(it) { .Some(as_account(it)) } else { .None }
+    rpc.Proof { account, nodes: way_to(root, owner) { place => read(.None, place)? }?, slots: move slots }
+}
+
+/// The same for a kept state. Nothing if only the values of the state are here and not its nodes.
+fn prove_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U256, address: uint.U256, keys: Vec<uint.U256>) -> Option<rpc.Proof>
+    needs { std.sys.Fs } fails { rpc.Unavailable } {
+    try {
+        store.state_at(states, at) { v =>
+            if !v.has_nodes() { return Option<rpc.Proof>.None }
+            let record = store.account_in(states, v, address)?
+            .Some(prove_with(v.block.root, address, record, keys, { key => store.slot_in(states, v, address, key)? }, { owner, place => store.node_in(states, v, owner, place)? }) ??
+                fail cannot("the database has a fault: a node of a trie, for the state after ${rpc.word(at)}"))
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+        it => fail it
+    }
+}
+
+/// A state on which messages run, with what was read of it
+struct Ground { machine: evm.Machine, world: evm.World, codes: Vec<evm.Code>, env: evm.Env }
+
+/// `secret` is for the keys of maps.
+priv fn ground_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, network: rpc.Network, secret: [u8; 32]) -> Ground
+    needs { std.sys.Fs } fails { store.Broken, rpc.Unavailable } {
+    let h = rpc.read_header(store.header_of(states, v.block.hash)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
+    if network.fork_at(h.timestamp) != .Osaka { fail cannot("this client can't run messages in the fork of that block") }
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = secret[i] }
+    Ground {
+        machine: evm.Machine.new(), world: evm.World.new(std.crypto.SipKey.from_bytes(key)), codes: [evm.Code.empty()],
+        env: rpc.env_of(network, h, store.hashes_before(states, v, 256)?),
+    }
+}
+
+/// Runs a message once, with this much gas. Afterwards the ground is as before, but knows more.
+priv fn Ground.run(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, c: rpc.Call, gas: u64) -> rpc.Outcome
+    needs { std.sys.Fs, evm.Curves } fails { store.Broken, rpc.Refused, rpc.Unavailable } {
+    g.machine.missing = 0
+    let own = g.env.clone()
+    let out = try {
+        rpc.run_call(mut g.machine, mut g.codes, mut own, mut g.world, c, gas) { mut w, mut codes, want => store.give_from(states, v, mut w, mut codes, want)? }?
+    } catch {
+        evm.NotGiven { .. } => fail store.Broken { what: .Account }
+        it => fail it
+    }
+    g.world.undo_transaction()
+    g.world.next_transaction()
+    if g.machine.missing != 0 {
+        fail cannot("not checked: this calls precompiled contracts that this client lacks: ${names_of(g.machine.missing)}")
+    }
+    out
+}
+
+fn call_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U256, network: rpc.Network, secret: [u8; 32], c: rpc.Call) -> rpc.Outcome
+    needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
+    try {
+        store.state_at(states, at) { v =>
+            let gas = c.gas ?? rpc.CALL_GAS
+            let ground = ground_at(states, v, network, secret)?
+            ground.run(states, v, c, if gas > rpc.CALL_GAS { rpc.CALL_GAS } else { gas })?
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+        it => fail it
+    }
+}
+
+fn estimate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, at: uint.U256, network: rpc.Network, secret: [u8; 32], c: rpc.Call) -> rpc.Estimate
+    needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
+    try {
+        store.state_at(states, at) { v =>
+            let ground = ground_at(states, v, network, secret)?
+            let balance = if store.account_in(states, v, c.from)? is .Some(it) { it.balance } else { uint.U256.ZERO }
+            let env = ground.env.clone()
+            rpc.estimate_gas(env, c, balance) { gas =>
+                try { .Ok(ground.run(states, v, c, gas)?) } catch { rpc.Refused { why, .. } => .Err(rpc.Refused { why: why.clone() }), it => fail it }
+            }?
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+        it => fail it
+    }
+}
+
+/// Takes a transaction for the next blocks, if it could go into one after the block `head`.
+fn take_new(states: std.sync.Shared<std.sync.Mutex<store.Database>>, front: std.sync.Shared<std.sync.Mutex<Front>>, head: uint.U256, raw: [u8]) -> uint.U256
+    needs { std.sys.Fs, BlobCheck } fails { rpc.Unavailable, rpc.Refused } {
+    let network = std.sync.Shared.with_mutex(front) { mut f => f.network.clone() }
+    try {
+        store.state_at(states, head) { v =>
+            let h = rpc.read_header(store.header_of(states, head)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
+            // Signatures and the proofs of blobs take long.
+            let (new, tx) = read_new(raw, network, h.gas_limit)?
+            let record = store.account_in(states, v, tx.sender)?
+            let nonce = if record is .Some(it) { it.nonce } else { 0 }
+            let balance = if record is .Some(it) { it.balance } else { uint.U256.ZERO }
+            if tx.nonce < nonce { fail rpc.Refused { why: "nonce too low: next nonce $nonce, tx nonce ${tx.nonce}" } }
+            if tx.nonce == std.u64.MAX { fail rpc.Refused { why: "nonce has max value" } }
+            let blob_gas = uint.U256.from_u64(new.blobs.len() * BLOB_BYTES)
+            let cost = tx.max_fee.saturating_mul(uint.U256.from_u64(tx.gas)).saturating_add(tx.value).saturating_add(
+                new.max_blob_fee.saturating_mul(blob_gas))
+            if balance.lt(cost) {
+                fail rpc.Refused { why: "insufficient funds for gas * price + value: balance $balance, tx cost $cost, overshot ${cost.wrapping_sub(balance)}" }
+            }
+            if record is .Some(it) && it.code != state.NO_CODE && evm.Code.new(store.code_of(states, it.code)?).delegate() is .None {
+                fail rpc.Refused { why: "sender not an eoa: address ${rpc.address(tx.sender)}" }
+            }
+            let hash = new.hash
+            std.sync.Shared.with_mutex(front) { mut f => f.pool.add(new.clone())? }
+            hash
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+        it => fail it
+    }
+}

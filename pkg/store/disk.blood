@@ -2,19 +2,32 @@
 /// states while it runs. Nobody may ask for anything else that has a lock while holding this one.
 namespace store
 
-/// The database, and the last states in it
-linear struct Inside { db: kv.KvDb, past: Vec<Kept> }
+/// The state after a block. The database keeps what a snapshot of it still sees, also when later blocks write over it.
+/// Snapshots don't outlive the program.
+linear struct Kept { id: u64, head: Head, snap: kv.Snapshot }
 
-linear struct Disk { inside: std.sync.Shared<std.sync.Mutex<Inside>> }
+/// The database, and the last states in it, the newest last
+pub linear struct Database {
+    priv db: kv.KvDb
+    priv past: Vec<Kept>
+    /// The number of the next one
+    priv next: u64
+    /// The numbers of those that somebody reads, once for each reader. They stay until then.
+    priv pins: Vec<u64>
+    /// The number of the one that stays until another one does
+    priv held: Option<u64>
+}
 
-fn Disk.new(move db: kv.KvDb) -> Disk { Disk { inside: std.sync.Shared.new_mutex(Inside { db: move db, past: Vec.new_linear<Kept>() }) } }
+linear struct Disk { inside: std.sync.Shared<std.sync.Mutex<Database>> }
 
-/// Closes the database.
+fn Disk.new(move db: kv.KvDb) -> Disk { Disk { inside: std.sync.Shared.new_mutex(Database { db: move db, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None }) } }
+
+/// Closes the database, or lets the last one do it who still has it.
 fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
     let Disk { inside } = move d
     let fault: Option<kv.Error> = .None
     std.sync.Shared.release_mutex_with(move inside) { move it =>
-        let Inside { db, past } = move it
+        let Database { db, past, .. } = move it
         for one in move past { let_go(mut db, move one) }
         try { db.close()? } catch { e => fault = .Some(e) }
     }
@@ -24,7 +37,7 @@ fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
 fn Disk.close_quiet(move d: Disk) needs { std.sys.Fs } {
     let Disk { inside } = move d
     std.sync.Shared.release_mutex_with(move inside) { move it =>
-        let Inside { db, past } = move it
+        let Database { db, past, .. } = move it
         for one in move past { let_go(mut db, move one) }
         db.close_quiet()
     }
@@ -53,4 +66,69 @@ fn Disk.compact(d: Disk) needs { std.sys.Fs } fails { kv.Error } { std.sync.Shar
 /// Gives `each` all that begins with these bytes, and holds the lock as long.
 fn Disk.each(d: Disk, prefix: [u8], each: |[u8], [u8]| -> ()) needs { std.sys.Fs } fails { kv.Error } {
     std.sync.Shared.with_mutex(d.inside) { mut i => let _ = i.db.scan_prefix_each(prefix, each)? }
+}
+
+/// Keeps the state that is here now, which is the one after this block, besides those before it, at most so many in all.
+fn Disk.remember(d: Disk, head: Head, most: u64) { std.sync.Shared.with_mutex(d.inside) { mut i => i.remember(head, most) } }
+
+priv fn Database.remember(mut i: Database, head: Head, most: u64) {
+    let old = std.mem.replace(mut i.past, Vec.new_linear<Kept>())
+    // The same state can come again after the head has gone back. It counts once.
+    let left = old.len_linear() + 1
+    for it in old.view_linear() { if it.head.hash == head.hash { left -= 1 } }
+    for it in move old {
+        let is_again = it.head.hash == head.hash
+        let is_held = i.held == .Some(it.id)
+        if is_again && is_held { i.held = .Some(i.next) }
+        let is_over = is_again || left > most && !is_held
+        if !is_again { left -= 1 }
+        if is_over && !i.pins.contains(it.id) { let_go(mut i.db, move it) } else { i.past.push_linear(move it) }
+    }
+    i.past.push_linear(Kept { id: i.next, head, snap: i.db.snapshot() })
+    i.next += 1
+}
+
+/// Lets the database forget what only this state still needs.
+priv fn let_go(mut db: kv.KvDb, move it: Kept) {
+    let Kept { id, head, snap } = move it
+    // Only another database than the one that gave it would refuse it.
+    match db.release_snapshot(move snap) {
+        .Ok(()) => {},
+        .Err(back) => { let_go(mut db, Kept { id, head, snap: move back }) }
+    }
+}
+
+fn Database.place_of(i: Database, id: u64) -> Option<u64> {
+    let all = i.past.view_linear()
+    let at = all.len()
+    while at > 0 {
+        at -= 1
+        if all[at].id == id { return .Some(at) }
+    }
+    .None
+}
+
+/// How many states can be read
+fn Disk.count(d: Disk) -> u64 { std.sync.Shared.with_mutex(d.inside) { mut i => i.past.len_linear() } }
+
+/// The newest kept state with this root
+fn Disk.with_root(d: Disk, root: uint.U256) -> Option<u64> {
+    std.sync.Shared.with_mutex(d.inside) { mut i =>
+        let found: Option<u64> = .None
+        for it in i.past.view_linear() { if it.head.root == root { found = .Some(it.id) } }
+        found
+    }
+}
+
+fn Disk.hold(d: Disk, hash: uint.U256) {
+    std.sync.Shared.with_mutex(d.inside) { mut i => for it in i.past.view_linear() { if it.head.hash == hash { i.held = .Some(it.id) } } }
+}
+
+/// What a kept state has for a key
+fn Disk.get_in(d: Disk, id: u64, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.get_in(id, key)? }
+}
+
+fn Database.get_in(mut i: Database, id: u64, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    i.db.get_at(key, i.past.view_linear()[i.place_of(id) ?? fail kv.Error.Usage].snap)?
 }

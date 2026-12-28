@@ -7,7 +7,7 @@ pub struct Broken { pub what: What }
 
 @derive(Copy, Eq, Show)
 pub enum What {
-    Head, Account, Slot, Code, Node, Header, Block, Changes, Root,
+    Head, Account, Slot, Code, Node, Header, Block, Changes, Root, Disk,
     /// The state is still on its way: see fill.blood.
     Unfinished,
 }
@@ -168,6 +168,17 @@ pub fn Store.ready_code(mut s: Store, hash: uint.U256) -> evm.Code needs { std.s
     code
 }
 
+/// Keeps the state that is here now readable, besides those before it, at most so many in all.
+pub fn Store.remember(mut s: Store, most: u64) requires most > 0 {
+    if s.is_whole && !s.is_new() { s.db.remember(s.head, most) }
+}
+
+/// Keeps the state after this block, if it is among those, until another one is held. It counts, but isn't let go.
+pub fn Store.hold(mut s: Store, hash: uint.U256) { s.db.hold(hash) }
+
+/// How many states can be read
+pub fn Store.remembered(s: Store) -> u64 { s.db.count() }
+
 /// Writes a batch: all of it, or nothing.
 priv fn Store.write(mut s: Store, batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
     s.db.write_batch(batch)?
@@ -195,52 +206,9 @@ pub fn Store.receipts(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { 
     s.db.get(receipts_key(hash))?
 }
 
-/// The block isn't one of those that lead to the block whose state is here, or it is too long ago.
+/// The state after this block isn't here, or it is too long ago.
 @derive(Copy, Eq, Show)
 pub struct NoState { }
-
-/// How many blocks `account_at` and `slot_at` go back at most
-const MOST_BACK: u64 = 1024
-
-/// Goes through the blocks from the last one down to the one after `hash`, and gives `each` what they changed.
-pub fn Store.each_since(mut s: Store, hash: uint.U256, each: |state.Changes| -> ())
-    needs { std.sys.Fs } fails { kv.Error, Broken, NoState } {
-    let bytes = s.header(hash)? ?? fail NoState { }
-    let number = try { evm.read_u64(bytes, evm.read_list(bytes)?[8])? } catch { _ => fail Broken { what: .Header } }
-    if s.hash_at(number)? != .Some(hash) || s.head.number - number > MOST_BACK { fail NoState { } }
-    let at = s.head.number
-    while at > number {
-        let one = s.hash_at(at)? ?? fail Broken { what: .Head }
-        each(s.changes_of(one)?)
-        at -= 1
-    }
-}
-
-/// The account as it was after a block, which has to be one of the last. The root in here isn't one to go on with.
-pub fn Store.account_at(mut s: Store, hash: uint.U256, address: uint.U256) -> Option<state.Record>
-    needs { std.sys.Fs } fails { kv.Error, Broken, NoState } {
-    let found = s.account(address)?
-    let key = state.account_key(address)
-    s.each_since(hash) { changes =>
-        for it in changes.accounts { if it.key == key { found = it.before } }
-    }?
-    found
-}
-
-/// The slot as it was after a block, which has to be one of the last
-pub fn Store.slot_at(mut s: Store, hash: uint.U256, address: uint.U256, slot: uint.U256) -> uint.U256
-    needs { std.sys.Fs } fails { kv.Error, Broken, NoState } {
-    let found = s.slot(address, slot)?
-    let account = state.account_key(address)
-    let key = state.slot_key(slot)
-    s.each_since(hash) { changes =>
-        for it in changes.accounts {
-            if it.key != account { continue }
-            for one in it.slots { if one.key == key { found = one.before } }
-        }
-    }?
-    found
-}
 
 /// The bytes of a node of the trie of accounts, or of the slots of the account with this key, in the state that is here
 pub fn Store.node(mut s: Store, owner: Option<uint.U256>, place: mpt.Place) -> Option<Vec<u8>>
@@ -251,10 +219,14 @@ pub fn Store.node(mut s: Store, owner: Option<uint.U256>, place: mpt.Place) -> O
 /// The hash of the block with this number among those that lead to the block whose state is here
 pub fn Store.hash_at(mut s: Store, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { kv.Error, Broken } {
     let .Some(bytes) = s.db.get(number_key(number))? else { return .None }
+    .Some(read_hash(bytes)?)
+}
+
+fn read_hash(bytes: [u8]) -> uint.U256 fails { Broken } {
     if bytes.len() != 32 { fail Broken { what: .Head } }
     let word: [u8; 32] = [0; 32]
     for i in 0..32 { word[i] = bytes[i] }
-    .Some(uint.U256.from_be_bytes(word))
+    uint.U256.from_be_bytes(word)
 }
 
 /// A block that goes onto the one whose state is here, or that is the first one. `header` and `block` are its bytes, and

@@ -1,0 +1,197 @@
+/// The last states, for everybody who only reads. A block changes the state on disk at once and as a whole, and a snapshot of the
+/// database from before stays as it was. So whoever reads at a snapshot sees one state, waits for nobody but for single reads and
+/// writes of others, and a block doesn't wait for whoever reads. States before the oldest snapshot come from what the blocks changed.
+namespace store
+
+/// How many blocks before a kept state a view may be
+pub const MOST_BEFORE: u64 = 128
+
+/// What blocks after a state have changed: what was there before
+priv struct Older {
+    accounts: std.Map<uint.U256, Option<state.Record>>
+    slots: std.Map<uint.U256, std.Map<uint.U256, uint.U256>>
+}
+
+/// The state after a block
+pub struct View {
+    /// The snapshot that it is read from
+    priv id: u64
+    pub block: Head
+    /// What is different there, if the snapshot is of a later block
+    priv older: Option<Older>
+}
+
+/// The database for others, who can read in it with what is here, but can't write. Each has to release it with `let_go_of`.
+pub fn Store.states(s: Store) -> std.sync.Shared<std.sync.Mutex<Database>> { std.sync.Shared.share(s.db.inside) }
+
+/// If the store was closed before, the last one closes the database.
+pub fn let_go_of(move states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.Fs } { Disk { inside: move states }.close_quiet() }
+
+/// What the state with this number has for a key
+priv fn read_in(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } {
+    std.sync.Shared.with_mutex(states) { mut i => i.get_in(id, key) ?? fail Broken { what: .Disk } }
+}
+
+/// The same of something that never changes
+priv fn read_any(states: std.sync.Shared<std.sync.Mutex<Database>>, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } {
+    std.sync.Shared.with_mutex(states) { mut i => i.db.get(key) ?? fail Broken { what: .Disk } }
+}
+
+/// Lets `run` read the state after this block, which stays there as long as that takes. There is one if the block was among the last
+/// that the store came to, or if it is at most 128 blocks before one of those.
+pub fn state_at<T: ?Discard>(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256, run: |View| -> T fails E) -> T
+    needs { std.sys.Fs } fails { E, Broken, NoState } {
+    let block = head_in(header_of(states, hash)? ?? fail NoState { }, hash)?
+    let id = pin(states, hash) ?? pin_later(states, block)?
+    defer unpin(states, id)
+    let older = changes_after(states, id, block)?
+    run(View { id, block, older: move older })?
+}
+
+priv fn head_in(header: [u8], hash: uint.U256) -> Head fails { Broken } {
+    try {
+        let items = evm.read_list(header)?
+        if items.len() < 15 { fail evm.NotRlp { } }
+        Head { hash, number: evm.read_u64(header, items[8])?, root: evm.read_exactly(header, items[3], 32)? }
+    } catch { evm.NotRlp { } => fail Broken { what: .Header } }
+}
+
+/// The newest kept state of a block that comes after this one
+priv fn pin_later(states: std.sync.Shared<std.sync.Mutex<Database>>, block: Head) -> u64 needs { std.sys.Fs } fails { Broken, NoState } {
+    for id in kept(states) {
+        let is_after = read_in(states, id, number_key(block.number))? is .Some(it) && std.slice.eq(it, block.hash.to_be_bytes())
+        if is_after && pin_id(states, id) { return id }
+    }
+    fail NoState { }
+}
+
+/// What was there before the blocks that come after this one, up to the one of the snapshot. Nothing if it is the same block.
+priv fn changes_after(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64, block: Head) -> Option<Older> needs { std.sys.Fs } fails { Broken, NoState } {
+    let top = head_of(states, id) ?? fail NoState { }
+    if top.hash == block.hash { return .None }
+    if top.number - block.number > MOST_BEFORE { fail NoState { } }
+    let out = Older { accounts: std.Map.new(), slots: std.Map.new() }
+    // The oldest block comes last, and what was there before it is what counts.
+    let number = top.number
+    while number > block.number {
+        let hash = read_hash(read_in(states, id, number_key(number))? ?? fail Broken { what: .Head })?
+        let bytes = read_any(states, changes_key(hash))? ?? fail Broken { what: .Changes }
+        let changes = try { state.read_changes(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Changes } }
+        for it in changes.accounts {
+            let _ = out.accounts.put(it.key, it.before)
+            if it.slots.is_empty() { continue }
+            let i = out.slots.ensure(it.key, std.Map.new())
+            out.slots.with_value_mut(i) { mut own => for slot in it.slots { let _ = own.put(slot.key, slot.before) } }
+        }
+        number -= 1
+    }
+    .Some(move out)
+}
+
+pub fn account_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256) -> Option<state.Record> needs { std.sys.Fs } fails { Broken } {
+    let key = state.account_key(address)
+    if v.older is .Some(o) { if o.accounts.lookup(key) is .Some(it) { return it } }
+    let bytes = read_in(states, v.id, account_key(key))? ?? return .None
+    try { .Some(state.read_record(bytes)?) } catch { evm.NotRlp { } => fail Broken { what: .Account } }
+}
+
+pub fn slot_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256, key: uint.U256) -> uint.U256 needs { std.sys.Fs } fails { Broken } {
+    let (own, place) = (state.account_key(address), state.slot_key(key))
+    if v.older is .Some(o) { if o.slots.get_view(own) is .Some(some) { if some.lookup(place) is .Some(it) { return it } } }
+    let bytes = read_in(states, v.id, slot_key(own, place))? ?? return uint.U256.ZERO
+    try { state.read_value(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Slot } }
+}
+
+/// The code with this hash. A code never goes, so it is the same in all states.
+pub fn code_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> Vec<u8> needs { std.sys.Fs } fails { Broken } {
+    if hash == state.NO_CODE { return [] }
+    read_any(states, code_key(hash))? ?? fail Broken { what: .Code }
+}
+
+/// Gives a world what it wants to have from this state.
+pub fn give_from(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, mut w: evm.World, mut codes: Vec<evm.Code>, want: evm.Want)
+    needs { std.sys.Fs } fails { Broken } {
+    match want {
+        .Account { address } => {
+            let record: Option<evm.Record> = if account_in(states, v, address)? is .Some(it) { .Some(it.for_evm()) } else { .None }
+            w.give_account(mut codes, address, record)
+        }
+        .Slot { address, key } => {
+            let value = slot_in(states, v, address, key)?
+            let at = w.find(address)
+            if at != evm.NOT_HERE { w.give_slot(at, key, value) }
+        }
+        .Code { address, hash } => w.give_code(mut codes, address, evm.Code.new(code_of(states, hash)?))
+    }
+}
+
+/// A node of the trie of accounts, or of the slots of the account with this key. Only a state with its own snapshot has them.
+pub fn node_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, owner: Option<uint.U256>, place: mpt.Place) -> Vec<u8>
+    needs { std.sys.Fs } fails { Broken, NoState } {
+    if v.older is .Some(_) { fail NoState { } }
+    read_in(states, v.id, node_key(owner, place))? ?? fail Broken { what: .Node }
+}
+
+/// Whether this state has its own snapshot, and so its nodes
+pub fn View.has_nodes(v: View) -> bool { v.older is .None }
+
+/// The hashes of up to `most` blocks before the one of this state, the last one's first
+pub fn hashes_before(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, most: u64) -> Vec<uint.U256> needs { std.sys.Fs } fails { Broken } {
+    let all: Vec<uint.U256> = []
+    for i in 1..=most {
+        if i > v.block.number { break }
+        let bytes = read_in(states, v.id, number_key(v.block.number - i))? ?? break
+        all.push(read_hash(bytes)?)
+    }
+    all
+}
+
+/// The hash of the block with this number, if it leads to the one of this state or is that one
+pub fn hash_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { Broken } {
+    if number > v.block.number { return .None }
+    if read_in(states, v.id, number_key(number))? is .Some(bytes) { .Some(read_hash(bytes)?) } else { .None }
+}
+
+pub fn header_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } { read_any(states, header_key(hash))? }
+
+pub fn block_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } { read_any(states, block_key(hash))? }
+
+/// The receipts of a block as `Store.receipts` gives them
+pub fn receipts_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } { read_any(states, receipts_key(hash))? }
+
+/// Keeps the state after this block as long as somebody reads it, and gives its number, if it is there.
+fn pin(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> Option<u64> {
+    std.sync.Shared.with_mutex(states) { mut i =>
+        let found: Option<u64> = .None
+        for it in i.past.view_linear() { if it.head.hash == hash { found = .Some(it.id) } }
+        if found is .Some(id) { i.pins.push(id) }
+        found
+    }
+}
+
+fn pin_id(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64) -> bool {
+    std.sync.Shared.with_mutex(states) { mut i =>
+        if i.place_of(id) is .None { return false }
+        i.pins.push(id)
+        true
+    }
+}
+
+fn unpin(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64) {
+    std.sync.Shared.with_mutex(states) { mut i => for at in 0..i.pins.len() { if i.pins[at] == id { let last = i.pins[i.pins.len() - 1]; i.pins[at] = last; i.pins.truncate(i.pins.len() - 1); break } } }
+}
+
+/// The numbers of the kept states, the newest first
+fn kept(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Vec<u64> {
+    std.sync.Shared.with_mutex(states) { mut i =>
+        let all = i.past.view_linear()
+        let out: Vec<u64> = []
+        for at in 0..all.len() { out.push(all[all.len() - 1 - at].id) }
+        out
+    }
+}
+
+fn head_of(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64) -> Option<Head> {
+    std.sync.Shared.with_mutex(states) { mut i => if i.place_of(id) is .Some(at) { .Some(i.past.view_linear()[at].head) } else { .None } }
+}
+

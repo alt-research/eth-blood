@@ -1,5 +1,6 @@
 /// The node behind the server's interface. One thing at a time happens to the node, so all of it is behind one lock. What most callers
-/// want, the head, the last blocks and the pool, is in front of it with a lock of its own (`front.blood`), so that they don't wait for a block.
+/// want doesn't wait for a block: the head, the last blocks and the pool are in front of it with a lock of their own (`front.blood`), and
+/// the last states are read beside it (`ask.blood`).
 namespace live
 
 /// Does something with the node, unless its database has a fault.
@@ -34,7 +35,9 @@ pub fn keep_house(shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync
     }
 }
 
-pub layer NodeChain(shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>): rpc.Chain
+pub layer NodeChain(
+    shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>,
+): rpc.Chain
     needs { std.sys.Fs, std.tasks.Tasks, evm.Curves, BlobCheck } {
     fn network() -> rpc.Network { std.sync.Shared.with_mutex(front) { mut f => f.network.clone() } }
     fn heads() -> rpc.Heads { std.sync.Shared.with_mutex(front) { mut f => f.heads() } }
@@ -84,41 +87,38 @@ pub layer NodeChain(shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sy
     /// Alone, the client has only the blocks that the consensus client gives it.
     fn seek(_named: rpc.Named) -> bool fails { rpc.Unavailable } { false }
     fn account(at: uint.U256, address: uint.U256) -> Option<rpc.Account> fails { rpc.Unavailable } {
-        let found = with_node(shared) { mut n => n.account(at, address)? }?
-        let .Some(it) = found else { return .None }
-        .Some(rpc.Account { nonce: it.nonce, balance: it.balance, root: it.root, code: it.code })
+        account_at(states, at, address)?
     }
     fn slot(at: uint.U256, address: uint.U256, key: uint.U256) -> uint.U256 fails { rpc.Unavailable } {
-        with_node(shared) { mut n => n.slot(at, address, key)? }?
+        slot_at(states, at, address, key)?
     }
     fn code(at: uint.U256, address: uint.U256) -> Vec<u8> fails { rpc.Unavailable } {
-        with_node(shared) { mut n => if n.account(at, address)? is .Some(it) { n.code_of(it.code)? } else { [] } }?
+        code_at(states, at, address)?
     }
     fn prove(at: uint.U256, address: uint.U256, keys: Vec<uint.U256>) -> rpc.Proof fails { rpc.Unavailable } {
+        if prove_at(states, at, address, keys)? is .Some(it) { return it }
         with_node(shared) { mut n => n.prove(at, address, keys)? }?
     }
     fn call(at: uint.U256, message: rpc.Call) -> rpc.Outcome fails { rpc.Unavailable, rpc.Refused } {
-        let out = with_node(shared) { mut n => n.call(at, message)? }?
-        (move out)?
+        let (network, secret) = std.sync.Shared.with_mutex(front) { mut f => (f.network.clone(), f.secret) }
+        call_at(states, at, network, secret, message)?
     }
     fn estimate(at: uint.U256, message: rpc.Call) -> rpc.Estimate fails { rpc.Unavailable, rpc.Refused } {
-        let out = with_node(shared) { mut n => n.estimate(at, message)? }?
-        (move out)?
+        let (network, secret) = std.sync.Shared.with_mutex(front) { mut f => (f.network.clone(), f.secret) }
+        estimate_at(states, at, network, secret, message)?
     }
     fn build(parent: uint.U256, attributes: rpc.Attributes) -> rpc.Built fails { rpc.Unavailable } {
         with_node(shared) { mut n => n.build(parent, attributes)? }?
     }
     fn send(transaction: [u8]) -> uint.U256 fails { rpc.Unavailable, rpc.Refused } {
-        let (network, gas_limit) = with_node(shared) { mut n => (n.options.network.clone(), n.gas_limit()?) }?
-        // Signatures and the proofs of blobs take long, so nobody else waits for them.
-        let (new, tx) = read_new(transaction, network, gas_limit)?
-        with_node(shared) { mut n => n.take_new(new, tx)? }?
+        take_new(states, front, std.sync.Shared.with_mutex(front, { mut f => f.heads().head.hash }), transaction)?
     }
     fn waiting(hash: uint.U256) -> Option<Vec<u8>> { std.sync.Shared.with_mutex(front) { mut f => f.pool.get(hash) } }
     fn whole(hash: uint.U256) -> Option<Vec<u8>> { std.sync.Shared.with_mutex(front) { mut f => f.pool.whole(hash) } }
     fn waits() -> Vec<rpc.Waits> { std.sync.Shared.with_mutex(front) { mut f => f.pool.waits() } }
     fn next_nonce(address: uint.U256) -> Option<u64> {
-        let nonce = try { with_node(shared) { mut n => if n.account(n.heads.head.hash, address)? is .Some(it) { it.nonce } else { 0 } }? } catch {
+        let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+        let nonce = try { if account_at(states, head, address)? is .Some(it) { it.nonce } else { 0 } } catch {
             rpc.Unavailable { .. } => return .None
         }
         .Some(std.sync.Shared.with_mutex(front) { mut f => f.pool.next_nonce(address, nonce) })

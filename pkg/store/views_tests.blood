@@ -1,0 +1,112 @@
+/// States that are read while the store goes on, compared with a model
+namespace store
+
+/// Everything in the view is as in this world.
+priv fn check_view(r: std.sync.Shared<std.sync.Mutex<Database>>, v: View, mut w: evm.World, codes: Vec<evm.Code>) needs { std.sys.Fs } fails { Broken } {
+    for at in 0..w.accounts.len() {
+        let address = w.accounts[at].address
+        let has = account_in(r, v, address)?
+        assert (has is .None) == w.is_empty(at)
+        if has is .Some(it) {
+            assert it.balance == w.accounts[at].balance && it.nonce == w.accounts[at].nonce
+            let code = code_of(r, it.code)?
+            let own: view evm.Code = codes[w.accounts[at].code]
+            assert std.slice.eq(code, own.view())
+        }
+        for key in 0..20 {
+            let slot = w.find_slot(at, small(key))
+            assert slot_in(r, v, address, small(key))? == w.slots[slot].value
+        }
+    }
+}
+
+/// What the nodes of the view say of an account
+priv fn root_by_nodes(r: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { Broken, NoState, mpt.BadNode } {
+    let trie = mpt.Trie.new(v.block.root)
+    loop {
+        let missing = try {
+            return if trie.get(state.account_key(address))? is .Some(it) { .Some(std.slice.to_vec(it)) } else { .None }
+        } catch { it => it }
+        trie.reveal(missing, node_in(r, v, .None, missing.place)?)?
+    }
+}
+
+test "views stay as they are while blocks come and go" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", TIGHT)?
+        defer s.close_quiet()
+        let r = s.states()
+        defer let_go_of(move r)
+        let model = new_model()
+        for i in 0..20 {
+            step(mut s, mut model, i, seed + 1000 * i)?
+            s.remember(3)
+        }
+        let then = model.world.clone()
+        // One is read all the time that others come, one more often than there are states.
+        state_at(r, hash_of(19)) { v =>
+            for i in 20..30 {
+                step(mut s, mut model, i, seed + 1000 * i)?
+                s.remember(3)
+                if i == 25 { s.db.flush()?; s.db.compact()? }
+                check_view(r, v, mut then, model.codes)?
+            }
+            assert v.has_nodes() && v.block.number == 19 && s.remembered() == 4
+            for at in 0..then.accounts.len() {
+                let address = then.accounts[at].address
+                let by_nodes = root_by_nodes(r, v, address)?
+                let flat: Option<Vec<u8>> = if account_in(r, v, address)? is .Some(it) { .Some(it.encode()) } else { .None }
+                assert by_nodes == flat
+            }
+            assert hashes_before(r, v, 256)?.len() == 19 && hashes_before(r, v, 2)? == [hash_of(18), hash_of(17)]
+        }?
+        s.remember(3)
+        assert s.remembered() == 3
+        // Now it has no snapshot, but later ones have.
+        state_at(r, hash_of(19)) { v =>
+            check_view(r, v, mut then, model.codes)?
+            assert !v.has_nodes() && hashes_before(r, v, 1)? == [hash_of(18)]
+            assert try { let _ = node_in(r, v, .None, mpt.Place.new(uint.U256.ZERO, 0))?; false } catch { NoState { } => true, it => fail it }
+        }?
+        // The head goes back, and what was kept stays as long as it is one of the last.
+        for _ in 0..3 { s.back()? }
+        state_at(r, hash_of(29)) { v => check_view(r, v, mut model.world, model.codes)? }?
+        state_at(r, hash_of(26)) { v => assert v.block.root == model.roots[26] }?
+        assert try { state_at(r, hash_of(77)) { _ => () }?; false } catch { NoState { } => true, it => fail it }
+        // One that is held stays, whatever comes after it.
+        s.remember(3)
+        s.hold(hash_of(26))
+        for i in 27..30 { s.again(hash_of(i))?; s.remember(1) }
+        assert s.remembered() == 2
+        state_at(r, hash_of(26)) { v => assert v.has_nodes() }?
+        s.hold(hash_of(29))
+        s.remember(2)
+        assert s.remembered() == 2
+        s.remember(1)
+        assert s.remembered() == 1
+        // What the reader's own work fails with comes out, and its state is let go all the same.
+        assert try { state_at(r, hash_of(29)) { _ => fail std.NotFound { } }?; false } catch { std.NotFound { } => true, it => fail it }
+        assert std.sync.Shared.with_mutex(s.db.inside) { mut i => i.pins.is_empty() }
+    }
+}
+
+test "the last one who reads closes the database" {
+    provide { std.sys.MemFs } {
+        let model = new_model()
+        {
+            let r = {
+                let s = Store.open("/db", TIGHT)?
+                defer s.close_quiet()
+                for i in 0..5 { step(mut s, mut model, i, i)?; s.remember(2) }
+                s.states()
+            }
+            defer let_go_of(move r)
+            state_at(r, hash_of(4)) { v => check_view(r, v, mut model.world, model.codes)? }?
+            assert try { Store.open("/db", TIGHT)?.close_quiet(); false } catch { kv.Error.Locked => true, it => fail it }
+        }
+        let again = Store.open("/db", TIGHT)?
+        defer again.close_quiet()
+        assert again.head().number == 4
+    }
+}

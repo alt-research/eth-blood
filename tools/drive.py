@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [blobs] [abuse] [fuzz] [busy] [restart]
+    tools/drive.py ./ethblood [blocks] [blobs] [abuse] [fuzz] [busy] [steady] [restart]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1.
@@ -510,24 +510,64 @@ def busy(client):
         ("eth_blockNumber",), ("eth_getBlockByNumber", "latest", True), ("eth_getBlockByHash", head, False), ("eth_getBlockReceipts", "0x1"),
         ("eth_getTransactionReceipt", "0x" + sent), ("eth_getTransactionByHash", "0x" + sent), ("eth_getLogs", {"fromBlock": "0x0", "toBlock": "latest"}),
         ("eth_chainId",), ("eth_syncing",), ("eth_gasPrice",), ("eth_getTransactionByHash", waiting), ("engine_getBlobsV2", [hexed(BLOB_HASH)]),
+        # These read the state after the head, or the one before it.
+        ("eth_getBalance", ME, "latest"), ("eth_getBalance", ME, "0x0"), ("eth_getCode", contract, "latest"), ("eth_getStorageAt", ME, "0x0", "latest"),
+        ("eth_getTransactionCount", ME, "pending"), ("eth_getProof", ME, ["0x0"], "latest"), ("eth_call", {"from": ME, "to": TO, "value": "0x1"}, "latest"),
+        ("eth_estimateGas", {"from": ME, "to": TO, "value": "0x1"}),
     ]
+    more = [("eth_sendRawTransaction", transaction(n, value=1)) for n in range(52, 62)]
     for what, work in (("built", get), ("imported", put)):
         thread, begun = threading.Thread(target=work), time.time()
         thread.start()
         time.sleep(0.02)
         slowest, count, all = (0, ""), 0, set()
         while thread.is_alive():
-            for call in reads:
+            for call in reads + ([more.pop()] if more else []):
                 start = time.time()
                 answer = (other if call[0].startswith("engine") else ask)(*call)
                 if thread.is_alive():
                     slowest = max(slowest, (time.time() - start, call[0]))
-                    all.add(json.dumps(call))
+                    all.add(call[0] if "send" in call[0] else json.dumps(call))
                     count += answer not in (None, [None])
         took = time.time() - begun
         check("a block with 50 million gas is %s in %.2f s, and %d reads meanwhile took at most %.3f s (%s)" % (what, took, count, *slowest),
-              len(all) == len(reads) and count > len(reads) and slowest[0] < max(0.05, took / 5), "too slow, or not all of them were answered")
+              len(all) >= len(reads) and count > len(reads) and slowest[0] < max(0.05, took / 5), "too slow, or not all of them were answered")
     check("the block is right", built["status"]["status"] == "VALID" and int(built["executionPayload"]["gasUsed"], 16) == 3 * 2**24, built.get("status"))
+
+
+def steady(client):
+    """Asks for the state while one block follows another. Each answer has to be of one state."""
+    # With data it returns two slots, the number of the block and its own balance. Without, it adds 1 to each slot.
+    run = bytes.fromhex("36601557" + "5f546001015f55" + "600154600101600155" + "00" + "5b5f545f5260015460205243604052476060526080" + "5ff3")
+    contract = "0x" + keccak(rlp([bytes.fromhex(ME[2:]), 0]))[12:].hex()
+    head, at = client.first()
+    client.public("eth_sendRawTransaction", transaction(0, b"", data=b"\x60" + bytes([len(run)]) + b"\x80\x60\x09\x5f\x39\x5f\xf3" + run, gas=300_000))
+    head = client.make(head, at + 12)["executionPayload"]["blockHash"]
+    is_over, wrong, asked = threading.Event(), [], [0] * 6
+
+    def look(i):
+        port, newest = Port(client.public.number), 0
+        while not is_over.is_set():
+            out = bytes.fromhex(port("eth_call", {"to": contract, "data": "0x01"}, "latest")[2:])
+            one, two, number, balance = [int.from_bytes(out[k:k + 32], "big") for k in range(0, 128, 32)]
+            back = hex(max(1, number - 5 * i))
+            then = int(port("eth_getStorageAt", contract, "0x1", back), 16)
+            proof = port("eth_getProof", contract, ["0x0"], hex(number))
+            asked[i] += 1
+            if not one == two == balance == number - 1 >= newest or then != int(back, 16) - 1 or int(proof["storageProof"][0]["value"], 16) != one:
+                wrong.append((one, two, number, balance, back, then, proof["storageProof"][0]["value"]))
+            newest = number - 1
+
+    threads = [threading.Thread(target=look, args=(i,)) for i in range(len(asked))]
+    for it in threads:
+        it.start()
+    for i in range(1, 300):
+        client.public("eth_sendRawTransaction", transaction(i, bytes.fromhex(contract[2:]), value=1))
+        head = client.make(head, at + 12 + 12 * i)["executionPayload"]["blockHash"]
+    is_over.set()
+    for it in threads:
+        it.join()
+    check("%d looks at the state from %d callers while 300 blocks came" % (sum(asked), len(asked)), not wrong and min(asked) > 20, wrong[:3])
 
 
 def restart(client):
@@ -574,7 +614,7 @@ def restart(client):
     check("the client goes on after that", receipts and client.public("eth_blockNumber") == later["blockNumber"])
 
 
-PARTS = {f.__name__: f for f in (blocks, blobs, abuse, fuzz, busy, restart)}
+PARTS = {f.__name__: f for f in (blocks, blobs, abuse, fuzz, busy, steady, restart)}
 
 
 def main():

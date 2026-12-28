@@ -8,19 +8,10 @@ pub struct Options {
     /// The gas limit that blocks built here go to
     pub gas_limit: u64 = 60_000_000
     pub extra: Vec<u8>
-    /// How many states other nodes can read: those after the last blocks that were run
-    pub states: u64 = 0
+    /// How many states others can read while the node goes on: those after the last blocks that were run
+    pub states: u64 = 3
     /// Other settings for the database, such as small tables in a test, where a short chain has to fill them
     pub tables: Option<kv.Config> = .None
-}
-
-/// What the blocks after an older one have changed: what was there before
-priv struct Past {
-    at: uint.U256
-    /// The block whose state the store had then
-    top: uint.U256
-    accounts: std.Map<uint.U256, Option<state.Record>>
-    slots: std.Map<uint.U256, std.Map<uint.U256, uint.U256>>
 }
 
 priv struct Bad { hash: uint.U256, latest_valid: Option<uint.U256> }
@@ -35,8 +26,8 @@ pub linear struct Node {
     priv bad: Vec<Bad>
     /// The head, the last blocks and the pool, which others read without the node
     priv front: std.sync.Shared<std.sync.Mutex<Front>>
-    priv machine: evm.Machine
-    priv past: Past
+    /// Reads the last states, as others do without the node
+    priv states: std.sync.Shared<std.sync.Mutex<store.Database>>
     /// A write has failed, so nobody knows what is on the disk. The database has to be opened again.
     priv is_broken: bool
     /// What the last block needed that this client doesn't have, if that was the reason not to check it
@@ -57,8 +48,6 @@ priv fn names_of(missing: u64) -> str {
 const MOST_BAD: u64 = 256
 /// How many blocks back a call or a proof may ask for the state
 const MOST_BACK: u64 = 128
-
-priv fn no_past() -> Past { Past { at: uint.U256.ZERO, top: uint.U256.ZERO, accounts: std.Map.new(), slots: std.Map.new() } }
 
 /// The rules for `pkg/chain`. It knows no fork before Osaka.
 priv fn rules_of(network: rpc.Network) -> chain.Network {
@@ -99,16 +88,18 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
             if s.hash_at(first.number)? != .Some(evm.keccak(first.header)) { fail rpc.Unavailable { why: "this folder belongs to another network" } }
             let kept = kept_heads(x, mut s)?
             let _ = x.go_to(mut s, kept)?
-            if options.states > 0 { s.remember(options.states) }
+            s.remember(options.states)
+            s.hold(kept.head.hash)
             kept
         } catch { it => { x.close_quiet(); s.close_quiet(); fail it } }
         let rules = rules_of(options.network)
-        let front = std.sync.Shared.new_mutex(Front.new(options.network, heads))
+        let front = std.sync.Shared.new_mutex(Front.new(options.network, options.secret, heads))
         let secret = options.secret
+        let states = s.states()
         Node {
             store: move s, index: move x, chain: chain.Chain.new(move rules, secret), options: move options,
             heads,
-            bad: [], front: move front, machine: evm.Machine.new(), past: no_past(), is_broken: false,
+            bad: [], front: move front, states: move states, is_broken: false,
             unchecked: "",
         }
     } catch {
@@ -123,10 +114,11 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
 }
 
 pub fn Node.close(move n: Node) needs { std.sys.Fs } {
-    let Node { store, index, front, .. } = move n
+    let Node { store: s, index, front, states, .. } = move n
+    store.let_go_of(move states)
     std.sync.Shared.release_mutex(move front)
     index.close_quiet()
-    store.close_quiet()
+    s.close_quiet()
 }
 
 fn cannot(move why: str) -> rpc.Unavailable { rpc.Unavailable { why } }
@@ -136,8 +128,6 @@ fn Node.failed(mut n: Node, what: str) -> rpc.Unavailable {
     n.is_broken = true
     cannot("the database has a fault: $what. The client has to start again")
 }
-
-fn no_state() -> rpc.Unavailable { cannot("missing trie node: the state of that block isn't here") }
 
 /// The block with this number among those that lead to the one whose state is in the store
 fn Node.number_in_store(mut n: Node, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { rpc.Unavailable } {
@@ -163,18 +153,12 @@ fn Node.own_account(mut n: Node, address: uint.U256) -> Option<state.Record> nee
     n.store.account(address) ?? fail n.failed("no account ${rpc.address(address)}")
 }
 
-fn Node.own_slot(mut n: Node, address: uint.U256, key: uint.U256) -> uint.U256 needs { std.sys.Fs } fails { rpc.Unavailable } {
-    n.store.slot(address, key) ?? fail n.failed("no slot of ${rpc.address(address)}")
-}
-
-fn Node.code_of(mut n: Node, hash: uint.U256) -> Vec<u8> needs { std.sys.Fs } fails { rpc.Unavailable } {
-    n.store.code(hash) ?? fail n.failed("no code ${rpc.word(hash)}")
-}
-
 /// Sees to it that the store has the state after the head, or after a block that comes after the head.
 fn Node.settle(mut n: Node) needs { std.sys.Fs } fails { rpc.Unavailable } {
     let head = n.heads.head
-    if n.number_in_store(head.number)? != .Some(head.hash) { n.move_to(head.hash)? }
+    if n.number_in_store(head.number)? == .Some(head.hash) { return }
+    n.move_to(head.hash)?
+    n.store.remember(n.options.states)
 }
 
 fn Node.known(mut n: Node, hash: uint.U256) -> rpc.Known needs { std.sys.Fs } fails { rpc.Unavailable } {
@@ -251,7 +235,7 @@ fn Node.import(mut n: Node, move block: Arrived) -> rpc.Imported needs { std.sys
         match move ready {
             .Ok(it) => {
                 let _ = n.chain.put_ready(mut n.store, move it)?
-                if n.options.states > 0 { n.store.remember(n.options.states) }
+                n.store.remember(n.options.states)
                 return .Valid
             }
             .Err(why) => why.clone()
@@ -299,7 +283,7 @@ fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, BlobCheck }
     if heads == n.heads { return }
     let is_new = heads.head.hash != n.heads.head.hash
     n.heads = heads
-    if is_new { n.settle()? }
+    if is_new { n.settle()?; n.store.hold(heads.head.hash) }
     let lost = n.index.go_to(mut n.store, heads) ?? fail n.failed("the index of transactions can't be written")
     if !is_new { return }
     let nonces = n.nonces_in_state()?
@@ -311,48 +295,7 @@ fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, BlobCheck }
             let _ = std.sync.Shared.with_mutex(n.front) { mut f => f.pool.take_back(hash) }
             continue
         }
-        try { let _ = n.send(raw)? } catch { rpc.Refused { .. } => {}, it => fail it }
-    }
-}
-
-/// Sees to it that the store has the state after the block `at`, or after one of the next 1024.
-fn Node.reach(mut n: Node, at: uint.U256) needs { std.sys.Fs } fails { rpc.Unavailable } {
-    if !n.has(at)? { fail no_state() }
-    let number = n.header_of(at)?.number
-    if n.number_in_store(number)? != .Some(at) {
-        n.settle()?
-        if n.number_in_store(number)? != .Some(at) { fail no_state() }
-    }
-    if n.store.head().number - number > 1024 { fail no_state() }
-}
-
-/// An account after the block `at`. The root in it is right only if that is the block whose state is in the store.
-fn Node.account(mut n: Node, at: uint.U256, address: uint.U256) -> Option<state.Record> needs { std.sys.Fs } fails { rpc.Unavailable } {
-    n.reach(at)?
-    n.store.account_at(at, address) ?? fail n.failed("no account ${rpc.address(address)}")
-}
-
-fn Node.slot(mut n: Node, at: uint.U256, address: uint.U256, key: uint.U256) -> uint.U256
-    needs { std.sys.Fs } fails { rpc.Unavailable } {
-    n.reach(at)?
-    n.store.slot_at(at, address, key) ?? fail n.failed("no slot of ${rpc.address(address)}")
-}
-
-/// The nodes on the way to a key in the state that is in the store: just those that the trie asks for, since it asks for
-/// each node that has a hash.
-fn Node.prove_key(mut n: Node, owner: Option<uint.U256>, root: uint.U256, key: uint.U256) -> Vec<Vec<u8>>
-    needs { std.sys.Fs } fails { rpc.Unavailable } {
-    let nodes: Vec<Vec<u8>> = []
-    let trie = mpt.Trie.new(root)
-    loop {
-        let missing = try {
-            let _ = trie.get(key)?
-            return nodes
-        } catch { it => it }
-        let found = n.store.node(owner, missing.place) ?? fail n.failed("no node of a trie")
-        let .Some(bytes) = move found else { fail n.failed("a node of a trie is missing") }
-        trie.reveal(missing, bytes) ?? fail n.failed("a node of a trie is another one")
-        nodes.push(move bytes)
+        try { let _ = take_new(n.states, n.front, heads.head.hash, raw)? } catch { rpc.Refused { .. } => {}, it => fail it }
     }
 }
 
@@ -364,25 +307,12 @@ fn Node.depth_of(mut n: Node, at: uint.U256) -> u64 needs { std.sys.Fs } fails {
     n.heads.head.number - number
 }
 
+/// A proof in an older state. The store has to go there, since the nodes are here only for the last states.
 fn Node.prove(mut n: Node, at: uint.U256, address: uint.U256, keys: Vec<uint.U256>) -> rpc.Proof
     needs { std.sys.Fs } fails { rpc.Unavailable } {
     if n.depth_of(at)? > MOST_BACK { fail no_state() }
-    // Nodes are here only for one state, so that has to be the right one.
     n.move_to(at)?
-    let root = n.store.head().root
-    let owner = state.account_key(address)
-    let record = n.own_account(address)?
-    let slots: Vec<rpc.SlotProof> = []
-    for key in keys {
-        let one = rpc.SlotProof { key, value: uint.U256.ZERO, nodes: [] }
-        if record is .Some(it) {
-            one.value = n.own_slot(address, key)?
-            one.nodes = n.prove_key(.Some(owner), it.root, state.slot_key(key))?
-        }
-        slots.push(move one)
-    }
-    let account: Option<rpc.Account> = if record is .Some(it) {
-        .Some(rpc.Account { nonce: it.nonce, balance: it.balance, root: it.root, code: it.code })
-    } else { .None }
-    rpc.Proof { account, nodes: n.prove_key(.None, root, owner)?, slots: move slots }
+    // Now the store has this state, and so its nodes.
+    n.store.remember(n.options.states)
+    prove_at(n.states, at, address, keys)? ?? fail n.failed("no nodes for the state after ${rpc.word(at)}")
 }
