@@ -1,0 +1,144 @@
+/// The table in memory with keys that begin alike, against a sorted list
+namespace kv
+
+@overflow(wrap)
+priv fn gt_next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15u64
+    let z: u64 = seed
+    z = (z ^ z >> 30u64) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ z >> 27u64) * 0x94d0_49bb_1331_11ebu64
+    z ^ z >> 31u64
+}
+
+/// Keys that agree in their first 8, 16, 32 or 33 bytes, or are shorter than that, with few different bytes and many zeros
+priv fn gt_key(mut seed: u64) -> Vec<u8> {
+    let key: Vec<u8> = Vec.new<u8>()
+    let len: u64 = if gt_next(mut seed) % 4u64 == 0u64 { gt_next(mut seed) % 36u64 } else { 34u64 + gt_next(mut seed) % 24u64 }
+    for _i: u64 in 0u64..len { key.push(7u8) }
+    // Where groups differ
+    for at: u64 in [3u64, 7u64, 8u64, 15u64, 16u64, 31u64, 32u64] { if at < len && gt_next(mut seed) % 5u64 == 0u64 { key[at] = (gt_next(mut seed) % 3u64).to_u8() } }
+    // Where the keys of a group do
+    for at: u64 in 33u64..len { key[at] = if gt_next(mut seed) % 3u64 == 0u64 { (gt_next(mut seed) % 3u64).to_u8() } else { 0u8 } }
+    key
+}
+
+priv struct GtRow { key: Vec<u8>, seq: u64, is_put: bool }
+
+/// The newest one first within a key
+priv fn gt_is_before(a: GtRow, b: GtRow) -> bool {
+    match std.bytes.cmp(a.key.view_of(), b.key.view_of()) { .Less => true, .Greater => false, .Equal => a.seq > b.seq }
+}
+
+/// The place of the first row that isn't before this key at this sequence
+priv fn gt_lower(rows: [GtRow], key: [u8], seq: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0u64, rows.len)
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        let is_before: bool = match std.bytes.cmp(rows[mid].key.view_of(), key) { .Less => true, .Greater => false, .Equal => rows[mid].seq > seq }
+        if is_before { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn gt_compare(from_seed: u64, count: u64, mut m: MemTable) fails { Error } {
+    let seed: u64 = from_seed
+    let rows: Vec<GtRow> = Vec.new<GtRow>()
+    let firsts: std.Map<Vec<u8>, bool> = std.Map.new<Vec<u8>, bool>()
+    for i: u64 in 0u64..count {
+        let key: Vec<u8> = gt_key(mut seed)
+        let is_put: bool = gt_next(mut seed) % 5u64 != 0u64
+        if is_put { m.put(key.view_of(), i + 1u64, ValueKind.Put, std.bytes.of_str("${i + 1u64}")) } else { m.put(key.view_of(), i + 1u64, ValueKind.Delete, b"") }
+        if key.len() > 33u64 { firsts.insert(std.slice.to_vec(key[0u64..33u64]), true) }
+        rows.push(GtRow { key: move key, seq: i + 1u64, is_put })
+    }
+    assert m.groups.count == firsts.len()
+    rows.sort_by { a, b => if gt_is_before(a, b) { std.Ordering.Less } else { std.Ordering.Greater } }
+    let it: MemIter = MemIter.new()
+    it.seek_first(m)?
+    for r in rows {
+        assert it.valid()
+        assert std.bytes.eq(m.iter_key(it), r.key.view_of())
+        assert it.seq() == r.seq
+        it.next(m)?
+    }
+    assert !it.valid()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i: u64 in 0u64..count {
+        // Half of them are there.
+        let key: Vec<u8> = if gt_next(mut seed) % 2u64 == 0u64 { gt_key(mut seed) } else { rows[gt_next(mut seed) % count].key.clone() }
+        let seq: u64 = 1u64 + gt_next(mut seed) % (count + 9u64)
+        let at: u64 = gt_lower(rows.view_of(), key.view_of(), seq)
+        let hit: LookupHit = m.get_into(key.view_of(), seq, mut out)?
+        if at == rows.len() || !std.bytes.eq(rows[at].key.view_of(), key.view_of()) { assert hit is LookupHit.Missing }
+        else if rows[at].is_put { assert hit is LookupHit.Put { .. }; assert std.bytes.eq(out.view_of(), std.bytes.of_str("${rows[at].seq}")) }
+        else { assert hit is LookupHit.Deleted }
+        // Where a range begins
+        let from: u64 = gt_lower(rows.view_of(), key.view_of(), MAX_SEQ)
+        it.seek(m, key.view_of())?
+        if from == rows.len() { assert !it.valid() } else {
+            assert it.valid() && it.seq() == rows[from].seq
+            assert std.bytes.eq(m.iter_key(it), rows[from].key.view_of())
+        }
+    }
+}
+
+test "groups: a table with keys that begin alike has the order and the values of a sorted list" {
+    let m: MemTable = MemTable.new()
+    for seed: u64 in 0u64..12u64 {
+        gt_compare(seed, 60u64 + 400u64 * seed, mut m)?
+        m.clear()
+    }
+}
+
+test "groups: keys whose groups all begin their search at the same place get other places" {
+    let m: MemTable = MemTable.new()
+    let first: Vec<u8> = Vec.filled<u8>(40u64, 1u8)
+    let made: u64 = 0u64
+    let n: u64 = 0u64
+    let all: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    while made < 200u64 {
+        for i: u64 in 0u64..8u64 { first[i] = (n >> (8u64 * i) & 255u64).to_u8() }
+        n += 1u64
+        if std.hash.wyhash(first[0u64..33u64], 0u64) & 511u64 != 77u64 { continue }
+        made += 1u64
+        m.put(first.view_of(), made, ValueKind.Put, b"v")
+        all.push(first.clone())
+    }
+    assert m.groups.salt == 1u64
+    assert m.groups.count == 200u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for key in all { assert m.get_into(key.view_of(), MAX_SEQ, mut out)? is LookupHit.Put { .. } }
+    let longest: u64 = 0u64
+    for key in all {
+        let one: [u8] = key[0u64..33u64]
+        let (_, _, steps) = m.groups.search(one, std.hash.wyhash(one, m.groups.salt))
+        longest = std.num.max(longest, steps)
+    }
+    assert longest < 20u64
+}
+
+test "groups: two with the same place and the same half of a hash are still two" {
+    // Among a million and a half there are some pairs that agree in these 38 bits.
+    let first: Vec<u8> = Vec.filled<u8>(34u64, 5u8)
+    let seen: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(0x18_0000u64)
+    for n: u64 in 0u64..0x18_0000u64 {
+        for i: u64 in 0u64..8u64 { first[i + 9u64] = (n >> (8u64 * i) & 255u64).to_u8() }
+        let hash: u64 = std.hash.wyhash(first[0u64..33u64], 0u64)
+        seen.push((hash >> 32u64 << 6u64 | hash & 63u64, n))
+    }
+    seen.sort()
+    let pairs: u64 = 0u64
+    for i: u64 in 1u64..seen.len() {
+        if seen[i].0 != seen[i - 1u64].0 { continue }
+        pairs += 1u64
+        let m: MemTable = MemTable.new()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for (seq, n) in [(1u64, seen[i - 1u64].1), (2u64, seen[i].1)] {
+            for b: u64 in 0u64..8u64 { first[b + 9u64] = (n >> (8u64 * b) & 255u64).to_u8() }
+            assert m.get_into(first.view_of(), MAX_SEQ, mut out)? is LookupHit.Missing
+            m.put(first.view_of(), seq, ValueKind.Put, b"v")
+        }
+        assert m.groups.count == 2u64
+    }
+    assert pairs > 0u64
+}

@@ -1,5 +1,6 @@
 /// 4-shard packed-leaf B+ tree MemTable: sorted, densely packed leaf pages behind a flat
-/// 16-byte-prefix index, a tail append hint, logarithmic seeks and zero per-key allocations.
+/// 16-byte-prefix index, a tail append hint, logarithmic seeks and zero per-key allocations. Of a long key the second half of these 16 bytes
+/// comes after its group's first bytes ([[Groups]]).
 namespace kv
 
 priv const MEM_SHARDS: u64 = 4u64
@@ -8,10 +9,17 @@ priv const REC_HDR_LEN: u64 = 16u64
 priv const LEAF_CAP: u64 = 128u64
 priv const RECORD_CHUNK: u64 = 2_097_152u64
 
-/// A record pointer ordered by (16-byte key prefix, full key, MVCC trailer). The 16-byte prefix
-/// resolves the usual compare without touching the slab, falling back to full keys on a tie.
+/// A record pointer ordered by (full key, MVCC trailer). The first 8 bytes and, within the same group, the 8 bytes after the group's own
+/// resolve the usual compare without touching the slab, falling back to full keys on a tie. Short keys are all in the group 0, and for them
+/// `prefix2_be` has the bytes 8 to 16.
 @derive(Copy)
-priv struct MemEnt { priv prefix_be: u64, priv prefix2_be: u64, priv chunk: u32, priv rec_off: u32 }
+priv struct MemEnt { priv prefix_be: u64, priv prefix2_be: u64, priv chunk: u32, priv rec_off: u32, priv group: u32 }
+
+priv const NO_ENT: MemEnt = MemEnt { prefix_be: 0u64, prefix2_be: 0u64, chunk: 0u32, rec_off: 0u32, group: 0u32 }
+
+/// What a search compares the entries with. The first entry that isn't less than this is the newest one that isn't newer than the trailer.
+@derive(Copy)
+priv struct MemAim { priv prefix_be: u64, priv prefix2_be: u64, priv group: u32, priv trailer: u64 }
 
 @derive(Copy)
 priv struct MemPage { priv first: MemEnt, priv base: u64, priv len: u64 }
@@ -24,6 +32,7 @@ priv struct MemShard {
 pub struct MemTable {
     priv shards: Vec<MemShard>,
     priv chunks: Vec<std.bytes.Bytes>,
+    priv groups: Groups,
     priv writing: u64,
     priv total_bytes: u64,
     priv total_entries: u64,
@@ -56,7 +65,7 @@ pub fn MemTable.with_capacity(cap: u64) -> MemTable {
     }
     let chunks = Vec.new<std.bytes.Bytes>()
     chunks.push(std.bytes.Bytes.with_capacity(if cap > RECORD_CHUNK { RECORD_CHUNK } else { cap }))
-    MemTable { shards, chunks, writing: 0u64, total_bytes: 0u64, total_entries: 0u64 }
+    MemTable { shards, chunks, groups: Groups.new(), writing: 0u64, total_bytes: 0u64, total_entries: 0u64 }
 }
 
 @inline priv fn shard_of(user_key: [u8]) -> u64 { key_hash(user_key) & 3u64 }
@@ -75,14 +84,16 @@ pub fn MemTable.clear(mut m: MemTable) {
         if m.chunks[i].cap() > RECORD_CHUNK { m.chunks[i] = std.bytes.Bytes.new() }
         else { m.chunks[i].clear() }
     }
+    m.groups.clear()
     m.writing = 0u64
     m.total_bytes = 0u64; m.total_entries = 0u64
 }
 
-/// Second 8 bytes of the key, big-endian and zero-padded on the right.
+/// The 8 bytes of the key that count within its group, big-endian and zero-padded on the right
 @inline(always)
 @overflow(wrap)
 priv fn key_prefix2_be(key: [u8]) -> u64 {
+    if key.len > GROUP_LEN { return key_prefix_be(key[GROUP_LEN..key.len]) }
     if key.len <= 8u64 { 0u64 } else { key_prefix_be(key[8u64..key.len]) }
 }
 
@@ -106,8 +117,7 @@ priv fn ent_trailer(chunks: [std.bytes.Bytes], e: MemEnt) -> u64 {
 priv fn ent_cmp(chunks: [std.bytes.Bytes], a: MemEnt, b: MemEnt) -> std.Ordering {
     if a.prefix_be < b.prefix_be { return std.Ordering.Less }
     if a.prefix_be > b.prefix_be { return std.Ordering.Greater }
-    if a.prefix2_be < b.prefix2_be { return std.Ordering.Less }
-    if a.prefix2_be > b.prefix2_be { return std.Ordering.Greater }
+    if a.group == b.group && a.prefix2_be != b.prefix2_be { return if a.prefix2_be < b.prefix2_be { std.Ordering.Less } else { std.Ordering.Greater } }
     let ord: std.Ordering = std.bytes.cmp(ent_key(chunks, a), ent_key(chunks, b))
     if !(ord is std.Ordering.Equal) { return ord }
     let ta: u64 = ent_trailer(chunks, a)
@@ -125,20 +135,22 @@ priv fn ent_cmp_key_tie(chunks: [std.bytes.Bytes], e: MemEnt, key: [u8], trailer
 
 @inline(always)
 @overflow(wrap)
-priv fn ent_cmp_key(chunks: [std.bytes.Bytes], e: MemEnt, key: [u8], p1: u64, p2: u64, trailer: u64) -> std.Ordering {
-    if e.prefix_be != p1 { return if e.prefix_be < p1 { std.Ordering.Less } else { std.Ordering.Greater } }
-    if e.prefix2_be != p2 { return if e.prefix2_be < p2 { std.Ordering.Less } else { std.Ordering.Greater } }
-    ent_cmp_key_tie(chunks, e, key, trailer)
+priv fn ent_cmp_key(chunks: [std.bytes.Bytes], e: MemEnt, key: [u8], aim: MemAim) -> std.Ordering {
+    if e.prefix_be != aim.prefix_be { return if e.prefix_be < aim.prefix_be { std.Ordering.Less } else { std.Ordering.Greater } }
+    if e.group == aim.group && e.prefix2_be != aim.prefix2_be {
+        return if e.prefix2_be < aim.prefix2_be { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    ent_cmp_key_tie(chunks, e, key, aim.trailer)
 }
 
 /// First slot in a sorted leaf whose entry is not less than the target.
 @inline(always)
-priv fn leaf_lower(chunks: [std.bytes.Bytes], ents: [MemEnt], key: [u8], p1: u64, p2: u64, trailer: u64) -> u64 {
+priv fn leaf_lower(chunks: [std.bytes.Bytes], ents: [MemEnt], key: [u8], aim: MemAim) -> u64 {
     let lo: u64 = 0u64
     let hi: u64 = ents.len
     while lo < hi {
         let mid: u64 = (lo + hi) / 2u64
-        if ent_cmp_key(chunks, ents[mid], key, p1, p2, trailer) is std.Ordering.Less {
+        if ent_cmp_key(chunks, ents[mid], key, aim) is std.Ordering.Less {
             lo = mid + 1u64
         } else {
             hi = mid
@@ -149,12 +161,12 @@ priv fn leaf_lower(chunks: [std.bytes.Bytes], ents: [MemEnt], key: [u8], p1: u64
 
 /// The index gives the last page starting at or before the target (or page zero).
 @inline(always)
-priv fn index_floor(s: MemShard, chunks: [std.bytes.Bytes], key: [u8], p1: u64, p2: u64, tr: u64) -> u64 {
+priv fn index_floor(s: MemShard, chunks: [std.bytes.Bytes], key: [u8], aim: MemAim) -> u64 {
     let lo = 0u64
     let hi = s.pages.len()
     while lo < hi {
         let mid = (lo + hi) / 2u64
-        if ent_cmp_key(chunks, s.pages[mid].first, key, p1, p2, tr) is std.Ordering.Greater {
+        if ent_cmp_key(chunks, s.pages[mid].first, key, aim) is std.Ordering.Greater {
             hi = mid
         } else {
             lo = mid + 1u64
@@ -166,18 +178,18 @@ priv fn index_floor(s: MemShard, chunks: [std.bytes.Bytes], key: [u8], p1: u64, 
 /// Lower bound inside the selected page. An insertion can use its one-past-end slot; a
 /// reader instead advances to the start of the next page in that case.
 @inline(always)
-priv fn shard_slot(s: MemShard, chunks: [std.bytes.Bytes], key: [u8], p1: u64, p2: u64, tr: u64) -> (u64, u64) {
-    let li = index_floor(s, chunks, key, p1, p2, tr)
+priv fn shard_slot(s: MemShard, chunks: [std.bytes.Bytes], key: [u8], aim: MemAim) -> (u64, u64) {
+    let li = index_floor(s, chunks, key, aim)
     let page = s.pages[li]
     let entries = s.entries.view_of()
-    let pos = leaf_lower(chunks, entries[page.base..page.base + page.len], key, p1, p2, tr)
+    let pos = leaf_lower(chunks, entries[page.base..page.base + page.len], key, aim)
     (li, pos)
 }
 
 @inline(always)
-priv fn shard_lower(s: MemShard, chunks: [std.bytes.Bytes], key: [u8], p1: u64, p2: u64, tr: u64) -> (u64, u64) {
+priv fn shard_lower(s: MemShard, chunks: [std.bytes.Bytes], key: [u8], aim: MemAim) -> (u64, u64) {
     if s.pages.is_empty() { return (NIL_LEAF, 0u64) }
-    let (li, pos) = shard_slot(s, chunks, key, p1, p2, tr)
+    let (li, pos) = shard_slot(s, chunks, key, aim)
     if pos < s.pages[li].len { return (li, pos) }
     if li + 1u64 < s.pages.len() { return (li + 1u64, 0u64) }
     (NIL_LEAF, 0u64)
@@ -199,7 +211,8 @@ priv fn add_page(mut s: MemShard, li: u64, first: MemEnt, len: u64) -> u64 {
     base
 }
 
-priv fn insert_entry(mut s: MemShard, chunks: [std.bytes.Bytes], e: MemEnt, key: [u8], tr: u64) {
+priv fn insert_entry(mut s: MemShard, chunks: [std.bytes.Bytes], e: MemEnt, key: [u8], trailer: u64) {
+    let aim: MemAim = MemAim { prefix_be: e.prefix_be, prefix2_be: e.prefix2_be, group: e.group, trailer }
     let count = s.pages.len()
     if count == 0u64 {
         let _ = add_page(mut s, 0u64, e, 1u64)
@@ -207,7 +220,7 @@ priv fn insert_entry(mut s: MemShard, chunks: [std.bytes.Bytes], e: MemEnt, key:
     }
     let tail = s.pages[count - 1u64]
     let last = s.entries[tail.base + tail.len - 1u64]
-    if ent_cmp_key(chunks, last, key, e.prefix_be, e.prefix2_be, tr) is std.Ordering.Less {
+    if ent_cmp_key(chunks, last, key, aim) is std.Ordering.Less {
         if tail.len == LEAF_CAP {
             let _ = add_page(mut s, count, e, 1u64)
         } else {
@@ -216,7 +229,7 @@ priv fn insert_entry(mut s: MemShard, chunks: [std.bytes.Bytes], e: MemEnt, key:
         }
         return
     }
-    let (li, pos) = shard_slot(s, chunks, key, e.prefix_be, e.prefix2_be, tr)
+    let (li, pos) = shard_slot(s, chunks, key, aim)
     let page = s.pages[li]
     if page.len == LEAF_CAP {
         let mid = LEAF_CAP / 2u64
@@ -260,10 +273,12 @@ pub fn MemTable.put(mut m: MemTable, user_key: [u8], seq: u64, kind: ValueKind, 
     m.chunks[i].push_u64_le(trailer)
     m.chunks[i].push_bytes(user_key)
     m.chunks[i].push_bytes(val)
-    let e = MemEnt { prefix_be: p1, prefix2_be: p2, chunk: i.to_u32(), rec_off }
+    let known: u64 = m.groups.count
+    let group: u32 = m.groups.find_or_add(user_key)
+    let e = MemEnt { prefix_be: p1, prefix2_be: p2, chunk: i.to_u32(), rec_off, group }
     insert_entry(mut m.shards[shard_of(user_key)], m.chunks.view_of(), e, user_key, trailer)
-    // Charge a 24-byte slot at roughly 75% occupancy, including the page directory.
-    m.total_bytes += rec_bytes + 32u64
+    // Charge a 32-byte slot at roughly 75% occupancy, including the page directory, and 64 bytes for a new group.
+    m.total_bytes += rec_bytes + 43u64 + 64u64 * (m.groups.count - known)
     m.total_entries = m.total_entries + 1u64
 }
 
@@ -290,12 +305,14 @@ priv fn mem_get_packed_into(m: MemTable, user_key: [u8], key_hash: u64, key_be: 
     if m.total_entries == 0u64 { return HIT_MISSING }
     let si: u64 = key_hash & 3u64
     let p2: u64 = key_prefix2_be(user_key)
+    let group: u32 = m.groups.find(user_key)
+    if group == NO_SUCH_GROUP { return HIT_MISSING }
     let eff_seq: u64 = if snap_seq > MAX_SEQ { MAX_SEQ } else { snap_seq }
     let want_tr: u64 = (eff_seq ^ MAX_SEQ) << 8u64
-    let (li0, pos0) = shard_lower(m.shards[si], m.chunks.view_of(), user_key, key_be, p2, want_tr)
+    let (li0, pos0) = shard_lower(m.shards[si], m.chunks.view_of(), user_key, MemAim { prefix_be: key_be, prefix2_be: p2, group, trailer: want_tr })
     if li0 == NIL_LEAF { return HIT_MISSING }
     let node: MemEnt = m.shards[si].entries[m.shards[si].pages[li0].base + pos0]
-    if node.prefix_be != key_be || node.prefix2_be != p2 { return HIT_MISSING }
+    if node.prefix_be != key_be || node.prefix2_be != p2 || node.group != group { return HIT_MISSING }
     let slab = m.chunks[node.chunk.to_u64()].view_of()
     let off = node.rec_off.to_u64()
     let klen: u64 = std.bytes.load_u32_le(slab, off).to_u64()
@@ -322,9 +339,8 @@ pub fn MemTable.get_into(m: MemTable, user_key: [u8], snap_seq: u64, mut out: st
 }
 
 pub fn MemIter.new() -> MemIter {
-    let empty: MemEnt = MemEnt { prefix_be: 0u64, prefix2_be: 0u64, chunk: 0u32, rec_off: 0u32 }
     MemIter {
-        leaf: [NIL_LEAF; 4], pos: [0u64; 4], head: [empty, empty, empty, empty],
+        leaf: [NIL_LEAF; 4], pos: [0u64; 4], head: [NO_ENT, NO_ENT, NO_ENT, NO_ENT],
         active: 0u64, valid: false,
         chunk: 0u64, key_off: 0u64, val_off: 0u64, val_end: 0u64,
         cur_seq: 0u64, cur_kind: ValueKind.Put, cur_prefix_be: 0u64,
@@ -359,7 +375,7 @@ priv fn mem_iter_load_head(mut it: MemIter, m: MemTable, s: u64) {
 @overflow(wrap)
 priv fn mem_iter_pick(mut it: MemIter, m: MemTable) fails { Error } {
     let best_s: u64 = MEM_SHARDS
-    let best: MemEnt = MemEnt { prefix_be: 0u64, prefix2_be: 0u64, chunk: 0u32, rec_off: 0u32 }
+    let best: MemEnt = NO_ENT
     for s in 0u64..MEM_SHARDS {
         if it.leaf[s] == NIL_LEAF { continue }
         let e = it.head[s]
@@ -399,10 +415,10 @@ pub fn MemIter.seek_first(mut it: MemIter, m: MemTable) fails { Error } {
 }
 
 pub fn MemIter.seek(mut it: MemIter, m: MemTable, target: [u8]) fails { Error } {
-    let p1: u64 = key_prefix_be(target)
-    let p2: u64 = key_prefix2_be(target)
+    // Without a group of its own it is compared by whole keys where the first 8 bytes don't tell.
+    let aim: MemAim = MemAim { prefix_be: key_prefix_be(target), prefix2_be: key_prefix2_be(target), group: m.groups.find(target), trailer: 0u64 }
     for s in 0u64..MEM_SHARDS {
-        let (li, pi) = shard_lower(m.shards[s], m.chunks.view_of(), target, p1, p2, 0u64)
+        let (li, pi) = shard_lower(m.shards[s], m.chunks.view_of(), target, aim)
         it.leaf[s] = li
         it.pos[s] = pi
         mem_iter_load_head(mut it, m, s)

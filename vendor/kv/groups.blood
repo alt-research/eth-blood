@@ -1,0 +1,91 @@
+/// Keys that begin alike, for the table in memory. The entries there are ordered by the first bytes of their keys, which they have with
+/// them. If many keys agree in these, each step of a search has to fetch a whole key from somewhere else. A client's keys do: thousands
+/// of them begin with the same account. So all keys of more than 33 bytes with the same first 33 are a group with a number, and the
+/// entries have that number and the 8 bytes after the first 33. The numbers say nothing about the order of groups.
+namespace kv
+
+/// One byte for the kind of the key, and 32 for whose it is
+priv const GROUP_LEN: u64 = 33u64
+/// A search that takes more steps than this makes the groups change their places. By chance this doesn't happen. Somebody who chooses his
+/// keys so that they meet would have to do so for the next places at the same time.
+priv const MOST_GROUP_STEPS: u64 = 128u64
+/// The number of a group that no entry has
+priv const NO_SUCH_GROUP: u32 = 0xffff_ffffu32
+
+struct Groups {
+    /// The first bytes of the group with the number `i + 1`, from `i * GROUP_LEN` on
+    priv firsts: std.bytes.Bytes,
+    priv count: u64,
+    /// The upper half of a group's hash and its number, or 0. The lower half says where the search begins.
+    priv places: Vec<u64>,
+    priv salt: u64,
+}
+
+fn Groups.new() -> Groups { Groups { firsts: std.bytes.Bytes.new(), count: 0u64, places: Vec.new<u64>(), salt: 0u64 } }
+
+fn Groups.clear(mut g: Groups) {
+    g.firsts.clear()
+    g.count = 0u64
+    g.places = Vec.new<u64>()
+}
+
+@inline
+@overflow(wrap)
+priv fn Groups.is_at(g: Groups, number: u64, first: [u8]) -> bool {
+    std.bytes.eq(g.firsts.view_range((number - 1u64) * GROUP_LEN, number * GROUP_LEN), first)
+}
+
+/// The group's number, or 0 if it isn't there, and then its place and how many steps it took to find that
+@overflow(wrap)
+fn Groups.search(g: Groups, first: [u8], hash: u64) -> (u32, u64, u64) {
+    let mask: u64 = g.places.len() - 1u64
+    let at: u64 = hash & mask
+    let steps: u64 = 0u64
+    loop {
+        let it: u64 = g.places[at]
+        if it == 0u64 { return (0u32, at, steps) }
+        if (it ^ hash) >> 32u64 == 0u64 && g.is_at(it & 0xffff_ffffu64, first) { return ((it & 0xffff_ffffu64).to_u32(), at, steps) }
+        at = (at + 1u64) & mask
+        steps += 1u64
+    }
+}
+
+/// The number of a key's group: 0 if the key is too short for one, and [[NO_SUCH_GROUP]] if no key of its group is there
+@inline
+fn Groups.find(g: Groups, key: [u8]) -> u32 {
+    if key.len <= GROUP_LEN { return 0u32 }
+    if g.count == 0u64 { return NO_SUCH_GROUP }
+    let first: [u8] = key[0u64..GROUP_LEN]
+    let (number, _, _) = g.search(first, std.hash.wyhash(first, g.salt))
+    if number == 0u32 { NO_SUCH_GROUP } else { number }
+}
+
+/// The same, but a new group gets a number.
+fn Groups.find_or_add(mut g: Groups, key: [u8]) -> u32 {
+    if key.len <= GROUP_LEN { return 0u32 }
+    let first: [u8] = key[0u64..GROUP_LEN]
+    // At most half of the places are taken.
+    if 2u64 * (g.count + 1u64) > g.places.len() { g.move_to(if g.places.is_empty() { 64u64 } else { 2u64 * g.places.len() }) }
+    let hash: u64 = std.hash.wyhash(first, g.salt)
+    let (number, at, steps) = g.search(first, hash)
+    if number != 0u32 { return number }
+    g.count += 1u64
+    g.firsts.push_bytes(first)
+    g.places[at] = hash & 0xffff_ffff_0000_0000u64 | g.count
+    if steps > MOST_GROUP_STEPS {
+        g.salt += 1u64
+        g.move_to(g.places.len())
+    }
+    g.count.to_u32()
+}
+
+/// Gives all groups new places. There are `size` places, a power of 2.
+priv fn Groups.move_to(mut g: Groups, size: u64) {
+    g.places = Vec.filled<u64>(size, 0u64)
+    for i: u64 in 0u64..g.count {
+        let first: [u8] = g.firsts.view_range(i * GROUP_LEN, (i + 1u64) * GROUP_LEN)
+        let hash: u64 = std.hash.wyhash(first, g.salt)
+        let (_, at, _) = g.search(first, hash)
+        g.places[at] = hash & 0xffff_ffff_0000_0000u64 | (i + 1u64)
+    }
+}
