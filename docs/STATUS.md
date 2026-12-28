@@ -9,19 +9,21 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 | Tries that change a little at a time | Works. Random changes give the root, and leave exactly the nodes, of a trie made at once |
 | State on disk, back and forward | Works against a model in memory |
 | Power cuts and write errors at each write to a simulated disk, which may keep any part of what wasn't synced | The state is always that of a block, and at most the block that was being written is lost |
-| Real kills | 1,200 with SIGKILL at random moments, in 8 stores of about 300 blocks: sound after each (`tools/crash.sh`) |
+| Real kills | 700 with SIGKILL at random moments, in 14 stores of about 100 blocks, with the weaker sync and the housekeeping that a client is meant to use: sound after each (`tools/crash.sh`). Before that, 1,200 with the strictest sync |
+| A database with something wrong in it | `Broken`, never an invalid block and never a built block with a wrong root. Tried with single wrong entries in the tables of accounts, slots and nodes |
 | Import of blocks | All official tests of blocks for Osaka, BPO1 and BPO2 (tests@v21.0.3) on a database in memory: 17,867 passed, 0 failed, 0 skipped. After each test the whole database was compared with tries made anew, and the head went back to the first block and on again |
 | Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes. In 9 tests with a block of the largest size a transaction is left out, since the builder keeps a few bytes free |
 | Reorganizations | In the same tests a block without transactions is put beside each valid block, and then the block itself |
 | Real blocks of the main network, each with a witness and no state | 147 blocks from 26,687,119 on. All 147 come out as their headers say, with the root of the state. Yet none counts as valid: the EVM looks for accounts that it doesn't read, a witness lacks those, and nobody can tell the two apart yet |
 | The same 147 blocks, one after the other through the database, which gets the parts of the state from the witnesses (`apps/replay`) | All 147 come to the root that their headers say. Going back isn't possible there, since no witness has the nodes for it |
-| Speed | Bad for real blocks: about 1.2 s on average and up to 5 s, measured roughly, with 15 programs at a time. A transaction runs again for each thing that it finds only on its way, with all its precompiled contracts: 1,087 runs for a block on average |
+| Speed | Bad for real blocks: 396 ms on average for 16 of them on a laptop (462 ms before the last changes, measured in turns), and more than a second on a busy server. A transaction runs again for each thing that it finds only on its way, with all its precompiled contracts: about 1,060 runs for a block. If all state is known before the clock starts, the same 16 take 64 ms. That is a hint of what is left without the repeats, not a result: the run beforehand also makes the codes ready |
 | Reading state that wasn't loaded | Noticed. With that rule taken out, 6,319 of the same tests fail |
 
 ### Next
 
 1. State that the EVM asks for while it runs, instead of running again
-2. Speed of everything else
+2. The client (`pkg/live`) should open its store with `store.settings()`, call `Store.rest` when it has answered, and import with `read_with_tasks` and `put_ready`. The settings without `rest` would make single blocks wait longer
+3. Speed of everything else
 
 ### Not tested
 

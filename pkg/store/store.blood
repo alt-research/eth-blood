@@ -244,7 +244,8 @@ pub fn Store.root_after(mut s: Store, move changes: state.Changes) -> uint.U256
     needs { std.sys.Fs } fails { kv.Error, Broken } {
     let trie = mpt.Trie.new(s.head.root)
     let nodes: Vec<state.NodeChanges> = []
-    try { changes.apply(mut trie, mut nodes) { owner, m => read_node(mut s.db, owner, m)? }? } catch {
+    // Nobody can compare this root with another one, so all nodes have to be the right ones.
+    try { changes.apply(mut trie, mut nodes) { owner, m => read_sound_node(mut s.db, owner, m)? }? } catch {
         mpt.BadNode { } => fail Broken { what: .Node }
         state.Unfit { } => fail Broken { what: .Changes }
         it => fail it
@@ -313,6 +314,31 @@ priv fn read_node(mut db: kv.KvDb, owner: Option<uint.U256>, m: mpt.Missing) -> 
     db.get(node_key(owner, m.place))? ?? fail Broken { what: .Node }
 }
 
+/// The same, if it has the hash that it should have
+priv fn read_sound_node(mut db: kv.KvDb, owner: Option<uint.U256>, m: mpt.Missing) -> Vec<u8>
+    needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let bytes = read_node(mut db, owner, m)?
+    if evm.keccak(bytes) != m.hash { fail Broken { what: .Node } }
+    bytes
+}
+
+/// Fails if the database is at fault for a wrong root. For that, everything is done once more and compared with hashes:
+/// what was there before, and the nodes that the changes need, some of which only stand beside a key that goes.
+priv fn Store.confirm(mut s: Store, mut changes: state.Changes) needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let root = s.head.root
+    try {
+        let is_sound = changes.confirm(root) { owner, m => read_sound_node(mut s.db, owner, m)? }?
+        if !is_sound { fail Broken { what: .Node } }
+        let trie = mpt.Trie.new(root)
+        let nodes: Vec<state.NodeChanges> = []
+        let _ = changes.apply(mut trie, mut nodes) { owner, m => read_sound_node(mut s.db, owner, m)? }?
+    } catch {
+        mpt.BadNode { } => fail Broken { what: .Node }
+        state.Unfit { } => fail Broken { what: .Changes }
+        it => fail it
+    }
+}
+
 /// Makes the changes, and says that the state is now the one after `to`: all of it at once, or nothing. If the block is
 /// new, its changes are written too.
 priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move batch: kv.WriteBatch, is_new: bool)
@@ -329,11 +355,7 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
     }
     if root != to.root {
         // Before a block gets the blame, the database has to show that it isn't the one that is wrong.
-        let old = s.head.root
-        let is_sound = try {
-            changes.confirm(old) { owner, m => read_node(mut s.db, owner, m)? }?
-        } catch { mpt.BadNode { } => false, it => fail it }
-        if !is_sound { fail Broken { what: .Node } }
+        s.confirm(mut changes)?
         fail OtherRoot { root }
     }
     // Only now do the changes name the new roots of the slots.
