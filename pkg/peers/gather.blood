@@ -47,12 +47,17 @@ priv struct Gather {
     /// The headers down from the block whose state is wanted, and the block itself
     ancestors: Vec<Vec<u8>>
     block: Option<Vec<u8>>
-    /// Headers before those of `ancestors` down to the finalized block, the last one first
-    older: Vec<Vec<u8>>
-    older_hashes: std.Map<uint.U256, u64>
-    next_older: Option<u64>
-    misses: u64
+    older: Older
     said: u64
+}
+
+/// Headers before those of `ancestors` down to the finalized block, the last one first
+struct Older {
+    headers: Vec<Vec<u8>> = []
+    hashes: std.Map<uint.U256, u64> = std.Map.new()
+    /// When to ask for more, or nothing while a question is under way
+    next: Option<u64> = .Some(0)
+    misses: u64 = 0
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -148,8 +153,7 @@ pub fn Office.gather(o: Office)
         for _ in 0..2 {
             let g = Gather {
                 s: snap.Sync.open(secret_bytes()?)?, road: Road { trail: snap.Trail.new(), others: [], turn: 0, next: .Some(0), finalized: [0; 32] },
-                next_body: .Some(0), ancestors: [], block: .None, older: [], older_hashes: std.Map.new(),
-                next_older: .Some(0), misses: 0, said: now_ms(),
+                next_body: .Some(0), ancestors: [], block: .None, older: Older { }, said: now_ms(),
             }
             std.sys.Stdio.eprintln("fetching the state from other nodes: ${says(g.s.numbers())}")
             o.begin_mail()
@@ -218,7 +222,7 @@ priv fn Office.gather_with(o: Office, mut g: Gather, osaka: u64, jobs: std.sync.
         g.s.pass_jobs(jobs, done, now)?
         g.say(now)
         if g.s.phase() == .Over && g.block is .Some(block) && g.s.target() is .Some(target) && g.older_parent() is .None {
-            let headers = std.mem.take(mut g.older)
+            let headers = std.mem.take(mut g.older.headers)
             headers.reverse()
             for it in g.ancestors { headers.push(it.clone()) }
             Ground.finish(rpc.Place { hash: target.hash, number: target.number }, target.root, headers, block)?
@@ -278,7 +282,10 @@ priv fn Gather.read(mut g: Gather, move it: Letter, now: u64) needs { snap.Stock
         .Reply { id, reply } => {
             if id == HEADERS_ID { return g.road.read(move reply, now) }
             if id == BODY_ID { return g.read_body(move reply, now) }
-            if id == OLDER_ID { return g.read_older(move reply, now) }
+            if id == OLDER_ID {
+                let first: Vec<u8> = if g.ancestors.is_empty() { [] } else { g.ancestors[0].clone() }
+                return g.older.read(move reply, g.missing(), first, now)
+            }
             if move reply is .Some(it) { g.s.take(id, move it, now)? } else { g.s.fail_question(id) }
         }
     }
@@ -304,8 +311,8 @@ priv fn Gather.choose_target(mut g: Gather, osaka: u64) {
     g.road.trail.forget(new.number)
     g.ancestors = move headers
     g.block = .None
-    g.older = []
-    g.older_hashes = std.Map.new()
+    g.older.headers = []
+    g.older.hashes = std.Map.new()
     g.s.aim(new)
 }
 
@@ -320,42 +327,47 @@ priv fn Gather.ask_for_block(mut g: Gather, mut orders: Vec<snap.Order>, now: u6
     }
 }
 
-/// The hash of the next older header, as long as the finalized block isn't among those here
-priv fn Gather.older_parent(g: Gather) -> Option<[u8; 32]> {
-    let wanted = g.road.finalized
-    if wanted == [0; 32] || g.ancestors.is_empty() { return .None }
+/// The finalized block, or zeros if it is among the headers here or if there is none
+priv fn Gather.missing(g: Gather) -> [u8; 32] { if g.road.trail.has(g.road.finalized) { [0; 32] } else { g.road.finalized } }
+
+/// The hash of the next older header, if one is needed
+priv fn Gather.older_parent(g: Gather) -> Option<[u8; 32]> { if g.ancestors.is_empty() { .None } else { g.older.parent(g.missing(), g.ancestors[0]) } }
+
+/// The hash of the next header, as long as `wanted` isn't among those here. `first` is the header after all of them.
+fn Older.parent(o: Older, wanted: [u8; 32], first: [u8]) -> Option<[u8; 32]> {
     // It moves on now and then, so it can be any of them.
-    if g.older_hashes.lookup(word_of(wanted)) is .Some(_) || g.road.trail.has(wanted) { return .None }
-    if g.older.len() >= MOST_OLDER || g.misses >= MOST_MISSES { return .None }
-    let last: [u8] = if g.older.is_empty() { g.ancestors[0] } else { g.older[g.older.len() - 1] }
+    if wanted == [0; 32] || o.hashes.lookup(word_of(wanted)) is .Some(_) { return .None }
+    if o.headers.len() >= MOST_OLDER || o.misses >= MOST_MISSES { return .None }
+    let last: [u8] = if o.headers.is_empty() { first } else { o.headers[o.headers.len() - 1] }
     let facts = net.read_facts(last) ?? return .None
     if facts.number == 0 || facts.parent == [0; 32] { return .None }
     .Some(facts.parent)
 }
 
+/// Takes the headers of an answer that belong here.
+fn Older.read(mut o: Older, move reply: Option<net.Reply>, wanted: [u8; 32], first: [u8], now: u64) {
+    let count = o.headers.len()
+    if move reply is .Some(.Headers(headers)) {
+        for it in headers {
+            let parent = o.parent(wanted, first) ?? break
+            if std.crypto.keccak256(it) != parent { break }
+            let _ = o.hashes.put(word_of(parent), o.headers.len())
+            o.headers.push(it.clone())
+        }
+    }
+    let is_useful = o.headers.len() > count
+    if !is_useful { o.misses += 1 }
+    o.next = .Some(if is_useful { now } else { now + ASK_AGAIN })
+}
+
 /// Adds the question for older headers, when everything else is here.
 priv fn Gather.ask_for_older(mut g: Gather, mut orders: Vec<snap.Order>, now: u64) {
     if g.s.phase() != .Over || g.block is .None { return }
-    if g.next_older is .Some(time) && time <= now && g.older_parent() is .Some(parent) && g.road.next_other() is .Some(conn) {
-        g.next_older = .None
+    if g.older.next is .Some(time) && time <= now && g.older_parent() is .Some(parent) && g.road.next_other() is .Some(conn) {
+        g.older.next = .None
         let question = wire.GetHeaders { id: 0, start: .Hash(parent), limit: OLDER_AT_ONCE, skip: 0, is_reverse: true }
         orders.push(snap.Order { conn, id: OLDER_ID, question: .Headers(question) })
     }
-}
-
-priv fn Gather.read_older(mut g: Gather, move reply: Option<net.Reply>, now: u64) {
-    let count = g.older.len()
-    if move reply is .Some(.Headers(headers)) {
-        for it in headers {
-            let parent = g.older_parent() ?? break
-            if std.crypto.keccak256(it) != parent { break }
-            let _ = g.older_hashes.put(word_of(parent), g.older.len())
-            g.older.push(it.clone())
-        }
-    }
-    let is_useful = g.older.len() > count
-    if !is_useful { g.misses += 1 }
-    g.next_older = .Some(if is_useful { now } else { now + ASK_AGAIN })
 }
 
 priv fn says(n: snap.Numbers) -> str {
