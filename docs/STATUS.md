@@ -54,9 +54,8 @@ Not done: nobody has audited `pkg/bn254`, and no fuzzing against other implement
 ### Next
 
 1. Mainnet blocks with witnesses as a mode of this runner, on `Chain.check_alone`
-2. The tests with payloads, and those with choices of the head (`reorg`, 83 for Osaka), through the Engine API itself
 
 ### Not tested
 
-- The Engine API and JSON-RPC themselves: the runner makes blocks out of the payloads
+- The Engine API itself: this runner makes blocks out of the payloads. `apps/enginetest` runs tests through the API
 - Forks before Osaka, and Amsterdam

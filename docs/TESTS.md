@@ -38,7 +38,7 @@ Step 2 isn't part of the official tests. None of them, for the forks here, has a
 
 - State tests: the fields of the transaction against its bytes, whether it is valid, the reason if not, gas, success, the hash of the logs, and the state root.
 - Tests of blocks: the first state root, whether each block is valid, the reason if not, and the hash of the last block. The hash covers the state root, the receipts, the gas and all else in the header.
-- Tests with payloads of the Engine API: also the block's hash, the hashes of the blobs, and the calls that have to fail with -32602. The Engine API itself isn't tested, since the runner builds the blocks from the payloads.
+- Tests with payloads of the Engine API: also the block's hash, the hashes of the blobs, and the calls that have to fail with -32602. The Engine API itself isn't tested here, since the runner builds the blocks from the payloads. `apps/enginetest` does that.
 
 A reason has to have the exact name that the test gives, or one of them if there are several.
 
