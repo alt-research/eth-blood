@@ -199,6 +199,24 @@ def moving(town, source, chain):
     town.leave(new)
 
 
+def imported(town, source, chain, raws):
+    """Blocks from files, the last of which is cut, and one that is invalid"""
+    folder = town.folder
+    blocks = [bytes.fromhex(it[2:]) for it in raws[:60]]
+    wrong = bytes.fromhex(spoil(raws[:61], 61)[0][60][2:])
+    for name, data in ("a", b"".join(blocks[:40])), ("b", wrong), ("c", b"".join(blocks[40:]) + raws[60][2:22].encode()):
+        with open("%s/%s.rlp" % (folder, name), "wb") as f:
+            f.write(data)
+    new = town.node("--import", ",".join("%s/%s.rlp" % (folder, it) for it in "abc"))
+    check("blocks from files", new.number() == 60 and new.reach(chain[59], 1) is not None, tail(new))
+    check("what was left out", "60 blocks from files, 2 left out" in tail(new), tail(new))
+    new.kill()
+    new.start()
+    check("the same files once more", new.number() == 60, tail(new))
+    check("and it goes on", new.give(chain[60]) == "VALID" and new.point(hash_of(chain[60])) == "VALID", tail(new))
+    town.leave(new)
+
+
 def killed(town, source, chain):
     new = town.node("--peers", source.name())
     name = new.name()
@@ -428,7 +446,7 @@ def main():
             source.choose(hash_of(chain[-1]))
             print("built %d blocks in %.1f s" % (LENGTH + 60, time.time() - begun))
             peer = options.get("--peer")
-            raws = [source.public("debug_getRawBlock", it["executionPayload"]["blockNumber"]) for it in chain] if peer else []
+            raws = [source.public("debug_getRawBlock", it["executionPayload"]["blockNumber"]) for it in chain]
             for name, run in [
                 ("fetch", lambda: fetch(town, source, chain)),
                 ("named", lambda: named(town, source, chain)),
@@ -436,6 +454,7 @@ def main():
                 ("held", lambda: held(town, source, chain)),
                 ("branches", lambda: branches(town, source, chain, other)),
                 ("killed", lambda: killed(town, source, chain)),
+                ("imported", lambda: imported(town, source, chain, raws)),
                 ("stops", lambda: stops(town, source, chain)),
                 ("lies", peer and (lambda: lies(town, peer, source, chain, raws))),
                 ("invalid", peer and (lambda: invalid(town, peer, source, chain, raws))),

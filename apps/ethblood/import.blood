@@ -1,0 +1,50 @@
+/// Blocks from files, before anybody else can ask for something
+namespace ethblood
+
+/// A file may not be longer than this. All of it is in memory at once.
+priv const LONGEST_FILE: u64 = 0x4000_0000
+
+/// Runs the blocks of files, whose names have commas between them. The blocks stand there one after the other as RLP. The last one
+/// that is valid becomes the head. What is wrong is said and left out: a chain with a broken block in it ends before that one.
+fn import_files(names: str) needs { rpc.Chain, std.sys.Fs, std.sys.Stdio } fails { NoStart } {
+    let last: Option<rpc.Place> = .None
+    let (good, bad): (u64, u64) = (0, 0)
+    for file in std.text.split(names, ",") {
+        if file.is_empty() { continue }
+        let bytes = std.sys.Fs.read_regular_bounded(file, LONGEST_FILE) ?? fail NoStart { why: "$file can't be read" }
+        let all = wire.as_list(bytes.view_of())
+        let l = wire.List.open(all) ?? fail NoStart { why: "$file has no blocks" }
+        while !l.is_done() {
+            let block = l.raw() ?? {
+                std.sys.Stdio.eprintln("$file ends in the middle of a block")
+                bad += 1
+                break
+            }
+            let header = rpc.header_bytes(block) ?? {
+                std.sys.Stdio.eprintln("$file has something else than blocks")
+                bad += 1
+                break
+            }
+            bad += 1
+            let read = rpc.read_header(header) ?? continue
+            let place = rpc.Place { hash: evm.keccak(header), number: read.number }
+            let imported = rpc.Chain.import(block) ?? fail NoStart { why: "the database has a fault" }
+            match imported {
+                .Valid => {
+                    last = .Some(place)
+                    good += 1
+                    bad -= 1
+                }
+                .Kept => {}
+                .Invalid { why, .. } => std.sys.Stdio.eprintln("block ${place.number} ${rpc.word(place.hash)} is invalid: $why")
+                .NotChecked(why) => std.sys.Stdio.eprintln("block ${place.number} ${rpc.word(place.hash)} isn't checked: $why")
+            }
+        }
+    }
+    let .Some(head) = last else { return }
+    let old = rpc.Chain.heads()
+    try { rpc.Chain.set_heads(rpc.Heads { head, safe: old.safe, finalized: old.finalized })? } catch {
+        rpc.Unavailable { why } => fail NoStart { why }
+    }
+    std.sys.Stdio.eprintln("$good blocks from files, $bad left out, and the head is block ${head.number}")
+}

@@ -5,7 +5,7 @@ blood build ethblood.main --lto full -o ethblood
 ./ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex
 ```
 
-This starts the client on a network that begins with Osaka. The genesis file has Geth's format, and `apps/ethblood/dev-genesis.json` is an example. It listens on 127.0.0.1 only: port 8551 is for the consensus client (`--engine-port`), port 8545 for everybody else on this machine (`--port`). If there is no file with the secret, one is made that only its owner can read. `--gas-limit` is what the blocks that it builds aim at, 60 million if it isn't given.
+This starts the client on a network that begins with Osaka. The genesis file has Geth's format, and `apps/ethblood/dev-genesis.json` is an example. It listens on 127.0.0.1 only: port 8551 is for the consensus client (`--engine-port`), port 8545 for everybody else on this machine (`--port`). If there is no file with the secret, one is made that only its owner can read. `--gas-limit` is what the blocks that it builds aim at, 60 million if it isn't given. `--import FILE,FILE` runs the blocks of files before the ports open, as RLP one after the other. What is wrong in them is said on standard error and left out.
 
 A block whose parent isn't here gets `SYNCING`. Once `forkchoiceUpdated` names it or one after it, the client fetches what is missing from other nodes, see [NET.md](NET.md#in-the-client).
 

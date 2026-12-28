@@ -132,5 +132,5 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 
 ### Not tested
 
-- A public network, and other clients than eth-rattle
+- A public network, and other clients than eth-rattle and Geth
 - `eth/69` and `eth/70` with another client, IPv6 with real sockets, speed, and long runs
