@@ -5,7 +5,12 @@
 
 The network of FOLDER runs already. After each event it waits until all nodes have the same chain, and says how long that took. It reads
 the head of each node every second, and counts there how often a node left a branch, and how many blocks of it. If the nodes don't agree
-after --minutes-apart, it ends, since each further event would only hide the cause. At the end it compares all nodes with the last one.
+after --minutes-apart, it ends, since each further event would only hide the cause. Each minute that nodes are apart, it says who is
+connected to whom. At the end it compares all nodes with the last one.
+
+Nothing happens to nodes 3 and up but cuts of the last one. The memory of each execution client is written down every ten minutes, with the
+time since it started: one that is killed again and again says nothing about how the memory grows. How long Teku took to make an old state
+again is read from its output.
 SETUP is the file trusted_setup.txt of c-kzg-4844.
 """
 import argparse
@@ -13,6 +18,7 @@ import collections
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -49,6 +55,8 @@ class Run:
         self.slow, self.longest = [0] * self.count, [0.0] * self.count
         self.is_over = False
 
+        self.memory = collections.defaultdict(list)
+
     def port(self, i):
         return 20545 + 1000 * i
 
@@ -62,6 +70,61 @@ class Run:
         return done.stdout
 
     # What the nodes say
+
+    def who(self):
+        """Who is connected to whom right now"""
+        names = {}
+        for i in range(1, self.count + 1):
+            it = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "ebl-%d-box" % i], capture_output=True, text=True)
+            names[it.stdout.strip()] = i
+        out = []
+        for i in range(1, self.count + 1):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:%d/eth/v1/node/peers" % (20052 + 1000 * i), timeout=5) as answer:
+                    all = json.load(answer)["data"]
+                places = [(re.search(r"/ip4/([0-9.]+)", it.get("last_seen_p2p_address") or ""), it["state"]) for it in all]
+                seen = sorted({names.get(ip[1], ip[1]) for ip, state in places if ip and state == "connected"}, key=str)
+                blind = " and %d without an address" % sum(state == "connected" and not ip for ip, state in places) if any(not ip for ip, _ in places) else ""
+                it = "consensus %s%s" % (seen, blind)
+            except (OSError, ValueError, KeyError) as why:
+                it = "consensus client: %s" % type(why).__name__
+            try:
+                it += ", execution %d" % int(ask(self.port(i), "net_peerCount"), 16)
+            except (OSError, ValueError, TypeError) as why:
+                it += ", execution client: %s" % type(why).__name__
+            out.append("%d: %s" % (i, it))
+        return "; ".join(out)
+
+    def weigh(self):
+        """Writes down how much memory each execution client has every ten minutes."""
+        while not self.is_over:
+            line = []
+            for i in range(1, self.count + 1):
+                it = subprocess.run(["docker", "inspect", "-f", "{{.State.Pid}} {{.State.StartedAt}}", "ebl-%d-el" % i], capture_output=True, text=True)
+                try:
+                    pid = it.stdout.split()[0]
+                    with open("/proc/%s/status" % pid) as f:
+                        own = int(re.search(r"RssAnon:\s+(\d+)", f.read())[1]) // 1024
+                    with open("/proc/%s/stat" % pid) as f, open("/proc/uptime") as now:
+                        up = float(now.read().split()[0]) - int(f.read().rsplit(")", 1)[1].split()[19]) / os.sysconf("SC_CLK_TCK")
+                    self.memory[i].append((round(time.time() - self.begun), round(up), own))
+                    line.append("%d: %d MB (up %d min)" % (i, own, up / 60))
+                except (OSError, IndexError, TypeError, ValueError):
+                    line.append("%d: not there" % i)
+            self.say("    memory of the execution clients: " + ", ".join(line))
+            for _ in range(600):
+                if self.is_over:
+                    return
+                time.sleep(1)
+
+    def rebuilt(self):
+        """How long Teku took to make old states again"""
+        out = []
+        for i, kind in enumerate(self.kinds, 1):
+            if kind.endswith("/teku"):
+                said = subprocess.run(["docker", "logs", "ebl-%d-cl" % i], capture_output=True, text=True, errors="replace")
+                out += ["node %d: %s" % (i, line[:260]) for line in (said.stdout + said.stderr).split("\n") if re.search("[Rr]egenerat|[Rr]ebuil[dt]", line)]
+        return out
 
     def head(self, i):
         try:
@@ -132,6 +195,7 @@ class Run:
             if passed > notice:
                 notice += 60
                 self.say("  still apart after %d s: %s" % (passed, [h and (h[0], h[1][:10], h[2]) for h in heads]))
+                self.say("    connected: " + self.who())
             if passed > self.most_apart:
                 raise Apart("%s: %s" % (what, heads))
             self.traffic()
@@ -163,6 +227,7 @@ class Run:
             self.net("go", i, "el")
         self.wait(seconds / 2)
         self.say("  heads apart: %s" % [h and (h[0], h[1][:10]) for h in map(self.head, range(1, self.count + 1))])
+        self.say("    connected: " + self.who())
         self.net("join")
 
     def kill(self, i, seconds, *parts):
@@ -224,6 +289,12 @@ class Run:
         for i, turns in enumerate(self.turns):
             self.say("node %d (%s): left a branch %d times (blocks left: times) %s, went back without another branch %s, longest answer %.2f s, %d over 0.5 s" % (
                 i + 1, self.kinds[i], sum(turns.values()), dict(sorted(turns.items())), dict(sorted(self.back[i].items())), self.longest[i], self.slow[i]))
+        for i, all in sorted(self.memory.items()):
+            self.say("node %d (%s): memory in MB, by minutes since it started: %s" % (i, self.kinds[i - 1], ", ".join("%d: %d" % (up / 60, own) for _, up, own in all)))
+        found = self.rebuilt()
+        self.say("Teku made old states again %d times" % len(found))
+        for line in found[:30]:
+            self.say("  " + line)
 
 
 def main():
@@ -238,6 +309,7 @@ def main():
     run = Run(a.folder, a.setup, a.seconds, a.seed, a.minutes_apart, a.only_cuts)
     for i in range(1, run.count + 1):
         threading.Thread(target=run.watch, args=(i,), daemon=True).start()
+    threading.Thread(target=run.weigh, daemon=True).start()
     is_good = True
     try:
         run.play()
