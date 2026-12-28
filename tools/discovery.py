@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Lets real clients find each other with only one discovery protocol. Each knows one node's record at the start, and in the end all have
-to be connected with all. Run it in a place without a network, such as tools/discovery.sh makes: everything is at 127.0.0.1.
+to be connected with all. Run it in a place without a network, such as tools/discovery.sh makes: everything is on this machine.
 
-    tools/discovery.py ./ethblood GENESIS FOLDER [--geth ./geth] [v4|v5|on ..]
+    tools/discovery.py ./ethblood GENESIS FOLDER [--geth ./geth] [v4|v5|on|v4-6|v5-6|on-6 ..]
 
-With `on`, clients use both protocols. With Geth, it is tried in both roles: as the node that everybody knows, and as two of those that
+With `on`, clients use both protocols. With `-6`, they have only IPv6 addresses. With Geth, it is tried in both roles: as the node that everybody knows, and as two of those that
 look for others.
 """
 import concurrent.futures
@@ -32,6 +32,7 @@ class Node:
 
     def __init__(self, folder, port, version, first):
         self.folder, self.rpc, self.listen = folder, port, port + 1
+        version, _, self.six = version.partition("-")
         os.makedirs(folder)
         self.log = folder + "/log.txt"
         self.process = subprocess.Popen(self.command(version, first), stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
@@ -50,6 +51,9 @@ class Node:
         to = urllib.request.Request("http://127.0.0.1:%d" % self.rpc, body, {"content-type": "application/json"})
         return json.loads(urllib.request.urlopen(to, timeout=5).read())["result"]
 
+    def place(self):
+        return "[::1]" if self.six else "127.0.0.1"
+
     def peers(self):
         return {it["enode"].split("@")[0] for it in self.ask("admin_peers")}
 
@@ -57,7 +61,8 @@ class Node:
 class Blood(Node):
     def command(self, version, first):
         out = [PROGRAM, "--genesis", GENESIS, "--folder", self.folder + "/data", "--jwt-secret", self.folder + "/jwt"]
-        out += ["--engine-port", str(self.rpc + 2), "--port", str(self.rpc), "--listen", "127.0.0.1:%d" % self.listen]
+        out += ["--engine-port", str(self.rpc + 2), "--port", str(self.rpc)]
+        out += ["--listen", "[::]:%d" % self.listen, "--public", "::1"] if self.six else ["--listen", "127.0.0.1:%d" % self.listen]
         # With small tables, it doesn't load at the start what only blocks with blobs need.
         out += ["--test-tables", "1000000"]
         return out + ["--discovery", version, "--sync", "snap"] + (["--bootnodes", first] if first else [])
@@ -67,7 +72,9 @@ class Geth(Node):
     def command(self, version, first):
         with open(self.folder + "/init.txt", "w") as log:
             subprocess.run([GETH, "--datadir", self.folder + "/data", "init", GENESIS], stdout=log, stderr=log, check=True)
-        out = [GETH, "--datadir", self.folder + "/data", "--port", str(self.listen), "--nat", "extip:127.0.0.1", "--netrestrict", "127.0.0.0/8"]
+        out = [GETH, "--datadir", self.folder + "/data", "--port", str(self.listen)]
+        # Its record always has an address of IPv4 too, which is 127.0.0.1 if it knows none.
+        out += ["--nat", "extip:::1", "--netrestrict", "::1/128,127.0.0.0/8"] if self.six else ["--nat", "extip:127.0.0.1", "--netrestrict", "127.0.0.0/8"]
         out += ["--http", "--http.port", str(self.rpc), "--http.api", "admin", "--authrpc.port", str(self.rpc + 2), "--ipcdisable"]
         return out + ["--discovery.v4=%s" % str(version != "v5").lower(), "--discovery.v5=%s" % str(version != "v4").lower(),
                       "--bootnodes", first or "", "--cache", "64"]
@@ -89,6 +96,10 @@ def meet(folder, version, first, others, seconds=90):
         while time.time() < begun + seconds and any(len(it.peers()) < len(others) for it in all_nodes):
             time.sleep(0.5)
         counts = [len(it.peers()) for it in all_nodes]
+        places = {it["network"]["remoteAddress"].rsplit(":", 1)[0] for one in all_nodes for it in one.ask("admin_peers")}
+        own = all_nodes[0].place()
+        with_geth = any(isinstance(it, Geth) for it in all_nodes)
+        check("%s: at %s" % (name, " and ".join(sorted(places))), own in places if with_geth else places == {own}, places)
         check("%s: all connected with all, after %.1f s" % (name, time.time() - begun), counts == [len(others)] * len(all_nodes), counts)
     finally:
         for it in all_nodes:

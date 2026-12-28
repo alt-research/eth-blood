@@ -333,6 +333,23 @@ def sent(town, source, chain, nonce):
     town.leave(new)
 
 
+def both(town, source, chain):
+    """One node is there for callers of IPv4 and of IPv6 at the same port."""
+    middle = town.node("--peers", source.name(), "--listen", "[::]:%d" % free_port())
+    middle.point(hash_of(chain[-1]))
+    assert middle.reach(chain[-1]) is not None, tail(middle)
+    key, port = middle.name().split("@")[0], middle.name().rsplit(":", 1)[1]
+    for place, own in ("127.0.0.1", "127.0.0.1"), ("[::1]", "[::1]"):
+        new = town.node("--peers", "%s@%s:%s" % (key, place, port), "--listen", "%s:%d" % (own, free_port()))
+        new.point(hash_of(chain[-1]))
+        took = new.reach(chain[-1])
+        check("a node at [::] gives its blocks to one that calls %s, in %s s" % (place, took), took is not None, tail(new))
+        seen = {it["network"]["remoteAddress"].rsplit(":", 1)[0] for it in middle.public("admin_peers")}
+        check("it knows its caller as %s" % place, place in seen and not any("ffff" in it for it in seen), seen)
+        town.leave(new)
+    town.leave(middle)
+
+
 # Nodes that aren't honest
 
 
@@ -594,7 +611,7 @@ def beside(town, program, source, chain, nonce):
     town.leave(a, new)
 
 
-PARTS = "silence fetch named moving held branches killed imported stops lies invalid beside states busy snap sent".split()
+PARTS = "silence fetch named moving held branches both killed imported stops lies invalid beside states busy snap sent".split()
 
 
 def make_chain(source):
@@ -684,6 +701,7 @@ def main():
                 ("moving", lambda: moving(town, source, chain)),
                 ("held", lambda: held(town, source, chain)),
                 ("branches", lambda: branches(town, source, chain, other)),
+                ("both", lambda: both(town, source, chain)),
                 ("killed", lambda: killed(town, source, chain)),
                 ("imported", lambda: imported(town, source, chain, raws)),
                 ("stops", lambda: stops(town, source, chain)),
