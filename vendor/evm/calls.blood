@@ -1,0 +1,222 @@
+/// Messages: the frames that wait for each other, and what a call or a creation does before and after its frame runs
+namespace evm
+
+pub struct Ending {
+    pub is_ok: bool
+    /// What is left of its gas
+    pub gas: u64
+    pub output: Vec<u8>
+    /// The contract that it created, if it did
+    pub created: uint.U256 = uint.U256.ZERO
+}
+
+priv fn failed() -> Ending { Ending { is_ok: false, gas: 0, output: [] } }
+
+/// The EVM at work on one message. It keeps the stacks, which the next message uses again.
+pub struct Machine {
+    frames: Vec<Frame>
+    stacks: Vec<Stack>
+    /// The precompiled contracts that something called and that this EVM doesn't have yet, a bit for each number
+    pub missing: u64 = 0
+}
+
+pub fn Machine.new() -> Machine { Machine { frames: [], stacks: [] } }
+
+/// The address of a contract that CREATE makes: a hash of the RLP of its creator and of the creator's nonce
+pub fn created_address(creator: uint.U256, nonce: u64) -> uint.U256 {
+    let list: Vec<u8> = []
+    push_bytes(mut list, address_bytes(creator))
+    push_number(mut list, uint.U256.from_u64(nonce))
+    to_address(keccak(as_list(list)))
+}
+
+/// The address of a contract that CREATE2 makes
+pub fn salted_address(creator: uint.U256, salt: uint.U256, code: [u8]) -> uint.U256 {
+    let bytes: Vec<u8> = [0xff]
+    bytes.append_copy(address_bytes(creator))
+    bytes.append_copy(std.slice.to_vec(salt.to_be_bytes()))
+    bytes.append_copy(std.slice.to_vec(std.crypto.keccak256(code)))
+    to_address(keccak(bytes))
+}
+
+/// A message from outside
+pub struct Message {
+    pub caller: uint.U256
+    /// The account that is called, or nothing to create a contract from `input`
+    pub to: Option<uint.U256>
+    pub value: uint.U256
+    pub input: Vec<u8>
+    pub gas: u64
+}
+
+/// Runs a message to its end. What it did stays in the world, unless it failed. The caller has the ether that it sends,
+/// and a creation comes after the caller's nonce went up.
+pub fn Machine.execute(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, move message: Message) -> Ending {
+    let caller = w.find(message.caller)
+    let first = if message.to is .Some(to) {
+        let at = w.find(to)
+        w.warm_up(at)
+        let code = w.accounts[at].code
+        let builtin: u64 = if is_builtin(to) { to.limbs[0] } else { 0 }
+        if codes[code].delegate() is .Some(delegate) {
+            let other = w.find(delegate)
+            w.warm_up(other)
+            code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
+            builtin = 0
+        }
+        Ask {
+            op: 0xf1, gas: message.gas, to: at, code, builtin, value: message.value, input: std.mem.take(mut message.input),
+            ..Ask.none()
+        }
+    } else {
+        Ask { op: 0xf0, gas: message.gas, value: message.value, input: std.mem.take(mut message.input), ..Ask.none() }
+    }
+    if first.op == 0xf0 {
+        let address = created_address(message.caller, w.accounts[caller].nonce - 1)
+        if m.create(mut codes, mut w, caller, message.caller, address, move first) is .Some(ending) { return ending }
+    } else {
+        if m.call(env, mut w, caller, message.caller, message.caller, message.value, false, move first) is .Some(ending) {
+            return ending
+        }
+    }
+    loop {
+        let depth = m.frames.len() - 1
+        let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w)
+        let ended: Option<Ending> = if exit == .Waits {
+            m.start(mut codes, env, mut w)
+        } else {
+            let frame = m.frames.pop() ?? unreachable_frame()
+            let ending = Ending { is_ok: exit == .Done, gas: frame.gas, output: std.mem.take(mut frame.output) }
+            .Some(finish(mut codes, mut w, frame, move ending))
+        }
+        if ended is .Some(ending) {
+            if m.frames.is_empty() { return ending.clone() }
+            m.resume(ending)
+        }
+    }
+}
+
+/// A frame that nothing runs. The list of frames is never empty where this is named.
+priv fn unreachable_frame() -> Frame {
+    Frame {
+        code: 0, me: 0, address: ZERO, caller: ZERO, value: ZERO, input: [], is_static: true, creates: false,
+        mark: Mark { changes: 0, logs: 0, refund: 0 }, gas: 0, memory: [], returned: [], output: [], ask: Ask.none(),
+    }
+}
+
+/// Starts what the top frame asks for. If that ends at once, says how.
+priv fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -> Option<Ending> {
+    let depth = m.frames.len() - 1
+    let me = m.frames[depth].me
+    let address = m.frames[depth].address
+    let ask = std.mem.replace(mut m.frames[depth].ask, Ask.none())
+    // The place of its output has to outlive it.
+    m.frames[depth].ask.op = ask.op
+    m.frames[depth].ask.out_at = ask.out_at
+    m.frames[depth].ask.out_size = ask.out_size
+    let is_poor = is_below(w.accounts[me].balance, ask.value)
+    if ask.op == 0xf0 || ask.op == 0xf5 {
+        let nonce = w.accounts[me].nonce
+        if is_poor || nonce == std.u64.MAX || m.frames.len() > DEPTH_LIMIT {
+            return .Some(Ending { is_ok: false, gas: 0, output: [] })
+        }
+        let all = m.frames[depth].gas
+        ask.gas = all - all / 64
+        m.frames[depth].gas = all / 64
+        let new = if ask.op == 0xf5 { salted_address(address, ask.salt, ask.input) } else { created_address(address, nonce) }
+        w.set_nonce(me, nonce + 1)
+        return m.create(mut codes, mut w, me, address, new, move ask)
+    }
+    if is_poor || m.frames.len() > DEPTH_LIMIT {
+        return .Some(Ending { is_ok: false, gas: ask.gas, output: [] })
+    }
+    let is_static = m.frames[depth].is_static || ask.op == 0xfa
+    let value = ask.value
+    if ask.op == 0xf4 {
+        return m.call(env, mut w, me, address, m.frames[depth].caller, m.frames[depth].value, is_static, move ask)
+    }
+    m.call(env, mut w, me, address, address, value, is_static, move ask)
+}
+
+/// Starts a call that `from` makes. The frame reads `caller` and `value`, which are other ones in a DELEGATECALL.
+priv fn Machine.call(
+    mut m: Machine, env: Env, mut w: World, from: u64, from_address: uint.U256, caller: uint.U256, value: uint.U256,
+    is_static: bool, move ask: Ask,
+) -> Option<Ending> {
+    let is_own = ask.op == 0xf2 || ask.op == 0xf4
+    let me = if is_own { from } else { ask.to }
+    let mark = w.mark()
+    if !is_own { w.send(from, me, ask.value) }
+    if ask.builtin != 0 {
+        let ending = m.run_builtin(ask.builtin, ask.input, ask.gas)
+        if !ending.is_ok { w.undo(mark) }
+        return .Some(ending)
+    }
+    let address = if is_own { from_address } else { w.accounts[me].address }
+    m.enter(Frame {
+        code: ask.code, me, address, caller, value, input: std.mem.take(mut ask.input), is_static, creates: false, mark,
+        gas: ask.gas, memory: [], returned: [], output: [], ask: Ask.none(),
+    })
+    .None
+}
+
+/// Starts the creation of a contract. The creator's nonce went up already.
+priv fn Machine.create(
+    mut m: Machine, mut codes: Vec<Code>, mut w: World, from: u64, creator: uint.U256, address: uint.U256, move ask: Ask,
+) -> Option<Ending> {
+    let me = w.find(address)
+    w.warm_up(me)
+    if !w.is_free(me) { return .Some(failed()) }
+    let mark = w.mark()
+    w.start_creation(me)
+    w.send(from, me, ask.value)
+    let code = codes.len()
+    codes.push(Code.new(std.mem.take(mut ask.input)))
+    m.enter(Frame {
+        code, me, address, caller: creator, value: ask.value, input: [], is_static: false, creates: true, mark,
+        gas: ask.gas, memory: [], returned: [], output: [], ask: Ask.none(),
+    })
+    .None
+}
+
+priv fn Machine.enter(mut m: Machine, move frame: Frame) {
+    m.frames.push(move frame)
+    if m.stacks.len() < m.frames.len() { m.stacks.push(Stack.new()) }
+}
+
+/// Keeps what a frame did to the world and, if it was to create a contract, the code of that. Or undoes it all.
+priv fn finish(mut codes: Vec<Code>, mut w: World, frame: Frame, move ending: Ending) -> Ending {
+    let result = move ending
+    if frame.creates && result.is_ok {
+        let size = result.output.len()
+        let cost = 200 * size
+        if size > CODE_LIMIT || size > 0 && result.output[0] == 0xef || result.gas < cost {
+            result = failed()
+        } else {
+            result.gas -= cost
+            result.created = frame.address
+            if size > 0 {
+                w.set_code(frame.me, codes.len())
+                codes.push(Code.new(result.output.clone()))
+            }
+        }
+    }
+    if !result.is_ok { w.undo(frame.mark) }
+    result
+}
+
+/// Goes on with the top frame, once what it waited for has ended.
+priv fn Machine.resume(mut m: Machine, ending: Ending) {
+    let depth = m.frames.len() - 1
+    let creates = m.frames[depth].ask.op == 0xf0 || m.frames[depth].ask.op == 0xf5
+    let result = if !ending.is_ok { ZERO } else if creates { ending.created } else { ONE }
+    let sp = m.frames[depth].sp
+    m.stacks[depth].w[sp & TOP] = result
+    m.frames[depth].sp = sp + 1
+    m.frames[depth].gas += ending.gas
+    let len = ending.output.len()
+    let room = if creates { 0 } else { m.frames[depth].ask.out_size }
+    let many = if room < len { room } else { len }
+    if many != 0 { m.frames[depth].memory.copy_from_slice(m.frames[depth].ask.out_at, ending.output, 0, many) }
+    m.frames[depth].returned = if creates && ending.is_ok { [] } else { ending.output.clone() }
+}

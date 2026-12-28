@@ -1,0 +1,156 @@
+/// The EVM's arithmetic where it differs from `uint.U256`: division by zero gives 0, and some opcodes read their words
+/// as signed numbers.
+namespace evm
+
+const ZERO: uint.U256 = uint.U256.ZERO
+const ONE: uint.U256 = uint.U256.ONE
+
+@inline(always)
+pub fn flag(b: bool) -> uint.U256 { uint.U256.from_u64(if b { 1 } else { 0 }) }
+
+@inline(always)
+priv fn is_negative(x: uint.U256) -> bool { x.limbs[3] >> 63 != 0 }
+
+/// The lower 20 bytes of a word
+@inline(always)
+pub fn to_address(x: uint.U256) -> uint.U256 {
+    uint.U256.from_limbs([x.limbs[0], x.limbs[1], x.limbs[2] & 0xffff_ffff, 0])
+}
+
+@inline(always)
+pub fn is_below(a: uint.U256, b: uint.U256) -> bool {
+    let (_, b0) = a.limbs[0].borrowing_sub(b.limbs[0], false)
+    let (_, b1) = a.limbs[1].borrowing_sub(b.limbs[1], b0)
+    let (_, b2) = a.limbs[2].borrowing_sub(b.limbs[2], b1)
+    let (_, b3) = a.limbs[3].borrowing_sub(b.limbs[3], b2)
+    b3
+}
+
+@inline(always)
+pub fn is_same(a: uint.U256, b: uint.U256) -> bool {
+    (a.limbs[0] ^ b.limbs[0]) | (a.limbs[1] ^ b.limbs[1]) | (a.limbs[2] ^ b.limbs[2]) | (a.limbs[3] ^ b.limbs[3]) == 0
+}
+
+@inline(always)
+pub fn is_signed_below(a: uint.U256, b: uint.U256) -> bool {
+    if is_negative(a) != is_negative(b) { is_negative(a) } else { is_below(a, b) }
+}
+
+@inline(never)
+pub fn div(a: uint.U256, b: uint.U256) -> uint.U256 { a.div(b) ?? ZERO }
+
+@inline(never)
+pub fn rem(a: uint.U256, b: uint.U256) -> uint.U256 { a.rem(b) ?? ZERO }
+
+priv fn magnitude(x: uint.U256) -> uint.U256 { if is_negative(x) { x.wrapping_neg() } else { x } }
+
+@inline(never)
+pub fn signed_div(a: uint.U256, b: uint.U256) -> uint.U256 {
+    let q = div(magnitude(a), magnitude(b))
+    if is_negative(a) != is_negative(b) { q.wrapping_neg() } else { q }
+}
+
+/// The remainder has the sign of `a`.
+@inline(never)
+pub fn signed_rem(a: uint.U256, b: uint.U256) -> uint.U256 {
+    let r = rem(magnitude(a), magnitude(b))
+    if is_negative(a) { r.wrapping_neg() } else { r }
+}
+
+@inline(never)
+pub fn add_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
+    if m.is_zero() { return ZERO }
+    let (sum, over) = rem(a, m).overflowing_add(rem(b, m))
+    if over || !is_below(sum, m) { sum.wrapping_sub(m) } else { sum }
+}
+
+@inline(never)
+pub fn mul_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
+    if m.is_zero() { return ZERO }
+    let product = rem(a, m).mul_wide(rem(b, m))
+    // Both factors are below m, so the quotient fits a word.
+    let (_, r) = product.div_rem_u256(m) ?? (ZERO, ZERO)
+    r
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn power(base: uint.U256, exponent: uint.U256) -> uint.U256 {
+    let result = ONE
+    let square = base
+    let bits = 256 - exponent.leading_zeros()
+    for i in 0..bits {
+        if exponent.limbs[(i >> 6) & 3] >> (i & 63) & 1 != 0 { result = result.wrapping_mul(square) }
+        square = square.wrapping_mul(square)
+    }
+    result
+}
+
+/// Extends the sign of the number in the lowest `size + 1` bytes of `x`.
+pub fn sign_extend(size: uint.U256, x: uint.U256) -> uint.U256 {
+    let bytes = size.to_u64_saturating()
+    if bytes >= 31 { return x }
+    let shift = 248 - 8 * bytes
+    shift_right_signed(uint.U256.from_u64(shift), x.shl(shift))
+}
+
+/// Byte `index` of `x`, where byte 0 is the highest
+@inline(always)
+pub fn byte_at(index: uint.U256, x: uint.U256) -> uint.U256 {
+    let at = index.to_u64_saturating()
+    if at >= 32 { return ZERO }
+    let from_low = 31 - at
+    uint.U256.from_u64(x.limbs[(from_low >> 3) & 3] >> ((from_low & 7) * 8) & 0xff)
+}
+
+@inline(always)
+pub fn shift_left(shift: uint.U256, x: uint.U256) -> uint.U256 { x.shl(shift.to_u64_saturating()) }
+
+@inline(always)
+pub fn shift_right(shift: uint.U256, x: uint.U256) -> uint.U256 { x.shr(shift.to_u64_saturating()) }
+
+pub fn shift_right_signed(shift: uint.U256, x: uint.U256) -> uint.U256 {
+    let by = shift.to_u64_saturating()
+    let sign = if is_negative(x) { uint.U256.MAX } else { ZERO }
+    if by == 0 { return x }
+    if by >= 256 { return sign }
+    x.shr(by).bit_or(sign.shl(256 - by))
+}
+
+/// The word in the 32 bytes from `at` on, the highest byte first
+@inline(always)
+@overflow(wrap)
+pub fn load_word(bytes: [u8], at: u64) -> uint.U256 {
+    let b: [u8] = bytes[at..at + 32]
+    uint.U256.from_limbs([
+        std.bytes.load_u64_be(b, 24), std.bytes.load_u64_be(b, 16), std.bytes.load_u64_be(b, 8),
+        std.bytes.load_u64_be(b, 0),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_word(mut bytes: [u8], at: u64, x: uint.U256) {
+    std.bytes.store_u64_be_slice(mut bytes, at, x.limbs[3])
+    std.bytes.store_u64_be_slice(mut bytes, at + 8, x.limbs[2])
+    std.bytes.store_u64_be_slice(mut bytes, at + 16, x.limbs[1])
+    std.bytes.store_u64_be_slice(mut bytes, at + 24, x.limbs[0])
+}
+
+/// The word that starts at `at`, where bytes past the end count as 0
+@overflow(wrap)
+pub fn load_padded(bytes: [u8], at: u64) -> uint.U256 {
+    let n = bytes.len()
+    if at >= n { return ZERO }
+    if n - at >= 32 { return load_word(bytes, at) }
+    let whole: [u8; 32] = [0; 32]
+    for i in 0..n - at { whole[i] = bytes[at + i] }
+    load_word(whole, 0)
+}
+
+pub fn keccak(bytes: [u8]) -> uint.U256 { uint.U256.from_be_bytes(std.crypto.keccak256(bytes)) }
+
+pub fn address_bytes(x: uint.U256) -> Vec<u8> {
+    let bytes = x.to_be_bytes()
+    std.slice.to_vec(bytes[12..])
+}

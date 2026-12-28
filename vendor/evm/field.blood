@@ -1,0 +1,111 @@
+/// Arithmetic modulo a prime of 254 to 256 bits, in Montgomery's form: the number x is kept as x·2²⁵⁶, and a product is
+/// divided by 2²⁵⁶ on the way, which needs no long division.
+namespace evm
+
+pub struct Field {
+    p: uint.U256
+    /// -1 / p modulo 2⁶⁴
+    k: u64
+    /// 1 and 2²⁵⁶ in this form
+    one: uint.U256
+    shift: uint.U256
+}
+
+@overflow(wrap)
+pub fn Field.new(p: uint.U256) -> Field {
+    // Each step doubles the number of right bits.
+    let inverse: u64 = 1
+    for _ in 0..6 { inverse = inverse * (2 - p.limbs[0] * inverse) }
+    let one = rem(ZERO.wrapping_sub(p), p)
+    let shift = one
+    for _ in 0..256 { shift = plus_mod(shift, shift, p) }
+    Field { p, k: 0 - inverse, one, shift }
+}
+
+@inline
+priv fn plus_mod(a: uint.U256, b: uint.U256, p: uint.U256) -> uint.U256 {
+    let (sum, over) = a.overflowing_add(b)
+    if over || !is_below(sum, p) { sum.wrapping_sub(p) } else { sum }
+}
+
+/// The two halves of a + b·c + d, which always fit
+@inline(always)
+@overflow(wrap)
+priv fn step(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let product = std.u64.mul_wide(b, c)
+    let (low, over) = product.lo.carrying_add(a, false)
+    let (sum, over_too) = low.carrying_add(d, false)
+    (sum, product.hi + (if over { 1 } else { 0 }) + if over_too { 1 } else { 0 })
+}
+
+@overflow(wrap)
+pub fn Field.times(f: Field, a: uint.U256, b: uint.U256) -> uint.U256 {
+    let p = f.p.limbs
+    let x = a.limbs
+    let t: [u64; 4] = [0; 4]
+    let t4: u64 = 0
+    for i in 0..4 {
+        let y = b.limbs[i]
+        let (r0, c0) = step(t[0], x[0], y, 0)
+        let (r1, c1) = step(t[1], x[1], y, c0)
+        let (r2, c2) = step(t[2], x[2], y, c1)
+        let (r3, c3) = step(t[3], x[3], y, c2)
+        let (r4, over) = t4.carrying_add(c3, false)
+        // This multiple of p makes the lowest limb 0, so that it can go.
+        let m = r0 * f.k
+        let (_, d0) = step(r0, m, p[0], 0)
+        let (s0, d1) = step(r1, m, p[1], d0)
+        let (s1, d2) = step(r2, m, p[2], d1)
+        let (s2, d3) = step(r3, m, p[3], d2)
+        let (s3, over_too) = r4.carrying_add(d3, false)
+        t = [s0, s1, s2, s3]
+        t4 = (if over { 1 } else { 0 }) + if over_too { 1 } else { 0 }
+    }
+    let r = uint.U256.from_limbs(t)
+    if t4 != 0 || !is_below(r, f.p) { r.wrapping_sub(f.p) } else { r }
+}
+
+/// Puts a number below p into this form.
+pub fn Field.enter(f: Field, x: uint.U256) -> uint.U256 { f.times(x, f.shift) }
+
+pub fn Field.leave(f: Field, x: uint.U256) -> uint.U256 { f.times(x, ONE) }
+
+@inline
+pub fn Field.plus(f: Field, a: uint.U256, b: uint.U256) -> uint.U256 { plus_mod(a, b, f.p) }
+
+@inline
+pub fn Field.minus(f: Field, a: uint.U256, b: uint.U256) -> uint.U256 {
+    let rest = a.wrapping_sub(b)
+    if is_below(a, b) { rest.wrapping_add(f.p) } else { rest }
+}
+
+pub fn Field.twice(f: Field, a: uint.U256) -> uint.U256 { plus_mod(a, a, f.p) }
+
+pub fn Field.power(f: Field, a: uint.U256, exponent: uint.U256) -> uint.U256 {
+    let result = f.one
+    for i in exponent.leading_zeros()..256 {
+        result = f.times(result, result)
+        if exponent.bit(255 - i) { result = f.times(result, a) }
+    }
+    result
+}
+
+/// The inverse, by Fermat's little theorem. That of 0 is 0.
+pub fn Field.inverse(f: Field, a: uint.U256) -> uint.U256 { f.power(a, f.p.wrapping_sub(uint.U256.from_u64(2))) }
+
+test "a field" {
+    let primes = [secp256k1().f.p, ORDER, p256().f.p, bn254().f.p]
+    for p in primes {
+        let f = Field.new(p)
+        let x = rem(keccak([1]), p)
+        let y = rem(keccak([2]), p)
+        assert f.leave(f.enter(x)) == x
+        assert f.leave(f.times(f.enter(x), f.enter(y))) == mul_mod(x, y, p)
+        assert f.leave(f.plus(f.enter(x), f.enter(y))) == add_mod(x, y, p)
+        assert f.plus(f.minus(x, y), y) == x && f.plus(f.minus(y, x), x) == y
+        assert f.times(f.enter(x), f.inverse(f.enter(x))) == f.one
+        let top = p.wrapping_sub(ONE)
+        assert f.times(f.enter(top), f.enter(top)) == f.one
+        assert f.inverse(ZERO) == ZERO
+    }
+}

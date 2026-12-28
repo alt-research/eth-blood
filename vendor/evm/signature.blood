@@ -1,0 +1,72 @@
+/// Who signed a transaction or an authorization, if the signature counts at all
+namespace evm
+
+/// The order of the curve secp256k1
+pub const ORDER: uint.U256 = uint.U256.from_limbs([
+    0xbfd2_5e8c_d036_4141, 0xbaae_dce6_af48_a03b, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff,
+])
+
+/// Whether `r` and `s` are in range, where only the lower half of the values of `s` counts (EIP-2)
+pub fn is_in_range(r: uint.U256, s: uint.U256) -> bool {
+    !r.is_zero() && is_below(r, ORDER) && !s.is_zero() && !is_below(ORDER.shr(1), s)
+}
+
+pub struct Signer {
+    pub address: uint.U256
+    /// The chain that the transaction is for. An old one may leave that open.
+    pub chain_id: Option<uint.U256>
+}
+
+/// Who signed an encoded transaction, or nothing if its signature doesn't count
+pub fn signer_of(bytes: [u8]) -> Option<Signer> fails { NotRlp } {
+    if bytes.is_empty() { fail NotRlp { } }
+    let is_typed = bytes[0] < 0x80
+    let body: [u8] = if is_typed { bytes[1..] } else { bytes[0..] }
+    let at: u64 = 0
+    let list = read_item(body, mut at, body.len())?
+    if at != body.len() { fail NotRlp { } }
+    let items = read_items(body, list)?
+    let n = items.len()
+    if n < 9 { fail NotRlp { } }
+    let v = read_number(body, items[n - 3])?
+    let r = read_number(body, items[n - 2])?
+    let s = read_number(body, items[n - 1])?
+    if !is_in_range(r, s) { return .None }
+
+    // What was signed: all but the signature
+    let signed = std.slice.to_vec(body[list.from..items[n - 4].to])
+    if is_typed {
+        if is_below(ONE, v) { return .None }
+        let typed: Vec<u8> = [bytes[0]]
+        typed.append_copy(as_list(signed))
+        let .Some(address) = recover(keccak(typed), v.bit(0), r, s) else { return .None }
+        return .Some(Signer { address, chain_id: .Some(read_number(body, items[0])?) })
+    }
+    let first_protected = uint.U256.from_u64(35)
+    if is_below(v, first_protected) {
+        if v != uint.U256.from_u64(27) && v != uint.U256.from_u64(28) { return .None }
+        let .Some(address) = recover(keccak(as_list(signed)), !v.bit(0), r, s) else { return .None }
+        return .Some(Signer { address, chain_id: .None })
+    }
+    // EIP-155: the chain's number is in v, and was signed too.
+    let chain_id = v.wrapping_sub(first_protected).shr(1)
+    push_number(mut signed, chain_id)
+    signed.push(0x80)
+    signed.push(0x80)
+    let .Some(address) = recover(keccak(as_list(signed)), !v.bit(0), r, s) else { return .None }
+    .Some(Signer { address, chain_id: .Some(chain_id) })
+}
+
+/// Who authorized an account to run the code of `address` (EIP-7702), or nothing if the signature doesn't count
+pub fn authority_of(
+    chain_id: uint.U256, address: uint.U256, nonce: u64, parity: uint.U256, r: uint.U256, s: uint.U256,
+) -> Option<uint.U256> {
+    if is_below(ONE, parity) || !is_in_range(r, s) { return .None }
+    let items: Vec<u8> = []
+    push_number(mut items, chain_id)
+    push_bytes(mut items, address_bytes(address))
+    push_number(mut items, uint.U256.from_u64(nonce))
+    let bytes: Vec<u8> = [0x05]
+    bytes.append_copy(as_list(items))
+    recover(keccak(bytes), !parity.is_zero(), r, s)
+}

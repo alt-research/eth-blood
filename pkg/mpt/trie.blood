@@ -1,0 +1,346 @@
+/// A trie of which only some nodes are known. It is a list of nodes that name each other by their places in the list.
+///
+/// A function that comes to a node that isn't known fails with `Missing`, before it has changed anything. Whoever called
+/// it gets that node, gives it to `Trie.reveal`, and calls again. So the same code serves a database, which looks for
+/// nodes by their places, and a witness, which has them by their hashes.
+namespace mpt
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Unknown, Leaf, Extension, Branch }
+
+/// No node. The first one in the list is never used.
+const NONE: u32 = 0
+
+/// One node. A leaf has the whole key and not only the end of it, and an extension has any key that leads through it. So
+/// neither changes when the nodes above do.
+priv struct Node {
+    kind: Kind
+    /// Whether it has changed since `Trie.seal`
+    is_dirty: bool
+    /// Whether the database has it under its place, or gets it there with the changes that are written already
+    is_stored: bool
+    /// Whether it is right below an extension. Only a branch may be there.
+    is_extended: bool = false
+    /// How the node above names it: by a hash of 32 bytes, or by all of its bytes if these are fewer
+    link: [u8; 32]
+    link_len: u8
+    key: uint.U256
+    /// Where the way of an extension ends
+    end: u64 = 0
+    /// The node below an extension is the first one here.
+    below: [u32; 16]
+    value: Vec<u8>
+}
+
+pub fn Node.unknown(hash: [u8; 32]) -> Node {
+    Node {
+        kind: .Unknown, is_dirty: false, is_stored: true, link: hash, link_len: 32, key: uint.U256.ZERO, below: [NONE; 16],
+        value: [],
+    }
+}
+
+pub fn Node.fresh(kind: Kind) -> Node {
+    Node {
+        kind, is_dirty: true, is_stored: false, link: [0; 32], link_len: 0, key: uint.U256.ZERO, below: [NONE; 16], value: [],
+    }
+}
+
+/// What the database has to have at a place: a node's bytes, or nothing if they are empty
+pub struct Written { pub place: Place, pub bytes: Vec<u8> }
+
+pub struct Trie {
+    priv nodes: Vec<Node>
+    /// Places in the list that can be used again
+    priv free: Vec<u32>
+    priv root: u32
+    /// The changes since `take_written`. If a place is there twice, the later one counts.
+    priv written: Vec<Written>
+}
+
+/// A node that is needed, but isn't known
+@derive(Copy, Eq, Show)
+pub struct Missing { priv at: u32, priv depth: u64, pub place: Place, pub hash: uint.U256 }
+
+/// The bytes aren't the node that was asked for, or no node that can be there.
+@derive(Copy, Eq, Show)
+pub struct BadNode { }
+
+pub fn Trie.new(root: uint.U256) -> Trie {
+    let t = Trie { nodes: [Node.fresh(.Unknown)], free: [], root: NONE, written: [] }
+    if root != EMPTY_ROOT { t.root = t.add(Node.unknown(root.to_be_bytes())) }
+    t
+}
+
+/// How many nodes are in memory
+pub fn Trie.len(t: Trie) -> u64 { t.nodes.len() - t.free.len() }
+
+/// Puts a node into the list. Only for this package.
+pub fn Trie.add(mut t: Trie, move node: Node) -> u32 {
+    if t.free.is_empty() {
+        t.nodes.push(move node)
+        return (t.nodes.len() - 1).to_u32()
+    }
+    let at = t.free[t.free.len() - 1]
+    t.free.truncate(t.free.len() - 1)
+    t.nodes[at] = move node
+    at
+}
+
+/// Takes a node out that nothing leads to anymore.
+priv fn Trie.drop_node(mut t: Trie, at: u32) {
+    t.nodes[at] = Node.fresh(.Unknown)
+    t.free.push(at)
+}
+
+/// Says that a node isn't at this place anymore.
+priv fn Trie.leave(mut t: Trie, at: u32, key: uint.U256, depth: u64) {
+    if t.nodes[at].is_stored { t.written.push(Written { place: Place.new(key, depth), bytes: [] }) }
+    t.nodes[at].is_stored = false
+    t.nodes[at].is_dirty = true
+}
+
+priv fn Trie.missing(t: Trie, at: u32, key: uint.U256, depth: u64) -> Missing {
+    Missing { at, depth, place: Place.new(key, depth), hash: uint.U256.from_be_bytes(t.nodes[at].link) }
+}
+
+/// The value of a key, if it has one
+pub fn Trie.get(t: Trie, key: uint.U256) -> Option<[u8]> fails { Missing } {
+    let at = t.root
+    let depth: u64 = 0
+    while at != NONE {
+        let node: view Node = t.nodes[at]
+        match node.kind {
+            .Unknown => fail t.missing(at, key, depth)
+            .Leaf => return if node.key == key { .Some(node.value.view_of()) } else { .None }
+            .Extension => {
+                if shared(node.key, key) < node.end { return .None }
+                at = node.below[0]
+                depth = node.end
+            }
+            .Branch => {
+                at = node.below[nibble(key, depth)]
+                depth += 1
+            }
+        }
+    }
+    .None
+}
+
+/// Marks the nodes on the way to a key as changed, down to the node `last`.
+priv fn Trie.touch(mut t: Trie, key: uint.U256, last: u32) {
+    let at = t.root
+    let depth: u64 = 0
+    while at != NONE {
+        t.nodes[at].is_dirty = true
+        if at == last { return }
+        if t.nodes[at].kind == .Extension {
+            depth = t.nodes[at].end
+            at = t.nodes[at].below[0]
+        } else {
+            at = t.nodes[at].below[nibble(key, depth)]
+            depth += 1
+        }
+    }
+}
+
+priv fn leaf(key: uint.U256, move value: Vec<u8>) -> Node {
+    let node = Node.fresh(.Leaf)
+    node.key = key
+    node.value = move value
+    node
+}
+
+/// Puts `new` where `parent` leads to. The way to there has the half-byte `step`, if `parent` is a branch.
+priv fn Trie.link(mut t: Trie, parent: u32, step: u64, new: u32) {
+    if parent == NONE {
+        t.root = new
+    } else if t.nodes[parent].kind == .Extension {
+        t.nodes[parent].below[0] = new
+    } else {
+        t.nodes[parent].below[step] = new
+    }
+}
+
+/// Gives a key a value, which can't be empty.
+pub fn Trie.set(mut t: Trie, key: uint.U256, move value: Vec<u8>) fails { Missing } {
+    let at = t.root
+    let depth: u64 = 0
+    let parent = NONE
+    let step: u64 = 0
+    loop {
+        if at == NONE {
+            let new = t.add(leaf(key, move value))
+            t.link(parent, step, new)
+            t.touch(key, parent)
+            return
+        }
+        // How far the way to this node and through it is the same as the key's
+        let end: u64 = match t.nodes[at].kind {
+            .Unknown => fail t.missing(at, key, depth)
+            .Branch => {
+                parent = at
+                step = nibble(key, depth)
+                at = t.nodes[at].below[step]
+                depth += 1
+                continue
+            }
+            .Leaf => KEY_LEN
+            .Extension => t.nodes[at].end
+        }
+        let same = shared(t.nodes[at].key, key)
+        if same < end {
+            t.split(at, depth, same, parent, step, key, move value)
+            t.touch(key, parent)
+            return
+        }
+        if end == KEY_LEN {
+            if std.slice.eq(t.nodes[at].value, value) { return }
+            t.nodes[at].value = move value
+            t.touch(key, at)
+            return
+        }
+        parent = at
+        at = t.nodes[at].below[0]
+        depth = end
+    }
+}
+
+/// Puts a branch into the way of the leaf or extension `at`, which starts at `depth`, where a new key leaves it.
+priv fn Trie.split(
+    mut t: Trie, at: u32, depth: u64, same: u64, parent: u32, step: u64, key: uint.U256, move value: Vec<u8>,
+) {
+    let old = t.nodes[at].key
+    let branch = Node.fresh(.Branch)
+    let below = at
+    t.leave(at, old, depth)
+    if t.nodes[at].kind == .Extension && t.nodes[at].end == same + 1 {
+        below = t.nodes[at].below[0]
+        t.nodes[below].is_extended = false
+        t.drop_node(at)
+    }
+    branch.below[nibble(old, same)] = below
+    branch.below[nibble(key, same)] = t.add(leaf(key, move value))
+    branch.is_extended = same > depth
+    let top = t.add(move branch)
+    if same > depth {
+        let extension = Node.fresh(.Extension)
+        extension.key = key
+        extension.end = same
+        extension.below[0] = top
+        top = t.add(move extension)
+    }
+    t.link(parent, step, top)
+}
+
+/// Takes a key out. Says whether it was there.
+pub fn Trie.remove(mut t: Trie, key: uint.U256) -> bool fails { Missing } {
+    // The branch above the leaf, and the node that leads to that branch
+    let branch = NONE
+    let branch_depth: u64 = 0
+    let above = NONE
+    let above_depth: u64 = 0
+    let parent = NONE
+    let parent_depth: u64 = 0
+    let at = t.root
+    let depth: u64 = 0
+    loop {
+        if at == NONE { return false }
+        match t.nodes[at].kind {
+            .Unknown => fail t.missing(at, key, depth)
+            .Leaf => break
+            .Extension => {
+                if shared(t.nodes[at].key, key) < t.nodes[at].end { return false }
+                parent = at
+                parent_depth = depth
+                at = t.nodes[at].below[0]
+                depth = t.nodes[parent].end
+            }
+            .Branch => {
+                above = parent
+                above_depth = parent_depth
+                branch = at
+                branch_depth = depth
+                parent = at
+                parent_depth = depth
+                at = t.nodes[at].below[nibble(key, depth)]
+                depth += 1
+            }
+        }
+    }
+    if t.nodes[at].key != key { return false }
+    if branch == NONE {
+        t.leave(at, key, 0)
+        t.drop_node(at)
+        t.root = NONE
+        return true
+    }
+    let others: u64 = 0
+    let other_step: u64 = 0
+    for i in 0..16 {
+        let it = t.nodes[branch].below[i]
+        if it != NONE && it != at {
+            others += 1
+            other_step = i
+        }
+    }
+    let other = t.nodes[branch].below[other_step]
+    let other_key = with_nibble(key, branch_depth, other_step)
+    // A branch with one node below it can't stay, and what comes in its place depends on that node.
+    if others == 1 && t.nodes[other].kind == .Unknown { fail t.missing(other, other_key, branch_depth + 1) }
+
+    t.touch(key, branch)
+    t.leave(at, key, depth)
+    t.drop_node(at)
+    if others > 1 {
+        t.nodes[branch].below[nibble(key, branch_depth)] = NONE
+        return true
+    }
+    let top = other
+    if t.nodes[other].kind == .Branch {
+        let extension = Node.fresh(.Extension)
+        extension.key = other_key
+        extension.end = branch_depth + 1
+        extension.below[0] = other
+        t.nodes[other].is_extended = true
+        top = t.add(move extension)
+    } else {
+        t.leave(other, t.nodes[other].key, branch_depth + 1)
+    }
+    t.leave(branch, key, branch_depth)
+    t.drop_node(branch)
+    if above == NONE {
+        t.root = top
+    } else if t.nodes[above].kind == .Branch {
+        t.nodes[above].below[nibble(key, above_depth)] = top
+    } else {
+        // Two extensions, or an extension and a leaf, become one.
+        let grandparent = t.parent_of(above, key)
+        t.leave(above, key, above_depth)
+        t.drop_node(above)
+        t.link(grandparent.0, grandparent.1, top)
+    }
+    true
+}
+
+/// The node that leads to `child`, which is on the way to a key, and the half-byte with which it does
+priv fn Trie.parent_of(t: Trie, child: u32, key: uint.U256) -> (u32, u64) {
+    let at = t.root
+    let parent = NONE
+    let step: u64 = 0
+    let depth: u64 = 0
+    while at != child && at != NONE {
+        parent = at
+        if t.nodes[at].kind == .Extension {
+            depth = t.nodes[at].end
+            at = t.nodes[at].below[0]
+        } else {
+            step = nibble(key, depth)
+            at = t.nodes[at].below[step]
+            depth += 1
+        }
+    }
+    (parent, step)
+}
+
+/// The changes since this was called last, for the database. If a place is there twice, the later one counts.
+pub fn Trie.take_written(mut t: Trie) -> Vec<Written> { std.mem.replace(mut t.written, []) }

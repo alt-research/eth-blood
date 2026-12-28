@@ -1,0 +1,109 @@
+/// The root of a Merkle Patricia trie, computed from all of its entries at once
+namespace evm
+
+pub struct Entry {
+    /// The key's half-bytes
+    pub path: Vec<u8>
+    pub value: Vec<u8>
+}
+
+pub fn nibbles(key: [u8]) -> Vec<u8> {
+    let path: Vec<u8> = Vec.with_capacity(2 * key.len())
+    for byte in key {
+        path.push(byte >> 4)
+        path.push(byte & 15)
+    }
+    path
+}
+
+/// The bytes of a part of a path, with a mark of whether a leaf follows and whether its length is odd
+priv fn compact(path: [u8], is_leaf: bool) -> Vec<u8> {
+    let mark: u8 = if is_leaf { 2 } else { 0 }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    if path.len() % 2 == 1 {
+        out.push((mark + 1) << 4 | path[0])
+        at = 1
+    } else {
+        out.push(mark << 4)
+    }
+    while at < path.len() {
+        out.push(path[at] << 4 | path[at + 1])
+        at += 2
+    }
+    out
+}
+
+/// How a node names another one: by its hash, or by itself if it is short
+priv fn push_node(mut out: Vec<u8>, node: Vec<u8>) {
+    if node.len() < 32 {
+        out.append_copy(node)
+    } else {
+        push_bytes(mut out, std.crypto.keccak256(node))
+    }
+}
+
+/// The node over the sorted entries from `from` up to `to`, which share the first `depth` steps of their paths
+priv fn node(entries: Vec<Entry>, from: u64, to: u64, depth: u64) -> Vec<u8> {
+    let items: Vec<u8> = []
+    let first: [u8] = entries[from].path
+    if to - from == 1 {
+        push_bytes(mut items, compact(first[depth..], true))
+        push_bytes(mut items, entries[from].value)
+        return as_list(items)
+    }
+    let last: [u8] = entries[to - 1].path
+    let shared = depth
+    while shared < first.len() && shared < last.len() && first[shared] == last[shared] { shared += 1 }
+    if shared > depth {
+        push_bytes(mut items, compact(first[depth..shared], false))
+        push_node(mut items, node(entries, from, to, shared))
+        return as_list(items)
+    }
+    let at = from
+    let ends_here = first.len() == depth
+    if ends_here { at += 1 }
+    for step in 0..16 {
+        let end = at
+        while end < to && entries[end].path[depth].to_u64() == step { end += 1 }
+        if end == at {
+            items.push(0x80)
+        } else {
+            push_node(mut items, node(entries, at, end, depth + 1))
+        }
+        at = end
+    }
+    if ends_here { push_bytes(mut items, entries[from].value) } else { items.push(0x80) }
+    as_list(items)
+}
+
+/// The root of the trie with these entries, whose paths differ
+pub fn trie_root(mut entries: Vec<Entry>) -> uint.U256 {
+    if entries.is_empty() { return keccak([0x80]) }
+    entries.sort_by(|a, b| std.slice.cmp(a.path, b.path))
+    keccak(node(entries, 0, entries.len(), 0))
+}
+
+/// The root of the state, in which each account names the root of its slots
+pub fn state_root(codes: Vec<Code>, w: World) -> uint.U256 {
+    let entries: Vec<Entry> = []
+    for at in 0..w.accounts.len() {
+        if w.is_empty(at) { continue }
+        let slots: Vec<Entry> = []
+        for (key, value) in w.filled_slots(at) {
+            let encoded: Vec<u8> = []
+            push_number(mut encoded, value)
+            slots.push(Entry { path: nibbles(std.crypto.keccak256(key.to_be_bytes())), value: move encoded })
+        }
+        let account = w.accounts[at]
+        let fields: Vec<u8> = []
+        push_number(mut fields, uint.U256.from_u64(account.nonce))
+        push_number(mut fields, account.balance)
+        push_word(mut fields, trie_root(mut slots))
+        push_word(mut fields, codes[account.code].hash)
+        entries.push(Entry {
+            path: nibbles(std.crypto.keccak256(address_bytes(account.address))), value: as_list(fields),
+        })
+    }
+    trie_root(mut entries)
+}

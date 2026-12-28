@@ -1,0 +1,134 @@
+/// RLP, the encoding of Ethereum's lists and strings
+namespace evm
+
+/// The bytes of a number without zeros in front
+pub fn short_bytes(x: uint.U256) -> Vec<u8> {
+    let bytes = x.to_be_bytes()
+    std.slice.to_vec(bytes[x.leading_zeros() / 8..])
+}
+
+priv fn push_head(mut out: Vec<u8>, len: u64, short: u8) {
+    if len < 56 {
+        out.push(short + len.to_u8())
+        return
+    }
+    let size = short_bytes(uint.U256.from_u64(len))
+    out.push(short + 55 + size.len().to_u8())
+    out.append_copy(size)
+}
+
+pub fn push_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        out.push(bytes[0])
+        return
+    }
+    push_head(mut out, bytes.len(), 0x80)
+    out.append_copy(std.slice.to_vec(bytes))
+}
+
+pub fn push_number(mut out: Vec<u8>, x: uint.U256) { push_bytes(mut out, short_bytes(x)) }
+
+pub fn push_word(mut out: Vec<u8>, x: uint.U256) { push_bytes(mut out, x.to_be_bytes()) }
+
+/// A list, given the encodings of its items one after the other
+pub fn as_list(items: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(items.len() + 9)
+    push_head(mut out, items.len(), 0xc0)
+    out.append_copy(std.slice.to_vec(items))
+    out
+}
+
+pub fn encode_logs(logs: Vec<Log>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for log in logs {
+        let topics: Vec<u8> = []
+        for topic in log.topics { push_word(mut topics, topic) }
+        let items: Vec<u8> = []
+        push_bytes(mut items, address_bytes(log.address))
+        items.append_copy(as_list(topics))
+        push_bytes(mut items, log.data)
+        all.append_copy(as_list(items))
+    }
+    as_list(all)
+}
+
+/// Bytes that aren't RLP, or not the shortest one
+@derive(Copy, Eq, Show)
+pub struct NotRlp { }
+
+/// Where an item starts and where its content is, and whether that is a list
+@derive(Copy)
+pub struct Item { pub is_list: bool, pub start: u64, pub from: u64, pub to: u64 }
+
+/// Reads the item that starts at `at`, and moves `at` to its end.
+pub fn read_item(bytes: [u8], mut at: u64, end: u64) -> Item fails { NotRlp } {
+    if at >= end || end > bytes.len() { fail NotRlp { } }
+    let start = at
+    let head = bytes[at].to_u64()
+    if head < 0x80 {
+        at += 1
+        return Item { is_list: false, start: at - 1, from: at - 1, to: at }
+    }
+    let is_list = head >= 0xc0
+    let short: u64 = if is_list { head - 0xc0 } else { head - 0x80 }
+    let from = at + 1
+    let len = short
+    if short > 55 {
+        let size = short - 55
+        if size > end - from || bytes[from] == 0 { fail NotRlp { } }
+        len = 0
+        for i in 0..size {
+            if len >> 56 != 0 { fail NotRlp { } }
+            len = len << 8 | bytes[from + i].to_u64()
+        }
+        if len < 56 { fail NotRlp { } }
+        from += size
+    }
+    if len > end - from { fail NotRlp { } }
+    if !is_list && len == 1 && bytes[from] < 0x80 { fail NotRlp { } }
+    at = from + len
+    Item { is_list, start, from, to: at }
+}
+
+/// The items of a list that is all of `bytes`
+pub fn read_list(bytes: [u8]) -> Vec<Item> fails { NotRlp } {
+    let at: u64 = 0
+    let list = read_item(bytes, mut at, bytes.len())?
+    if !list.is_list || at != bytes.len() { fail NotRlp { } }
+    read_items(bytes, list)?
+}
+
+/// The items of a list inside `bytes`
+pub fn read_items(bytes: [u8], list: Item) -> Vec<Item> fails { NotRlp } {
+    if !list.is_list { fail NotRlp { } }
+    let items: Vec<Item> = []
+    let at = list.from
+    while at < list.to { items.push(read_item(bytes, mut at, list.to)?) }
+    items
+}
+
+/// The bytes of a string that has to be `size` long
+pub fn read_exactly(bytes: [u8], item: Item, size: u64) -> uint.U256 fails { NotRlp } {
+    if item.is_list || item.to - item.from != size || size > 32 { fail NotRlp { } }
+    uint.U256.from_be_slice(bytes[item.from..item.to]) ?? ZERO
+}
+
+pub fn read_address(bytes: [u8], item: Item) -> uint.U256 fails { NotRlp } { read_exactly(bytes, item, 20)? }
+
+/// A number that has to fit 64 bits
+pub fn read_u64(bytes: [u8], item: Item) -> u64 fails { NotRlp } {
+    if item.to - item.from > 8 { fail NotRlp { } }
+    read_number(bytes, item)?.limbs[0]
+}
+
+pub fn read_bytes(bytes: [u8], item: Item) -> Vec<u8> fails { NotRlp } {
+    if item.is_list { fail NotRlp { } }
+    std.slice.to_vec(bytes[item.from..item.to])
+}
+
+/// The number in an item: at most 32 bytes, with no zero in front
+pub fn read_number(bytes: [u8], item: Item) -> uint.U256 fails { NotRlp } {
+    let len = item.to - item.from
+    if item.is_list || len > 32 || len > 0 && bytes[item.from] == 0 { fail NotRlp { } }
+    uint.U256.from_be_slice(bytes[item.from..item.to]) ?? ZERO
+}

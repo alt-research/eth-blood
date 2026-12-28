@@ -1,0 +1,193 @@
+/// Tests of the parts. The official tests of Ethereum run with `spectest`.
+namespace evm
+
+/// The number with these bytes, of which there are at most 32
+priv fn number_of(s: str) -> uint.U256 { uint.U256.from_be_slice(unhex(s)) ?? ZERO }
+
+priv fn small(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+priv fn minus(x: u64) -> uint.U256 { small(x).wrapping_neg() }
+
+test "signed words" {
+    assert signed_div(minus(7), small(2)) == minus(3)
+    assert signed_rem(minus(7), small(2)) == minus(1)
+    assert signed_rem(small(7), minus(2)) == ONE
+    assert signed_div(ONE.shl(255), minus(1)) == ONE.shl(255)
+    assert signed_div(small(1), ZERO) == ZERO
+    assert is_signed_below(minus(1), ZERO)
+    assert !is_signed_below(ZERO, minus(1))
+    assert is_signed_below(minus(2), minus(1))
+}
+
+test "words with a modulus" {
+    let max = uint.U256.MAX
+    assert add_mod(max, max, small(10)) == ZERO
+    assert add_mod(max, max, max.wrapping_sub(ONE)) == small(2)
+    assert mul_mod(max, max, small(12)) == small(9)
+    assert mul_mod(max, max, max) == ZERO
+    assert add_mod(ONE, ONE, ZERO) == ZERO
+    assert mul_mod(ONE, ONE, ZERO) == ZERO
+}
+
+test "powers and shifts of words" {
+    assert power(small(2), small(255)) == ONE.shl(255)
+    assert power(small(2), small(256)) == ZERO
+    assert power(ZERO, ZERO) == ONE
+    assert power(small(3), small(5)) == small(243)
+    assert sign_extend(ZERO, small(0x7f)) == small(0x7f)
+    assert sign_extend(ZERO, small(0x1ff)) == uint.U256.MAX
+    assert sign_extend(small(31), small(0xff)) == small(0xff)
+    assert shift_right_signed(small(4), minus(16)) == minus(1)
+    assert shift_right_signed(small(300), minus(16)) == minus(1)
+    assert shift_right_signed(small(300), small(16)) == ZERO
+    assert byte_at(small(31), small(0xab)) == small(0xab)
+    assert byte_at(small(32), small(0xab)) == ZERO
+    assert byte_at(ZERO, small(0xab).shl(248)) == small(0xab)
+}
+
+test "hashes" {
+    assert std.slice.eq(ripemd160([]), unhex("9c1185a5c5e9fc54612808977ee8f548b2258d31"))
+    assert std.slice.eq(ripemd160(std.bytes.of_str("abc")), unhex("8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"))
+    // The root of a trie without entries, and the hash of an empty list of logs
+    let none: Vec<Entry> = []
+    let empty = number_of("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")
+    assert trie_root(mut none) == empty
+    let logs = number_of("1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347")
+    assert keccak(encode_logs([])) == logs
+}
+
+test "addresses of new contracts" {
+    // The first contract of a well-known account, and an example of EIP-1014
+    let creator = number_of("6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0")
+    assert created_address(creator, 0) == number_of("cd234a471b72ba2f1ccf0a70fcaba648a5eecd8d")
+    assert created_address(creator, 1) == number_of("343c43a37d37dff08ae8c4a11544c718abb4fcf8")
+    assert salted_address(ZERO, ZERO, [0]) == number_of("4d1a2e2bb4f88f0250f26ffff098b0b30b26bf38")
+}
+
+test "rlp" {
+    let list: Vec<u8> = []
+    push_number(mut list, ZERO)
+    push_number(mut list, small(0x7f))
+    push_number(mut list, small(0x400))
+    assert as_list(list) == [0xc5, 0x80, 0x7f, 0x82, 0x04, 0x00]
+    let bytes = as_list(list)
+    let items = try { read_list(bytes)? } catch { _ => [] }
+    assert items.len() == 3
+    let last = try { read_number(bytes, items[2])? } catch { _ => ZERO }
+    assert last == small(0x400)
+    // Longer than it has to be, cut off, and with something behind it
+    let bads: Vec<Vec<u8>> = [[0xc2, 0x81, 0x05], [0xc3, 0x80, 0x80], [0xc1, 0x80, 0x80]]
+    for bad in bads {
+        let is_refused = try { read_list(bad)?.is_empty() } catch { _ => true }
+        assert is_refused
+    }
+}
+
+test "the world goes back to a mark" {
+    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let at = w.find(small(7))
+    w.set_balance(at, small(5))
+    let slot = w.find_slot(at, ONE)
+    w.set_slot(slot, small(9))
+    w.settle()
+    w.next_transaction()
+    let root = state_root([Code.empty()], w)
+
+    let mark = w.mark()
+    let slot = w.find_slot(at, ONE)
+    assert w.warm_slot(slot)
+    w.set_slot(slot, ZERO)
+    let other = w.find_slot(at, small(2))
+    w.set_slot(other, small(3))
+    w.set_passing(at, ONE, small(8))
+    assert w.warm_up(at)
+    let heir = w.find(small(8))
+    w.start_creation(heir)
+    w.send(at, heir, small(5))
+    w.destroy(heir, at)
+    w.refund = 4800
+    w.logs.push(Log { address: ZERO, topics: [], data: [] })
+    w.undo(mark)
+
+    assert w.slots[slot].value == small(9) && w.slots[other].value == ZERO
+    assert w.passing(at, ONE) == ZERO
+    assert w.warm_up(at) && w.warm_slot(slot)
+    assert w.refund == 0 && w.logs.is_empty() && w.destroyed.is_empty()
+    assert w.is_empty(heir) && w.accounts[at].balance == small(5)
+    // One slot is filled, so nobody may create a contract here.
+    assert w.accounts[at].filled == 1 && !w.is_free(at) && w.is_free(heir)
+    w.set_slot(slot, ZERO)
+    assert w.is_free(at)
+    w.undo(mark)
+    assert state_root([Code.empty()], w) == root
+}
+
+priv fn first_header() -> Header {
+    Header {
+        parent_hash: ZERO, ommers_hash: keccak([0xc0]), coinbase: ZERO, state_root: ZERO, transactions_root: ZERO,
+        receipts_root: ZERO, bloom: Vec.zeroed_u8(256), difficulty: ZERO, number: 7, gas_limit: 30_000_000,
+        gas_used: 15_000_000, timestamp: 1000, extra: [], random: ZERO, nonce: ZERO, base_fee: small(1000),
+        withdrawals_root: ZERO, blob_gas_used: 0, excess_blob_gas: 0, beacon_root: ZERO, requests_hash: ZERO,
+        hash: small(0xabc),
+    }
+}
+
+/// A header that may follow the first one
+priv fn next_header() -> Header {
+    let header = first_header()
+    header.parent_hash = small(0xabc)
+    header.number = 8
+    header.timestamp = 1001
+    header
+}
+
+/// What is wrong with a header that comes after the first one
+priv fn problem(header: Header) -> Option<BadBlock> { header_problem(OSAKA, first_header(), header) }
+
+test "headers that may follow, and those that may not" {
+    assert problem(next_header()) == .None
+
+    // The gas limit moves by less than 1/1024, and never below 5000.
+    let limits: Vec<(u64, bool)> = [
+        (30_029_295, true), (30_029_296, false), (29_970_705, true), (29_970_704, false),
+    ]
+    for (limit, is_fine) in limits {
+        let want: Option<BadBlock> = if is_fine { .None } else { .Some(.GasLimit) }
+        assert problem(Header { gas_limit: limit, ..next_header() }) == want
+    }
+    let low = Header { gas_limit: 5000, gas_used: 2500, ..first_header() }
+    assert header_problem(OSAKA, low, Header { gas_limit: 5000, gas_used: 0, ..next_header() }) == .None
+    assert header_problem(OSAKA, low, Header { gas_limit: 4999, gas_used: 0, ..next_header() }) == .Some(.GasLimit)
+
+    assert problem(Header { gas_used: 30_000_000, ..next_header() }) == .None
+    assert problem(Header { gas_used: 30_000_001, ..next_header() }) == .Some(.GasUsedAboveLimit)
+    assert problem(Header { base_fee: small(1001), ..next_header() }) == .Some(.BaseFee)
+    assert problem(Header { timestamp: 1000, ..next_header() }) == .Some(.Timestamp)
+    assert problem(Header { number: 9, ..next_header() }) == .Some(.Number)
+    assert problem(Header { extra: Vec.zeroed_u8(32), ..next_header() }) == .None
+    assert problem(Header { extra: Vec.zeroed_u8(33), ..next_header() }) == .Some(.ExtraData)
+    assert problem(Header { difficulty: ONE, ..next_header() }) == .Some(.OldFields)
+    assert problem(Header { nonce: ONE, ..next_header() }) == .Some(.OldFields)
+    assert problem(Header { ommers_hash: ONE, ..next_header() }) == .Some(.OldFields)
+    assert problem(Header { parent_hash: ONE, ..next_header() }) == .Some(.Parent)
+    assert problem(Header { excess_blob_gas: 1, ..next_header() }) == .Some(.ExcessBlobGas)
+}
+
+test "the base fee follows how full the blocks are" {
+    assert next_base_fee(first_header()) == .Some(small(1000))
+    assert next_base_fee(Header { gas_used: 30_000_000, ..first_header() }) == .Some(small(1125))
+    assert next_base_fee(Header { gas_used: 0, ..first_header() }) == .Some(small(875))
+    assert next_base_fee(Header { gas_used: 15_000_001, ..first_header() }) == .Some(small(1001))
+    assert next_base_fee(Header { gas_used: 14_999_999, ..first_header() }) == .Some(small(1000))
+}
+
+test "a block needs the contracts that ask the beacon chain" {
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let m = Machine.new()
+    let chain = Chain { chain_id: 1, schedule: OSAKA, hashes: [small(0xabc)] }
+    let block = Block { header: next_header(), transactions: [], withdrawals: [], sent: [], returned: [] }
+    let problem: Option<BadBlock> = .None
+    try { m.apply_block(mut codes, mut w, chain, first_header(), block)? } catch { why => { problem = .Some(why) } }
+    assert problem == .Some(.SystemCall)
+}

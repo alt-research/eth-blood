@@ -1,0 +1,127 @@
+/// The precompiled contracts. Those that this EVM lacks are named in `Machine.missing` when something calls them.
+namespace evm
+
+priv fn paid(gas: u64, cost: u64, output: [u8]) -> Ending {
+    if gas < cost { return failed() }
+    Ending { is_ok: true, gas: gas - cost, output: std.slice.to_vec(output) }
+}
+
+/// `size` bytes from `at` on, where those past the end count as 0
+priv fn padded(input: [u8], at: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(size)
+    if at >= input.len() { return out }
+    let have = input.len() - at
+    let many = if size < have { size } else { have }
+    if many != 0 { out.copy_from_slice(0, input, at, many) }
+    out
+}
+
+/// Modular exponentiation (EIP-198), with Osaka's limits and prices (EIP-7823, EIP-7883)
+priv fn run_power(input: [u8], gas: u64) -> Ending {
+    let base = load_padded(input, 0).to_u64_saturating()
+    let exponent = load_padded(input, 32).to_u64_saturating()
+    let modulus = load_padded(input, 64).to_u64_saturating()
+    if base > 1024 || exponent > 1024 || modulus > 1024 { return failed() }
+    let longest = if base > modulus { base } else { modulus }
+    let words = (longest + 7) / 8
+    let each: u64 = if longest > 32 { 2 * words * words } else { 16 }
+    let head = uint.U256.from_be_slice(padded(input, 96 + base, if exponent < 32 { exponent } else { 32 })) ?? ZERO
+    let bits = 256 - head.leading_zeros()
+    let steps: u64 = if exponent > 32 { 16 * (exponent - 32) } else { 0 }
+    if bits > 1 { steps += bits - 1 }
+    if steps == 0 { steps = 1 }
+    let cost = if each * steps < 500 { 500 } else { each * steps }
+    if gas < cost { return failed() }
+    let result = power_mod(
+        padded(input, 96, base), padded(input, 96 + base, exponent), padded(input, 96 + base + exponent, modulus),
+    )
+    paid(gas, cost, result)
+}
+
+priv fn run_blake2(input: [u8], gas: u64) -> Ending {
+    if input.len() != 213 || input[212] > 1 { return failed() }
+    let rounds = std.bytes.load_u32_be(input, 0).to_u64()
+    if gas < rounds { return failed() }
+    let h: [u64; 8] = [0; 8]
+    let m: [u64; 16] = [0; 16]
+    for i in 0..8 { h[i] = std.bytes.load_u64_le(input, 4 + 8 * i) }
+    for i in 0..16 { m[i] = std.bytes.load_u64_le(input, 68 + 8 * i) }
+    let count = [std.bytes.load_u64_le(input, 196), std.bytes.load_u64_le(input, 204)]
+    let found = blake2(rounds, h, m, count, input[212] == 1)
+    let out: Vec<u8> = []
+    for word in found {
+        for i in 0..8 { out.push((word >> (8 * i)).to_u8()) }
+    }
+    paid(gas, rounds, out)
+}
+
+/// ECRECOVER. A signature that nobody can have made gives no output, but is no failure.
+priv fn run_recovery(input: [u8]) -> Vec<u8> {
+    let v = load_padded(input, 32).to_u64_saturating()
+    if v != 27 && v != 28 { return [] }
+    let found = recover(load_padded(input, 0), v == 28, load_padded(input, 64), load_padded(input, 96))
+    if found is .Some(address) { std.slice.to_vec(address.to_be_bytes()) } else { [] }
+}
+
+/// P256VERIFY (EIP-7951)
+priv fn run_p256(input: [u8]) -> Vec<u8> {
+    if input.len() != 160 { return [] }
+    let is_signed = is_signed_p256(
+        load_word(input, 0), load_word(input, 32), load_word(input, 64), load_word(input, 96), load_word(input, 128),
+    )
+    if is_signed { std.slice.to_vec(ONE.to_be_bytes()) } else { [] }
+}
+
+/// A point of bn254, where (0, 0) stands for the one at infinity (EIP-196)
+priv fn read_point(input: [u8], at: u64, c: Curve) -> Option<Point> {
+    let x = load_padded(input, at)
+    let y = load_padded(input, at + 32)
+    if x.is_zero() && y.is_zero() { return .Some(NOWHERE) }
+    c.point(x, y)
+}
+
+priv fn point_bytes(q: Point, c: Curve) -> Vec<u8> {
+    let (x, y) = q.coordinates(c) ?? (ZERO, ZERO)
+    let out = std.slice.to_vec(x.to_be_bytes())
+    out.append_copy(std.slice.to_vec(y.to_be_bytes()))
+    out
+}
+
+priv fn run_point_sum(input: [u8], gas: u64) -> Ending {
+    let c = bn254()
+    let .Some(q) = read_point(input, 0, c) else { return failed() }
+    let .Some(r) = read_point(input, 64, c) else { return failed() }
+    paid(gas, 150, point_bytes(q.add(r, c), c))
+}
+
+priv fn run_point_multiple(input: [u8], gas: u64) -> Ending {
+    if gas < 6000 { return failed() }
+    let c = bn254()
+    let .Some(q) = read_point(input, 0, c) else { return failed() }
+    paid(gas, 6000, point_bytes(q.times(load_padded(input, 64), c), c))
+}
+
+/// Runs the precompiled contract with this number.
+pub fn Machine.run_builtin(mut m: Machine, number: u64, input: [u8], gas: u64) -> Ending {
+    let size = words(input.len())
+    match number {
+        1 => if gas < 3000 { failed() } else { paid(gas, 3000, run_recovery(input)) }
+        2 => paid(gas, 60 + 12 * size, std.crypto.sha256(input))
+        3 => {
+            let out: [u8; 32] = [0; 32]
+            let hash = ripemd160(input)
+            for i in 0..20 { out[12 + i] = hash[i] }
+            paid(gas, 600 + 120 * size, out)
+        }
+        4 => paid(gas, 15 + 3 * size, input)
+        5 => run_power(input, gas)
+        6 => run_point_sum(input, gas)
+        7 => run_point_multiple(input, gas)
+        9 => run_blake2(input, gas)
+        0x100 => if gas < 6900 { failed() } else { paid(gas, 6900, run_p256(input)) }
+        _ => {
+            m.missing |= 1 << number
+            failed()
+        }
+    }
+}

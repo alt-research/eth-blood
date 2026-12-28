@@ -1,0 +1,175 @@
+/// Points on curves y² = x³ + a·x + b over 256-bit primes, in the plainest way: Jacobian coordinates, and doubling and
+/// adding for each bit. Nothing here takes the same time for all inputs, so it must never see a secret.
+namespace evm
+
+pub struct Curve {
+    /// Where the coordinates are, and `a` and `b` in its form
+    f: Field
+    a: uint.U256
+    b: uint.U256
+    /// The numbers modulo the order of the group
+    n: Field
+    base: Point
+}
+
+/// The point (x / z², y / z³) in the field's form, or the one at infinity if z is 0
+@derive(Copy)
+pub struct Point { x: uint.U256, y: uint.U256, z: uint.U256 }
+
+const NOWHERE: Point = Point { x: uint.U256.ONE, y: uint.U256.ONE, z: uint.U256.ZERO }
+
+priv fn Curve.new(p: uint.U256, n: uint.U256, a: uint.U256, b: uint.U256, x: uint.U256, y: uint.U256) -> Curve {
+    let f = Field.new(p)
+    let base = Point { x: f.enter(x), y: f.enter(y), z: f.one }
+    Curve { a: f.enter(a), b: f.enter(b), n: Field.new(n), base, f: move f }
+}
+
+pub fn secp256k1() -> Curve {
+    Curve.new(
+        uint.U256.from_limbs([0xffff_fffe_ffff_fc2f, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff]),
+        ORDER, ZERO, uint.U256.from_u64(7),
+        uint.U256.from_limbs([0x59f2_815b_16f8_1798, 0x029b_fcdb_2dce_28d9, 0x55a0_6295_ce87_0b07, 0x79be_667e_f9dc_bbac]),
+        uint.U256.from_limbs([0x9c47_d08f_fb10_d4b8, 0xfd17_b448_a685_5419, 0x5da4_fbfc_0e11_08a8, 0x483a_da77_26a3_c465]),
+    )
+}
+
+pub fn p256() -> Curve {
+    let p = uint.U256.from_limbs([0xffff_ffff_ffff_ffff, 0x0000_0000_ffff_ffff, 0, 0xffff_ffff_0000_0001])
+    Curve.new(
+        p,
+        uint.U256.from_limbs([0xf3b9_cac2_fc63_2551, 0xbce6_faad_a717_9e84, 0xffff_ffff_ffff_ffff, 0xffff_ffff_0000_0000]),
+        p.wrapping_sub(uint.U256.from_u64(3)),
+        uint.U256.from_limbs([0x3bce_3c3e_27d2_604b, 0x651d_06b0_cc53_b0f6, 0xb3eb_bd55_7698_86bc, 0x5ac6_35d8_aa3a_93e7]),
+        uint.U256.from_limbs([0xf4a1_3945_d898_c296, 0x7703_7d81_2deb_33a0, 0xf8bc_e6e5_63a4_40f2, 0x6b17_d1f2_e12c_4247]),
+        uint.U256.from_limbs([0xcbb6_4068_37bf_51f5, 0x2bce_3357_6b31_5ece, 0x8ee7_eb4a_7c0f_9e16, 0x4fe3_42e2_fe1a_7f9b]),
+    )
+}
+
+pub fn bn254() -> Curve {
+    Curve.new(
+        uint.U256.from_limbs([0x3c20_8c16_d87c_fd47, 0x9781_6a91_6871_ca8d, 0xb850_45b6_8181_585d, 0x3064_4e72_e131_a029]),
+        uint.U256.from_limbs([0x43e1_f593_f000_0001, 0x2833_e848_79b9_7091, 0xb850_45b6_8181_585d, 0x3064_4e72_e131_a029]),
+        ZERO, uint.U256.from_u64(3), ONE, uint.U256.from_u64(2),
+    )
+}
+
+pub fn Point.double(q: Point, c: Curve) -> Point {
+    let f: view Field = c.f
+    if q.z.is_zero() || q.y.is_zero() { return NOWHERE }
+    let yy = f.times(q.y, q.y)
+    let s = f.twice(f.twice(f.times(q.x, yy)))
+    let xx = f.times(q.x, q.x)
+    let m = f.plus(f.twice(xx), xx)
+    if !c.a.is_zero() {
+        let zz = f.times(q.z, q.z)
+        m = f.plus(m, f.times(c.a, f.times(zz, zz)))
+    }
+    let x = f.minus(f.times(m, m), f.twice(s))
+    let y = f.minus(f.times(m, f.minus(s, x)), f.twice(f.twice(f.twice(f.times(yy, yy)))))
+    Point { x, y, z: f.twice(f.times(q.y, q.z)) }
+}
+
+pub fn Point.add(q: Point, r: Point, c: Curve) -> Point {
+    let f: view Field = c.f
+    if q.z.is_zero() { return r }
+    if r.z.is_zero() { return q }
+    let qzz = f.times(q.z, q.z)
+    let rzz = f.times(r.z, r.z)
+    let u = f.times(q.x, rzz)
+    let s = f.times(q.y, f.times(rzz, r.z))
+    let h = f.minus(f.times(r.x, qzz), u)
+    let d = f.minus(f.times(r.y, f.times(qzz, q.z)), s)
+    if h.is_zero() { return if d.is_zero() { q.double(c) } else { NOWHERE } }
+    let hh = f.times(h, h)
+    let hhh = f.times(hh, h)
+    let v = f.times(u, hh)
+    let x = f.minus(f.minus(f.times(d, d), hhh), f.twice(v))
+    let y = f.minus(f.times(d, f.minus(v, x)), f.times(s, hhh))
+    Point { x, y, z: f.times(f.times(q.z, r.z), h) }
+}
+
+pub fn Point.times(q: Point, k: uint.U256, c: Curve) -> Point {
+    let sum = NOWHERE
+    for i in k.leading_zeros()..256 {
+        sum = sum.double(c)
+        if k.bit(255 - i) { sum = sum.add(q, c) }
+    }
+    sum
+}
+
+/// The point with these coordinates, if it is on the curve
+pub fn Curve.point(c: Curve, x: uint.U256, y: uint.U256) -> Option<Point> {
+    if !is_below(x, c.f.p) || !is_below(y, c.f.p) { return .None }
+    let q = Point { x: c.f.enter(x), y: c.f.enter(y), z: c.f.one }
+    if is_same(c.f.times(q.y, q.y), c.right_side(q.x)) { .Some(q) } else { .None }
+}
+
+/// The point's x and y, or nothing for the one at infinity
+pub fn Point.coordinates(q: Point, c: Curve) -> Option<(uint.U256, uint.U256)> {
+    if q.z.is_zero() { return .None }
+    let i = c.f.inverse(q.z)
+    let ii = c.f.times(i, i)
+    .Some((c.f.leave(c.f.times(q.x, ii)), c.f.leave(c.f.times(q.y, c.f.times(ii, i)))))
+}
+
+/// x³ + a·x + b, all in the field's form
+priv fn Curve.right_side(c: Curve, x: uint.U256) -> uint.U256 {
+    let cube = c.f.times(c.f.times(x, x), x)
+    c.f.plus(c.f.plus(cube, c.f.times(c.a, x)), c.b)
+}
+
+/// Whether r and s are above 0 and below the order of the group
+priv fn Curve.has_range(c: Curve, r: uint.U256, s: uint.U256) -> bool {
+    !r.is_zero() && !s.is_zero() && is_below(r, c.n.p) && is_below(s, c.n.p)
+}
+
+/// a / b modulo the order of the group
+priv fn Curve.ratio(c: Curve, a: uint.U256, b: uint.U256) -> uint.U256 {
+    c.n.times(rem(a, c.n.p), c.n.inverse(c.n.enter(b)))
+}
+
+/// The address of who signed `hash`, where `is_odd` says which of two points with the x coordinate `r` it was
+pub fn recover(hash: uint.U256, is_odd: bool, r: uint.U256, s: uint.U256) -> Option<uint.U256> {
+    let c = secp256k1()
+    if !c.has_range(r, s) { return .None }
+    let x = c.f.enter(r)
+    let square = c.right_side(x)
+    // The prime is 3 modulo 4, so this is a root if there is one.
+    let y = c.f.power(square, c.f.p.shr(2).wrapping_add(ONE))
+    if !is_same(c.f.times(y, y), square) { return .None }
+    if c.f.leave(y).bit(0) != is_odd { y = c.f.minus(ZERO, y) }
+    let u = c.n.minus(ZERO, c.ratio(hash, r))
+    let v = c.ratio(s, r)
+    let key = c.base.times(u, c).add(Point { x, y, z: c.f.one }.times(v, c), c)
+    let .Some((key_x, key_y)) = key.coordinates(c) else { return .None }
+    let bytes = std.slice.to_vec(key_x.to_be_bytes())
+    bytes.append_copy(std.slice.to_vec(key_y.to_be_bytes()))
+    .Some(to_address(keccak(bytes)))
+}
+
+/// Whether (r, s) is a signature of `hash` by the key (x, y) on the curve P-256
+pub fn is_signed_p256(hash: uint.U256, r: uint.U256, s: uint.U256, x: uint.U256, y: uint.U256) -> bool {
+    let c = p256()
+    if !c.has_range(r, s) { return false }
+    let .Some(key) = c.point(x, y) else { return false }
+    let sum = c.base.times(c.ratio(hash, s), c).add(key.times(c.ratio(r, s), c), c)
+    let .Some((found, _)) = sum.coordinates(c) else { return false }
+    is_same(rem(found, c.n.p), r)
+}
+
+test "points" {
+    for c in [secp256k1(), p256(), bn254()] {
+        let q = c.base
+        // The order of the group times its base is nowhere, and one less is the base's mirror image.
+        assert q.times(c.n.p, c).z.is_zero()
+        let (x, y) = q.coordinates(c) ?? (ZERO, ZERO)
+        let (last_x, last_y) = q.times(c.n.p.wrapping_sub(ONE), c).coordinates(c) ?? (ZERO, ZERO)
+        assert last_x == x && last_y == c.f.p.wrapping_sub(y)
+        assert c.point(x, y) is .Some(_)
+        assert c.point(x, last_y) is .Some(_)
+        assert c.point(y, x) is .None
+        let five = q.double(c).double(c).add(q, c)
+        assert five.coordinates(c) == q.times(uint.U256.from_u64(5), c).coordinates(c)
+        assert five.add(q.times(c.n.p.wrapping_sub(uint.U256.from_u64(5)), c), c).z.is_zero()
+    }
+}

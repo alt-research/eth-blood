@@ -1,0 +1,79 @@
+/// Transactions from their bytes, as they are in a block
+namespace evm
+
+/// The bytes are a transaction, but its signature doesn't count.
+@derive(Copy, Eq, Show)
+pub struct BadSignature { }
+
+priv fn read_access_list(bytes: [u8], list: Item) -> Vec<Access> fails { NotRlp } {
+    let all: Vec<Access> = []
+    for item in read_items(bytes, list)? {
+        let parts = read_items(bytes, item)?
+        if parts.len() != 2 { fail NotRlp { } }
+        all.push(Access { address: read_address(bytes, parts[0])?, keys: read_words(bytes, parts[1])? })
+    }
+    all
+}
+
+priv fn read_words(bytes: [u8], list: Item) -> Vec<uint.U256> fails { NotRlp } {
+    let all: Vec<uint.U256> = []
+    for item in read_items(bytes, list)? { all.push(read_exactly(bytes, item, 32)?) }
+    all
+}
+
+priv fn read_authorizations(bytes: [u8], list: Item) -> Vec<Authorization> fails { NotRlp } {
+    let all: Vec<Authorization> = []
+    for item in read_items(bytes, list)? {
+        let parts = read_items(bytes, item)?
+        if parts.len() != 6 || parts[3].to - parts[3].from > 1 { fail NotRlp { } }
+        let chain_id = read_number(bytes, parts[0])?
+        let address = read_address(bytes, parts[1])?
+        let nonce = read_u64(bytes, parts[2])?
+        let signer = authority_of(
+            chain_id, address, nonce, read_number(bytes, parts[3])?, read_number(bytes, parts[4])?,
+            read_number(bytes, parts[5])?,
+        )
+        all.push(Authorization { chain_id, address, nonce, signer })
+    }
+    all
+}
+
+/// The transaction with these bytes: a list, or since EIP-2718 a type from 1 to 4 and a list
+pub fn read_transaction(bytes: [u8]) -> Transaction fails { NotRlp, BadSignature } {
+    if bytes.is_empty() { fail NotRlp { } }
+    let kind: u64 = if bytes[0] >= 0xc0 { 0 } else { bytes[0].to_u64() }
+    if kind > 4 || kind == 0 && bytes[0] < 0xc0 { fail NotRlp { } }
+    let body: [u8] = if kind == 0 { bytes[0..] } else { bytes[1..] }
+    let items = read_list(body)?
+    let counts: [u64; 5] = [9, 11, 12, 14, 13]
+    if items.len() != counts[kind] { fail NotRlp { } }
+
+    // The fields that all types have come in the same order.
+    let at: u64 = if kind == 0 { 0 } else { 1 }
+    let has_tip = kind >= 2
+    let nonce = read_u64(body, items[at])?
+    let max_tip = read_number(body, items[at + 1])?
+    if has_tip { at += 1 }
+    let max_fee = read_number(body, items[at + 1])?
+    let gas = read_u64(body, items[at + 2])?
+    let target = items[at + 3]
+    let to: Option<uint.U256> = .None
+    if target.is_list { fail NotRlp { } }
+    if target.to != target.from { to = .Some(read_address(body, target)?) }
+    let value = read_number(body, items[at + 4])?
+    let input = read_bytes(body, items[at + 5])?
+    let access_list: Vec<Access> = []
+    if kind != 0 { access_list = read_access_list(body, items[at + 6])? }
+    let blobs: Option<Blobs> = .None
+    if kind == 3 {
+        blobs = .Some(Blobs { max_fee: read_number(body, items[at + 7])?, hashes: read_words(body, items[at + 8])? })
+    }
+    let authorizations: Option<Vec<Authorization>> = .None
+    if kind == 4 { authorizations = .Some(read_authorizations(body, items[at + 7])?) }
+
+    let .Some(signer) = signer_of(bytes)? else { fail BadSignature { } }
+    Transaction {
+        sender: signer.address, nonce, gas, to, value, input: move input, max_fee, max_tip, chain_id: signer.chain_id,
+        access_list: move access_list, blobs: move blobs, authorizations: move authorizations,
+    }
+}

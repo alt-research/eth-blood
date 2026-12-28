@@ -1,0 +1,169 @@
+/// Headers of blocks, and which one may follow which
+namespace evm
+
+pub struct Header {
+    pub parent_hash: uint.U256
+    pub ommers_hash: uint.U256
+    pub coinbase: uint.U256
+    pub state_root: uint.U256
+    pub transactions_root: uint.U256
+    pub receipts_root: uint.U256
+    pub bloom: Vec<u8>
+    pub difficulty: uint.U256
+    pub number: u64
+    pub gas_limit: u64
+    pub gas_used: u64
+    pub timestamp: u64
+    pub extra: Vec<u8>
+    pub random: uint.U256
+    pub nonce: uint.U256
+    pub base_fee: uint.U256
+    pub withdrawals_root: uint.U256
+    pub blob_gas_used: u64
+    pub excess_blob_gas: u64
+    pub beacon_root: uint.U256
+    pub requests_hash: uint.U256
+    /// The hash of all of its bytes, by which the next block names it
+    pub hash: uint.U256
+}
+
+/// The header that is this item of `bytes`
+pub fn read_header(bytes: [u8], list: Item) -> Header fails { NotRlp } {
+    let i = read_items(bytes, list)?
+    if i.len() != 21 { fail NotRlp { } }
+    let bloom = read_bytes(bytes, i[6])?
+    if bloom.len() != 256 { fail NotRlp { } }
+    Header {
+        parent_hash: read_exactly(bytes, i[0], 32)?,
+        ommers_hash: read_exactly(bytes, i[1], 32)?,
+        coinbase: read_address(bytes, i[2])?,
+        state_root: read_exactly(bytes, i[3], 32)?,
+        transactions_root: read_exactly(bytes, i[4], 32)?,
+        receipts_root: read_exactly(bytes, i[5], 32)?,
+        bloom: move bloom,
+        difficulty: read_number(bytes, i[7])?,
+        number: read_u64(bytes, i[8])?,
+        gas_limit: read_u64(bytes, i[9])?,
+        gas_used: read_u64(bytes, i[10])?,
+        timestamp: read_u64(bytes, i[11])?,
+        extra: read_bytes(bytes, i[12])?,
+        random: read_exactly(bytes, i[13], 32)?,
+        nonce: read_exactly(bytes, i[14], 8)?,
+        base_fee: read_number(bytes, i[15])?,
+        withdrawals_root: read_exactly(bytes, i[16], 32)?,
+        blob_gas_used: read_u64(bytes, i[17])?,
+        excess_blob_gas: read_u64(bytes, i[18])?,
+        beacon_root: read_exactly(bytes, i[19], 32)?,
+        requests_hash: read_exactly(bytes, i[20], 32)?,
+        hash: keccak(bytes[list.start..list.to]),
+    }
+}
+
+/// How many blobs a block should have and may have, and how slowly their price follows (EIP-7892)
+@derive(Copy, Eq)
+pub struct Schedule { pub target: u64, pub most: u64, pub fraction: u64 }
+
+pub const OSAKA: Schedule = Schedule { target: 6, most: 9, fraction: 5007716 }
+pub const BPO1: Schedule = Schedule { target: 10, most: 15, fraction: 8346193 }
+pub const BPO2: Schedule = Schedule { target: 14, most: 21, fraction: 11684671 }
+
+/// The price of a unit of blob gas: an approximation of e to the power of `excess / fraction` (EIP-4844). Nothing if a
+/// step on the way doesn't fit a word. Then the price is higher than anyone could pay.
+pub fn blob_price(schedule: Schedule, excess: u64) -> Option<uint.U256> {
+    let fraction = uint.U256.from_u64(schedule.fraction)
+    let factor = uint.U256.from_u64(excess)
+    let sum = ZERO
+    let term = fraction
+    let i: u64 = 1
+    while !term.is_zero() {
+        let (next_sum, is_over) = sum.overflowing_add(term)
+        if is_over { return .None }
+        sum = next_sum
+        let by = uint.U256.from_u64(schedule.fraction.checked_mul(i) ?? 0)
+        let next = try { term.mul_wide(factor).div_rem_u256(by)? } catch { _ => return .None }
+        term = next.0
+        i += 1
+    }
+    .Some(div(sum, fraction))
+}
+
+/// The excess of blob gas that a block after `parent` has to name (EIP-7918)
+pub fn next_excess(schedule: Schedule, parent: Header) -> Option<u64> {
+    let all = parent.excess_blob_gas.checked_add(parent.blob_gas_used) ?? return .None
+    let target = schedule.target * BLOB_GAS
+    if all < target { return .Some(0) }
+    let .Some(price) = blob_price(schedule, parent.excess_blob_gas) else { return .None }
+    let .Some(scaled) = times_plus(price, uint.U256.from_u64(16), ZERO) else { return .None }
+    if is_below(scaled, parent.base_fee) {
+        // Blobs cost less than the work that they make, so their price may not fall.
+        let more = parent.blob_gas_used.checked_mul(schedule.most - schedule.target) ?? return .None
+        let excess = parent.excess_blob_gas.checked_add(more / schedule.most) ?? return .None
+        return .Some(excess)
+    }
+    .Some(all - target)
+}
+
+/// The base fee that a block after `parent` has to name (EIP-1559)
+pub fn next_base_fee(parent: Header) -> Option<uint.U256> {
+    let half = parent.gas_limit / 2
+    if parent.gas_used == half { return .Some(parent.base_fee) }
+    if half == 0 { return .None }
+    let is_more = parent.gas_used > half
+    let distance = if is_more { parent.gas_used - half } else { half - parent.gas_used }
+    let .Some(product) = times_plus(parent.base_fee, uint.U256.from_u64(distance), ZERO) else { return .None }
+    let change = div(div(product, uint.U256.from_u64(half)), uint.U256.from_u64(8))
+    if !is_more { return .Some(parent.base_fee.wrapping_sub(change)) }
+    if change.is_zero() { change = ONE }
+    let (sum, is_over) = parent.base_fee.overflowing_add(change)
+    if is_over { .None } else { .Some(sum) }
+}
+
+/// Why a block isn't valid, though its bytes are a block
+@derive(Copy, Eq, Show)
+pub enum BadBlock {
+    ExcessBlobGas
+    GasLimit
+    GasUsedAboveLimit
+    BaseFee
+    Timestamp
+    Number
+    ExtraData
+    OldFields
+    Parent
+    GasUsed
+    BlobGasUsed
+    StateRoot
+    TransactionsRoot
+    ReceiptsRoot
+    Bloom
+    WithdrawalsRoot
+    Requests
+    DepositLayout
+    SystemCall
+    Transaction { why: Refusal }
+}
+
+/// What is wrong with a header that comes after `parent`
+pub fn header_problem(schedule: Schedule, parent: Header, header: Header) -> Option<BadBlock> {
+    let .Some(excess) = next_excess(schedule, parent) else { return .Some(.ExcessBlobGas) }
+    if header.excess_blob_gas != excess { return .Some(.ExcessBlobGas) }
+    if header.gas_used > header.gas_limit { return .Some(.GasUsedAboveLimit) }
+    let room = parent.gas_limit / 1024
+    let is_near = if header.gas_limit > parent.gas_limit {
+        header.gas_limit - parent.gas_limit < room
+    } else {
+        header.gas_limit == parent.gas_limit || parent.gas_limit - header.gas_limit < room
+    }
+    if !is_near || header.gas_limit < 5000 { return .Some(.GasLimit) }
+    let .Some(fee) = next_base_fee(parent) else { return .Some(.BaseFee) }
+    if header.base_fee != fee { return .Some(.BaseFee) }
+    if header.timestamp <= parent.timestamp { return .Some(.Timestamp) }
+    if parent.number == std.u64.MAX || header.number != parent.number + 1 { return .Some(.Number) }
+    if header.extra.len() > 32 { return .Some(.ExtraData) }
+    // What proof of work left behind: no difficulty, no nonce, and an empty list of ommers
+    if !header.difficulty.is_zero() || !header.nonce.is_zero() || header.ommers_hash != keccak([0xc0]) {
+        return .Some(.OldFields)
+    }
+    if header.parent_hash != parent.hash { return .Some(.Parent) }
+    .None
+}

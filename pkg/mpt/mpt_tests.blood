@@ -1,0 +1,176 @@
+/// Tries that change step by step against the root of all entries at once, and a database that only does what it is told
+namespace mpt
+
+/// A small generator of numbers (splitmix64), so that each seed gives the same test
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+/// A key of which many others share the start and sometimes nearly all of it. So there are extensions of all lengths.
+priv fn random_key(mut seed: u64, spread: u64) -> uint.U256 {
+    let key = uint.U256.ZERO
+    let kind = next(mut seed) % 4
+    for i in 0..64 {
+        if kind == 3 || i % 13 == kind { key = with_nibble(key, i, next(mut seed) % spread) }
+    }
+    key
+}
+
+/// Long values make nodes that are named by their hashes, and short ones nodes that are inside of others.
+priv fn random_value(mut seed: u64) -> Vec<u8> {
+    let len = if next(mut seed) % 2 == 0 { 1 + next(mut seed) % 4 } else { 30 + next(mut seed) % 40 }
+    let out: Vec<u8> = []
+    for _ in 0..len { out.push(1 + (next(mut seed) % 255).to_u8()) }
+    out
+}
+
+/// What a trie wrote, as a database would have it
+priv struct Shelf { nodes: Map<Vec<u8>, Vec<u8>> }
+
+priv fn shelf_key(place: Place) -> Vec<u8> {
+    let key: Vec<u8> = []
+    place.push_to(mut key)
+    key
+}
+
+priv fn Shelf.store(mut s: Shelf, move all: Vec<Written>) {
+    for it in all {
+        if it.bytes.is_empty() {
+            let _ = s.nodes.remove(shelf_key(it.place))
+        } else {
+            s.nodes.insert(shelf_key(it.place), it.bytes.clone())
+        }
+    }
+}
+
+priv fn give(mut t: Trie, s: Shelf, what: Missing) fails { BadNode } {
+    let .Some(bytes) = s.nodes.get_view(shelf_key(what.place)) else { fail BadNode { } }
+    t.reveal(what, bytes.view_of())?
+}
+
+priv fn put(mut t: Trie, s: Shelf, key: uint.U256, value: Vec<u8>) fails { BadNode } {
+    loop {
+        let missing = try { t.set(key, value.clone())?; return } catch { it => it }
+        give(mut t, s, missing)?
+    }
+}
+
+priv fn take(mut t: Trie, s: Shelf, key: uint.U256) -> bool fails { BadNode } {
+    loop {
+        let missing = try { return t.remove(key)? } catch { it => it }
+        give(mut t, s, missing)?
+    }
+}
+
+priv fn find(mut t: Trie, s: Shelf, key: uint.U256) -> Option<Vec<u8>> fails { BadNode } {
+    loop {
+        let missing = try {
+            return if t.get(key)? is .Some(value) { .Some(value.to_vec()) } else { .None }
+        } catch { it => it }
+        give(mut t, s, missing)?
+    }
+}
+
+/// The root of all entries at once, by the code of `evm`
+priv fn whole_root(all: Map<uint.U256, Vec<u8>>) -> uint.U256 {
+    let entries: Vec<evm.Entry> = []
+    all.for_each { key, value =>
+        entries.push(evm.Entry { path: evm.nibbles(key.to_be_bytes()), value: value.clone() })
+    }
+    evm.trie_root(mut entries)
+}
+
+/// All nodes of a trie that has these entries and was made at once
+priv fn whole_shelf(all: Map<uint.U256, Vec<u8>>) -> Shelf fails { BadNode } {
+    let s = Shelf { nodes: Map.new() }
+    let t = Trie.new(EMPTY_ROOT)
+    let keys = all.keys()
+    keys.sort_by { a, b => b.cmp(a) }
+    for key in keys { put(mut t, s, key, all.get_cloned(key) ?? [])? }
+    let _ = t.seal()
+    s.store(t.take_written())
+    s
+}
+
+priv fn is_same_shelf(a: Shelf, b: Shelf) -> bool {
+    if a.nodes.len() != b.nodes.len() { return false }
+    let same = true
+    a.nodes.for_each { key, value =>
+        if b.nodes.get_view(key) is .Some(other) { same = same && std.slice.eq(value, other.view_of()) } else { same = false }
+    }
+    same
+}
+
+/// Changes a trie at random, and compares it with one that is made at once. Now and then all nodes but the root are
+/// forgotten, so that they have to come from the shelf.
+priv fn run_random(first: u64, rounds: u64, spread: u64) -> Option<str> fails { BadNode } {
+    let seed = first
+    let all: Map<uint.U256, Vec<u8>> = Map.new()
+    let shelf = Shelf { nodes: Map.new() }
+    let t = Trie.new(EMPTY_ROOT)
+    for round in 0..rounds {
+        let changes = 1 + next(mut seed) % 12
+        for _ in 0..changes {
+            let key = random_key(mut seed, spread)
+            if next(mut seed) % 3 == 0 && all.len() > 0 {
+                let known = all.keys_view()[next(mut seed) % all.len()]
+                let is_known = next(mut seed) % 8 != 0
+                let gone = if is_known { known } else { key }
+                let was_there = all.remove(gone) is .Some(_)
+                if take(mut t, shelf, gone)? != was_there { return .Some("round $round: wrong answer to a removal") }
+            } else {
+                let value = random_value(mut seed)
+                put(mut t, shelf, key, value)?
+                all.insert(key, move value)
+            }
+        }
+        let root = t.seal()
+        shelf.store(t.take_written())
+        if root != whole_root(all) { return .Some("round $round: another root with ${all.len()} entries") }
+        if !is_same_shelf(shelf, whole_shelf(all)?) { return .Some("round $round: other nodes in the database") }
+        for _ in 0..4 {
+            let key = random_key(mut seed, spread)
+            let want = all.get_cloned(key)
+            let got = find(mut t, shelf, key)?
+            if (got ?? []) != (want ?? []) { return .Some("round $round: another value") }
+        }
+        if next(mut seed) % 3 == 0 { t = Trie.new(root) }
+    }
+    .None
+}
+
+test "the root of an empty trie" {
+    let t = Trie.new(EMPTY_ROOT)
+    assert EMPTY_ROOT == evm.keccak([0x80]) && t.seal() == EMPTY_ROOT && t.take_written().is_empty()
+}
+
+test "small random tries" (seed: u64) {
+    for i in 0..40 { assert (run_random(seed * 1000 + i, 20, 2)? ?? "") == "" }
+}
+
+test "larger random tries" (seed: u64) {
+    assert (run_random(seed + 77, 150, 5)? ?? "") == ""
+    assert (run_random(seed + 78, 150, 16)? ?? "") == ""
+}
+
+test "a trie from which everything is taken leaves nothing in the database" {
+    let seed: u64 = 5
+    let shelf = Shelf { nodes: Map.new() }
+    let t = Trie.new(EMPTY_ROOT)
+    let keys: Vec<uint.U256> = []
+    for _ in 0..300 { keys.push(random_key(mut seed, 3)) }
+    for key in keys { put(mut t, shelf, key, random_value(mut seed))? }
+    let root = t.seal()
+    shelf.store(t.take_written())
+    assert shelf.nodes.len() > 100
+    t = Trie.new(root)
+    for key in keys { let _ = take(mut t, shelf, key)? }
+    assert t.seal() == EMPTY_ROOT && t.len() == 1
+    shelf.store(t.take_written())
+    assert shelf.nodes.len() == 0
+}

@@ -1,0 +1,308 @@
+/// The state of all accounts, and a journal that undoes what failed frames did to it. `next_transaction` makes nothing
+/// else to clear: what belongs to one transaction carries its number.
+namespace evm
+
+@derive(Copy)
+pub struct Account {
+    pub address: uint.U256
+    pub balance: uint.U256
+    pub nonce: u64
+    /// Where its code is in the list of codes. The first one there is empty.
+    pub code: u64
+    /// The transactions in which it was last used, created and destroyed
+    priv warm: u64 = 0
+    priv created: u64 = 0
+    priv destroyed: u64 = 0
+    /// One more than the place of its last slot, from which `Slot.next` leads to the others
+    priv slots: u64 = 0
+    /// How many of its slots aren't 0
+    priv filled: u64 = 0
+}
+
+@derive(Copy)
+pub struct Slot {
+    pub key: uint.U256
+    pub value: uint.U256
+    /// What it held before the transaction `seen`
+    priv original: uint.U256
+    priv seen: u64
+    priv warm: u64
+    pub account: u64
+    priv next: u64
+}
+
+/// A slot's key and its account, as one key of a map
+@derive(Copy, Eq)
+priv struct Place { account: u64, key: uint.U256 }
+
+impl std.SipHash for Place {
+    fn sip_hash(x: Place, key: std.crypto.SipKey) -> u64 {
+        let bytes: [u8; 40] = [0; 40]
+        store_word(mut bytes, 0, x.key)
+        std.bytes.store_u64_be_slice(mut bytes, 32, x.account)
+        key.hash13(bytes)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Address { word: uint.U256 }
+
+impl std.SipHash for Address {
+    fn sip_hash(x: Address, key: std.crypto.SipKey) -> u64 { key.hash13(x.word.to_be_bytes()) }
+}
+
+pub struct Log {
+    pub address: uint.U256
+    pub topics: Vec<uint.U256>
+    pub data: Vec<u8>
+}
+
+/// What to put back
+@derive(Copy)
+priv enum Change {
+    Balance { at: u64, was: uint.U256 }
+    Nonce { at: u64, was: u64 }
+    Code { at: u64, was: u64 }
+    Slot { at: u64, was: uint.U256 }
+    Passing { at: u64, was: uint.U256 }
+    WarmAccount { at: u64 }
+    WarmSlot { at: u64 }
+    Created { at: u64 }
+    Destroyed { at: u64 }
+}
+
+@derive(Copy)
+pub struct Mark { changes: u64, logs: u64, refund: i64 }
+
+pub struct World {
+    pub accounts: Vec<Account>
+    priv account_at: std.SecureMap<Address, u64>
+    pub slots: Vec<Slot>
+    priv slot_at: std.SecureMap<Place, u64>
+    /// Transient storage
+    priv passing: Vec<uint.U256>
+    priv passing_at: std.SecureMap<Place, u64>
+    priv changes: Vec<Change>
+    priv destroyed: Vec<u64>
+    pub logs: Vec<Log>
+    pub refund: i64
+    /// The number of the transaction that runs
+    priv turn: u64
+}
+
+/// An empty world. Its maps use `key`, so that nobody who doesn't know it can make them slow.
+pub fn World.new(key: std.crypto.SipKey) -> World {
+    World {
+        accounts: [],
+        account_at: std.SecureMap.with_key(key),
+        slots: [],
+        slot_at: std.SecureMap.with_key(key),
+        passing: [],
+        passing_at: std.SecureMap.with_key(key),
+        changes: [],
+        destroyed: [],
+        logs: [],
+        refund: 0,
+        turn: 1,
+    }
+}
+
+/// The place of an account in `accounts`. One that isn't there yet is empty.
+pub fn World.find(mut w: World, address: uint.U256) -> u64 {
+    if w.account_at.get_cloned(Address { word: address }) is .Some(at) { return at }
+    let at = w.accounts.len()
+    w.accounts.push(Account { address, balance: ZERO, nonce: 0, code: 0 })
+    w.account_at.insert(Address { word: address }, at)
+    at
+}
+
+@inline
+pub fn World.is_empty(w: World, at: u64) -> bool {
+    w.accounts[at].nonce == 0 && w.accounts[at].code == 0 && w.accounts[at].balance.is_zero()
+}
+
+/// Marks an account as used in this transaction. Says whether it wasn't before.
+pub fn World.warm_up(mut w: World, at: u64) -> bool {
+    if w.accounts[at].warm == w.turn { return false }
+    w.accounts[at].warm = w.turn
+    w.changes.push(.WarmAccount { at })
+    true
+}
+
+pub fn World.set_balance(mut w: World, at: u64, balance: uint.U256) {
+    w.changes.push(.Balance { at, was: w.accounts[at].balance })
+    w.accounts[at].balance = balance
+}
+
+pub fn World.add_balance(mut w: World, at: u64, more: uint.U256) {
+    if more.is_zero() { return }
+    w.set_balance(at, w.accounts[at].balance.wrapping_add(more))
+}
+
+/// Moves ether that `from` has.
+pub fn World.send(mut w: World, from: u64, to: u64, value: uint.U256) {
+    if value.is_zero() { return }
+    w.set_balance(from, w.accounts[from].balance.wrapping_sub(value))
+    w.set_balance(to, w.accounts[to].balance.wrapping_add(value))
+}
+
+pub fn World.set_nonce(mut w: World, at: u64, nonce: u64) {
+    w.changes.push(.Nonce { at, was: w.accounts[at].nonce })
+    w.accounts[at].nonce = nonce
+}
+
+pub fn World.set_code(mut w: World, at: u64, code: u64) {
+    w.changes.push(.Code { at, was: w.accounts[at].code })
+    w.accounts[at].code = code
+}
+
+/// Whether a contract may be created here
+pub fn World.is_free(w: World, at: u64) -> bool {
+    w.accounts[at].nonce == 0 && w.accounts[at].code == 0 && w.accounts[at].filled == 0
+}
+
+pub fn World.start_creation(mut w: World, at: u64) {
+    w.changes.push(.Created { at })
+    w.accounts[at].created = w.turn
+    w.set_nonce(at, 1)
+}
+
+/// Gives all ether of an account to its heir. If the account is as young as the transaction, it ends with it.
+pub fn World.destroy(mut w: World, at: u64, heir: u64) {
+    w.send(at, heir, w.accounts[at].balance)
+    if w.accounts[at].created != w.turn { return }
+    w.set_balance(at, ZERO)
+    if w.accounts[at].destroyed != w.turn {
+        w.accounts[at].destroyed = w.turn
+        w.changes.push(.Destroyed { at })
+        w.destroyed.push(at)
+    }
+}
+
+/// The place of a slot in `slots`
+pub fn World.find_slot(mut w: World, account: u64, key: uint.U256) -> u64 {
+    if w.slot_at.get_cloned(Place { account, key }) is .Some(at) {
+        if w.slots[at].seen != w.turn {
+            w.slots[at].seen = w.turn
+            w.slots[at].original = w.slots[at].value
+        }
+        return at
+    }
+    let at = w.slots.len()
+    w.slots.push(Slot {
+        key, value: ZERO, original: ZERO, seen: w.turn, warm: 0, account, next: w.accounts[account].slots,
+    })
+    w.accounts[account].slots = at + 1
+    w.slot_at.insert(Place { account, key }, at)
+    at
+}
+
+pub fn World.warm_slot(mut w: World, at: u64) -> bool {
+    if w.slots[at].warm == w.turn { return false }
+    w.slots[at].warm = w.turn
+    w.changes.push(.WarmSlot { at })
+    true
+}
+
+priv fn World.put_slot(mut w: World, at: u64, value: uint.U256) {
+    let account = w.slots[at].account
+    if !w.slots[at].value.is_zero() { w.accounts[account].filled -= 1 }
+    if !value.is_zero() { w.accounts[account].filled += 1 }
+    w.slots[at].value = value
+}
+
+pub fn World.set_slot(mut w: World, at: u64, value: uint.U256) {
+    w.changes.push(.Slot { at, was: w.slots[at].value })
+    w.put_slot(at, value)
+}
+
+/// Sets a slot before the first transaction.
+pub fn World.give_slot(mut w: World, account: u64, key: uint.U256, value: uint.U256) {
+    let at = w.find_slot(account, key)
+    w.put_slot(at, value)
+    w.slots[at].original = value
+}
+
+pub fn World.passing(w: World, account: u64, key: uint.U256) -> uint.U256 {
+    if w.passing_at.get_view(Place { account, key }) is .Some(at) { w.passing[at] } else { ZERO }
+}
+
+pub fn World.set_passing(mut w: World, account: u64, key: uint.U256, value: uint.U256) {
+    let known = w.passing_at.get_cloned(Place { account, key })
+    let at = known ?? w.passing.len()
+    if at == w.passing.len() {
+        w.passing.push(ZERO)
+        w.passing_at.insert(Place { account, key }, at)
+    }
+    w.changes.push(.Passing { at, was: w.passing[at] })
+    w.passing[at] = value
+}
+
+pub fn World.mark(w: World) -> Mark { Mark { changes: w.changes.len(), logs: w.logs.len(), refund: w.refund } }
+
+/// Undoes all since `mark`.
+pub fn World.undo(mut w: World, mark: Mark) {
+    while w.changes.len() > mark.changes {
+        let last = w.changes.len() - 1
+        let change = w.changes[last]
+        w.changes.truncate(last)
+        match change {
+            .Balance { at, was } => { w.accounts[at].balance = was }
+            .Nonce { at, was } => { w.accounts[at].nonce = was }
+            .Code { at, was } => { w.accounts[at].code = was }
+            .Slot { at, was } => { w.put_slot(at, was) }
+            .Passing { at, was } => { w.passing[at] = was }
+            .WarmAccount(at) => { w.accounts[at].warm = 0 }
+            .WarmSlot(at) => { w.slots[at].warm = 0 }
+            .Created(at) => { w.accounts[at].created = 0 }
+            .Destroyed(at) => {
+                w.accounts[at].destroyed = 0
+                w.destroyed.truncate(w.destroyed.len() - 1)
+            }
+        }
+    }
+    w.logs.truncate(mark.logs)
+    w.refund = mark.refund
+}
+
+/// Deletes the accounts that destroyed themselves, and keeps everything else for good.
+pub fn World.settle(mut w: World) {
+    for i in 0..w.destroyed.len() {
+        let at = w.destroyed[i]
+        let next = w.accounts[at].slots
+        while next != 0 {
+            w.slots[next - 1].value = ZERO
+            next = w.slots[next - 1].next
+        }
+        w.accounts[at].balance = ZERO
+        w.accounts[at].nonce = 0
+        w.accounts[at].code = 0
+        w.accounts[at].filled = 0
+    }
+    w.destroyed.clear()
+    w.changes.clear()
+}
+
+/// Gives the logs away, and keeps none.
+pub fn World.take_logs(mut w: World) -> Vec<Log> { std.mem.replace(mut w.logs, []) }
+
+/// Makes the world ready for another transaction, after `settle`.
+pub fn World.next_transaction(mut w: World) {
+    w.turn += 1
+    w.logs.clear()
+    w.refund = 0
+    w.passing.clear()
+    w.passing_at.clear()
+}
+
+/// The slots of an account that aren't 0
+pub fn World.filled_slots(w: World, account: u64) -> Vec<(uint.U256, uint.U256)> {
+    let found: Vec<(uint.U256, uint.U256)> = []
+    let next = w.accounts[account].slots
+    while next != 0 {
+        let slot = w.slots[next - 1]
+        if !slot.value.is_zero() { found.push((slot.key, slot.value)) }
+        next = slot.next
+    }
+    found
+}

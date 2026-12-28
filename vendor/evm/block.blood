@@ -1,0 +1,238 @@
+/// Whole blocks: from their bytes to the state that they leave
+namespace evm
+
+const SYSTEM: uint.U256 = uint.U256.from_limbs([0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff, 0xffff_ffff, 0])
+const BEACON_ROOTS: uint.U256 = uint.U256.from_limbs([0xb8bb_8522_d0be_ac02, 0xd732_807e_f131_9fb7, 0x000f_3df6, 0])
+const HISTORY: uint.U256 = uint.U256.from_limbs([0x335b_1753_2000_2935, 0x27f1_c53a_10cb_7a02, 0x0000_f908, 0])
+const WITHDRAWAL_QUEUE: uint.U256 = uint.U256.from_limbs([
+    0xd835_79a6_4c00_7002, 0xef48_0eb5_5e80_d19a, 0x0000_0961, 0,
+])
+const CONSOLIDATION_QUEUE: uint.U256 = uint.U256.from_limbs([
+    0x8b00_f3a5_9000_7251, 0xc7ce_4886_42fb_579f, 0x0000_bbdd, 0,
+])
+const DEPOSITS: uint.U256 = uint.U256.from_limbs([0x9cbe_0530_3d77_05fa, 0x219a_b540_356c_bb83, 0, 0])
+
+/// A block's bytes may be this many at most (EIP-7934).
+const MOST_BYTES: u64 = 8_388_608
+const SYSTEM_GAS: u64 = 30_000_000
+
+/// Ether that comes back from the beacon chain (EIP-4895), in units of 10^9 wei
+pub struct Withdrawal { pub index: u64, pub validator: u64, pub address: uint.U256, pub amount: u64 }
+
+/// A block's filter of its logs: 2048 bits, of which each address and each topic sets three
+pub fn bloom_of(logs: Vec<Log>) -> Vec<u8> {
+    let bloom: Vec<u8> = Vec.zeroed_u8(256)
+    for log in logs {
+        add_to_bloom(mut bloom, address_bytes(log.address))
+        for topic in log.topics { add_to_bloom(mut bloom, topic.to_be_bytes()) }
+    }
+    bloom
+}
+
+priv fn add_to_bloom(mut bloom: Vec<u8>, bytes: [u8]) {
+    let hash = std.crypto.keccak256(bytes)
+    for i in 0..3 {
+        let bit = (hash[2 * i].to_u64() << 8 | hash[2 * i + 1].to_u64()) & 2047
+        bloom[255 - bit / 8] |= 1 << (bit % 8).to_u8()
+    }
+}
+
+/// A receipt as the block's trie holds it
+priv fn receipt_bytes(kind: u8, is_ok: bool, gas: u64, logs: Vec<Log>) -> Vec<u8> {
+    let fields: Vec<u8> = []
+    push_number(mut fields, flag(is_ok))
+    push_number(mut fields, uint.U256.from_u64(gas))
+    push_bytes(mut fields, bloom_of(logs))
+    fields.append_copy(encode_logs(logs))
+    let list = as_list(fields)
+    if kind == 0 { return list }
+    let typed: Vec<u8> = [kind]
+    typed.append_copy(list)
+    typed
+}
+
+/// The root of the trie that leads from each index to an item
+pub fn ordered_root(items: Vec<Vec<u8>>) -> uint.U256 {
+    let entries: Vec<Entry> = []
+    for i in 0..items.len() {
+        let key: Vec<u8> = []
+        push_number(mut key, uint.U256.from_u64(i))
+        entries.push(Entry { path: nibbles(key), value: items[i].clone() })
+    }
+    trie_root(mut entries)
+}
+
+/// The part of a deposit's log from `at` on that has to be `size` bytes long, by the log's own account
+priv fn deposit_part(data: [u8], mut out: Vec<u8>, at: u64, size: u64) -> bool {
+    if load_word(data, at) != uint.U256.from_u64(size) { return false }
+    out.append_copy(std.slice.to_vec(data[at + 32..at + 32 + size]))
+    true
+}
+
+/// What the logs of the deposit contract ask for (EIP-6110)
+pub fn deposits_in(logs: Vec<Log>) -> Vec<u8> fails { BadBlock } {
+    let topic = keccak(std.bytes.of_str("DepositEvent(bytes,bytes,bytes,bytes,bytes)"))
+    let out: Vec<u8> = []
+    for log in logs {
+        if log.address != DEPOSITS || log.topics.is_empty() || log.topics[0] != topic { continue }
+        if log.data.len() != 576 { fail BadBlock.DepositLayout }
+        let places: [u64; 5] = [160, 256, 320, 384, 512]
+        for i in 0..5 {
+            if load_word(log.data, 32 * i) != uint.U256.from_u64(places[i]) { fail BadBlock.DepositLayout }
+        }
+        let is_right = deposit_part(log.data, mut out, 160, 48) && deposit_part(log.data, mut out, 256, 32)
+            && deposit_part(log.data, mut out, 320, 8) && deposit_part(log.data, mut out, 384, 96)
+            && deposit_part(log.data, mut out, 512, 8)
+        if !is_right { fail BadBlock.DepositLayout }
+    }
+    out
+}
+
+/// The hash of what the block asks of the beacon chain (EIP-7685). Kinds that ask nothing don't count.
+pub fn requests_hash(requests: Vec<Vec<u8>>) -> uint.U256 {
+    let hashes: Vec<u8> = []
+    for i in 0..requests.len() {
+        if requests[i].is_empty() { continue }
+        let typed: Vec<u8> = [i.to_u8()]
+        typed.append_copy(requests[i])
+        hashes.append_copy(std.slice.to_vec(std.crypto.sha256(typed)))
+    }
+    uint.U256.from_be_bytes(std.crypto.sha256(hashes))
+}
+
+/// The protocol's own call of a contract. It costs nobody anything.
+priv fn Machine.call_system(
+    mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, to: uint.U256, move input: Vec<u8>,
+) -> Ending {
+    env.origin = SYSTEM
+    env.gas_price = env.base_fee
+    env.blobs = []
+    let ending = m.execute(mut codes, env, mut w, Message {
+        caller: SYSTEM, to: .Some(to), value: ZERO, input: move input, gas: SYSTEM_GAS,
+    })
+    w.settle()
+    ending
+}
+
+/// What a contract asks of the beacon chain. The block isn't valid if the contract isn't there or fails.
+priv fn Machine.ask_queue(
+    mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, queue: uint.U256,
+) -> Vec<u8> fails { BadBlock } {
+    let at = w.find(queue)
+    if w.accounts[at].code == 0 { fail BadBlock.SystemCall }
+    let ending = m.call_system(mut codes, mut env, mut w, queue, [])
+    if !ending.is_ok { fail BadBlock.SystemCall }
+    w.next_transaction()
+    std.mem.take(mut ending.output)
+}
+
+/// The bytes are more than a block may have.
+@derive(Copy, Eq, Show)
+pub struct TooLong { }
+
+pub struct Block {
+    pub header: Header
+    pub transactions: Vec<Transaction>
+    pub withdrawals: Vec<Withdrawal>
+    /// The bytes of each transaction and of each withdrawal, as the block's tries hold them
+    priv sent: Vec<Vec<u8>>
+    priv returned: Vec<Vec<u8>>
+}
+
+/// The block with these bytes, and who sent each of its transactions
+pub fn read_block(bytes: [u8]) -> Block fails { TooLong, NotRlp, BadSignature } {
+    if bytes.len() > MOST_BYTES { fail TooLong { } }
+    let parts = read_list(bytes)?
+    if parts.len() != 4 { fail NotRlp { } }
+    let header = read_header(bytes, parts[0])?
+    if !read_items(bytes, parts[2])?.is_empty() { fail NotRlp { } }
+
+    let sent: Vec<Vec<u8>> = []
+    let transactions: Vec<Transaction> = []
+    for item in read_items(bytes, parts[1])? {
+        // A transaction with a type is a string here, and one without is a list.
+        let from = if item.is_list { item.start } else { item.from }
+        if !item.is_list && (item.to == item.from || bytes[from] >= 0xc0) { fail NotRlp { } }
+        let raw = std.slice.to_vec(bytes[from..item.to])
+        transactions.push(read_transaction(raw)?)
+        sent.push(move raw)
+    }
+    let returned: Vec<Vec<u8>> = []
+    let withdrawals: Vec<Withdrawal> = []
+    for item in read_items(bytes, parts[3])? {
+        let fields = read_items(bytes, item)?
+        if fields.len() != 4 { fail NotRlp { } }
+        withdrawals.push(Withdrawal {
+            index: read_u64(bytes, fields[0])?, validator: read_u64(bytes, fields[1])?,
+            address: read_address(bytes, fields[2])?, amount: read_u64(bytes, fields[3])?,
+        })
+        returned.push(std.slice.to_vec(bytes[item.start..item.to]))
+    }
+    Block {
+        header: move header, transactions: move transactions, withdrawals: move withdrawals, sent: move sent,
+        returned: move returned,
+    }
+}
+
+/// What a block has to know of its chain
+pub struct Chain {
+    pub chain_id: u64
+    pub schedule: Schedule
+    /// The hashes of up to 256 blocks before, the parent's first
+    pub hashes: Vec<uint.U256>
+}
+
+/// Applies a block to the world that `parent` has left, and compares what comes of it with the block's header. If the
+/// block isn't valid, the world is of no use afterwards.
+pub fn Machine.apply_block(
+    mut m: Machine, mut codes: Vec<Code>, mut w: World, chain: Chain, parent: Header, block: Block,
+) fails { BadBlock } {
+    let header: view Header = block.header
+    if header_problem(chain.schedule, parent, header) is .Some(problem) { fail problem }
+    let .Some(price) = blob_price(chain.schedule, header.excess_blob_gas) else { fail BadBlock.ExcessBlobGas }
+    let env = Env {
+        chain_id: chain.chain_id, coinbase: header.coinbase, gas_limit: header.gas_limit, number: header.number,
+        timestamp: header.timestamp, random: header.random, base_fee: header.base_fee, blob_base_fee: price,
+        blob_limit: chain.schedule.most, block_hashes: chain.hashes.clone(), blobs: [],
+    }
+
+    // Two contracts learn of the blocks before (EIP-4788, EIP-2935).
+    m.call_system(mut codes, mut env, mut w, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()))
+    w.next_transaction()
+    m.call_system(mut codes, mut env, mut w, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()))
+    w.next_transaction()
+
+    let used = Used { }
+    let receipts: Vec<Vec<u8>> = []
+    let logs: Vec<Log> = []
+    for i in 0..block.transactions.len() {
+        let tx: view Transaction = block.transactions[i]
+        let receipt = try { m.transact(mut codes, mut env, used, mut w, tx)? } catch {
+            why => fail BadBlock.Transaction { why }
+        }
+        used.gas += receipt.gas_used
+        used.blob_gas += blob_gas(tx)
+        let own = w.take_logs()
+        let kind: u8 = if block.sent[i][0] >= 0xc0 { 0 } else { block.sent[i][0] }
+        receipts.push(receipt_bytes(kind, receipt.is_ok, used.gas, own))
+        logs.append_move(move own)
+        w.next_transaction()
+    }
+    for it in block.withdrawals {
+        let at = w.find(it.address)
+        w.add_balance(at, uint.U256.from_u64(it.amount).wrapping_mul(uint.U256.from_u64(1_000_000_000)))
+    }
+    w.settle()
+    let requests: Vec<Vec<u8>> = [deposits_in(logs)?]
+    requests.push(m.ask_queue(mut codes, mut env, mut w, WITHDRAWAL_QUEUE)?)
+    requests.push(m.ask_queue(mut codes, mut env, mut w, CONSOLIDATION_QUEUE)?)
+
+    if header.gas_used != used.gas { fail BadBlock.GasUsed }
+    if header.blob_gas_used != used.blob_gas { fail BadBlock.BlobGasUsed }
+    if header.transactions_root != ordered_root(block.sent) { fail BadBlock.TransactionsRoot }
+    if header.receipts_root != ordered_root(receipts) { fail BadBlock.ReceiptsRoot }
+    if !std.slice.eq(header.bloom, bloom_of(logs)) { fail BadBlock.Bloom }
+    if header.withdrawals_root != ordered_root(block.returned) { fail BadBlock.WithdrawalsRoot }
+    if header.requests_hash != requests_hash(requests) { fail BadBlock.Requests }
+    if header.state_root != state_root(codes, w) { fail BadBlock.StateRoot }
+}
