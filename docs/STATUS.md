@@ -107,18 +107,25 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 | The same through the Engine API (`apps/enginetest`) | The 83 with choices of the head and the 1,329 with payloads for the rules of Osaka: all passed |
 | Blocks of the main network with witnesses | 147 of 147 are valid |
 | Random blocks, against eth-rattle | 352,880 random blocks and 360,000 changed official tests: both clients say the same of each |
-| Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed |
+| Random chains with branches (`tools/random-chains.py`), in a random order, with SIGTERM and SIGKILL, beside eth-rattle | 100 trees with 9,986 valid and 2,370 invalid blocks, 1,561 changes to another branch, 151 stops by SIGTERM and 844 by SIGKILL: 651,000 answers checked, none wrong |
+| One changed file of the database | 2,000 tries: never a wrong answer, and never a loss without a word |
+| Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed. Of 29 faults in the parts for branches and saving, the random chains find 28; the last one has no effect |
 | Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 9 of 9, `eels/consume-rlp` for five of the EIPs 301 of 301. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
-| Most of this before a push | `tools/check.sh`, about a minute and a half |
+| Most of this before a push | `tools/check.sh`, about two minutes |
 
 ### Next
 
 1. The rest of hive: all of `eels/consume-rlp`, and `devp2p` with a chain that begins with Osaka
-2. Longer chains of random blocks, with reorganizations
+2. Random chains with faults of the disk: power cuts, and files from different moments
 
 ### Not tested
 
 - Forks before Osaka, and Amsterdam
+- Power cuts. All kills so far are SIGKILL, after which the disk still gets what the system has
+
+### Known faults
+
+- `state_root` leaves out accounts of a first state that have no nonce, balance and code. The specs keep them until a transaction touches them. It can't happen on a real network ([TESTS.md](TESTS.md#accounts-with-nothing-in-them))
 
 ## Other nodes
 

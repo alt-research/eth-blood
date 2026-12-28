@@ -19,7 +19,7 @@ It ends with 0 if no test failed, with 1 if one did, and with 2 if none was chec
 tools/check.sh fixtures [mainnet]
 ```
 
-It checks and builds the workspace, then runs all tests with `evm` and with `client`, a part of them with `disk`, tests through the Engine API, Amsterdam in parts, and a part of the mainnet blocks. That takes about a minute and a half with 16 threads. Which part depends on the commit, so that over time all have their turn.
+It checks and builds the workspace, then runs all tests with `evm` and with `client`, a part of them with `disk`, tests through the Engine API, Amsterdam in parts, chains with branches, and a part of the mainnet blocks. That takes about two minutes with 16 threads. Which part depends on the commit, and so does the order for the chains, so that over time all have their turn. With `RATTLE=PROGRAM`, eth-rattle's client, it makes four new trees too.
 
 ## Ways to run a test
 
@@ -129,7 +129,7 @@ All 147 blocks at hand, from 26,687,119 on, are `passed`. The client reads just 
 | Changed official tests on the EVM (`evm`), seeds 11 to 13 | 300,000: 294,891 with the same result, 5,109 refused by both | 0 |
 | The same through the import (`client`), seeds 911 to 913 | 60,000: 58,975 with the same result, 1,025 refused by both | 0 |
 
-An earlier version of the second one found that `ethtest` gave state tests no hashes of older blocks. It also made accounts without code, nonce and balance, which EIP-161 has done away with. The two clients treat those differently. It doesn't make them any more.
+An earlier version of the second one found that `ethtest` gave state tests no hashes of older blocks. It also made first states with accounts that have no code, nonce and balance, and there the two clients gave different roots, so it doesn't make them any more. [Below](#accounts-with-nothing-in-them) is which one is right.
 
 To see what these comparisons find, 13 rules were broken one at a time in a copy of the client, which then got 9,350 random blocks and 6,000 changed tests:
 
@@ -150,6 +150,140 @@ To see what these comparisons find, 13 rules were broken one at a time in a copy
 | The state root isn't compared | 2,680 | 0 |
 
 So 11 of 13 are found. The other two aren't: the changed tests have one transaction each, the random blocks have no transient storage, and exactly 2,300 gas is too rare. The official tests for Osaka find both: 10 of them fail for the gas and 2 for transient storage. The last three rules aren't part of the EVM alone, on which the changed tests ran here.
+
+### Accounts with nothing in them
+
+An account without nonce, balance and code can only come from the first state of a test. eth-rattle keeps it until a transaction touches it. This client leaves it out of the state root from the start.
+
+The Python specs say that **keeping it is right**. Their own functions for Osaka (execution-specs, commit 2f3393a8) gave this for a state with such an account:
+
+| After | In the state root |
+|---|---|
+| the first state | yes |
+| a transfer between two others | yes |
+| being read | yes |
+| a fee or a withdrawal for it, also of 0 | no |
+
+A call that sends 0 doesn't remove it either, since the specs move ether only if there is some. So `state_root` is wrong here for such a first state. No official test for Osaka, BPO1 and BPO2 has one that shows it. On a real network it can't happen: [EIP-7523](https://eips.ethereum.org/EIPS/eip-7523) says that there have been no such accounts since the Merge. The random tests leave them out.
+
+## Random chains with branches
+
+All of the above checks a block alone, or a chain that only grows. `tools/random-chains.py` gives a running client a tree of blocks over the Engine API.
+
+```
+tools/random-chains.py play ETHBLOOD SEED tools/chains/*.json.xz            # trees from the repository, only Python needed
+tools/random-chains.py run ETHBLOOD RATTLE FIRST_SEED COUNT --beside RATTLE  # new trees, and eth-rattle with the same calls
+```
+
+`make` and `run` have [eth-rattle](https://github.com/alt-research/eth-rattle)'s client build the blocks on random parents: 50 to 345 of them, up to number 197, from Osaka over BPO1 to BPO2, with all types of transactions. A seventh to almost a half are invalid: a wrong root, a wrong hash, too much gas, a parent that nobody has, and so on, and children of such blocks. The file also has what is true after each block.
+
+`play` then makes a random plan from the seed:
+
+- children before their parents, blocks twice, and two blocks at once over two connections
+- heads that go back (up to 197 blocks), to another branch (with up to 152 blocks undone), and forward again, also to before the finalized block, unknown ones, and invalid ones
+- safe and finalized blocks that move along, or don't fit the head
+- blocks that the client has to build on a head
+- `--kills N`: SIGTERM and SIGKILL between calls, in the middle of them, during the start, and while the database is tidied up. Then the client starts again with the same files
+- `--damage N`: after a part of the plan, one file of the database gets a changed bit, byte or sector, is cut, gets longer, or is gone. This is done N times, each time with a new copy
+
+A model in the tool, written after the [Engine API's specification](https://github.com/ethereum/execution-apis/tree/main/src/engine), says which answers are right. Between the steps the tool asks for blocks, balances, slots, proofs, receipts, logs, transactions and calls, at the head, at older blocks and on both sides of a branch, and it asks while blocks are imported too. `--test-tables` makes the client's database save and merge its small files all the time, so that a short chain reaches this code as well.
+
+The same seed gives the same blocks and the same calls. The moments of the kills depend on the machine, so a fault after a kill may need a few tries.
+
+### Answers that are left open
+
+These differ between the clients, and the specification allows both. They are counted apart:
+
+- A block whose parent is missing: this client says SYNCING and forgets the block. eth-rattle keeps it and runs it once the parent comes, so later it may know a block that this client doesn't.
+- The child of an invalid block: INVALID, or SYNCING if the client doesn't remember the parent. This client remembers the last 256 invalid blocks, and none after a start.
+- A state that isn't kept any more: the error for exactly that is fine, a wrong value or another error isn't.
+
+### Results
+
+28 December 2026, 100 new trees (seeds 2001 to 2100), each with 8 kills and 20 changed files. eth-rattle, main of the same day, got the same calls without kills:
+
+| What | Count | Wrong |
+|---|---:|---:|
+| Answers of this client that were checked, between the steps | 263,249 | 0 |
+| The same, asked by two others while blocks are imported | 387,892 | 0 |
+| Valid blocks taken, and invalid ones refused | 9,986 and 2,370 | 0 |
+| Heads that go back, and to another branch | 860 and 1,561 | 0 |
+| Heads before the finalized block | 120 | 0 |
+| Blocks built on a head | 708 | 0 |
+| Starts after SIGTERM | 151 | 0 |
+| Starts after SIGKILL: 414 in the middle of something, 235 between two calls or right after one | 649 | 0 |
+| Kills while it starts | 195 | 0 |
+
+"Wrong" also means a finalized block that is gone after a stop, or a head that isn't one of the last two choices.
+
+114,000 more questions were about states that aren't kept, and got the error for that. Any other error counts as wrong. Of about 26,000 calls that both clients got, 718 had different answers, all of the kinds above: 648 times one said SYNCING and the other INVALID, and 70 times this client said SYNCING and eth-rattle VALID.
+
+What became of the 2,000 changed files:
+
+| The client | Times |
+|---|---:|
+| didn't start, and said why | 1,298 |
+| wasn't affected | 349 |
+| started, and gave an error as soon as it needed the changed part | 178 |
+| came back with an older head, and said so | 135 |
+| came back without the safe or the finalized block, and said so | 32 |
+| came back with a head that nobody has chosen, and said so | 8 |
+| answered wrongly, or lost something without a word | 0 |
+
+The last row wasn't always 0. In the first runs a changed `index` made the client forget the safe and the finalized block, and sometimes the head, without a word: 14 times in 80 changes. Now it says so.
+
+### Which faults it finds
+
+29 faults were put into the client, one at a time, in the parts for branches and saving. Each faulty client got 8 trees with 8 kills each.
+
+| What was broken | Where | Trees that notice it, of 8 |
+|---|---|---:|
+| Going back leaves the number of the block that goes | `pkg/store` | 8 |
+| A slot that becomes 0 stays in the flat table | `pkg/store` | 8 |
+| An account that goes stays in the flat table | `pkg/store` | 8 |
+| A state before the head leaves out one block | `pkg/store` | 8 |
+| A slot before the head may be another account's | `pkg/store` | 8 |
+| An old state takes what was there before the newest change, not the oldest | `pkg/store` | 8 |
+| The head goes back without the state | `pkg/store` | 8 |
+| Transactions of a branch that is left stay in the index | `pkg/live` | 8 |
+| The front keeps the places of transactions that go | `pkg/live` | 8 |
+| The choice isn't read after a start | `pkg/live` | 8 |
+| A number is looked up without moving the state to the head | `pkg/live` | 8 |
+| A parent that isn't here makes a block invalid | `pkg/live` | 8 |
+| The trie in memory stays as it is after a wrong root | `pkg/store` | 8 |
+| A kept state of another branch is taken for the right one | `pkg/store` | 7 |
+| An invalid block isn't remembered | `pkg/live` | 6 |
+| Safe and finalized blocks may be anywhere | `pkg/rpc` | 6 |
+| The finalized block isn't kept if the head stays | `pkg/live` | 6 |
+| A block runs on the state of its parent's brother | `pkg/chain` | 6 |
+| A kept state goes while somebody reads it | `pkg/store` | 6 |
+| The front keeps the block after a head that goes back | `pkg/live` | 5 |
+| The last valid block is just the parent | `pkg/live` | 5 |
+| The state of the head isn't kept when the head goes far back | `pkg/live` | 4 |
+| A head before the finalized block gets a block built | `pkg/rpc` | 4 |
+| The head is written first, and the block a little later | `pkg/store` | 3 |
+| The index gives the place of the block, one too high | `pkg/live` | 3 |
+| The state isn't moved if the number is the same | `pkg/live` | 2 |
+| The hashes of older blocks are those of the last branch | `pkg/chain` | 2 |
+| The head is written before the state | `pkg/store` | 2 |
+| The front doesn't look for a gap | `pkg/live` | 0 |
+
+28 of 29 are found. Nobody can see the last one: the blocks that are kept ready never have a gap, since 128 new ones push out all older ones, so this check is only a safeguard.
+
+The list and the test changed on the way:
+
+- Two faults were missed at first because of the test. Calls only read slots, now also balances and hashes of blocks. And beside the blocks, every error counted as a state that isn't kept, so a state that was taken away while somebody read it went unnoticed. Since then only the right error counts, and all runs above were made again.
+- Two other faults had no effect at all and gave way to real ones.
+- A fault that only 2 or 3 of 8 trees find is easily missed by the few trees in `tools/check.sh`, so new trees are worth their time after a change to these packages.
+
+### Not covered
+
+- A power cut, where the disk loses what the system hadn't written yet. SIGKILL doesn't do that, neither here nor in `tools/crash.sh`. The tests of `pkg/store` only cut the end of the log or put a hole into it.
+- Chains of thousands of blocks. The longest branch here has 197.
+- Files of the database from two different moments, and more than one changed file.
+- Amsterdam.
+
+The ideas come from others, the code doesn't: the table of crashes and reorganizations in Geth's `blockchain_repair_test.go`, Reth's tests of its engine tree and its random forks, hive's engine tests, and eth-rattle's `tools/power_cuts`.
 
 ## Hive
 
