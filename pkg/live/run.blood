@@ -115,7 +115,10 @@ fn Node.build(mut n: Node, parent: uint.U256, a: rpc.Attributes) -> rpc.Built
     let before = n.header_of(parent)?
     let base_fee = evm.next_base_fee(before) ?? fail cannot("the base fee is too high")
     let nonces = n.nonces_in_state()?
-    let transactions = n.pool.best(base_fee, before.gas_limit, move nonces)
+    let schedule = n.options.network.schedule_at(a.timestamp) ?? fail cannot("this client can't build blocks of that fork")
+    let excess = evm.next_excess(schedule, before) ?? fail cannot("the price of blobs is too high")
+    let blob_price = evm.blob_price(schedule, excess) ?? fail cannot("the price of blobs is too high")
+    let transactions = n.pool.best(base_fee, blob_price, before.gas_limit, move nonces)
     let none: Vec<evm.Withdrawal> = []
     let built = try {
         n.chain.build(mut n.store, parent, chain.Attributes {
@@ -139,15 +142,21 @@ fn Node.build(mut n: Node, parent: uint.U256, a: rpc.Attributes) -> rpc.Built
         one.append_copy(built.outcome.requests[i])
         requests.push(move one)
     }
-    rpc.Built {
-        block: built.block.clone(), value: built.fees, requests: move requests,
-        blobs: rpc.BlobsBundle { commitments: [], proofs: [], blobs: [] },
+    let bundle = rpc.BlobsBundle { commitments: [], proofs: [], blobs: [] }
+    for i in 0..transactions.len() {
+        if transactions[i][0] != 3 || built.left_out.contains(i) { continue }
+        for it in n.pool.blobs_of(evm.keccak(transactions[i])) {
+            bundle.commitments.push(it.commitment.clone())
+            bundle.blobs.push(it.blob.clone())
+            for proof in it.proofs { bundle.proofs.push(proof.clone()) }
+        }
     }
+    rpc.Built { block: built.block.clone(), value: built.fees, requests: move requests, blobs: move bundle }
 }
 
 /// Takes a transaction for the next blocks, if it could go into one by the state after the head.
 fn Node.send(mut n: Node, raw: [u8]) -> uint.U256
-    needs { std.sys.Fs } fails { rpc.Unavailable, rpc.Refused } {
+    needs { std.sys.Fs, BlobCheck } fails { rpc.Unavailable, rpc.Refused } {
     let head = n.heads.head.hash
     let (new, tx) = read_new(raw, n.options.network, n.header_of(head)?.gas_limit)?
     let record = n.account(head, tx.sender)?
@@ -155,7 +164,9 @@ fn Node.send(mut n: Node, raw: [u8]) -> uint.U256
     let balance = if record is .Some(it) { it.balance } else { uint.U256.ZERO }
     if tx.nonce < nonce { fail rpc.Refused { why: "nonce too low: next nonce $nonce, tx nonce ${tx.nonce}" } }
     if tx.nonce == std.u64.MAX { fail rpc.Refused { why: "nonce has max value" } }
-    let cost = tx.max_fee.saturating_mul(uint.U256.from_u64(tx.gas)).saturating_add(tx.value)
+    let blob_gas = uint.U256.from_u64(new.blobs.len() * BLOB_BYTES)
+    let cost = tx.max_fee.saturating_mul(uint.U256.from_u64(tx.gas)).saturating_add(tx.value).saturating_add(
+        new.max_blob_fee.saturating_mul(blob_gas))
     if balance.lt(cost) {
         fail rpc.Refused { why: "insufficient funds for gas * price + value: balance $balance, tx cost $cost, overshot ${cost.wrapping_sub(balance)}" }
     }

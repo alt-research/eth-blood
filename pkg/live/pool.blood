@@ -8,17 +8,28 @@ priv struct Waiting {
     gas: u64
     max_fee: uint.U256
     max_tip: uint.U256
+    /// The transaction as a block has it
     raw: Vec<u8>
+    /// The most that it pays for a unit of blob gas
+    max_blob_fee: uint.U256
+    blobs: Vec<Blob>
 }
 
-pub struct Pool { priv all: Vec<Waiting> }
+pub struct Pool {
+    priv all: Vec<Waiting>
+    /// The last ones with blobs that got into a block. If that block doesn't count anymore, they wait again, and the block
+    /// doesn't have their blobs.
+    priv used: Vec<Waiting>
+}
 
-pub fn Pool.new() -> Pool { Pool { all: [] } }
+pub fn Pool.new() -> Pool { Pool { all: [], used: [] } }
 
 const MOST_WAITING: u64 = 4096
 const MOST_OF_ONE: u64 = 64
 /// How long a transaction may be
 const MOST_BYTES: u64 = 0x2_0000
+/// How many blobs may wait, and how many of those that were used stay here. Each takes 137 KB.
+const MOST_BLOBS: u64 = 128
 
 pub fn Pool.len(p: Pool) -> u64 { p.all.len() }
 
@@ -42,6 +53,22 @@ priv fn is_more(new: uint.U256, old: uint.U256) -> bool {
     !new.saturating_mul(uint.U256.from_u64(10)).lt(old.saturating_mul(uint.U256.from_u64(11)))
 }
 
+/// Whether a fee is at least twice another one
+priv fn is_double(new: uint.U256, old: uint.U256) -> bool { !new.lt(old.saturating_mul(uint.U256.from_u64(2))) }
+
+/// Whether a transaction pays enough to take another one's place. Those with blobs cost everybody more, so they have to pay
+/// twice as much.
+priv fn Waiting.beats(new: Waiting, old: Waiting) -> bool {
+    if new.blobs.is_empty() && old.blobs.is_empty() { return is_more(new.max_fee, old.max_fee) && is_more(new.max_tip, old.max_tip) }
+    is_double(new.max_fee, old.max_fee) && is_double(new.max_tip, old.max_tip) && is_double(new.max_blob_fee, old.max_blob_fee)
+}
+
+priv fn blobs_in(all: Vec<Waiting>) -> u64 {
+    let sum: u64 = 0
+    for it in all { sum += it.blobs.len() }
+    sum
+}
+
 /// Adds a transaction that may go into a block. It takes the place of one with the same nonce if it pays a tenth more.
 fn Pool.add(mut p: Pool, move new: Waiting) fails { rpc.Refused } {
     let many: u64 = 0
@@ -53,14 +80,14 @@ fn Pool.add(mut p: Pool, move new: Waiting) fails { rpc.Refused } {
         if p.all[i].nonce == new.nonce { place = .Some(i) }
     }
     if place is .Some(i) {
-        if !is_more(new.max_fee, p.all[i].max_fee) || !is_more(new.max_tip, p.all[i].max_tip) {
+        if !new.beats(p.all[i]) {
             fail rpc.Refused { why: "replacement transaction underpriced" }
         }
         p.all[i] = move new
         return
     }
     if many >= MOST_OF_ONE { fail rpc.Refused { why: "too many transactions of this account wait already" } }
-    if p.all.len() >= MOST_WAITING { fail rpc.Refused { why: "txpool is full" } }
+    if p.all.len() >= MOST_WAITING || !new.blobs.is_empty() && blobs_in(p.all) + new.blobs.len() > MOST_BLOBS { fail rpc.Refused { why: "txpool is full" } }
     p.all.push(move new)
 }
 
@@ -71,9 +98,9 @@ fn Pool.senders(p: Pool) -> Vec<uint.U256> {
     seen.keys()
 }
 
-/// The transactions for a block with this base fee: always the one that pays the most among the next ones of all accounts.
+/// The transactions for a block with this base fee and this price of blob gas: always the one that pays the most among the next ones of all accounts.
 /// `next` has the nonces of the accounts in the state.
-fn Pool.best(p: Pool, base_fee: uint.U256, gas_limit: u64, move next: std.Map<uint.U256, u64>) -> Vec<Vec<u8>> {
+fn Pool.best(p: Pool, base_fee: uint.U256, blob_price: uint.U256, gas_limit: u64, move next: std.Map<uint.U256, u64>) -> Vec<Vec<u8>> {
     let is_used: Vec<bool> = Vec.filled(p.all.len(), false)
     let picked: Vec<Vec<u8>> = []
     let gas: u64 = 0
@@ -83,6 +110,7 @@ fn Pool.best(p: Pool, base_fee: uint.U256, gas_limit: u64, move next: std.Map<ui
         let best_tip = uint.U256.ZERO
         for i in 0..p.all.len() {
             if is_used[i] || p.all[i].max_fee.lt(base_fee) || next.lookup(p.all[i].sender) != .Some(p.all[i].nonce) { continue }
+            if !p.all[i].blobs.is_empty() && p.all[i].max_blob_fee.lt(blob_price) { continue }
             let tip = p.all[i].max_fee.wrapping_sub(base_fee).min(p.all[i].max_tip)
             if best is .None || best_tip.lt(tip) {
                 best = .Some(i)
@@ -100,13 +128,49 @@ fn Pool.best(p: Pool, base_fee: uint.U256, gas_limit: u64, move next: std.Map<ui
 
 /// Forgets the transactions whose nonces are used.
 fn Pool.forget_old(mut p: Pool, nonces: std.Map<uint.U256, u64>) {
+    for it in p.all {
+        if !it.blobs.is_empty() && it.nonce < (nonces.lookup(it.sender) ?? 0) { p.used.push(it.clone()) }
+    }
+    while blobs_in(p.used) > MOST_BLOBS { let _ = p.used.remove(0) ?? break }
     p.all.retain { it => it.nonce >= (nonces.lookup(it.sender) ?? 0) }
 }
 
+/// Takes a transaction with blobs back that was in a block. Says whether it was still here.
+fn Pool.take_back(mut p: Pool, hash: uint.U256) -> bool {
+    for i in 0..p.used.len() {
+        if p.used[i].hash != hash { continue }
+        let it = p.used.remove(i) ?? return false
+        try { p.add(move it)? } catch { rpc.Refused { .. } => {} }
+        return true
+    }
+    false
+}
+
+/// The blobs of a transaction that waits
+fn Pool.blobs_of(p: Pool, hash: uint.U256) -> Vec<Blob> {
+    for it in p.all { if it.hash == hash { return it.blobs.clone() } }
+    []
+}
+
+/// The blob behind a versioned hash, if it waits here or was used not long ago
+fn Pool.find_blob(p: Pool, hash: uint.U256) -> Option<Blob> {
+    for it in p.all { for one in it.blobs { if versioned_hash(one.commitment) == hash { return .Some(one.clone()) } } }
+    for it in p.used { for one in it.blobs { if versioned_hash(one.commitment) == hash { return .Some(one.clone()) } } }
+    .None
+}
+
 /// Looks at a transaction as far as that needs no state.
-priv fn read_new(raw: [u8], network: rpc.Network, gas_limit: u64) -> (Waiting, evm.Transaction) fails { rpc.Refused } {
-    if raw.is_empty() { fail rpc.Refused { why: "typed transaction too short" } }
-    if raw[0] == 3 { fail rpc.Refused { why: "not checked: this client can't check the proofs of blobs yet" } }
+priv fn read_new(sent_bytes: [u8], network: rpc.Network, gas_limit: u64) -> (Waiting, evm.Transaction)
+    needs { BlobCheck } fails { rpc.Refused } {
+    if sent_bytes.is_empty() { fail rpc.Refused { why: "typed transaction too short" } }
+    let blobs: Vec<Blob> = []
+    let own: Vec<u8> = []
+    if sent_bytes[0] == 3 {
+        let (transaction, all) = take_apart(sent_bytes)?
+        own = move transaction
+        blobs = move all
+    }
+    let raw: [u8] = if sent_bytes[0] == 3 { own[..] } else { sent_bytes }
     if raw.len() > MOST_BYTES { fail rpc.Refused { why: "oversized data: transaction size ${raw.len()}, limit $MOST_BYTES" } }
     if raw[0] > 4 && raw[0] < 0xc0 { fail rpc.Refused { why: "transaction type not supported" } }
     let sent = try { rpc.read_sent(raw)? } catch { evm.NotRlp { } => fail rpc.Refused { why: "rlp: this isn't a transaction" } }
@@ -139,9 +203,14 @@ priv fn read_new(raw: [u8], network: rpc.Network, gas_limit: u64) -> (Waiting, e
         if list.is_empty() { fail rpc.Refused { why: "set code tx must have at least one authorization tuple" } }
         if tx.to is .None { fail rpc.Refused { why: "a transaction with authorizations can't create a contract" } }
     }
+    if raw[0] == 3 {
+        if tx.to is .None { fail rpc.Refused { why: "a transaction with blobs can't create a contract" } }
+        if (sent.max_blob_fee ?? uint.U256.ZERO).is_zero() { fail rpc.Refused { why: "max fee per blob gas has to be at least 1" } }
+        check_blobs(blobs, sent.blobs)?
+    }
     let new = Waiting {
         hash: sent.hash, sender: tx.sender, nonce: tx.nonce, gas: tx.gas, max_fee: sent.max_fee, max_tip: tip,
-        raw: std.slice.to_vec(raw),
+        raw: std.slice.to_vec(raw), max_blob_fee: sent.max_blob_fee ?? uint.U256.ZERO, blobs: move blobs,
     }
     (move new, move tx)
 }
@@ -149,7 +218,7 @@ priv fn read_new(raw: [u8], network: rpc.Network, gas_limit: u64) -> (Waiting, e
 priv fn a_waiting(hash: u64, sender: u64, nonce: u64, fee: u64) -> Waiting {
     Waiting {
         hash: uint.U256.from_u64(hash), sender: uint.U256.from_u64(sender), nonce, gas: 21000,
-        max_fee: uint.U256.from_u64(fee), max_tip: uint.U256.from_u64(fee), raw: [hash.to_u8()],
+        max_fee: uint.U256.from_u64(fee), max_tip: uint.U256.from_u64(fee), raw: [hash.to_u8()], max_blob_fee: uint.U256.ZERO, blobs: [],
     }
 }
 
@@ -168,9 +237,9 @@ test "the pool gives an account's transactions in order, and the dearest first" 
     p.add(a_waiting(5, 9, 0, 4))?
     assert p.next_nonce(uint.U256.from_u64(7), 0) == 2 && p.next_nonce(uint.U256.from_u64(8), 5) == 6
     assert p.next_nonce(uint.U256.from_u64(6), 3) == 3
-    let best = p.best(uint.U256.from_u64(5), 1_000_000, some_nonces(p, 0, 5))
+    let best = p.best(uint.U256.from_u64(5), uint.U256.ZERO, 1_000_000, some_nonces(p, 0, 5))
     assert best.len() == 3 && best[0][0] == 3 && best[1][0] == 2 && best[2][0] == 1
-    assert p.best(uint.U256.from_u64(5), 10_500, some_nonces(p, 0, 5)).len() == 1
+    assert p.best(uint.U256.from_u64(5), uint.U256.ZERO, 10_500, some_nonces(p, 0, 5)).len() == 1
     p.forget_old(some_nonces(p, 1, 6))
     assert p.len() == 2 && p.get(uint.U256.from_u64(1)) is .Some(_) && p.get(uint.U256.from_u64(4)) is .Some(_)
 }
@@ -184,4 +253,38 @@ test "a transaction takes another one's place if it pays a tenth more" {
     p.add(a_waiting(1, 7, 1, 100))?
     assert why_not(mut p, 1, 100) == "already known" && why_not(mut p, 2, 109) == "replacement transaction underpriced"
     assert why_not(mut p, 2, 110) == "" && p.len() == 1 && p.get(uint.U256.from_u64(1)) is .None
+}
+
+/// One with blobs that nobody has checked
+priv fn with_blobs(hash: u64, sender: u64, nonce: u64, fee: u64, count: u64) -> Waiting {
+    let w = a_waiting(hash, sender, nonce, fee)
+    w.max_blob_fee = uint.U256.from_u64(fee)
+    for i in 0..count { w.blobs.push(Blob { blob: [], commitment: [hash.to_u8(), i.to_u8()], proofs: [] }) }
+    w
+}
+
+test "transactions with blobs" {
+    let p = Pool.new()
+    p.add(with_blobs(1, 7, 0, 100, 6))?
+    // A transaction without blobs doesn't push it out for a tenth more, and neither does another one with blobs.
+    assert why_not(mut p, 2, 150) == "" && p.len() == 2
+    let is_refused = try { p.add(with_blobs(3, 7, 0, 199, 1))?; false } catch { rpc.Refused { .. } => true }
+    assert is_refused
+    p.add(with_blobs(4, 7, 0, 200, 1))?
+    assert p.len() == 2 && p.blobs_of(uint.U256.from_u64(4)).len() == 1 && p.blobs_of(uint.U256.from_u64(1)).is_empty()
+    // It pays too little for a unit of blob gas, so the next one of that account can't go into the block either.
+    assert p.best(uint.U256.from_u64(5), uint.U256.from_u64(201), 1_000_000, some_nonces(p, 0, 0)).is_empty()
+    assert p.best(uint.U256.from_u64(5), uint.U256.from_u64(200), 1_000_000, some_nonces(p, 0, 0)).len() == 2
+
+    // After its block, and back again when that block doesn't count anymore
+    let hash = versioned_hash([4, 0])
+    p.forget_old(some_nonces(p, 1, 0))
+    assert p.len() == 1 && p.find_blob(hash) is .Some(_)
+    assert p.take_back(uint.U256.from_u64(4)) && p.len() == 2 && !p.take_back(uint.U256.from_u64(4))
+
+    // No more than there is room for
+    for i in 0..21 { p.add(with_blobs(10 + i, 20 + i, 0, 100, 6))? }
+    assert try { p.add(with_blobs(40, 50, 0, 100, 2))?; false } catch { rpc.Refused { .. } => true }
+    p.add(with_blobs(41, 51, 0, 100, 1))?
+    assert blobs_in(p.all) == 128
 }

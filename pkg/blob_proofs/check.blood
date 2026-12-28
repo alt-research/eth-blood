@@ -1,0 +1,90 @@
+namespace blob_proofs
+
+/// The trusted setup. Loading it takes a while, so this waits for the first blob. `pkg/precompiles` has another one.
+priv linear struct Loaded { priv setup: Option<kzg.Setup> }
+
+pub layer Ckzg(): live.BlobCheck needs { kzg.Ckzg } {
+    let loaded: std.sync.Mutex<Loaded> = std.sync.Mutex.new(Loaded { setup: .None })
+    defer put_away(move loaded)
+
+    fn check(blobs: Vec<live.Blob>) -> Option<bool> { loaded.with { mut it => it.check(blobs) } }
+}
+
+priv fn put_away(move loaded: std.sync.Mutex<Loaded>) needs { kzg.Ckzg } {
+    let Loaded { setup } = std.sync.Mutex.into_inner(move loaded)
+    if move setup is .Some(it) { it.free() }
+}
+
+priv fn part_48(bytes: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut out[..], bytes)
+    out
+}
+
+priv fn Loaded.check(mut loaded: Loaded, blobs: Vec<live.Blob>) -> Option<bool> needs { kzg.Ckzg } {
+    if loaded.setup is .None {
+        let setup = try { kzg.Setup.load(0)? } catch { _ => return .None }
+        let nothing = std.mem.replace(mut loaded.setup, .Some(move setup))
+        if move nothing is .Some(it) { it.free() }
+    }
+    let .Some(setup) = loaded.setup else { return .None }
+    let commitments: Vec<[u8; 48]> = []
+    let indices: Vec<u64> = []
+    let proofs: Vec<[u8; 48]> = []
+    let cells = kzg.Cells.new()
+    try {
+        for it in blobs {
+            if it.proofs.len() != kzg.CELLS_PER_EXT_BLOB { return .Some(false) }
+            let own = kzg.compute_cells(setup, it.blob)?
+            for i in 0..kzg.CELLS_PER_EXT_BLOB {
+                if it.proofs[i].len() != 48 || it.commitment.len() != 48 { return .Some(false) }
+                cells.push(own.at(i))?
+                indices.push(i)
+                commitments.push(part_48(it.commitment))
+                proofs.push(part_48(it.proofs[i]))
+            }
+        }
+        .Some(kzg.verify_cell_kzg_proof_batch(setup, commitments, indices, cells, proofs)?)
+    } catch {
+        kzg.Error.BadInput => .Some(false)
+        kzg.Error.Broken => .None
+    }
+}
+
+/// A blob with its commitment and its proofs, for tests
+pub fn make_blob(bytes: Vec<u8>) -> live.Blob needs { kzg.Ckzg } fails { kzg.Error } {
+    let setup = kzg.Setup.load(0)?
+    let made: Result<live.Blob, kzg.Error> = try {
+        let commitment = kzg.blob_to_kzg_commitment(setup, bytes)?
+        let all: Vec<Vec<u8>> = []
+        for proof in kzg.compute_cells_and_kzg_proofs(setup, bytes)?.proofs { all.push(std.slice.to_vec(proof)) }
+        .Ok(live.Blob { blob: bytes.clone(), commitment: std.slice.to_vec(commitment), proofs: move all })
+    } catch { e => .Err(e) }
+    setup.free()
+    (move made)?
+}
+
+test "right and wrong proofs" {
+    provide { kzg.Ckzg, Ckzg() } {
+        let bytes = Vec.zeroed_u8(kzg.BYTES_PER_BLOB)
+        for i in 0..4096 { bytes[i * 32 + 31] = (i * 7 % 256).to_u8() }
+        let right = make_blob(bytes.clone())?
+        let two: Vec<live.Blob> = [right.clone(), right.clone()]
+        assert live.BlobCheck.check(two) == .Some(true)
+        let other = right.clone()
+        other.blob[63] = 9
+        assert live.BlobCheck.check([right.clone(), move other]) == .Some(false)
+        let swapped = right.clone()
+        swapped.proofs[3] = right.proofs[4].clone()
+        assert live.BlobCheck.check([move swapped]) == .Some(false)
+        let too_high = right.clone()
+        for i in 0..32 { too_high.blob[i] = 0xff }
+        assert live.BlobCheck.check([move too_high]) == .Some(false)
+        let no_point = right.clone()
+        for i in 0..48 { no_point.commitment[i] = 0xff }
+        assert live.BlobCheck.check([move no_point]) == .Some(false)
+        let few = right.clone()
+        few.proofs.truncate(127)
+        assert live.BlobCheck.check([move few]) == .Some(false)
+    }
+}

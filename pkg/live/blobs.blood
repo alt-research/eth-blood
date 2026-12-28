@@ -1,0 +1,76 @@
+/// Transactions with blobs (EIP-4844), as they come from a wallet since Osaka: with the blobs, their commitments and 128 proofs
+/// for each (EIP-7594). A block has only the transaction, so the rest stays in the pool.
+namespace live
+
+/// A blob, its commitment, and the proofs of its 128 cells
+pub struct Blob { pub blob: Vec<u8>, pub commitment: Vec<u8>, pub proofs: Vec<Vec<u8>> }
+
+/// Checks blobs against their commitments
+pub shareable service BlobCheck {
+    /// Whether all proofs are right, or nothing if this can't be said
+    fn check(blobs: Vec<Blob>) -> Option<bool>
+}
+
+/// How many blobs a transaction may have
+const MOST_OF_A_TRANSACTION: u64 = 6
+const BLOB_BYTES: u64 = 0x2_0000
+const PROOFS_OF_A_BLOB: u64 = 128
+
+priv fn no(move why: str) -> rpc.Refused { rpc.Refused { why } }
+
+/// The hash by which a transaction names a commitment
+fn versioned_hash(commitment: [u8]) -> uint.U256 {
+    let hash = std.crypto.sha256(commitment)
+    hash[0] = 1
+    uint.U256.from_be_bytes(hash)
+}
+
+/// Takes the transaction itself and the blobs apart. The proofs aren't checked here.
+fn take_apart(raw: [u8]) -> (Vec<u8>, Vec<Blob>) fails { rpc.Refused } {
+    try {
+        let body: [u8] = raw[1..]
+        let items = evm.read_list(body)?
+        if items.is_empty() || !items[0].is_list { fail no("missing sidecar in blob transaction") }
+        if items.len() != 5 || evm.read_u64(body, items[1])? != 1 {
+            fail no("this transaction doesn't have the proofs of cells that it needs since Osaka")
+        }
+        let blobs = evm.read_items(body, items[2])?
+        let commitments = evm.read_items(body, items[3])?
+        let proofs = evm.read_items(body, items[4])?
+        let count = blobs.len()
+        if count == 0 { fail no("blobless blob transaction") }
+        if count > MOST_OF_A_TRANSACTION { fail no("too many blobs in transaction (have $count, permitted $MOST_OF_A_TRANSACTION)") }
+        if commitments.len() != count || proofs.len() != count * PROOFS_OF_A_BLOB {
+            fail no("invalid number of $count blobs compared to ${commitments.len()} commitments and ${proofs.len()} proofs")
+        }
+        let all: Vec<Blob> = []
+        for i in 0..count {
+            let one = Blob { blob: evm.read_bytes(body, blobs[i])?, commitment: evm.read_bytes(body, commitments[i])?, proofs: [] }
+            if one.blob.len() != BLOB_BYTES || one.commitment.len() != 48 { fail no("a blob or a commitment has a wrong length") }
+            for k in 0..PROOFS_OF_A_BLOB {
+                let proof = evm.read_bytes(body, proofs[i * PROOFS_OF_A_BLOB + k])?
+                if proof.len() != 48 { fail no("a proof has a wrong length") }
+                one.proofs.push(move proof)
+            }
+            all.push(move one)
+        }
+        let own: Vec<u8> = [3]
+        own.push_bytes(body[items[0].start..items[0].to])
+        (move own, move all)
+    } catch {
+        evm.NotRlp { } => fail no("rlp: this isn't a transaction")
+        rpc.Refused { why } => fail no(why.clone())
+    }
+}
+
+/// Whether the blobs are those that the transaction names
+fn check_blobs(blobs: Vec<Blob>, hashes: [uint.U256]) needs { BlobCheck } fails { rpc.Refused } {
+    if blobs.len() != hashes.len() { fail no("invalid number of ${blobs.len()} blobs compared to ${hashes.len()} blob hashes") }
+    for i in 0..blobs.len() {
+        if versioned_hash(blobs[i].commitment) != hashes[i] { fail no("blob $i mismatches the transaction's hash") }
+    }
+    match BlobCheck.check(blobs) {
+        .Some(is_right) => if !is_right { fail no("invalid blob proof") }
+        .None => fail no("not checked: this client can't check the proofs of blobs now")
+    }
+}
