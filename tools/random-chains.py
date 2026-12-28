@@ -495,6 +495,10 @@ class Error(str):
         out.code = it.get("code")
         return out
 
+    def is_about_an_old_state(self):
+        """Both clients say it like Geth. Any other error is a fault, also for a question that may have no answer."""
+        return "missing trie node" in self
+
 
 # A tree of blocks
 
@@ -1015,7 +1019,7 @@ class Player:
             if isinstance(answer, Error):
                 if self.is_damaged:
                     raise Noticed(answer)
-                if not may_fail:
+                if not may_fail or not answer.is_about_an_old_state():
                     self.wrong("%s got the error %s" % (json.dumps(call)[:300], answer))
                 self.count("questions about states that aren't kept")
             elif found := judge(answer):
@@ -1209,7 +1213,7 @@ class Player:
         self.known_bad.clear()
         self.find_heads()
 
-    def play(self, events, readers=1):
+    def play(self, events, readers):
         done, threads = threading.Event(), []
         for i in range(readers):
             threads.append(threading.Thread(target=self.read, args=(i, done)))
@@ -1263,6 +1267,9 @@ class Player:
                 continue
             for call, goal, answer in zip(calls, goals, answers):
                 if isinstance(answer, Error):
+                    if call[0] in ("eth_getBlockReceipts", "eth_getBlockByHash") or not answer.is_about_an_old_state():
+                        self.problem = self.problem or Wrong("step %d, beside it: %s got the error %s" % (self.at, json.dumps(call)[:300], answer))
+                        return
                     self.count("questions beside about states that aren't kept")
                     continue
                 if call[0] == "eth_getStorageAt":
@@ -1424,12 +1431,17 @@ def damage(tree, program, seed, rounds, folder, more=(), report=print):
         player.is_damaged = True
         try:
             if not client.start(20):
-                result = "didn't start, and said why" if client.said else "didn't start, without a word"
+                if not client.said:
+                    raise Wrong("it doesn't start, and doesn't say why")
+                result = "didn't start, and said why"
             else:
-                said = client.said
+                # The name of the folder isn't something that the client says about its files.
+                said = client.said.replace(folder, "")
                 result = look_after(player, client, tree, dice, old, own)
                 if result != "wasn't affected":
-                    result += ", and said so" if "lost" in said or "damage" in said or "aside" in said else ", without a word"
+                    if not ("lost" in said or "damage" in said or "aside" in said):
+                        raise Wrong("it %s, and didn't say so: %s" % (result, said[-300:]))
+                    result += ", and said so"
         except Noticed:
             result = "gave an error"
         except (OSError, AssertionError, ValueError, drive.http.client.HTTPException) as why:
@@ -1461,7 +1473,7 @@ def write_genesis(tree, folder):
     return folder + "/genesis.json"
 
 
-def play(path, seed, programs, kills, folder, more=(), much=1.0, readers=1):
+def play(path, seed, programs, kills, folder, more=(), much=1.0, readers=2):
     """Plays a tree with one client or two. Gives the counts, and what is wrong."""
     tree = Tree(path)
     genesis_file = write_genesis(tree, folder)

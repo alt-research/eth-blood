@@ -74,7 +74,7 @@ step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for
 step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka"
 step engine-amsterdam "$out/enginetest" "$fixtures/blockchain_tests_engine/for_bpo2toamsterdamattime15k"
 step amsterdam "$out/ethtest" --through parts --threads "$threads" "$fixtures/blockchain_tests_engine/for_amsterdam"
-chains() { python3 -I tools/random-chains.py "$@" --damage 10 --at-once "$(((threads + 3) / 4))" --folder "$out/chains"; }
+chains() { python3 -I tools/random-chains.py "$@" --kills 4 --damage 5 --at-once "$(((threads + 1) / 2))" --folder "$out/chains"; }
 rm -rf "$out/chains"
 step chains chains play "$out/ethblood" "$SEED" tools/chains/*.json.xz
 [ -z "${RATTLE:-}" ] || step new-chains chains run "$out/ethblood" "$RATTLE" "$SEED" 4 --beside "$RATTLE"
