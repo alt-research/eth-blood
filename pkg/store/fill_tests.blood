@@ -1,0 +1,190 @@
+/// A store while a state comes in parts, against a model in memory
+namespace store
+
+/// What has to be there. The trie of accounts comes first, as in the tables.
+priv struct Parts {
+    leaves: std.BTreeMap<(uint.U256, uint.U256), Vec<u8>>
+    accounts: std.BTreeMap<uint.U256, Vec<u8>>
+    nodes: std.BTreeMap<Vec<u8>, NodeAt>
+    codes: std.BTreeMap<uint.U256, Vec<u8>>
+}
+
+/// A key near others, so that ranges have something to part
+priv fn near_key(mut seed: u64) -> uint.U256 {
+    let key = uint.U256.from_u64(next(mut seed) % 5).shl(253)
+    if next(mut seed) % 2 == 0 { key = key.bit_or(uint.U256.from_u64(next(mut seed) % 4).shl(8 * (next(mut seed) % 30))) }
+    if next(mut seed) % 5 == 0 { uint.U256.MAX.bit_xor(key) } else { key }
+}
+
+priv fn near_place(mut seed: u64) -> mpt.Place { mpt.Place.new(near_key(mut seed), next(mut seed) % 65) }
+
+priv fn near_owner(mut seed: u64) -> Option<uint.U256> { if next(mut seed) % 3 == 0 { .None } else { .Some(near_key(mut seed)) } }
+
+test "parts in any order, read back in ranges" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/fill", kv.Config { })?
+        defer s.close_quiet()
+        s.begin_fill()?
+        let f = s.filler()
+        defer f.close_quiet()
+        let seed: u64 = 99
+        let m = Parts { leaves: std.BTreeMap.new(), accounts: std.BTreeMap.new(), nodes: std.BTreeMap.new(), codes: std.BTreeMap.new() }
+        for round in 0..60 {
+            let b = FillBatch.new()
+            for _ in 0..40 {
+                let (owner, key, value) = (near_owner(mut seed), near_key(mut seed), [round.to_u8() + 1, 7])
+                let place = near_place(mut seed)
+                match next(mut seed) % 8 {
+                    0 | 1 | 2 => {
+                        b.leaf(owner, key, value)
+                        if owner is .Some(it) { m.leaves.insert((it, key), std.slice.to_vec(value)) } else {
+                            m.accounts.insert(key, std.slice.to_vec(value))
+                        }
+                    }
+                    3 => {
+                        b.no_leaf(owner, key)
+                        if owner is .Some(it) { let _ = m.leaves.remove((it, key)) } else { let _ = m.accounts.remove(key) }
+                    }
+                    4 | 5 => {
+                        b.node(owner, place, value)
+                        m.nodes.insert(node_key(owner, place), NodeAt { owner, place, bytes: std.slice.to_vec(value) })
+                    }
+                    6 => {
+                        b.no_node(owner, place)
+                        let _ = m.nodes.remove(node_key(owner, place))
+                    }
+                    _ => {
+                        b.code(key, value)
+                        m.codes.insert(key, std.slice.to_vec(value))
+                    }
+                }
+            }
+            f.write(b)?
+            for _ in 0..20 {
+                let (owner, from, to) = (near_owner(mut seed), near_key(mut seed), near_key(mut seed))
+                if to.lt(from) { continue }
+                let wanted: Vec<(uint.U256, Vec<u8>)> = if owner is .Some(it) {
+                    m.leaves.range_cloned(.Included((it, from)), .Included((it, to))).map { one => (one.0.1, one.1.clone()) }
+                } else { m.accounts.range_cloned(.Included(from), .Included(to)) }
+                let all = f.leaves(owner, from, to, 1_000_000)?
+                assert all.leaves == wanted && !all.is_cut
+                let some = f.leaves(owner, from, to, 0)?
+                assert some.leaves.len() == std.num.min(wanted.len(), 1) && some.is_cut == (wanted.len() > 1)
+
+                let places: Vec<mpt.Place> = []
+                for (_, it) in m.nodes.entries_cloned() {
+                    if it.owner == owner && it.place.key.ge(from) && it.place.last().le(to) { places.push(it.place) }
+                }
+                // In two parts, so the second goes on after the first
+                let first = f.places(owner, from, to, .None, 2)?
+                assert first.is_cut == (places.len() > 2)
+                let last: Option<mpt.Place> = if first.all.is_empty() { .None } else { .Some(first.all[first.all.len() - 1]) }
+                let rest = f.places(owner, from, to, last, 1000)?
+                let found = first.all.clone()
+                if first.is_cut { found.append_copy(rest.all) }
+                assert found == places
+
+                let next_owner: Option<uint.U256> = .None
+                for ((it, _), _) in m.leaves.range_cloned(.Included((from, uint.U256.ZERO)), .Unbounded) {
+                    next_owner = .Some(it)
+                    break
+                }
+                assert f.owner(from)? == next_owner
+                assert f.has_code(from)? == m.codes.contains(from)
+                assert f.node(owner, near_place(mut seed))? is .None || !m.nodes.is_empty()
+            }
+        }
+        // All nodes, and all codes, in small parts
+        let count: u64 = 0
+        let next_key: Option<Vec<u8>> = .None
+        loop {
+            let some = f.nodes(next_key, 100)?
+            for it in some.all {
+                let .Some(own) = m.nodes.get_cloned(node_key(it.owner, it.place)) else { assert false; return }
+                assert own.bytes == it.bytes
+                count += 1
+            }
+            if some.next is .None { break }
+            next_key = some.next.clone()
+        }
+        assert count == m.nodes.len() && count > 200
+        let codes: Vec<(uint.U256, Vec<u8>)> = []
+        let from = uint.U256.ZERO
+        loop {
+            let some = f.codes(from, 100)?
+            for it in some.all { codes.push((it.0, it.1.clone())) }
+            if !some.is_cut { break }
+            from = codes[codes.len() - 1].0.wrapping_add(uint.U256.ONE)
+        }
+        assert codes == m.codes.entries_cloned()
+    }
+}
+
+/// A small state, as a store has it, and its root
+priv fn put_state(f: Filler) -> uint.U256 needs { std.sys.Fs } fails { kv.Error, mpt.Missing } {
+    let b = FillBatch.new()
+    let t = mpt.Trie.new(mpt.EMPTY_ROOT)
+    for i in 1..20 {
+        let r = state.Record { nonce: i, balance: small(i), root: mpt.EMPTY_ROOT, code: state.NO_CODE }
+        let key = state.account_key(small(i))
+        b.leaf(.None, key, r.encode())
+        t.set(key, r.encode())?
+    }
+    let root = t.seal()
+    for it in t.take_written() { b.node(.None, it.place, it.bytes) }
+    b.note([1, 2, 3])
+    f.write(b)?
+    root
+}
+
+priv fn begin_and_stop() -> uint.U256 needs { std.sys.Fs } fails { kv.Error, Broken, mpt.Missing } {
+    let s = Store.open("/mark", kv.Config { })?
+    defer s.close_quiet()
+    assert s.is_whole && !s.is_filling
+    s.begin_fill()?
+    assert !s.is_whole && s.is_filling
+    let f = s.filler()
+    defer f.close_quiet()
+    assert f.note()? is .None
+    put_state(f)?
+}
+
+priv fn refuse_and_end(root: uint.U256) -> Head needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let s = Store.open("/mark", kv.Config { })?
+    defer s.close_quiet()
+    assert s.is_filling && !s.is_whole
+    // Nobody gets anything, though it is all here.
+    assert try { let _ = s.account(small(3))?; false } catch { Broken { what } => what == .Unfinished, _ => false }
+    assert try { let _ = s.slot(small(3), small(1))?; false } catch { Broken { what } => what == .Unfinished, _ => false }
+    s.remember(4)
+    assert s.remembered() == 0
+    // A second start doesn't forget how far the first one was.
+    s.begin_fill()?
+    let f = s.filler()
+    defer f.close_quiet()
+    assert f.note()? == .Some([1, 2, 3])
+    let head = Head { hash: small(1000), number: 1000, root }
+    let before = Head { hash: small(999), number: 999, root: small(5) }
+    s.end_fill(head, [(before, [7]), (head, [8])], [9])?
+    assert s.is_whole && !s.is_filling && s.head() == head
+    head
+}
+
+priv fn check_whole(head: Head) needs { std.sys.Fs } fails { kv.Error, Broken, std.NotFound } {
+    let s = Store.open("/mark", kv.Config { })?
+    defer s.close_quiet()
+    assert s.is_whole && !s.is_filling && s.head() == head && s.knows(head.hash)?
+    assert s.account(small(3))?.get()?.balance == small(3) && s.account(small(30))? is .None
+    assert s.hash_at(999)? == .Some(small(999)) && s.header(small(999))? == .Some([7]) && s.block(head.hash)? == .Some([9])
+    assert s.examine()? is .None
+    s.remember(4)
+    assert s.remembered() == 1
+}
+
+test "the mark stays until the end, also after a kill" {
+    provide { std.sys.MemFs } {
+        let root = begin_and_stop()?
+        let head = refuse_and_end(root)?
+        check_whole(head)?
+    }
+}

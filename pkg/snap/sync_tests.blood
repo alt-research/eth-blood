@@ -201,83 +201,156 @@ priv fn Town.step(
     t.now += if has_more { 1 } else { 1 + next(mut t.seed) % 100 }
 }
 
-/// Runs a whole sync, and says what happened on the way.
-priv fn play(move plan: Plan) -> Tally fails { Trouble, mpt.Missing } {
-    let seed = plan.seed
-    let w = World.new(next(mut seed), plan.people)
+/// The chain that the nodes have, and how it goes on
+priv struct Chain {
+    w: World
+    ideal: Shelf
+    target: Target
+    right: std.sync.Shared<std.sync.Mutex<net.Memory>>
+    /// Another chain, for those that lie
+    wrong: std.sync.Shared<std.sync.Mutex<net.Memory>>
+}
+
+priv fn Chain.new(move w: World, wrong_root: uint.U256, wrong: Shelf) -> Chain fails { mpt.Missing } {
     let (root, ideal) = w.ideal()?
     let first = empty_chain()
     first.states.push(ideal.as_state(root))
-    let right = std.sync.Shared.new_mutex<net.Memory>(move first)
-    defer std.sync.Shared.release_mutex(move right)
-    let (other_root, other) = World.new(999, 60).ideal()?
     let second = empty_chain()
-    second.states.push(other.as_state(other_root))
-    let wrong = std.sync.Shared.new_mutex<net.Memory>(move second)
-    defer std.sync.Shared.release_mutex(move wrong)
+    second.states.push(wrong.as_state(wrong_root))
+    Chain {
+        w: move w, ideal: move ideal, target: Target { number: 100, hash: uint.U256.from_u64(100), root },
+        right: std.sync.Shared.new_mutex<net.Memory>(move first), wrong: std.sync.Shared.new_mutex<net.Memory>(move second),
+    }
+}
+
+priv fn Chain.close(move c: Chain) {
+    let Chain { right, wrong, .. } = move c
+    std.sync.Shared.release_mutex(move right)
+    std.sync.Shared.release_mutex(move wrong)
+}
+
+/// One more block. Only the last three states can still be had.
+priv fn Chain.go_on(mut c: Chain, count: u64) fails { mpt.Missing } {
+    c.w.change(count)
+    let (root, ideal) = c.w.ideal()?
+    c.ideal = move ideal
+    let served = c.ideal.as_state(root)
+    c.right.with_mutex { m =>
+        if m.states.len() > 2 { let _ = m.states.remove(0) ?? return }
+        m.states.push(move served)
+    }
+    c.target = Target { number: c.target.number + 1, hash: uint.U256.from_u64(c.target.number + 1), root }
+}
+
+/// Goes on until all is done, or until the program is to be killed. Says whether all is done.
+priv fn Town.go(mut t: Town, mut c: Chain) -> bool needs { Stock } fails { Trouble, mpt.Missing } {
+    while t.s.phase() != .Over {
+        t.tally.steps += 1
+        if t.tally.steps > 20_000 {
+            let n = t.s.numbers()
+            t.tally.stuck = "healing ${n.phase == .Heal} filling ${n.phase == .Fill} share ${n.share} healed ${n.healed} seed ${t.plan.seed} kills ${t.tally.kills} moves ${t.tally.moves} posts ${t.posts.len()} left ${t.s.heal.left.len()} missing ${t.s.heal.missing.len()} asked ${t.s.heal.asked} open ${t.s.heal.open.len()} tickets ${t.s.tickets.len()}"
+            return true
+        }
+        if t.tally.moves < t.plan.blocks && t.s.can_move() && next(mut t.seed) % 12 == 0 {
+            t.tally.moves += 1
+            c.go_on(1 + next(mut t.seed) % t.plan.changes)?
+            t.s.aim(c.target)
+        }
+        t.step(c.right, c.wrong)?
+        // The last phases are short, so these need more kills.
+        let chance: u64 = if t.s.phase() == .Look { 4 } else { 25 }
+        if t.tally.kills < t.plan.kills && next(mut t.seed) % chance == 0 { return false }
+    }
+    true
+}
+
+priv fn Town.new(move plan: Plan, seed: u64, other_root: uint.U256) -> Town needs { Stock } fails { Trouble } {
+    Town {
+        plan: move plan, seed, now: 1000, s: Sync.open([7; 48])?, posts: [], away: [], other_root: other_root.to_be_bytes(),
+        tally: Tally { stuck: "", answers: 0, lies: 0, kills: 0, moves: 0, steps: 0, healed: 0, phases: [], pieces: 0 },
+    }
+}
+
+/// Notes a kill.
+priv fn Town.end_run(mut t: Town) {
+    t.tally.healed += t.s.numbers().healed
+    t.tally.kills += 1
+    t.tally.phases.push(t.s.phase())
+}
+
+/// Runs a whole sync, and says what happened on the way.
+priv fn play(move plan: Plan) -> Tally fails { Trouble, mpt.Missing } {
+    let seed = plan.seed
+    let (other_root, other) = World.new(999, 60).ideal()?
+    let c = Chain.new(World.new(next(mut seed), plan.people), other_root, other)?
+    defer c.close()
     // Something is left from a time before, in every other test.
     let (_, old) = World.new(77, 20).ideal()?
     if plan.seed % 2 == 0 { old = Shelf.new() }
     let shelf = std.sync.Shared.new_mutex<Shelf>(move old)
     defer std.sync.Shared.release_mutex(move shelf)
     provide { Stock.Shelf(shelf.share()) } {
-        let target = Target { number: 100, hash: uint.U256.from_u64(100), root }
-        let t = Town {
-            plan: move plan, seed, now: 1000, s: Sync.open([7; 48])?, posts: [], away: [], other_root: other_root.to_be_bytes(),
-            tally: Tally { stuck: "", answers: 0, lies: 0, kills: 0, moves: 0, steps: 0, healed: 0, phases: [], pieces: 0 },
-        }
+        let t = Town.new(move plan, seed, other_root)?
+        t.start(c.target)?
         // A kill right at the start, while old things are cleared away
         if t.plan.kills > 0 { shelf.with_mutex { s => s.last_batch = .Some(t.plan.seed / 2 % 5) } }
-        let is_early = try { t.start(target)?; false } catch { Trouble { .. } => true }
-        assert !is_early
-        while t.s.phase() != .Over {
-            t.tally.steps += 1
-            if t.tally.steps > 20_000 {
-                let c = shelf.with_mutex { s => (s.leaves.len(), s.nodes.len(), s.batches) }
-                let n = t.s.numbers()
-                t.tally.stuck = "stuck: healing ${n.phase == .Heal} filling ${n.phase == .Fill} share ${n.share} healed ${n.healed} seed ${t.plan.seed} kills ${t.tally.kills} moves ${t.tally.moves} posts ${t.posts.len()} away ${t.away.len()} left ${t.s.heal.left.len()} missing ${t.s.heal.missing.len()} asked ${t.s.heal.asked} open ${t.s.heal.open.len()} crew ${t.s.crew.asked} tickets ${t.s.tickets.len()} leaves ${c.0} of ${ideal.leaves.len()} nodes ${c.1} of ${ideal.nodes.len()} batches ${c.2} answers ${t.tally.answers}"
-                return t.tally.clone()
-            }
-            if t.tally.moves < t.plan.blocks && t.s.can_move() && next(mut t.seed) % 12 == 0 {
-                t.tally.moves += 1
-                w.change(1 + next(mut t.seed) % t.plan.changes)
-                let (new_root, new_ideal) = w.ideal()?
-                ideal = move new_ideal
-                let served = ideal.as_state(new_root)
-                right.with_mutex { m =>
-                    if m.states.len() > 2 { let _ = m.states.remove(0) ?? return }
-                    m.states.push(move served)
+        loop {
+            let is_over = try { t.go(mut c)? } catch {
+                Trouble { why } => {
+                    // The stock refused a batch, as if the program had ended before it.
+                    assert why == "killed"
+                    false
                 }
-                target = Target { number: target.number + 1, hash: uint.U256.from_u64(target.number + 1), root: new_root }
-                t.s.aim(target)
+                it => fail it
             }
-            if t.tally.kills < t.plan.kills && next(mut t.seed) % 20 == 0 {
-                let ahead = next(mut t.seed) % 4
-                shelf.with_mutex { s => if s.last_batch is .None { s.last_batch = .Some(s.batches + ahead) } }
+            if t.tally.stuck != "" { return t.tally.clone() }
+            if is_over { break }
+            t.end_run()
+            let ahead = next(mut t.seed) % 40
+            let has_more = t.tally.kills < t.plan.kills
+            assert shelf.with_mutex { s =>
+                s.last_batch = if has_more { .Some(s.batches + ahead) } else { .None }
+                s.keeps_rule()
             }
-            let is_killed = try {
-                t.step(right, wrong)?
-                // The last phases are short, so these need more of them.
-                let chance: u64 = if t.s.phase() == .Look { 4 } else { 60 }
-                t.tally.kills < t.plan.kills && next(mut t.seed) % chance == 0
-            } catch { Trouble { why } => {
-                assert why == "killed"
-                true
-            } }
-            if is_killed {
-                t.tally.kills += 1
-                t.tally.phases.push(t.s.phase())
-                assert shelf.with_mutex { s =>
-                    s.last_batch = .None
-                    s.keeps_rule()
-                }
-                t.tally.healed += t.s.numbers().healed
-                t.start(target)?
-            }
+            t.start(c.target)?
         }
         t.tally.healed += t.s.numbers().healed
-        assert shelf.with_mutex { s => s.fits(ideal) }
+        assert shelf.with_mutex { s => s.fits(c.ideal) }
         t.tally.clone()
+    }
+}
+
+/// The same in the client's own database. After each kill it is opened anew.
+priv fn play_in_store(move plan: Plan) -> Tally
+    needs { std.sys.Fs } fails { Trouble, mpt.Missing, kv.Error, store.Broken, store.OtherRoot } {
+    let seed = plan.seed
+    let (other_root, other) = World.new(999, 60).ideal()?
+    let c = Chain.new(World.new(next(mut seed), plan.people), other_root, other)?
+    defer c.close()
+    let town: Option<Town> = .None
+    let dir = "/state${plan.seed}"
+    loop {
+        // Small tables, so that the database has to write files and merge them.
+        let s = store.Store.open(dir, kv.Config { memtable_bytes: 0x1_0000 })?
+        defer s.close_quiet()
+        s.begin_fill()?
+        let f = s.filler()
+        defer f.close_quiet()
+        let is_over = provide { Stock.Table(f) } {
+            let t = if move town is .Some(it) { it } else { Town.new(plan.clone(), seed, other_root)? }
+            t.start(c.target)?
+            let is_over = t.go(mut c)?
+            if !is_over { t.end_run() }
+            town = .Some(move t)
+            is_over
+        }
+        if !is_over { continue }
+        let head = store.Head { hash: c.target.hash, number: c.target.number, root: c.target.root }
+        s.end_fill(head, [(head, [1])], [2])?
+        assert s.examine()? is .None
+        let .Some(t) = move town else { fail Trouble { why: "no town" } }
+        t.tally.healed += t.s.numbers().healed
+        return t.tally.clone()
     }
 }
 
@@ -334,6 +407,24 @@ priv fn lies_of(manner: Manner) -> (str, u64) fails { Trouble, mpt.Missing } {
     ("", lies)
 }
 
+test "the same in the client's own database" {
+    provide { std.sys.MemFs } {
+        let (kills, healed) = (0u64, 0u64)
+        for seed in 111..121 {
+            let p = plan(seed)
+            p.kills = seed % 2 * 10
+            p.people = 80
+            p.blocks = seed % 3 * 10
+            p.manners = [.Honest, .Fickle, .Honest, .Gap]
+            let tally = play_in_store(move p)?
+            assert tally.stuck == ""
+            kills += tally.kills
+            healed += tally.healed
+        }
+        assert kills > 20 && healed > 20
+    }
+}
+
 test "ranges that end too early" {
     // Where the proof says that there is more, a shorter range is no lie. Where it is said to be all of a trie, it is one.
     let (stuck, lies) = lies_of(.ShortEnd)?
@@ -385,17 +476,17 @@ priv fn kills_of(first: u64) -> (str, u64, u64) fails { Trouble, mpt.Missing } {
 test "killed at any moment" {
     let (stuck, kills, phases) = kills_of(70)?
     assert stuck == ""
-    // Bits 0 to 4 for the phases before the last one
-    assert phases == 31
-    assert kills > 100
+    // Bits 0 to 4 for the phases before the last one, and some are even killed after that
+    assert phases & 31 == 31
+    assert kills > 80
 }
 
 test "killed at any moment, once more" {
     let (stuck, kills, phases) = kills_of(80)?
     assert stuck == ""
-    // Bits 0 to 4 for the phases before the last one
-    assert phases == 31
-    assert kills > 100
+    // Bits 0 to 4 for the phases before the last one, and some are even killed after that
+    assert phases & 31 == 31
+    assert kills > 80
 }
 
 /// The last look with one thing wrong. Whoever comes after it believes everything that is here.

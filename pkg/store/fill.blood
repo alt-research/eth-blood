@@ -1,0 +1,229 @@
+/// A state that comes in parts from other nodes, instead of from running blocks. It comes in any order and takes hours, and what is
+/// here meanwhile is no state at all: parts of several ones, one beside the other.
+///
+/// So the head's record gets a version of its own as a mark, before anything of the old state goes. `Store.open` finds that mark after a
+/// kill as well. A store with it gives nothing to the EVM, keeps no states for other nodes, and takes no blocks. Only `Store.end_fill`
+/// takes the mark away, in one batch with the new head.
+namespace store
+
+/// What changes in a store that is being filled, as one batch
+pub struct FillBatch { priv batch: kv.WriteBatch }
+
+pub fn FillBatch.new() -> FillBatch { FillBatch { batch: kv.WriteBatch.new() } }
+
+/// Below, `owner` says which trie is meant: that of the slots of the account with this key, or without one that of all accounts.
+pub fn FillBatch.leaf(mut b: FillBatch, owner: Option<uint.U256>, key: uint.U256, value: [u8]) { b.batch.put(leaf_key(owner, key), value) }
+
+pub fn FillBatch.no_leaf(mut b: FillBatch, owner: Option<uint.U256>, key: uint.U256) { b.batch.delete(leaf_key(owner, key)) }
+
+pub fn FillBatch.node(mut b: FillBatch, owner: Option<uint.U256>, place: mpt.Place, bytes: [u8]) {
+    b.batch.put(node_key(owner, place), bytes)
+}
+
+pub fn FillBatch.no_node(mut b: FillBatch, owner: Option<uint.U256>, place: mpt.Place) { b.batch.delete(node_key(owner, place)) }
+
+pub fn FillBatch.code(mut b: FillBatch, hash: uint.U256, bytes: [u8]) { b.batch.put(code_key(hash), bytes) }
+
+/// Whatever the one who fills it wants to know after a restart
+pub fn FillBatch.note(mut b: FillBatch, bytes: [u8]) { b.batch.put(note_key(), bytes) }
+
+/// Beside the head's record
+priv fn note_key() -> Vec<u8> { [0x6d, 1] }
+
+/// Reads and writes the parts, beside the store and without the lock that this may be behind
+pub linear struct Filler { priv db: Disk }
+
+pub struct Places { pub all: Vec<mpt.Place>, pub is_cut: bool }
+
+pub struct NodeAt { pub owner: Option<uint.U256>, pub place: mpt.Place, pub bytes: Vec<u8> }
+
+/// Nodes of all tries, and the key of the next one if there are more
+pub struct Nodes { pub all: Vec<NodeAt>, pub next: Option<Vec<u8>> }
+
+/// Codes with their hashes
+pub struct Codes { pub all: Vec<(uint.U256, Vec<u8>)>, pub is_cut: bool }
+
+/// From now on this store has no state that anybody may use, until `Store.end_fill`. Its head stays the last one that it had.
+pub fn Store.begin_fill(mut s: Store) needs { std.sys.Fs } fails { kv.Error } {
+    if s.is_filling { return }
+    let batch = kv.WriteBatch.new()
+    batch.put(head_key(), encode_head(s.head, FILLING))
+    batch.delete(note_key())
+    s.db.write_batch(batch)?
+    std.sync.Shared.with_mutex(s.db.inside) { mut i =>
+        let old = std.mem.replace(mut i.past, Vec.new_linear<Kept>())
+        for it in move old { let_go(mut i.db, move it) }
+    }
+    s.is_whole = false
+    s.is_filling = true
+    s.trie = mpt.Trie.new(s.head.root)
+}
+
+pub fn Store.filler(s: Store) -> Filler requires s.is_filling { Filler { db: Disk { inside: s.db.inside.share() } } }
+
+pub fn Filler.close(move f: Filler) needs { std.sys.Fs } fails { kv.Error } {
+    let Filler { db } = move f
+    db.close()?
+}
+
+pub fn Filler.close_quiet(move f: Filler) needs { std.sys.Fs } {
+    let Filler { db } = move f
+    db.close_quiet()
+}
+
+/// The state is here, all of it, and it is that after the block `head`: whoever says so has read all of it. `headers` are those of this
+/// block and the ones before it, the oldest first, and `block` is the block's bytes.
+pub fn Store.end_fill(mut s: Store, head: Head, headers: Vec<(Head, Vec<u8>)>, block: [u8]) needs { std.sys.Fs } fails { kv.Error }
+    requires s.is_filling
+{
+    let batch = kv.WriteBatch.new()
+    for (it, bytes) in headers {
+        batch.put(header_key(it.hash), bytes)
+        batch.put(number_key(it.number), it.hash.to_be_bytes())
+    }
+    batch.put(block_key(head.hash), block)
+    // It counts as known. What it changed isn't known, so nobody can go back before it.
+    batch.put(changes_key(head.hash), state.Changes { accounts: [], codes: [] }.encode())
+    batch.put(head_key(), encode_head(head, VERSION))
+    batch.delete(note_key())
+    s.db.write_batch(batch)?
+    s.head = head
+    s.is_whole = true
+    s.is_filling = false
+    s.trie = mpt.Trie.new(head.root)
+}
+
+pub fn Filler.write(f: Filler, b: FillBatch) needs { std.sys.Fs } fails { kv.Error } { f.db.write_batch(b.batch)? }
+
+pub fn Filler.note(f: Filler) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } { f.db.get(note_key())? }
+
+/// Lets the database do its housekeeping.
+pub fn Filler.rest(f: Filler) needs { std.sys.Fs } fails { kv.Error } { f.db.flush()? }
+
+/// Goes from one key up to another, without the second one, until `each` has enough.
+priv fn Filler.scan(f: Filler, from: [u8], to: [u8], each: |[u8], [u8]| -> bool) needs { std.sys.Fs } fails { kv.Error } {
+    std.sync.Shared.with_mutex(f.db.inside) { mut i => let _ = i.db.scan_each_while(.Some(from), .Some(to), each)? }
+}
+
+/// The leaves from one key to another, both with them, or until they have so many bytes. At least one, if there is any
+pub fn Filler.leaves(f: Filler, owner: Option<uint.U256>, from: uint.U256, to: uint.U256, most: u64) -> Row
+    needs { std.sys.Fs } fails { kv.Error } {
+    let out = Row { leaves: [], is_cut: false }
+    let size: u64 = 0
+    let end = leaf_key(owner, to)
+    end.push(0)
+    f.scan(leaf_key(owner, from), end) { key, value =>
+        if size > most {
+            out.is_cut = true
+            return false
+        }
+        size += 32 + value.len()
+        out.leaves.push((end_word(key), std.slice.to_vec(value)))
+        true
+    }?
+    out
+}
+
+pub fn Filler.node(f: Filler, owner: Option<uint.U256>, place: mpt.Place) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    f.db.get(node_key(owner, place))?
+}
+
+/// The bytes that the key of a trie's nodes begins with
+priv fn nodes_of(owner: Option<uint.U256>) -> Vec<u8> { if owner is .Some(account) { word_key(0x53, account) } else { [0x41] } }
+
+/// Where there are nodes from whose places all ways lead only to keys from the first to the last one, both with them: those after the
+/// place `last`, in the order of the table, and at most so many
+pub fn Filler.places(f: Filler, owner: Option<uint.U256>, from: uint.U256, to: uint.U256, last: Option<mpt.Place>, most: u64) -> Places
+    needs { std.sys.Fs } fails { kv.Error } {
+    let out = Places { all: [], is_cut: false }
+    let table = nodes_of(owner)
+    // A place has the first bytes of its key and then its depth, which is less than any byte that ends a range. So all that are
+    // wanted come between these two, with only a few others.
+    let start = table.clone()
+    let first = from.to_be_bytes()
+    let count: u64 = 32
+    while count > 0 && first[count - 1] == 0 { count -= 1 }
+    start.push_bytes(first[0..count])
+    if last is .Some(place) {
+        start = node_key(owner, place)
+        start.push(0)
+    }
+    let end = table.clone()
+    end.push_bytes(to.to_be_bytes())
+    end.push(0xff)
+    let is_sound = true
+    f.scan(start, end) { key, _ =>
+        let .Some(place) = mpt.Place.read(key[table.len()..]) else {
+            is_sound = false
+            return false
+        }
+        if place.key.lt(from) || place.last().gt(to) { return true }
+        if out.all.len() == most {
+            out.is_cut = true
+            return false
+        }
+        out.all.push(place)
+        true
+    }?
+    if !is_sound { fail kv.Error.Corrupt }
+    out
+}
+
+/// Nodes of all tries, each once, from the start or from where the last answer said, up to so many bytes
+pub fn Filler.nodes(f: Filler, from: Option<Vec<u8>>, most: u64) -> Nodes needs { std.sys.Fs } fails { kv.Error } {
+    let out = Nodes { all: [], next: .None }
+    let start: Vec<u8> = from ?? [0x41]
+    let size: u64 = 0
+    let is_sound = true
+    // The table of accounts' nodes comes first, and other tables are between the two.
+    for table in b"AS" {
+        if start[0] > table || out.next is .Some(_) { continue }
+        let begin: Vec<u8> = if start[0] == table { start.clone() } else { [table] }
+        f.scan(begin, [table + 1]) { key, value =>
+            if size > most {
+                out.next = .Some(std.slice.to_vec(key))
+                return false
+            }
+            let owner: Option<uint.U256> = if table == 0x53 && key.len() > 33 { .Some(word_at(key, 1)) } else { .None }
+            let place = mpt.Place.read(key[if table == 0x53 { std.num.min(33, key.len()) } else { 1 }..])
+            if place is .Some(at) && (owner is .Some(_)) == (table == 0x53) {
+                size += key.len() + value.len()
+                out.all.push(NodeAt { owner, place: at, bytes: std.slice.to_vec(value) })
+                true
+            } else {
+                is_sound = false
+                false
+            }
+        }?
+    }
+    if !is_sound { fail kv.Error.Corrupt }
+    out
+}
+
+/// The first account from this key on that has slots here, whether the account itself is here or not
+pub fn Filler.owner(f: Filler, from: uint.U256) -> Option<uint.U256> needs { std.sys.Fs } fails { kv.Error } {
+    let found: Option<uint.U256> = .None
+    f.scan(word_key(0x73, from), [0x74]) { key, _ =>
+        found = .Some(word_at(key, 1))
+        false
+    }?
+    found
+}
+
+pub fn Filler.has_code(f: Filler, hash: uint.U256) -> bool needs { std.sys.Fs } fails { kv.Error } { f.db.contains(code_key(hash))? }
+
+/// Codes in the order of their hashes, from this one on, up to so many bytes
+pub fn Filler.codes(f: Filler, from: uint.U256, most: u64) -> Codes needs { std.sys.Fs } fails { kv.Error } {
+    let out = Codes { all: [], is_cut: false }
+    let size: u64 = 0
+    f.scan(code_key(from), [0x64]) { key, value =>
+        if size > most {
+            out.is_cut = true
+            return false
+        }
+        size += 32 + value.len()
+        out.all.push((word_at(key, 1), std.slice.to_vec(value)))
+        true
+    }?
+    out
+}
