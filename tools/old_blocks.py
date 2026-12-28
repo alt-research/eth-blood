@@ -4,11 +4,14 @@
     tools/old_blocks.py FOLDER ETHBLOOD FROM KILLS PACE [CLIENT] [LIAR]     FROM is geth, other, both or liars, and CLIENT is eth-rattle's
 
 `tools/snap_sync.sh FOLDER old ..` starts Geth and this in containers without a network, with the chain of `tools/snap_sync.py`. Once the
-state is here, the client is killed KILLS times at random moments. Meanwhile there is a new block each PACE seconds, and how long the client
+state is here, the client is killed KILLS times at random moments. From then on there is a new block each PACE seconds, and how long the client
 takes for each is measured, both while old blocks come and afterwards.
 
 In the end each block from the first one on has to be the same as Geth's: its payload body by number and by hash, and for some also the
 receipts and the whole block. `earliest` may never name a block that isn't here. Then a second client fetches everything from the first.
+
+FROM can end with a plus and a number, like geth+2500: then only so many blocks have to be here, and the files have 64 blocks each. So there
+are many more of them, and the oldest ones go again while new blocks come.
 
 LIAR is an ethblood that changes a byte in each second answer with bodies or receipts (`tools/liar.patch`). With `liars` it has the blocks
 from an earlier run (in FOLDER/liar), and Geth is there too.
@@ -28,6 +31,10 @@ from drive import check
 from net_sync import Node, Other, tail, wait
 
 
+# How many blocks a file has in a run with a window. Without one it is what the client takes.
+IN_FILE = 64
+
+
 def hashes(geth, numbers):
     return [geth.public("eth_getBlockByNumber", hex(n), False)["hash"] for n in numbers]
 
@@ -35,11 +42,13 @@ def hashes(geth, numbers):
 class Digger:
     """A client that begins with a state from others, and then fetches what was before"""
 
-    def __init__(self, program, folder, kills, names, *options):
+    def __init__(self, program, folder, kills, names, window):
         os.mkdir(folder)
+        options = ["--test-history", "%d,16,%d" % (window, IN_FILE)] if window else []
+        self.window = window
         self.node = Node(program, folder, "--peers", ",".join(names), "--sync", "snap", *options)
         self.kills, self.killed, self.dice = kills, 0, random.Random(folder)
-        self.seen, self.statuses, self.waits, self.next_kill, self.whole = [], [], {True: [], False: []}, None, None
+        self.seen, self.statuses, self.waits, self.next_kill, self.whole, self.done_after = [], [], {True: [], False: []}, None, None, 0
 
     def earliest(self):
         """The oldest block that the client says it has. That has to be true right then."""
@@ -61,7 +70,11 @@ class Digger:
         if self.statuses[-1] != ("VALID", "VALID"):
             return
         self.whole = self.whole or time.time()
-        is_done = self.earliest() == 0
+        before = self.is_done()
+        self.earliest()
+        if not before and self.is_done():
+            self.done_after = len(self.seen)
+        is_done = self.is_done()
         self.waits[is_done].append(took)
         if self.next_kill is None:
             self.next_kill = self.later()
@@ -71,11 +84,25 @@ class Digger:
             self.node.start()
             self.next_kill = self.later()
 
+    def pace(self, wanted):
+        """How long to wait for the next block. While the state comes, that is at least half a second. Geth sometimes leaves slots out when a
+        block comes while it reads, and with many blocks a second that happens so often that it looks like a liar."""
+        return wanted if self.whole else max(wanted, 0.5)
+
     def later(self):
         return time.time() + self.dice.choice([0.1, 1, 3]) * self.dice.uniform(0.3, 1.5)
 
+    def wanted(self):
+        """The oldest block that has to be here"""
+        return max(0, self.node.number() + 1 - self.window) // IN_FILE * IN_FILE if self.window else 0
+
     def is_done(self):
-        return bool(self.seen) and self.seen[-1] == 0
+        return bool(self.seen) and self.seen[-1] <= self.wanted()
+
+    def is_steady(self):
+        """`earliest` only goes down until all is here, and from then on only up, as far as blocks may go."""
+        down, up = self.seen[: self.done_after], self.seen[self.done_after - 1 :]
+        return down == sorted(down, reverse=True) and up == sorted(up) and (self.window or len(up) == 1) and len(down) > 1
 
 
 def show(times):
@@ -85,14 +112,19 @@ def show(times):
     return "%d payloads, median %.1f ms, 95%% %.1f ms, longest %.1f ms" % (len(times), statistics.median(times), times[len(times) * 95 // 100], times[-1])
 
 
-def compare(node, geth, what):
+def compare(digger, geth, what):
+    node = digger.node
     head, same, dice = node.number(), 0, random.Random(5)
-    for first in range(1, head + 1, 256):
+    begin = max(digger.earliest(), 1)
+    for first in range(begin, head + 1, 256):
         count = min(256, head + 1 - first)
         ours = node.engine("engine_getPayloadBodiesByRangeV1", hex(first), hex(count))
         same += sum(a == b and a is not None for a, b in zip(ours, geth.engine("engine_getPayloadBodiesByRangeV1", hex(first), hex(count))))
-    check("%s: the bodies of blocks 1 to %d are Geth's" % (what, head), same == head, (same, head))
-    some = sorted(dice.sample(range(1, head + 1), 400))
+    check("%s: the bodies of blocks %d to %d are Geth's" % (what, begin, head), same == head + 1 - begin, (same, head))
+    if begin > 1:
+        older = node.engine("engine_getPayloadBodiesByRangeV1", hex(begin - 1), "0x1") + node.engine("engine_getPayloadBodiesByRangeV1", "0x1", "0x1")
+        check("%s: none from before them" % what, older == [None, None], older)
+    some = sorted(dice.sample(range(begin, head + 1), 400))
     names = hashes(geth, some)
     ours = [it for i in range(0, 400, 100) for it in node.engine("engine_getPayloadBodiesByHashV1", names[i : i + 100])]
     theirs = [it for i in range(0, 400, 100) for it in geth.engine("engine_getPayloadBodiesByHashV1", names[i : i + 100])]
@@ -107,6 +139,8 @@ def compare(node, geth, what):
 
 
 def run(folder, program, source, kills, pace, client=None, liar=None):
+    source, _, window = source.partition("+")
+    window = int(window or 0)
     geth = snap_sync.Geth(folder)
     chain = snap_sync.Chain(geth, folder)
     net_sync.GENESIS = drive.GENESIS = folder + "/genesis.json"
@@ -126,7 +160,7 @@ def run(folder, program, source, kills, pace, client=None, liar=None):
         others.append(Node(liar, folder + "/liar-now", "--peers", geth.name(), "--sync", "snap"))
         names.append(others[0].name())
     new = "%s/old-%s-%d" % (folder, source, time.time())
-    one, second = Digger(program, new, kills, names), None
+    one, second = Digger(program, new, kills, names, window), None
     begun = time.time()
     try:
         extra = 0
@@ -140,21 +174,22 @@ def run(folder, program, source, kills, pace, client=None, liar=None):
             one.hear(built, finalized)
             # Some more blocks afterwards, to compare the waits
             extra += one.is_done()
-            time.sleep(max(0.0, pace - (time.time() - loop)))
+            time.sleep(max(0.0, one.pace(pace) - (time.time() - loop)))
         what = "%s, %d kills" % (source, one.killed)
         took = "state after %.1f s, old blocks after %.1f s" % ((one.whole or 0) - begun, time.time() - begun)
         check("%s: all old blocks are here (%s)" % (what, took), one.is_done(), (one.seen, tail(one.node)))
-        check("%s: earliest only went down: %s" % (what, one.seen), one.seen == sorted(one.seen, reverse=True) and len(one.seen) > 1, one.seen)
+        shown = one.seen if len(one.seen) < 12 else "%s, ... %s" % (one.seen[:6], one.seen[-5:])
+        check("%s: earliest went down until all was here, %s" % (what, shown), one.is_steady(), (one.done_after, one.seen))
         check("%s: never said that a block is invalid" % what, snap_sync.all_are(one.statuses, ("SYNCING", "ACCEPTED", "VALID")), one.statuses)
         print("        newPayload while old blocks came: %s" % show(one.waits[False]))
         print("        newPayload afterwards:            %s" % show(one.waits[True]))
-        compare(one.node, geth, what)
+        compare(one, geth, what)
         if source == "liars":
             log = open(new + "/log.txt").read()
             check("the liar had to go", "a node had to go" in log, log[-2000:])
         else:
             os.makedirs(new + "/second")
-            second = Digger(program, new + "/second/one", 0, [one.node.name()])
+            second = Digger(program, new + "/second/one", 0, [one.node.name()], window)
             for _ in range(600):
                 built, _ = chain.traffic()
                 for it in (one.node,):
@@ -164,9 +199,9 @@ def run(folder, program, source, kills, pace, client=None, liar=None):
                 second.hear(built, finalized)
                 if second.is_done():
                     break
-                time.sleep(pace)
+                time.sleep(second.pace(pace))
             check("a second client has all of it from the first", second.is_done(), (second.seen, tail(second.node)))
-            compare(second.node, geth, "the second client")
+            compare(second, geth, "the second client")
         is_over = not drive.failed
     finally:
         for it in others + [one.node] + ([second.node] if second else []):
