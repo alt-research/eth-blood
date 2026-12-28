@@ -11,7 +11,7 @@
     tools/network.py remove FOLDER
 
 A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96, or with 0 for a node that only follows. The network begins 45 s after `make`, with
-Osaka and Fulu from its first block, two changes of the number of blobs in epochs 1 and 3, and no later fork. The genesis and the keys
+Osaka and Fulu from its first block, two changes of the number of blobs in epochs 1 and 6, and no later fork. The genesis and the keys
 come from ethpandaops' tools, and the settings of the clients from their ethereum-package.
 
 It needs Docker. Every container and the network have names that begin with "ebl-", and ports are open on 127.0.0.1 only. The parts of a
@@ -36,6 +36,7 @@ IMAGES = {
     "geth": "ethereum/client-go:v1.17.12",
     "lighthouse": "sigp/lighthouse:v9.0.0",
     "teku": "consensys/teku:26.12.1",
+    "lodestar": "chainsafe/lodestar:v2.1.1",
 }
 MNEMONIC = "sleep moment list remain like wall lake industry canvas wonder ecology elite duck salad naive syrup frame brass utility club odor country obey pudding"
 NETWORK = "ebl-net"
@@ -124,7 +125,10 @@ def make(folder, nodes, slot_ms, program, alone, scores):
         "WITHDRAWAL_ADDRESS": "0x8943545177806ED17B9F23F0a21ee5948eCaa776",
         "BPO_1_EPOCH": 1,
         "BPO_1_BASE_FEE_UPDATE_FRACTION": 8346193,
-        "BPO_2_EPOCH": 3,
+        # Not before epoch 5: Lighthouse has the topics of a fork from one epoch before it to two epochs after it is over. With three
+        # forks at once it asks for more topics than another Lighthouse takes from a node that connects again ("too many subscriptions per
+        # request"). Both then look connected, but never hear each other's blocks.
+        "BPO_2_EPOCH": 6,
         "BPO_2_BASE_FEE_UPDATE_FRACTION": 11684671,
         "EL_PREMINE_ADDRS": json.dumps({a: {"balance": "1000000ETH"} for a in rich_addresses()}),
     }
@@ -241,6 +245,22 @@ class Network:
                 "--ee-endpoint=http://127.0.0.1:8551", "--logging=INFO", "--log-destination=CONSOLE", "--p2p-subscribe-all-custody-subnets-enabled=true",
                 "--ignore-weak-subjectivity-period-enabled=true",
             ] + (keys if node["validators"] else []) + (["--p2p-discovery-bootnodes=" + ",".join(enrs)] if enrs else [])
+        if kind == "lodestar" and part == "cl":
+            ip, enrs = self.ip(i), self.enrs(i)
+            return kind, [
+                "beacon", "--logLevel=info", "--dataDir=/own/data", "--paramsFile=/net/genesis/metadata/config.yaml",
+                "--genesisStateFile=/net/genesis/metadata/genesis.ssz", "--port=9000", "--discoveryPort=9000", "--quicPort=9001", "--discv5=true",
+                "--network.connectToDiscv5Bootnodes=true", "--nat=true", "--enr.ip=" + ip, "--enr.tcp=9000", "--enr.udp=9000", "--enr.quic=9001",
+                "--rest=true", "--rest.address=0.0.0.0", "--rest.namespace=*", "--rest.port=5052", "--execution.urls=http://127.0.0.1:8551",
+                "--jwt-secret=/net/jwt.hex", "--suggestedFeeRecipient=" + fee, "--supernode",
+                *([] if self.__dict__.get("scores") else ["--disablePeerScoring"]),
+            ] + (["--bootnodes=" + ",".join(enrs)] if enrs else [])
+        if kind == "lodestar":
+            return kind, [
+                "validator", "--logLevel=info", "--dataDir=/own/data", "--paramsFile=/net/genesis/metadata/config.yaml",
+                "--beaconNodes=http://127.0.0.1:5052", "--keystoresDir=/keys/keys", "--secretsDir=/keys/secrets", "--disableKeystoresThreadPool",
+                "--suggestedFeeRecipient=" + fee,
+            ]
         return kind, None
 
     def start(self, i, part):

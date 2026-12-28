@@ -92,6 +92,12 @@ class Run:
                 it += ", execution %d" % int(ask(self.port(i), "net_peerCount"), 16)
             except (OSError, ValueError, TypeError) as why:
                 it += ", execution client: %s" % type(why).__name__
+            try:
+                with open("%s/%d/cl/data/beacon/logs/libp2p.log" % (self.folder, i), errors="replace") as f:
+                    deaf = f.read().count("too many subscriptions")
+                it += ", didn't listen to what others want %d times" % deaf if deaf else ""
+            except OSError:
+                pass
             out.append("%d: %s" % (i, it))
         return "; ".join(out)
 
