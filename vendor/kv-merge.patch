@@ -729,7 +729,7 @@
 +}
 --- a/beside_tests.blood
 +++ b/beside_tests.blood
-@@ -0,0 +1,571 @@
+@@ -0,0 +1,611 @@
 +/// Flushes and merges beside the database: all steps in random order with writes and reads between them, compared with a model, and the
 +/// power cut at any moment.
 +namespace kv
@@ -748,6 +748,9 @@
 +/// A lookup or a range that has begun and isn't finished, with what it has to find
 +priv linear struct BtLook { priv l: Look, priv key: Vec<u8>, priv out: std.bytes.Bytes, priv want: Option<Vec<u8>> }
 +priv linear struct BtRows { priv r: Rows, priv want: ModelSnap }
++
++/// A snapshot that stays for a while, with what was there when it was taken
++priv linear struct BtHeld { priv snap: Snapshot, priv want: ModelSnap }
 +
 +/// Which of the two it is, and whether it may begin anew
 +@derive(Copy)
@@ -833,6 +836,26 @@
 +        true
 +    }?
 +    is_right && (next is .Some(_) || at == want.rows.len())
++}
++
++/// Whether the snapshot still sees what was there when it was taken, in lookups and in a range
++priv fn bt_check_held(mut db: KvDb, h: BtHeld) -> bool needs { std.sys.Fs } fails { Error } {
++    let out: std.bytes.Bytes = std.bytes.Bytes.new()
++    for i: u64 in 0u64..BT_KEYS {
++        let key: Vec<u8> = ct_key(i)
++        let l: Look = db.look_at(key.view_of(), h.snap, mut out)?
++        if !bt_same(Look.finish(move l, key.view_of(), mut out)?, out.view_of(), bt_want(h.want.rows.view_of(), key.view_of())) { return false }
++    }
++    let .Some(r) = db.rows_at(b"", b"\xff\xff", h.snap)? else { return false }
++    bt_end_rows(BtRows { r, want: m_snap(h.want.rows.view_of()) })?
++}
++
++priv fn bt_let_go(mut db: KvDb, mut held: Vec<BtHeld>) {
++    let all: Vec<BtHeld> = std.mem.replace(mut held, Vec.new_linear<BtHeld>())
++    for h in move all {
++        let BtHeld { snap, .. } = move h
++        match move db.release_snapshot(move snap) { .Ok(_) => (), .Err(other) => { let _ = snapshot_unpin(move other) } }
++    }
 +}
 +
 +/// The last number that is reached from the first one in steps of this size
@@ -952,16 +975,23 @@
 +    let clean: [bool; 18] = [true; 18]
 +    let looks: Vec<BtLook> = Vec.new_linear<BtLook>()
 +    let ranges: Vec<BtRows> = Vec.new_linear<BtRows>()
++    let held: Vec<BtHeld> = Vec.new_linear<BtHeld>()
 +    let is_turn_taken: bool = false
 +    let is_over: bool = false
 +    let is_async: bool = cfg.durability is .Async
 +    let fault: Option<Error> = Option<Error>.None
 +    for step: u64 in 0u64..steps {
 +        if is_over || out.trouble != "" || t.draw_limit_hit() { break }
-+        let what: u64 = t.pick(23u64)
++        let what: u64 = t.pick(26u64)
 +        let had_cut: bool = bt_has_cut()
 +        let is_log_open: bool = db.wal.is_ahead()
 +        let was_aside: bool = db.aside is .Some(_)
++        // Rows that come in a file count as older than any snapshot, and a cleared range goes for all of them. So these steps rarely come
++        // while there are snapshots, which have to live long enough for a merge.
++        if what >= 20u64 && what <= 22u64 && held.len_linear() > 0u64 {
++            if t.pick(12u64) != 0u64 { continue }
++            bt_let_go(mut db, mut held)
++        }
 +        let done: std.Result<(), Error> = try {
 +            if what < 7u64 {
 +                let batch: WriteBatch = WriteBatch.new()
@@ -1032,6 +1062,11 @@
 +                } else {
 +                    out.history.push(m_snap(model.view_of()))
 +                }
++            } else if what == 23u64 {
++                if held.len_linear() < 3u64 { held.push_linear(BtHeld { snap: db.snapshot(), want: m_snap(model.view_of()) }) }
++            } else if what > 23u64 {
++                for i: u64 in 0u64..held.len_linear() { if !bt_check_held(mut db, held[i])? { out.trouble = "a snapshot" } }
++                if what == 25u64 && t.pick(3u64) == 0u64 { bt_let_go(mut db, mut held) }
 +            } else if what == 22u64 && merge is .Idle && flush is .Idle {
 +                let first: u64 = t.pick(BT_KEYS)
 +                let ranges: Vec<(u64, u64)> = [(first, std.num.min(first + t.pick(9u64), BT_KEYS - 1u64))]
@@ -1057,9 +1092,14 @@
 +            fault = Option<Error>.None
 +            // Whether a batch that failed is there, nobody knows. So nothing more can be compared with the model.
 +            if !has_faults { out.trouble = "a step failed" }
-+            if what < 7u64 || what > 19u64 || db.is_poisoned() { is_over = true }
++            if what < 7u64 || what > 19u64 && what < 23u64 || db.is_poisoned() { is_over = true }
 +        }
 +    }
++    for i: u64 in 0u64..held.len_linear() {
++        match (try bt_check_held(mut db, held[i])) { .Ok(true) => (), .Ok(false) => out.trouble = "a snapshot at the end", .Err(_) => if !has_faults { out.trouble = "a snapshot failed" } }
++    }
++    bt_let_go(mut db, mut held)
++    for h in move held { let BtHeld { snap, .. } = move h; let _ = snapshot_unpin(move snap) }
 +    // Everything that was begun comes to its end, also after a fault.
 +    if !bt_has_cut() { out.is_log_open = db.wal.is_ahead() }
 +    for h in move looks { match (try bt_end_look(move h)) { .Ok(true) => (), .Ok(false) => out.trouble = "the last lookups", .Err(_) => if !has_faults { out.trouble = "the last lookups failed" } } }
