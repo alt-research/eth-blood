@@ -23,8 +23,10 @@ struct Team {
     /// How many tasks there are. Without any, nothing here has an effect.
     many: u64
     env: Option<evm.Env>
-    /// How many transactions there are
+    /// How many transactions there are, which have the same sender, and which only move ether
     count: u64
+    lines: Lines
+    simple: Vec<u64>
     patience: Patience
     secret: [u8; 16]
     shake: u64
@@ -43,9 +45,13 @@ fn Chain.team(c: Chain, rules: evm.Chain, block: evm.Block) -> Team {
     let secret: [u8; 16] = [0; 16]
     for i in 0..16 { secret[i] = c.secret[16 + i] }
     // What a run ahead looks at isn't noted yet for the access list, so nothing runs ahead since Amsterdam.
-    let many: u64 = if rules.schedule.fork == .Osaka { c.helpers } else { 0 }
+    let most: u64 = if rules.schedule.fork == .Osaka { c.helpers } else { 0 }
+    let simple: Vec<u64> = if most > 0 { simple_ones(block.transactions) } else { [] }
+    let many = if c.needs_worth { std.num.min(most, worth(block.transactions, simple)) } else { most }
+    let lines = if many > 0 { lines_of(block.transactions, simple, std.crypto.SipKey.from_bytes(secret)) } else { Lines { before: [], after: [] } }
     Team {
         many, env: env_of(rules, block.header), count: if many > 0 { block.transactions.len() } else { 0 },
+        lines: move lines, simple: if many > 0 { move simple } else { [] },
         patience: c.patience, secret, shake: c.shake,
     }
 }
@@ -55,7 +61,7 @@ fn with_helpers<T>(team: Team, run: |Helpers| -> T fails E) -> T fails { E } {
     defer drop_turns(move turns)
     let guesses = new_guesses(std.crypto.SipKey.from_bytes(team.secret))
     defer drop_guesses(move guesses)
-    let signals = Signals.new(team.count, team.patience)
+    let signals = Signals.new(team.count, team.lines.clone(), team.simple.clone(), team.patience)
     let ends = new_ends()
     defer let_go(move ends)
     run(Helpers { team, turns, guesses, signals, ends })?
@@ -63,8 +69,10 @@ fn with_helpers<T>(team: Team, run: |Helpers| -> T fails E) -> T fails { E } {
 
 /// Runs transactions ahead until `Helpers.end`, or until there is nothing left to do.
 fn Helpers.work(h: Helpers, transactions: Vec<evm.Transaction>) needs { evm.Curves, std.tasks.Tasks, state.Source } {
-    std.tasks.parallel_for(h.team.many) { _ =>
-        run_early(h.turns, h.guesses, h.signals, h.ends, h.team.many, h.team.env, transactions, h.team.secret, h.team.shake) { want => state.Source.look(want) }
+    if h.team.many == 0 { return }
+    show_gifts(h.guesses, h.team.simple, transactions, std.crypto.SipKey.from_bytes(h.team.secret))
+    std.tasks.parallel_for(h.team.many) { k =>
+        run_early(h.turns, h.guesses, h.signals, h.ends, h.team.many, k % 3 == 0, h.team.env, transactions, h.team.secret, h.team.shake)
     }
 }
 
@@ -78,21 +86,25 @@ fn Helpers.has_given(h: Helpers, mut w: evm.World, mut codes: Vec<evm.Code>, wan
     true
 }
 
-/// What a transaction has left that ran ahead, and how long that took. From now on, nobody runs it ahead anymore.
-fn Helpers.take(h: Helpers, i: u64) -> Option<(evm.Left, u64)> {
-    if h.team.many == 0 { return .None }
+/// What a transaction has left that ran ahead, in a list of one, and how long that took. The list is empty if it hasn't. From now on, nobody
+/// runs it ahead anymore.
+fn Helpers.take(h: Helpers, i: u64) -> (Vec<evm.Left>, u64) {
+    if h.team.many == 0 { return ([], 0) }
     pause(h.team.shake, 16 * i + 15)
     take_turn(h.turns, h.signals, h.ends, h.team.many, i)
 }
 
 /// Shows the others what the block has written after `at` transactions, the last of which it ran itself with this gas. `old` is
 /// what others were told that it would write.
-fn Helpers.show(h: Helpers, at: u64, gas: u64, w: evm.World, codes: Vec<evm.Code>, old: Option<evm.Left>) {
+///
+/// Of a transaction that only moves ether, nobody needs to know (`show_gifts`).
+fn Helpers.show(h: Helpers, at: u64, gas: u64, w: evm.World, codes: Vec<evm.Code>, old: Vec<evm.Left>) {
     if h.team.many == 0 || h.signals.has_given_up() { return }
+    if at > 0 && h.signals.has_moved_ether(at - 1, gas) { return }
     let then = std.perf.now_ns()
     let new = evm.writes_of(if at == 0 { w.changed(codes) } else { w.changed_by_transaction(codes) })
-    let gone = if old is .Some(it) { it.writes() } else { evm.Writes { accounts: [], slots: [] } }
+    let gone = if old.is_empty() { evm.Writes { accounts: [], slots: [] } } else { old[0].writes() }
     // Other runs have small numbers.
-    if show(h.guesses, at, std.u64.MAX, gone, new) { h.signals.tell() }
+    if show(h.guesses, at, std.u64.MAX, gone, new) { h.signals.tell(at) }
     if at > 0 { h.signals.has_run(gas, then) }
 }

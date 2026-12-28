@@ -42,12 +42,16 @@ impl std.SipHash for SlotName {
     }
 }
 
-priv struct Part {
+/// What is known of some accounts and slots
+priv struct Rows {
     account_at: std.SecureMap<Address, u64>
     accounts: Vec<AccountSpot>
     slot_at: std.SecureMap<SlotName, u64>
     slots: Vec<SlotSpot>
 }
+
+/// The same behind a lock. As Blood moves what a lock guards at every look, it is in a list of one.
+priv struct Part { all: Vec<Rows> }
 
 /// How many parts there are, each with a lock of its own
 const PARTS: u64 = 64
@@ -55,9 +59,9 @@ const PARTS: u64 = 64
 fn new_guesses(key: std.crypto.SipKey) -> Vec<std.sync.Mutex<Part>> {
     let parts: Vec<std.sync.Mutex<Part>> = Vec.new_linear()
     for _ in 0..PARTS {
-        parts.push_linear(std.sync.Mutex.new(Part {
+        parts.push_linear(std.sync.Mutex.new(Part { all: [Rows {
             account_at: std.SecureMap.with_key(key), accounts: [], slot_at: std.SecureMap.with_key(key), slots: [],
-        }))
+        }] }))
     }
     parts
 }
@@ -85,14 +89,14 @@ priv fn part_of_slot(address: uint.U256, key: uint.U256) -> u64 {
 }
 
 /// Where an account or a slot is, or gets its place now
-priv fn Part.account(mut p: Part, address: uint.U256) -> u64 {
+priv fn Rows.account(mut p: Rows, address: uint.U256) -> u64 {
     if p.account_at.get_cloned(Address { word: address }) is .Some(i) { return i }
     p.account_at.insert(Address { word: address }, p.accounts.len())
     p.accounts.push(AccountSpot { state: .None, guesses: [], good: 0 })
     p.accounts.len() - 1
 }
 
-priv fn Part.slot(mut p: Part, name: SlotName) -> u64 {
+priv fn Rows.slot(mut p: Rows, name: SlotName) -> u64 {
     if p.slot_at.get_cloned(name) is .Some(i) { return i }
     p.slot_at.insert(name, p.slots.len())
     p.slots.push(SlotSpot { state: .None, guesses: [] })
@@ -120,8 +124,8 @@ priv fn SlotSpot.before(s: SlotSpot, at: u64) -> Option<uint.U256> {
 fn guess_account(parts: Vec<std.sync.Mutex<Part>>, address: uint.U256, at: u64) -> Option<evm.AccountLeft> {
     let all: [std.sync.Mutex<Part>] = parts.view_linear()
     locked(all[part_of(address)]) { mut p =>
-        let .Some(i) = p.account_at.get_cloned(Address { word: address }) else { return .None }
-        p.accounts[i].before(at)
+        let .Some(i) = p.all[0].account_at.get_cloned(Address { word: address }) else { return .None }
+        p.all[0].accounts[i].before(at)
     }
 }
 
@@ -129,8 +133,8 @@ fn guess_account(parts: Vec<std.sync.Mutex<Part>>, address: uint.U256, at: u64) 
 fn guess_slot(parts: Vec<std.sync.Mutex<Part>>, address: uint.U256, key: uint.U256, at: u64) -> Option<uint.U256> {
     let all: [std.sync.Mutex<Part>] = parts.view_linear()
     locked(all[part_of_slot(address, key)]) { mut p =>
-        let .Some(i) = p.slot_at.get_cloned(SlotName { address, key }) else { return .None }
-        p.slots[i].before(at)
+        let .Some(i) = p.all[0].slot_at.get_cloned(SlotName { address, key }) else { return .None }
+        p.all[0].slots[i].before(at)
     }
 }
 
@@ -139,12 +143,12 @@ fn known(parts: Vec<std.sync.Mutex<Part>>, want: evm.Want) -> Option<state.Found
     let all: [std.sync.Mutex<Part>] = parts.view_linear()
     match want {
         .Account { address } => locked(all[part_of(address)]) { mut p =>
-            let .Some(i) = p.account_at.get_cloned(Address { word: address }) else { return .None }
-            if p.accounts[i].state is .Some(record) { .Some(state.Found.Account { record }) } else { .None }
+            let .Some(i) = p.all[0].account_at.get_cloned(Address { word: address }) else { return .None }
+            if p.all[0].accounts[i].state is .Some(record) { .Some(state.Found.Account { record }) } else { .None }
         }
         .Slot { address, key } => locked(all[part_of_slot(address, key)]) { mut p =>
-            let .Some(i) = p.slot_at.get_cloned(SlotName { address, key }) else { return .None }
-            if p.slots[i].state is .Some(value) { .Some(state.Found.Slot { value }) } else { .None }
+            let .Some(i) = p.all[0].slot_at.get_cloned(SlotName { address, key }) else { return .None }
+            if p.all[0].slots[i].state is .Some(value) { .Some(state.Found.Slot { value }) } else { .None }
         }
         .Code { .. } => .None
     }
@@ -155,10 +159,10 @@ fn keep(parts: Vec<std.sync.Mutex<Part>>, want: evm.Want, found: state.Found) {
     let all: [std.sync.Mutex<Part>] = parts.view_linear()
     match want {
         .Account { address } => if found is .Account(record) {
-            locked(all[part_of(address)]) { mut p => let i = p.account(address); p.accounts[i].state = .Some(record) }
+            locked(all[part_of(address)]) { mut p => let i = p.all[0].account(address); p.all[0].accounts[i].state = .Some(record) }
         }
         .Slot { address, key } => if found is .Slot(value) {
-            locked(all[part_of_slot(address, key)]) { mut p => let i = p.slot(SlotName { address, key }); p.slots[i].state = .Some(value) }
+            locked(all[part_of_slot(address, key)]) { mut p => let i = p.all[0].slot(SlotName { address, key }); p.all[0].slots[i].state = .Some(value) }
         }
         .Code { .. } => { }
     }
@@ -171,31 +175,31 @@ fn show(parts: Vec<std.sync.Mutex<Part>>, at: u64, run: u64, old: evm.Writes, ne
     let has_changed = false
     for (address, change) in new.accounts {
         let is_new = locked(all[part_of(address)]) { mut p =>
-            let k = p.account(address)
-            let i = place_in_accounts(p.accounts[k].guesses, at)
+            let k = p.all[0].account(address)
+            let i = place_in_accounts(p.all[0].accounts[k].guesses, at)
             let mine = AccountGuess { at, run, change, sum: change }
-            if i < p.accounts[k].guesses.len() && p.accounts[k].guesses[i].at == at {
-                if p.accounts[k].guesses[i].change == change { p.accounts[k].guesses[i].run = run; return false }
-                p.accounts[k].guesses[i] = mine
+            if i < p.all[0].accounts[k].guesses.len() && p.all[0].accounts[k].guesses[i].at == at {
+                if p.all[0].accounts[k].guesses[i].change == change { p.all[0].accounts[k].guesses[i].run = run; return false }
+                p.all[0].accounts[k].guesses[i] = mine
             } else {
-                try { p.accounts[k].guesses.insert(i, mine)? } catch { _ => { } }
+                try { p.all[0].accounts[k].guesses.insert(i, mine)? } catch { _ => { } }
             }
-            p.accounts[k].good = std.num.min(p.accounts[k].good, i)
+            p.all[0].accounts[k].good = std.num.min(p.all[0].accounts[k].good, i)
             true
         }
         has_changed = has_changed || is_new
     }
     for it in new.slots {
         let is_new = locked(all[part_of_slot(it.address, it.key)]) { mut p =>
-            let k = p.slot(SlotName { address: it.address, key: it.key })
-            let i = place_in_slots(p.slots[k].guesses, at)
+            let k = p.all[0].slot(SlotName { address: it.address, key: it.key })
+            let i = place_in_slots(p.all[0].slots[k].guesses, at)
             let mine = SlotGuess { at, run, value: it.value }
-            if i < p.slots[k].guesses.len() && p.slots[k].guesses[i].at == at {
-                let is_new = p.slots[k].guesses[i].value != it.value
-                p.slots[k].guesses[i] = mine
+            if i < p.all[0].slots[k].guesses.len() && p.all[0].slots[k].guesses[i].at == at {
+                let is_new = p.all[0].slots[k].guesses[i].value != it.value
+                p.all[0].slots[k].guesses[i] = mine
                 return is_new
             }
-            try { p.slots[k].guesses.insert(i, mine)? } catch { _ => { } }
+            try { p.all[0].slots[k].guesses.insert(i, mine)? } catch { _ => { } }
             true
         }
         has_changed = has_changed || is_new
@@ -203,21 +207,21 @@ fn show(parts: Vec<std.sync.Mutex<Part>>, at: u64, run: u64, old: evm.Writes, ne
     // What it doesn't change anymore
     for (address, _) in old.accounts {
         let is_gone = locked(all[part_of(address)]) { mut p =>
-            let k = p.account(address)
-            let i = place_in_accounts(p.accounts[k].guesses, at)
-            if i == p.accounts[k].guesses.len() || p.accounts[k].guesses[i].at != at || p.accounts[k].guesses[i].run == run { return false }
-            try { let _ = p.accounts[k].guesses.remove(i)? } catch { _ => { } }
-            p.accounts[k].good = std.num.min(p.accounts[k].good, i)
+            let k = p.all[0].account(address)
+            let i = place_in_accounts(p.all[0].accounts[k].guesses, at)
+            if i == p.all[0].accounts[k].guesses.len() || p.all[0].accounts[k].guesses[i].at != at || p.all[0].accounts[k].guesses[i].run == run { return false }
+            try { let _ = p.all[0].accounts[k].guesses.remove(i)? } catch { _ => { } }
+            p.all[0].accounts[k].good = std.num.min(p.all[0].accounts[k].good, i)
             true
         }
         has_changed = has_changed || is_gone
     }
     for it in old.slots {
         let is_gone = locked(all[part_of_slot(it.address, it.key)]) { mut p =>
-            let k = p.slot(SlotName { address: it.address, key: it.key })
-            let i = place_in_slots(p.slots[k].guesses, at)
-            if i == p.slots[k].guesses.len() || p.slots[k].guesses[i].at != at || p.slots[k].guesses[i].run == run { return false }
-            try { let _ = p.slots[k].guesses.remove(i)? } catch { _ => { } }
+            let k = p.all[0].slot(SlotName { address: it.address, key: it.key })
+            let i = place_in_slots(p.all[0].slots[k].guesses, at)
+            if i == p.all[0].slots[k].guesses.len() || p.all[0].slots[k].guesses[i].at != at || p.all[0].slots[k].guesses[i].run == run { return false }
+            try { let _ = p.all[0].slots[k].guesses.remove(i)? } catch { _ => { } }
             true
         }
         has_changed = has_changed || is_gone

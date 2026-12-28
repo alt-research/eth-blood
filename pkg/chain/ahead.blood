@@ -11,6 +11,7 @@ namespace chain
 pub struct Early { pub taken: u64 = 0, pub again: u64 = 0, pub late: u64 = 0, pub burnt: u64 = 0, pub is_off: bool = false }
 
 /// What has become of a transaction ahead of the block. Whoever runs it holds its lock.
+@derive(Copy, Eq)
 enum Turn {
     /// Nobody has run it yet.
     Waiting
@@ -18,23 +19,24 @@ enum Turn {
     Taken
     /// It couldn't run. That may change with what those before it leave.
     Refused
-    /// What it has left
-    Done { left: evm.Left }
+    /// It has run, and `ran` has what it has left.
+    Done
 }
 
+/// Blood moves all that a lock guards out of its place and back whenever somebody takes the lock, so this has to be small. What a
+/// transaction leaves is large, and lies in a list of one.
 struct Place {
     turn: Turn
+    ran: Vec<evm.Left>
     /// How often it has run
     times: u64
-    /// For which `Signals.changes` it was right
-    seen: u64
     /// How many nanoseconds the last run took
     took: u64
 }
 
 fn new_turns(many: u64) -> Vec<std.sync.Mutex<Place>> {
     let turns: Vec<std.sync.Mutex<Place>> = Vec.new_linear()
-    for _ in 0..many { turns.push_linear(std.sync.Mutex.new(Place { turn: .Waiting, times: 0, seen: 0, took: 0 })) }
+    for _ in 0..many { turns.push_linear(std.sync.Mutex.new(Place { turn: .Waiting, ran: [], times: 0, took: 0 })) }
     turns
 }
 
@@ -52,7 +54,7 @@ priv fn is_useless(ends: std.sync.Shared<Ends>, at: u64) -> bool {
     std.sync.Shared.with(ends) { e => e.is_over.load(.Relaxed) || e.left_alone.load(.SeqCst) >= at }
 }
 
-priv fn is_over(ends: std.sync.Shared<Ends>) -> bool { std.sync.Shared.with(ends) { e => e.is_over.load(.SeqCst) } }
+fn is_over(ends: std.sync.Shared<Ends>) -> bool { std.sync.Shared.with(ends) { e => e.is_over.load(.SeqCst) } }
 
 fn new_ends() -> std.sync.Shared<Ends> {
     std.sync.Shared.new(Ends { is_over: std.sync.Atomic.new(false), left_alone: std.sync.Atomic.new(0u64) })
@@ -83,9 +85,37 @@ pub enum Patience {
     Until { at: u64 }
 }
 
+/// Which transactions have the same sender: for each one that runs ahead the number of the one before it and of the one after it, or the
+/// number of all transactions if there is none
+struct Lines { before: Vec<u64>, after: Vec<u64> }
+
+/// The transactions of one sender mostly depend on each other: they change his nonce, and often the same slots.
+fn lines_of(transactions: Vec<evm.Transaction>, simple: Vec<u64>, key: std.crypto.SipKey) -> Lines {
+    let many = transactions.len()
+    let out = Lines { before: Vec.filled(many, many), after: Vec.filled(many, many) }
+    if simple.len() == many { return out }
+    let last: std.SecureMap<Address, u64> = std.SecureMap.with_key(key)
+    let k: u64 = 0
+    for i in 0..many {
+        if k < simple.len() && simple[k] == i { k += 1; continue }
+        let sender = Address { word: transactions[i].sender }
+        if last.get_cloned(sender) is .Some(j) { out.before[i] = j; out.after[j] = i }
+        last.insert(sender, i)
+    }
+    out
+}
+
 /// What the tasks tell each other
 struct Signals {
-    /// The first transaction that nobody has begun, and the first one that the block hasn't come to
+    lines: Lines
+    /// One more than the last transaction that anybody has begun to run ahead
+    furthest: std.sync.Atomic<u64>
+    /// The transactions that don't run ahead (`is_simple`), in the block's order, and how many of them somebody has begun to look at.
+    /// `runs` says for each transaction whether it runs ahead.
+    simple: Vec<u64>
+    looked: std.sync.Atomic<u64>
+    runs: Vec<std.sync.Atomic<bool>>
+    /// The first transaction that nobody has come to in the block's order, and the first one that the block hasn't come to
     fresh: std.sync.Atomic<u64>
     next: std.sync.Atomic<u64>
     /// How often a guess has changed
@@ -93,8 +123,10 @@ struct Signals {
     /// How many tasks have nothing to do. They wait for the bell.
     idle: std.sync.Atomic<u64>
     bell: std.sync.Semaphore
-    /// For each transaction, what `next` was when its last run ahead began
+    /// For each transaction, what `next` was when its last run ahead began, and for which `changes` that run was right. So most who look
+    /// for something to do needn't take a lock.
     began: Vec<std.sync.Atomic<u64>>
+    seen: Vec<std.sync.Atomic<u64>>
     /// The transaction, counted from 1, that the block waits for, and how it learns that it is there
     wanted: std.sync.Atomic<u64>
     ready: std.sync.Semaphore
@@ -116,12 +148,72 @@ struct Signals {
     own_gas: std.sync.Atomic<u64>
 }
 
-fn Signals.new(many: u64, patience: Patience) -> Signals {
+/// Whether a transaction surely does nothing but move ether, unless there is a code at its target. That takes the block less time than to
+/// take over what somebody else has left, and in a block full of them, everybody would run after the same few accounts. So these
+/// don't run ahead. Others only read their two accounts, and run those whose targets have code. (That blocks full of transfers got slower
+/// by runs ahead was the finding of a measurement. eth-rattle leaves out blocks with little gas for the same reason.)
+priv fn is_simple(tx: evm.Transaction) -> bool {
+    let .Some(to) = tx.to else { return false }
+    // Contracts of the protocol have small addresses, and no code.
+    tx.input.is_empty() && (to.limbs[1] | to.limbs[2]) != 0 && tx.access_list.is_empty() && tx.authorizations is .None && tx.blobs is .None
+}
+
+fn simple_ones(transactions: Vec<evm.Transaction>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..transactions.len() { if is_simple(transactions[i]) { out.push(i) } }
+    out
+}
+
+/// How many tasks have enough to do with these transactions
+fn worth(transactions: Vec<evm.Transaction>, simple: Vec<u64>) -> u64 {
+    let gas: u64 = 0
+    for tx in transactions { gas = gas.saturating_add(tx.gas) }
+    for i in simple { gas = gas.saturating_sub(transactions[i].gas) }
+    (gas / GAS_FOR_ONE).saturating_add((simple.len() + SIMPLE_FOR_ONE - 1) / SIMPLE_FOR_ONE).saturating_add(if gas > 0 { 1 } else { 0 })
+}
+
+/// How much gas and how many simple transactions make it worth to call one more task. (The gas is eth-rattle's number.)
+const GAS_FOR_ONE: u64 = 0x10_0000
+const SIMPLE_FOR_ONE: u64 = 64
+
+/// The gas of a transaction that does nothing else than move ether
+const TRANSFER: u64 = 21_000
+
+/// How many simple transactions a task looks at in one go
+const SIMPLE_AT_ONCE: u64 = 16
+
+/// Tells those that run ahead who gets ether from simple transactions, as far as it is somebody who sends one of the others. He may have
+/// had none before.
+fn show_gifts(parts: Vec<std.sync.Mutex<Part>>, simple: Vec<u64>, transactions: Vec<evm.Transaction>, key: std.crypto.SipKey) {
+    if simple.is_empty() || simple.len() == transactions.len() { return }
+    let senders: std.SecureMap<Address, bool> = std.SecureMap.with_key(key)
+    let k: u64 = 0
+    for i in 0..transactions.len() {
+        if k < simple.len() && simple[k] == i { k += 1; continue }
+        senders.insert(Address { word: transactions[i].sender }, true)
+    }
+    for i in simple {
+        let .Some(to) = transactions[i].to else { continue }
+        if transactions[i].value.is_zero() || !senders.contains(Address { word: to }) { continue }
+        let gift = evm.AccountLeft { nonce: .None, more: transactions[i].value, has_code: false, has_slots: false }
+        let _ = show(parts, i + 1, 1, evm.Writes { accounts: [], slots: [] }, evm.Writes { accounts: [(to, gift)], slots: [] })
+    }
+}
+
+fn Signals.new(many: u64, move lines: Lines, move simple: Vec<u64>, patience: Patience) -> Signals {
     let began: Vec<std.sync.Atomic<u64>> = []
-    for _ in 0..many { began.push(std.sync.Atomic.new(0u64)) }
+    let seen: Vec<std.sync.Atomic<u64>> = []
+    let runs: Vec<std.sync.Atomic<bool>> = []
+    for _ in 0..many {
+        began.push(std.sync.Atomic.new(0u64))
+        seen.push(std.sync.Atomic.new(std.u64.MAX))
+        runs.push(std.sync.Atomic.new(true))
+    }
+    for i in simple { runs[i].store(false, .Relaxed) }
     let start = std.perf.now_ns()
     Signals {
-        began: move began, fresh: std.sync.Atomic.new(0u64), next: std.sync.Atomic.new(0u64),
+        lines: move lines, furthest: std.sync.Atomic.new(0u64), simple: move simple, looked: std.sync.Atomic.new(0u64), runs: move runs,
+        began: move began, seen: move seen, fresh: std.sync.Atomic.new(0u64), next: std.sync.Atomic.new(0u64),
         changes: std.sync.Atomic.new(0u64), idle: std.sync.Atomic.new(0u64), bell: std.sync.Semaphore.new(0),
         wanted: std.sync.Atomic.new(0u64),
         ready: std.sync.Semaphore.new(0), is_off: std.sync.Atomic.new(false), patience, start,
@@ -131,9 +223,29 @@ fn Signals.new(many: u64, patience: Patience) -> Signals {
     }
 }
 
-/// Says that a guess has changed. One task looks for what that makes old, and calls another if it finds something.
-fn Signals.tell(s: Signals) {
+/// Whether it is of use to run a transaction ahead that hasn't run yet. It isn't as long as another one of the same sender comes first. If the
+/// block has run that one itself just now, it is faster than whoever would begin now.
+fn Signals.may_begin(s: Signals, i: u64) -> bool {
+    let before = s.lines.before[i]
+    before >= s.lines.before.len() || s.seen[before].load(.SeqCst) != std.u64.MAX || before + 1 < s.next.load(.Relaxed)
+}
+
+/// Says that the block comes to a transaction now. If the sender of the one before has another one that nobody could begin so far, somebody
+/// can do that now, unless it is this very one.
+fn Signals.come_to(s: Signals, i: u64) {
+    s.next.store(i + 1, .SeqCst)
+    if i == 0 { return }
+    let other = s.lines.after[i - 1]
+    if other == i || other >= s.lines.after.len() || s.seen[other].load(.SeqCst) != std.u64.MAX { return }
     let _ = s.changes.fetch_add(1, .SeqCst)
+    if s.idle.load(.SeqCst) > 0 { s.bell.release(1) }
+}
+
+/// Says that a guess about what the transaction at `at` leaves has changed. One task looks for what that makes old, and calls another if it
+/// finds something. If nobody has begun any that comes later, there is nothing to look for.
+fn Signals.tell(s: Signals, at: u64) {
+    let _ = s.changes.fetch_add(1, .SeqCst)
+    if at >= s.furthest.load(.SeqCst) { return }
     if s.idle.load(.SeqCst) > 0 { s.bell.release(1) }
 }
 
@@ -190,6 +302,13 @@ fn Signals.has_run(s: Signals, gas: u64, then: u64) {
     let _ = s.own_time.fetch_add(then.saturating_sub(since), .Relaxed)
     let _ = s.own_gas.fetch_add(gas, .Relaxed)
     let _ = s.lost.fetch_add(s.waited.load(.Relaxed) + std.perf.now_ns().saturating_sub(then), .Relaxed)
+}
+
+/// Whether a transaction that the block has run itself with this gas only moved ether. Then this counts its gas.
+fn Signals.has_moved_ether(s: Signals, i: u64, gas: u64) -> bool {
+    if gas != TRANSFER || s.runs[i].load(.Relaxed) { return false }
+    let _ = s.spent.fetch_add(gas, .Relaxed)
+    true
 }
 
 /// Lets all tasks end, and stops what they are doing.
@@ -253,17 +372,16 @@ priv fn lies(shake: u64, at: u64, name: uint.U256) -> bool {
 
 /// Runs transactions ahead, and those again that would read something else now, until the block has come to the last one.
 /// Several tasks may do this at the same time. `look` reads the state before the block. Without `env` the block can't be
-/// valid.
+/// valid. One of them that `begins_simple` looks at the simple ones first.
 fn run_early(
     turns: Vec<std.sync.Mutex<Place>>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>,
-    helpers: u64, env: Option<evm.Env>, transactions: Vec<evm.Transaction>, secret: [u8; 16], shake: u64, look: |evm.Want| -> state.Found,
-) needs { evm.Curves } {
+    helpers: u64, begins_simple: bool, env: Option<evm.Env>, transactions: Vec<evm.Transaction>, secret: [u8; 16], shake: u64,
+) needs { evm.Curves, state.Source } {
     let .Some(own) = env.clone() else { return }
     let m = evm.Machine.new()
     let key = std.crypto.SipKey.from_bytes(secret)
     let shelf = Shelf { codes: std.SecureMap.with_key(key), size: 0 }
     let many = transactions.len()
-    let all: [std.sync.Mutex<Place>] = turns.view_linear()
     loop {
         let before = s.changes.load(.SeqCst)
         let has_run = false
@@ -271,19 +389,24 @@ fn run_early(
         // Those that the block comes to soon, if they are old
         for i in next..std.num.min(next + NEAR, std.num.min(s.fresh.load(.Relaxed), many)) {
             if is_over(ends) { return }
-            has_run = run_turn(all[i], parts, s, ends, helpers, mut m, mut shelf, mut own, transactions[i], i, key, shake, look) || has_run
+            if !s.runs[i].load(.Relaxed) { continue }
+            has_run = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake) || has_run
         }
         if has_run { continue }
-        // Then one that nobody has run
+        if begins_simple && look_at_simple(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, key, shake) { continue }
+        // Then one that nobody has run. It may be one that somebody runs right now, and then the next one's turn comes.
         if s.fresh.load(.Relaxed) < many {
             let i = s.fresh.fetch_add(1, .Relaxed)
-            if i < many { let _ = run_turn(all[i], parts, s, ends, helpers, mut m, mut shelf, mut own, transactions[i], i, key, shake, look) }
+            while i < many && !s.runs[i].load(.Relaxed) { i = s.fresh.fetch_add(1, .Relaxed) }
+            if i < many { let _ = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake) }
             continue
         }
         for i in next + NEAR..many {
             if is_over(ends) { return }
-            has_run = run_turn(all[i], parts, s, ends, helpers, mut m, mut shelf, mut own, transactions[i], i, key, shake, look) || has_run
+            if !s.runs[i].load(.Relaxed) { continue }
+            has_run = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake) || has_run
         }
+        has_run = has_run || look_at_simple(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, key, shake)
         if has_run { continue }
         if is_over(ends) || s.next.load(.Relaxed) >= many { return }
         let _ = s.idle.fetch_add(1, .SeqCst)
@@ -293,12 +416,54 @@ fn run_early(
     }
 }
 
+/// Reads the accounts of some simple transactions, so that the block finds them here, and runs those that aren't simple after all. Says
+/// whether there were any.
+priv fn look_at_simple(
+    turns: Vec<std.sync.Mutex<Place>>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>, helpers: u64,
+    mut m: evm.Machine, mut shelf: Shelf, mut env: evm.Env, transactions: Vec<evm.Transaction>, key: std.crypto.SipKey, shake: u64,
+) -> bool needs { evm.Curves, state.Source } {
+    if s.looked.load(.Relaxed) >= s.simple.len() { return false }
+    let from = s.looked.fetch_add(SIMPLE_AT_ONCE, .Relaxed)
+    for k in from..std.num.min(from + SIMPLE_AT_ONCE, s.simple.len()) {
+        let i = s.simple[k]
+        if is_over(ends) { return true }
+        if i < s.next.load(.Relaxed) { continue }
+        let .Some(to) = transactions[i].to else { continue }
+        let target = find(parts, .Account { address: to }) { want => state.Source.look(want) }
+        let _ = find(parts, .Account { address: transactions[i].sender }) { want => state.Source.look(want) }
+        if target is .Account(record) && record is .Some(it) && it.code != evm.NO_CODE {
+            s.runs[i].store(true, .SeqCst)
+            let _ = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut env, transactions, i, key, shake)
+        }
+    }
+    true
+}
+
+/// Does `run_turn`, and then goes on with the next ones of the same sender, as long as nobody has run them and the block is behind.
+priv fn run_line(
+    turns: Vec<std.sync.Mutex<Place>>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>, helpers: u64,
+    mut m: evm.Machine, mut shelf: Shelf, mut env: evm.Env, transactions: Vec<evm.Transaction>, i: u64, key: std.crypto.SipKey, shake: u64,
+) -> bool needs { evm.Curves, state.Source } {
+    let all: [std.sync.Mutex<Place>] = turns.view_linear()
+    let at = i
+    let has_run = run_turn(all[at], parts, s, ends, helpers, mut m, mut shelf, mut env, transactions[at], at, key, shake) { want => state.Source.look(want) }
+    loop {
+        if !has_run || is_over(ends) || s.seen[at].load(.SeqCst) == std.u64.MAX { return has_run }
+        at = s.lines.after[at]
+        if at >= transactions.len() || at < s.next.load(.Relaxed) || s.seen[at].load(.SeqCst) != std.u64.MAX { return true }
+        let goes_on = run_turn(all[at], parts, s, ends, helpers, mut m, mut shelf, mut env, transactions[at], at, key, shake) { want => state.Source.look(want) }
+        if !goes_on { return true }
+    }
+}
+
 /// Runs a transaction ahead if nobody has, or if it would read something else now. Says whether it did.
 priv fn run_turn(
     place: std.sync.Mutex<Place>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>, helpers: u64,
     mut m: evm.Machine, mut shelf: Shelf, mut env: evm.Env, tx: evm.Transaction, i: u64, key: std.crypto.SipKey, shake: u64, look: |evm.Want| -> state.Found,
 ) -> bool needs { evm.Curves } {
     let at = i + 1
+    let seen = s.seen[i].load(.SeqCst)
+    if seen == s.changes.load(.SeqCst) || seen == std.u64.MAX && !s.may_begin(i) { return false }
     let done = place.try_with { mut it =>
         let now = s.changes.load(.SeqCst)
         let old = evm.Writes { accounts: [], slots: [] }
@@ -306,18 +471,19 @@ priv fn run_turn(
         match it.turn {
             .Taken => return false
             .Waiting => { }
-            .Refused => if it.seen == now || count >= MOST_REFUSALS || i >= s.next.load(.Relaxed) + NEAR { return false }
-            .Done { left } => {
-                if it.seen == now || count >= MOST_TIMES { return false }
-                if !left.is_old({ address => guess_account(parts, address, at) }, { address, slot => guess_slot(parts, address, slot, at) }) {
-                    it.seen = now
+            .Refused => if count >= MOST_REFUSALS || i >= s.next.load(.Relaxed) + NEAR { return false }
+            .Done => {
+                if count >= MOST_TIMES { return false }
+                if !it.ran[0].is_old({ address => guess_account(parts, address, at) }, { address, slot => guess_slot(parts, address, slot, at) }) {
+                    s.seen[i].store(now, .SeqCst)
                     return false
                 }
-                old = left.writes()
+                old = it.ran[0].writes()
             }
         }
         pause(shake, 16 * i + 2 * count)
         s.began[i].store(s.next.load(.Relaxed), .SeqCst)
+        if s.furthest.load(.SeqCst) < at { s.furthest.store(at, .SeqCst) }
         let start = std.perf.now_ns()
         let mine = std.sync.Shared.share(ends)
         let most = if shake % 4 == 1 { stop_at(shake, i, count) } else { std.u64.MAX }
@@ -328,10 +494,15 @@ priv fn run_turn(
         // The block has run it in the meantime, and has shown what it really leaves.
         if is_useless(ends, at) { return true }
         let new = if left is .Some(own) { own.writes() } else { evm.Writes { accounts: [], slots: [] } }
-        if show(parts, at, count + 1, old, new) { s.tell() }
-        it.turn = if left is .Some(own) { .Done { left: move own } } else { .Refused }
+        if show(parts, at, count + 1, old, new) { s.tell(at) }
+        it.ran = []
+        it.turn = .Refused
+        if move left is .Some(own) {
+            it.ran.push(move own)
+            it.turn = .Done
+        }
         it.times = count + 1
-        it.seen = now
+        s.seen[i].store(now, .SeqCst)
         true
     }
     if s.wanted.load(.SeqCst) == at { s.ready.release(1) }
@@ -353,43 +524,44 @@ fn run_ahead(
     .Some(move left)
 }
 
-/// What a transaction has left, and how long it ran. From now on nobody runs it ahead. If somebody does right now, this
-/// waits for that as long as the block may lose time. It doesn't wait at all if that run is not ahead of the block, but
-/// began when the block was at the transaction before: if each one needs what the last one leaves, waiting takes longer
-/// than running it.
+/// What a transaction has left, in a list of one, and how long it ran, or an empty list. From now on nobody runs it ahead. If somebody does
+/// right now, this waits for that as long as the block may lose time. It doesn't wait at all if that run is not ahead of the block, but began
+/// when the block was at the transaction before: if each one needs what the last one leaves, waiting takes longer than running it.
+///
+/// It doesn't look at one that doesn't run ahead.
 fn take_turn(
     turns: Vec<std.sync.Mutex<Place>>, s: Signals, ends: std.sync.Shared<Ends>, helpers: u64, i: u64,
-) -> Option<(evm.Left, u64)> {
-    if s.is_off.load(.Relaxed) { return .None }
+) -> (Vec<evm.Left>, u64) {
+    if s.is_off.load(.Relaxed) { return ([], 0) }
+    if !s.runs[i].load(.SeqCst) { s.come_to(i); return ([], 0) }
     let from = std.perf.now_ns()
     let room = s.room(from)
     if room == 0 {
         s.is_off.store(true, .Relaxed)
         s.end(ends, helpers)
-        return .None
+        return ([], 0)
     }
-    s.next.store(i + 1, .Relaxed)
+    s.come_to(i)
     let all: [std.sync.Mutex<Place>] = turns.view_linear()
     let end = if i > 0 && s.began[i].load(.SeqCst) >= i { from } else { from.saturating_add(room) }
     let found = wait_for(all[i], s, i + 1, from, end)
     let now = std.perf.now_ns()
     s.waited.store(now.saturating_sub(from), .Relaxed)
     s.since.store(now, .Relaxed)
-    let .Some((turn, took)) = move found else {
+    let .Some(out) = move found else {
         std.sync.Shared.with(ends) { e => e.left_alone.store(i + 1, .SeqCst) }
-        return .None
+        return ([], 0)
     }
-    let .Done { left } = move turn else { return .None }
-    .Some((move left, took))
+    out
 }
 
 /// Takes a transaction as soon as nobody has its lock, or gives nothing at `end`.
-priv fn wait_for(lock: std.sync.Mutex<Place>, s: Signals, at: u64, from: u64, end: u64) -> Option<(Turn, u64)> {
+priv fn wait_for(lock: std.sync.Mutex<Place>, s: Signals, at: u64, from: u64, end: u64) -> Option<(Vec<evm.Left>, u64)> {
     defer s.wanted.store(0, .SeqCst)
     loop {
         for _ in 0..64 {
             if !lock.is_locked() {
-                let now = lock.try_with { mut it => (std.mem.replace(mut it.turn, Turn.Taken), it.took) }
+                let now = lock.try_with { mut it => it.turn = .Taken; (std.mem.take(mut it.ran), it.took) }
                 if move now is .Some(out) { return .Some(move out) }
             }
             for i in 0..16 { let _ = std.u64.black_box(i) }
@@ -427,7 +599,7 @@ priv fn put_guess(
 }
 
 /// What the state before the block has. Whoever is the first to ask reads it.
-priv fn find(parts: Vec<std.sync.Mutex<Part>>, want: evm.Want, look: |evm.Want| -> state.Found) -> state.Found {
+fn find(parts: Vec<std.sync.Mutex<Part>>, want: evm.Want, look: |evm.Want| -> state.Found) -> state.Found {
     if known(parts, want) is .Some(it) { return it }
     let found = look(want)
     keep(parts, want, found)
