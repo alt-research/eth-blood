@@ -1,0 +1,121 @@
+/// Syncs of the log beside the database. Whoever writes with `Durability.Written` has an answer as soon as the batch is in the file, where
+/// it outlives the program. For it to outlive a loss of power too, somebody does these steps again and again:
+///
+///   begin_sync, with the lock;  LogSync.run, without;  end_sync, with
+///
+/// If a sync fails, nobody can tell anymore what is on the disk, and trying again proves nothing: the system may have dropped what it
+/// couldn't write. So the database takes no more writes then.
+///
+/// After a loss of power, some batches that weren't synced may be there and others not, also a later one without an earlier one.
+/// Opening fails with `Error.Corrupt` then, since it can't tell this from a damaged disk. The caller can, if each batch says how far the
+/// log was synced when it was written ([[KvDb.sure_seq]]).
+namespace kv
+
+/// One sync of the log, without the database
+pub linear struct LogSync {
+    priv dir: str,
+    priv id: u32,
+    priv len: u64,
+    priv seq: u64,
+    priv fault: Option<Error>,
+}
+
+/// The log, opened once more, by whoever syncs it. It stays open from one sync to the next: the system tells of a write that failed only
+/// those who had the file open by then.
+pub linear struct LogFile { priv fd: Option<std.os.Fd>, priv id: u32 }
+
+pub fn LogFile.none() -> LogFile { LogFile { fd: Option<std.os.Fd>.None, id: 0u32 } }
+
+pub fn LogFile.close(move f: LogFile) needs { std.sys.Fs } {
+    let LogFile { fd, .. } = move f
+    kv_fd_close_quiet(move fd)
+}
+
+/// A write has just ended. If it was synced, so was all before it.
+fn KvDb.note_synced(mut db: KvDb) { if !db.wal.is_ahead() { db.sure_seq = db.manifest.next_seq - 1u64 } }
+
+/// The last entry that is surely on the disk. There may be more.
+pub fn KvDb.sure_seq(db: KvDb) -> u64 { db.sure_seq }
+
+/// The last entry of all
+pub fn KvDb.last_seq(db: KvDb) -> u64 { db.manifest.next_seq - 1u64 }
+
+/// The number of the log that new batches go to
+pub fn KvDb.log_id(db: KvDb) -> u32 { db.wal.id() }
+
+/// Whether something is in the log that nobody has synced
+pub fn KvDb.is_ahead_of_disk(db: KvDb) -> bool { db.wal.is_ahead() }
+
+/// Begins a sync of all that is in the log now. None if all of it was synced.
+pub fn KvDb.begin_sync(mut db: KvDb) -> Option<LogSync> needs { std.sys.Fs } fails { Error } {
+    if db.wal.is_poisoned() { fail Error.Poisoned }
+    if !db.wal.is_ahead() { return Option<LogSync>.None }
+    db.wal.flush_pending()?
+    Option.Some { value: LogSync {
+        dir: db.dir.clone(), id: db.wal.id(), len: db.wal.written_bytes, seq: db.manifest.next_seq - 1u64, fault: Option<Error>.None,
+    } }
+}
+
+/// Syncs the log. This is what takes long.
+pub fn LogSync.run(mut s: LogSync, mut f: LogFile) needs { std.sys.Fs } {
+    if f.id != s.id || f.fd is .None {
+        let opened: std.Result<OpenedRegular, Error> = try fs_open_rw_nofollow(wal_file_path(s.dir, s.id), true, Option<std.sys.FileId>.None)
+        match move opened {
+            .Ok(it) => {
+                let OpenedRegular { fd, .. } = move it
+                let old: Option<std.os.Fd> = std.mem.replace(mut f.fd, Option.Some { value: move fd })
+                kv_fd_close_quiet(move old)
+                f.id = s.id
+            }
+            .Err(error) => { s.fault = Option.Some { value: error }; return }
+        }
+    }
+    let .Some(fd) = f.fd else { s.fault = Option.Some { value: Error.Io }; return }
+    if (try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)).is_err() { s.fault = Option.Some { value: Error.Io } }
+}
+
+/// Notes how far the log is on the disk now. If the sync has failed, no write comes after it, whichever log it was.
+pub fn KvDb.end_sync(mut db: KvDb, move s: LogSync) fails { Error } {
+    let LogSync { id, len, seq, fault, .. } = move s
+    if fault is .Some(error) {
+        db.wal.distrust()
+        fail error
+    }
+    // An older log was on the disk before the newer one began.
+    if db.wal.id() == id && db.wal.written_bytes == len && db.wal.pending_buf.len() == 0u64 { db.wal.is_loose = false }
+    db.sure_seq = std.num.max(db.sure_seq, seq)
+}
+
+// ---- for whoever repairs a log
+
+/// The frame at this offset of the log's frame bytes, if it is whole. `phys` is the file after its header, and `bytes` the same without
+/// the marks of the sectors. A sector that was lost reads as zeros, so where a batch has zeros itself, only the missing mark shows it.
+pub fn kv.internal.wal_whole_frame_at(phys: [u8], bytes: [u8], at: u64) -> Option<WalFrame> {
+    let .Some(f) = wal_frame_at(bytes, at) else { return Option<WalFrame>.None }
+    if wal_frame_marked(phys, at, f.end) { Option.Some { value: f } } else { Option<WalFrame>.None }
+}
+
+/// Where the frame at this offset ends, by its header alone
+pub fn kv.internal.wal_frame_end_at(bytes: [u8], at: u64) -> Option<u64> {
+    let .Some(h) = wal_decode_header_at(bytes, at) else { return Option<u64>.None }
+    let rest: u64 = WAL_HEADER_LEN + wal_tag_len(h.csum)
+    if !fits_to(bytes.len, at, rest) || h.body_len > bytes.len - at - rest { return Option<u64>.None }
+    Option.Some { value: at + rest + h.body_len }
+}
+
+/// What a whole frame writes: keys with their values, or none for those that it deletes
+pub fn kv.internal.wal_entries(bytes: [u8], frame: WalFrame) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.with_capacity(frame.op_count.to_u64())
+    let at: u64 = frame.body_off
+    for _ in 0u32..frame.op_count {
+        let klen: u64 = std.bytes.load_u32_le(bytes, at + 1u64).to_u64()
+        let vlen: u64 = std.bytes.load_u32_le(bytes, at + 5u64).to_u64()
+        let from: u64 = at + WAL_OP_HDR_LEN
+        let value: Option<Vec<u8>> = if bytes[at] == value_kind_to_byte(ValueKind.Put) {
+            Option.Some { value: std.slice.to_vec(bytes[from + klen..from + klen + vlen]) }
+        } else { Option<Vec<u8>>.None }
+        out.push((std.slice.to_vec(bytes[from..from + klen]), value))
+        at = from + klen + vlen
+    }
+    out
+}

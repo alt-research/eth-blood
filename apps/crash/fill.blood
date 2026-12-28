@@ -111,13 +111,13 @@ fn fill(dir: str, seed: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     let step = if f.note()? is .Some(bytes) { std.bytes.load_u64_be(bytes, 0) } else { 0 }
     let .Some(others) = count_others(states)? else { fail kv.Error.Corrupt }
     // Files that came in without their batch, or without the rest of what a step does
-    store.clear_ranges(states, ranges_from(step, true))?
+    if !is_fine("clearing", try store.clear_ranges(states, ranges_from(step, true))) { fail kv.Error.Usage }
     let has_fault = std.sync.Atomic<bool>.new(false)
     store.set_keeper(states, true)
     let _ = all {
         steps(f, states, seed, step, has_fault)?,
-        again_and_again(has_fault) { (try store.rest_tables(states, false)).is_ok() },
-        again_and_again(has_fault) { (try store.rest_merges(states)).is_ok() },
+        again_and_again(has_fault) { is_fine("a table", try store.rest_tables(states, false)) },
+        again_and_again(has_fault) { is_fine("a merge", try store.rest_merges(states)) },
         keep_writing(f, others, has_fault),
     }
 }
@@ -126,26 +126,34 @@ priv fn steps(f: store.Filler, states: std.sync.Shared<std.sync.Mutex<store.Data
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { kv.Error, std.sys.IoError } {
     let step = first
     while !has_fault.load(.Acquire) {
-        if !one_step(f, states, seed, step)? { fail kv.Error.Usage }
+        let made = try one_step(f, states, seed, step)
+        if !is_fine("step $step", made) { fail kv.Error.Io }
+        if made is .Ok(false) { std.sys.Stdio.eprintln("step $step: something lies where the files go"); fail kv.Error.Usage }
         step += 1
         std.sys.Stdio.write_out("$step\n")?
     }
     fail kv.Error.Io
 }
 
-priv fn keep_writing(f: store.Filler, first: u64, has_fault: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn keep_writing(f: store.Filler, first: u64, has_fault: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let n = first
     again_and_again(has_fault) {
         n += 3
-        (try write_others(f, n - 3)).is_ok()
+        is_fine("a batch", try write_others(f, n - 3))
     }
 }
 
-priv fn again_and_again(has_fault: std.sync.Atomic<bool>, run: || -> bool) needs { std.sys.Clock } {
+fn again_and_again(has_fault: std.sync.Atomic<bool>, run: || -> bool) needs { std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         if !run() { has_fault.store(true, .Release); return }
         std.sys.Clock.sleep(std.time.millis(1))
     }
+}
+
+/// Says on stderr what went wrong, if anything did.
+priv fn is_fine<T, E: std.Show>(what: str, done: std.Result<T, E>) -> bool needs { std.sys.Stdio } {
+    if done is .Err(e) { std.sys.Stdio.eprintln("$what: $e") }
+    done.is_ok()
 }
 
 /// False if the store doesn't want the files.
@@ -179,7 +187,7 @@ priv fn one_step(f: store.Filler, states: std.sync.Shared<std.sync.Mutex<store.D
         } else if is_gone { b.no_leaf(owner, word) } else { b.leaf(owner, word, value) }
     }
     b.note(small(step + 1).to_be_bytes()[24..])
-    f.write(b)?
+    f.write(mut b)?
     true
 }
 
@@ -195,7 +203,7 @@ priv fn other_value(n: u64) -> Vec<u8> { Vec.filled(20 + n % 300, (n * 7 & 0xff)
 priv fn write_others(f: store.Filler, first: u64) needs { std.sys.Fs } fails { kv.Error } {
     let b = store.FillBatch.new()
     for n in first..first + 3 { b.code(small(n), other_value(n)) }
-    f.write(b)?
+    f.write(mut b)?
 }
 
 /// How many of these rows there are, or none if one isn't as it was written

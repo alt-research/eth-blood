@@ -66,10 +66,10 @@ pub linear struct Store {
     priv parts: Option<mpt.Parts>
     priv head: Head
     priv codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>
-    /// How many bytes of a batch that hadn't got to the disk in whole `open` has put aside. If there are any, the state
-    /// may be that of the block before the last.
+    /// How many bytes `open` has put aside, since something before them hadn't got to the disk. If there are any, the last blocks may be
+    /// lost.
     pub put_aside: u64
-    /// How many bytes at the end of the database's log were no whole batch, so that `open` cut them off. Then the last block may be lost.
+    /// How many bytes at the end of the database's log were no whole batch, so that `open` cut them off. Then the last blocks may be lost.
     pub cut_off: u64
     /// Whether all of the state is here. If not, `Store.start_at` has made this store, and whatever isn't here is taken
     /// for empty. No client may work with such a store.
@@ -86,6 +86,7 @@ pub linear struct Store {
 pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fails { kv.Error, Broken } {
     check_format(dir)?
     let put_aside: u64 = 0
+    let secret = try { read_secret(dir)? } catch { std.sys.IoError { .. } => fail kv.Error.Io }
     let room = config.memtable_bytes
     // The store decides when a table goes to a file. The database by itself would do so with the lock.
     let config = config
@@ -100,8 +101,11 @@ pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fai
     let (head, version) = try { read_head(mut db)? } catch { it => { db.close_quiet(); fail it } }
     let cut_off = db.stats().wal_torn_bytes
     let first = try { db.get(oldest_key())? } catch { it => { db.close_quiet(); fail it } }
+    let db = Disk.new(move db, room, secret)
+    // What a program wrote before it was killed may not be on the disk yet.
+    try { let _ = sync_log(db.inside)? } catch { it => { db.close_quiet(); fail it } }
     Store {
-        db: Disk.new(move db, room), trie: mpt.Trie.new(head.root), parts: .None, head,
+        db: move db, trie: mpt.Trie.new(head.root), parts: .None, head,
         codes: std.sync.Shared.new_mutex(ReadyCodes { }), put_aside, cut_off,
         is_whole: version == VERSION, is_filling: version == FILLING,
         oldest: if first is .Some(it) && it.len() == 8 { std.bytes.load_u64_be(it, 0) } else { 0 },
@@ -439,7 +443,7 @@ priv fn Store.write(
     }
     batch.put(number_key(to.number), to.hash.to_be_bytes())
     batch.put(head_key(), encode_head(to, if s.is_whole { VERSION } else { PARTIAL }))
-    s.db.write_batch(batch)?
+    s.db.write_soon(mut batch, true)?
     s.head = to
 }
 
@@ -451,7 +455,7 @@ pub fn Store.start_at(mut s: Store, head: Head, header: Vec<u8>) needs { std.sys
     batch.put(changes_key(head.hash), state.Changes { accounts: [], codes: [] }.encode())
     batch.put(number_key(head.number), head.hash.to_be_bytes())
     batch.put(head_key(), encode_head(head, PARTIAL))
-    s.db.write_batch(batch)?
+    s.db.write_batch(mut batch)?
     s.head = head
     s.is_whole = false
     s.forget_tries()
@@ -467,19 +471,19 @@ pub fn Store.fill(mut s: Store, owner: Option<uint.U256>, parts: Vec<mpt.Seen>) 
             .Leaf { key, value } => batch.put(if owner is .Some(account) { slot_key(account, key) } else { account_key(key) }, value)
         }
     }
-    s.db.write_batch(batch)?
+    s.db.write_batch(mut batch)?
 }
 
 /// Puts codes into a store that isn't whole.
 pub fn Store.fill_codes(mut s: Store, codes: Vec<state.NewCode>) needs { std.sys.Fs } fails { kv.Error } {
     let batch = kv.WriteBatch.new()
     for it in codes { batch.put(code_key(it.hash), it.bytes) }
-    s.db.write_batch(batch)?
+    s.db.write_batch(mut batch)?
 }
 
 /// Tells a store that isn't whole the hash of an older block.
 pub fn Store.fill_hash(mut s: Store, number: u64, hash: uint.U256) needs { std.sys.Fs } fails { kv.Error } {
     let batch = kv.WriteBatch.new()
     batch.put(number_key(number), hash.to_be_bytes())
-    s.db.write_batch(batch)?
+    s.db.write_batch(mut batch)?
 }

@@ -1,4 +1,5 @@
-/// `crash write FOLDER SEED`: goes on with the blocks of this seed, and prints the number of each that is on the disk.
+/// `crash write FOLDER SEED`: goes on with the blocks of this seed, and prints the number of each that is in the store's log. Another task
+/// brings them to the disk, as in the client.
 /// `crash check FOLDER SEED NUMBER`: opens the store again. It has to have the state after block NUMBER or a later one.
 /// `crash fill FOLDER SEED`: goes on with filling a store with whole files, and prints the number of each step that is on the disk.
 /// `crash filled FOLDER SEED NUMBER`: opens that one again. It has to have what NUMBER steps or more leave.
@@ -75,10 +76,24 @@ fn world_after(seed: u64, number: u64) -> evm.World fails { evm.NotGiven } {
     w
 }
 
-fn write(dir: str, seed: u64) needs { std.sys.Fs, std.sys.Stdio }
+fn write(dir: str, seed: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { kv.Error, store.Broken, store.OtherRoot, evm.NotGiven, std.sys.IoError } {
     let s = store.Store.open(dir, TIGHT)?
-    defer s.close_quiet()
+    let states = s.states()
+    defer store.let_go_of(move states)
+    // Only one task uses it, but a task can't take it along.
+    let shared = std.sync.Shared.new_mutex(move s)
+    defer std.sync.Shared.release_mutex_with(move shared) { move it => it.close_quiet() }
+    store.set_syncer(states, true)
+    let has_fault = std.sync.Atomic<bool>.new(false)
+    let _ = all {
+        std.sync.Shared.with_mutex(shared) { mut s => write_blocks(mut s, seed)? },
+        again_and_again(has_fault) { (try store.sync_soon(states)).is_ok() },
+    }
+}
+
+priv fn write_blocks(mut s: store.Store, seed: u64) needs { std.sys.Fs, std.sys.Stdio }
+    fails { kv.Error, store.Broken, store.OtherRoot, evm.NotGiven, std.sys.IoError } {
     let number = if s.is_new() { 0 } else { s.head().number + 1 }
     let world = if number == 0 { evm.World.whole(std.crypto.SipKey.from_bytes([1; 16])) } else { world_after(seed, number - 1)? }
     loop {
@@ -127,7 +142,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Proc
     let args = std.os.args()
     // The database keeps its files open.
     provide { open_files.Limits } { let _ = open_files.raise() }
-    if args.len() == 3 && args[0] == "write" { write(args[1], decimal(args[2]))?; return 0 }
+    if args.len() == 3 && args[0] == "write" { provide { std.tasks.PoolTasks } { write(args[1], decimal(args[2]))? }; return 0 }
     if args.len() == 4 && args[0] == "check" {
         if check(args[1], decimal(args[2]), decimal(args[3]))? is .Some(what) {
             std.sys.Stdio.write_out("BAD $what\n")?

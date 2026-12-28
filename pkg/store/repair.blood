@@ -1,10 +1,13 @@
-/// What to do if the power went while a block was written.
+/// What to do if the power went while blocks were written.
 ///
-/// `kv` appends each batch to a log and waits until it is on the disk. If the power goes before, the disk may have some
-/// of the batch's sectors and not others. `kv` takes a batch that is cut short for what it is, and drops it. But if a
+/// `kv` appends each batch to a log, and somebody syncs it a moment later. If the power goes before, the disk may have some sectors
+/// of the last batches and not others. `kv` takes a batch that is cut short at the end of the log for what it is, and drops it. But if a
 /// sector is missing and a later one is there, it says that the log is damaged, and doesn't open. For a client, the state
-/// after an earlier block is as good, since it gets the lost block again. So this keeps all whole batches from the start
-/// of the log, and puts the rest aside.
+/// after an earlier block is as good, since it gets the lost blocks again. So this keeps all whole batches from the start
+/// of the log up to the first one that isn't whole, and puts the rest aside.
+///
+/// The disk loses only what wasn't synced. Each batch says up to where the log was on the disk when it was written. If one that comes
+/// later says so of the place where one is missing, then it wasn't the power, and this repairs nothing.
 namespace store
 
 const SECTOR: u64 = 512
@@ -31,6 +34,20 @@ priv fn place_in_log(n: u64) -> u64 {
     SECTOR + rest / (SECTOR - 1) * SECTOR + (if part == 0 { 0 } else { part + 1 })
 }
 
+/// Batches in a log, each with its keys and values, or without the value if it deletes the key
+pub fn batches_in(log: [u8]) -> Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    let body = unmark(log)
+    let out: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> = []
+    let at: u64 = 0
+    while kv.internal.wal_frame_at(body, at) is .Some(frame) { out.push(kv.internal.wal_entries(body, frame)); at = frame.end }
+    out
+}
+
+priv fn mark_in(body: [u8], frame: kv.WalFrame) -> Option<Mark> {
+    for (key, value) in move kv.internal.wal_entries(body, frame) { if std.slice.eq(key, LOG_KEY) { return read_mark(value ?? []) } }
+    .None
+}
+
 /// Eight digits, as `kv` names its files
 priv fn hex(x: u64) -> str {
     let out: Vec<u8> = []
@@ -43,28 +60,41 @@ priv fn hex(x: u64) -> str {
 priv fn repair(dir: str) -> Option<u64> needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
     let .Some(manifest) = kv.internal.manifest_load(dir)? else { return .None }
     let (id, first) = try { kv.internal.newest_log(dir, manifest)? } catch { kv.Error.Corrupt => return .None, it => fail it }
-    repair_log(dir, "$dir/wal-${hex(id.to_u64())}.log", first)?
+    repair_log(dir, "$dir/wal-${hex(id.to_u64())}.log", id.to_u64(), first, read_secret(dir)?)?
 }
 
-/// Cuts everything off a log that comes after its last whole batch, and keeps it in another file. The first batch has to begin with this
-/// sequence. Gives how many bytes that were, or nothing if the log isn't one that a loss of power can leave: a whole batch comes later, or
-/// all are whole.
-fn repair_log(dir: str, path: str, first: u64) -> Option<u64> needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
+/// Cuts everything off a log that comes after its last whole batch before a gap, and keeps it in another file. The first batch has to
+/// begin with this sequence. Gives how many bytes that were, or nothing if the log isn't one that a loss of power can leave: a later batch
+/// says that all before the gap was on the disk, or there is no gap.
+fn repair_log(dir: str, path: str, id: u64, first: u64, secret: Option<u64>) -> Option<u64> needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
     let log = std.sys.Fs.read(path)?
     if log.len() <= kv.internal.WAL_SEG_HEADER_LEN { return .None }
+    let phys = log[kv.internal.WAL_SEG_HEADER_LEN..log.len()]
     let body = unmark(log)
     let at: u64 = 0
     let next = first
-    while kv.internal.wal_frame_at(body, at) is .Some(frame) {
+    while kv.internal.wal_whole_frame_at(phys, body, at) is .Some(frame) {
         if frame.base_seq != next { return .None }
         next += frame.op_count.to_u64()
         at = frame.end
     }
     let end = place_in_log(at)
     if end >= log.len() { return .None }
-    for i in at + 1..body.len() {
-        // The first byte of a batch's mark. Most places fail here at once.
-        if body[i] == 0x42 && kv.internal.wal_frame_at(body, i) is .Some(_) { return .None }
+    // What the broken batch has for itself doesn't count, if its header is there. If not, somebody's bytes in it may look like a batch, but
+    // they don't know the secret.
+    let i = kv.internal.wal_frame_end_at(body, at) ?? at + 1
+    while i < body.len() {
+        // The first byte of a batch's header. Most places fail here at once.
+        if body[i] == 0x42 && kv.internal.wal_whole_frame_at(phys, body, i) is .Some(frame) {
+            if mark_in(body, frame) is .Some(mark) {
+                if mark.secret == (secret ?? mark.secret) {
+                    if mark.log != id || mark.sure >= next { return .None }
+                    i = frame.end
+                    continue
+                }
+            }
+        }
+        i += 1
     }
     std.sys.Fs.write_durable("$dir/lost-$next", log[end..log.len()], .Stable)?
     let fd = std.sys.Fs.open(path, .ReadWrite)?

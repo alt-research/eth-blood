@@ -1,0 +1,166 @@
+/// Writes that don't wait for the disk. A block has its answer once its batch is in the log's file: from then on it outlives the program,
+/// however that ends. Somebody else syncs the log right after that, so that it outlives a loss of power too. If the power goes before, the
+/// last blocks are lost, and the client starts with the newest one that is whole. It gets the others again from the consensus client.
+///
+/// What was lost can be anything that wasn't synced, also an earlier batch without a later one. So each batch says up to where the log was
+/// on the disk when it was written. `repair` cuts the log at the first batch that isn't whole, and keeps nothing behind it. But if a later
+/// batch says that this place was on the disk already, the disk is damaged, and then the client doesn't start.
+namespace store
+
+/// The most blocks and bytes that may wait for their sync. Then the next one waits. 16 blocks are 3 minutes of the main network, and
+/// 64 MB more than twice what the largest block has changed.
+pub const MOST_AHEAD: u64 = 16
+pub const MOST_BYTES_AHEAD: u64 = 64 << 20
+
+/// A batch that may not be on the disk yet: the last number that `kv` has given to its entries, and how many bytes it has
+@derive(std.Copy)
+struct Waiting { seq: u64, size: u64, is_block: bool }
+
+/// What waits for the disk
+struct Ahead {
+    batches: Vec<Waiting> = []
+    /// How often something had to wait for the sync of others
+    waits: u64 = 0
+    /// Whether a batch waits for the sync that is under way. Only one at a time can.
+    has_waiter: bool = false
+    /// Whether somebody syncs all the time. If not, each batch gets synced as it is written.
+    has_syncer: bool = false
+    /// Every batch says it, so that nobody can send a transaction whose bytes look like a batch of ours. None if nobody has made one.
+    secret: Option<u64> = .None
+}
+
+/// What a batch says of the log: which one it is in, up to which number the log was on the disk when the batch was written, and the secret
+struct Mark { log: u64, sure: u64, secret: u64 }
+
+fn Mark.write(m: Mark) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for it in [m.log, m.sure, m.secret] { out.push_u64_be(it) }
+    out
+}
+
+fn read_mark(bytes: [u8]) -> Option<Mark> {
+    if bytes.len != 24 { return .None }
+    .Some(Mark { log: std.bytes.load_u64_be(bytes, 0), sure: std.bytes.load_u64_be(bytes, 8), secret: std.bytes.load_u64_be(bytes, 16) })
+}
+
+priv fn secret_file(dir: str) -> str { "$dir/secret" }
+
+/// Gives a store a secret of its own, if it has none. Whoever has no random numbers can do without, see `Ahead.secret`.
+pub fn Store.keep_secret(mut s: Store, dir: str, secret: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if read_secret(dir)? is .Some(_) { return }
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(secret)
+    std.sys.Fs.write_durable(secret_file(dir), bytes, .Stable)?
+    std.sync.Shared.with_mutex(s.db.inside) { mut i => i.ahead.secret = .Some(secret) }
+}
+
+fn read_secret(dir: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(secret_file(dir))? { return .None }
+    let bytes = std.sys.Fs.read(secret_file(dir))?
+    if bytes.len() != 8 { return .None }
+    .Some(std.bytes.load_u64_be(bytes, 0))
+}
+
+/// Puts a batch into the log and into memory. It gets synced as the settings say, unless somebody else does that soon.
+fn Database.write(mut i: Database, mut batch: kv.WriteBatch, is_soon: bool, is_block: bool) needs { std.sys.Fs } fails { kv.Error } {
+    batch.put(LOG_KEY, Mark { log: i.db.log_id().to_u64(), sure: i.db.sure_seq(), secret: i.ahead.secret ?? 0 }.write())
+    if is_soon && i.ahead.has_syncer {
+        i.db.write_batch_with(batch, .Written)?
+        i.ahead.batches.push(Waiting { seq: i.db.last_seq(), size: batch.byte_len(), is_block })
+        std.sync.Shared.with(i.work.written) { w => w.release(1) }
+    } else { i.db.write_batch(batch)? }
+}
+
+/// How many blocks may not be on the disk yet
+priv fn Database.blocks_ahead(i: Database) -> u64 {
+    let out: u64 = 0
+    for it in i.ahead.batches { if it.is_block { out += 1 } }
+    out
+}
+
+/// Forgets the batches that are on the disk by now.
+priv fn Database.forget_synced(mut i: Database) {
+    let sure = i.db.sure_seq()
+    i.ahead.batches.retain { it => it.seq > sure }
+}
+
+priv fn Database.is_far_ahead(i: Database) -> bool {
+    let size: u64 = 0
+    for it in i.ahead.batches { size += it.size }
+    i.blocks_ahead() >= MOST_AHEAD || size >= MOST_BYTES_AHEAD
+}
+
+/// Writes a batch, all of it or nothing, and doesn't wait for the disk. If too much waits for it already, this syncs that first.
+fn Disk.write_soon(d: Disk, mut batch: kv.WriteBatch, is_block: bool) needs { std.sys.Fs } fails { kv.Error } {
+    make_room(d.inside)?
+    let is_far = std.sync.Shared.with_mutex(d.inside) { mut i =>
+        i.forget_synced()
+        let is_far = i.is_far_ahead()
+        if is_far {
+            i.ahead.waits += 1
+            i.ahead.has_waiter = true
+        }
+        is_far
+    }
+    if is_far {
+        let done = try sync_log_if(d.inside, { i => i.is_far_ahead() }) { () }
+        std.sync.Shared.with_mutex(d.inside) { mut i => i.ahead.has_waiter = false }
+        let _ = done?
+    }
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.write(mut batch, true, is_block)? }
+}
+
+/// Syncs what is in the log, without the lock of the database. Says whether there was anything.
+fn sync_log(states: std.sync.Shared<std.sync.Mutex<Database>>) -> bool needs { std.sys.Fs } fails { kv.Error } { sync_log_and(states) { () }? }
+
+/// The same, and does something before anybody hears how the sync went. Only tests need that.
+fn sync_log_and(states: std.sync.Shared<std.sync.Mutex<Database>>, between: || -> ()) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    sync_log_if(states, { _i => true }, between)?
+}
+
+/// The same, unless the sync that was under way has done enough. It is asked once that has ended.
+priv fn sync_log_if(
+    states: std.sync.Shared<std.sync.Mutex<Database>>, is_needed: |Database| -> bool, between: || -> (),
+) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
+    defer Work.release(move work)
+    std.sync.Shared.with_mutex(work.log) { mut file =>
+        let job = std.sync.Shared.with_mutex(states) { mut i =>
+            i.forget_synced()
+            if is_needed(i) { i.db.begin_sync()? } else { Option<kv.LogSync>.None }
+        }
+        let .Some(job) = move job else { return false }
+        job.run(mut file)
+        between()
+        std.sync.Shared.with_mutex(states) { mut i =>
+            i.db.end_sync(move job)?
+            i.forget_synced()
+        }
+        true
+    }
+}
+
+/// Says that somebody calls `sync_soon` all the time from now on, or doesn't anymore.
+pub fn set_syncer(states: std.sync.Shared<std.sync.Mutex<Database>>, is_here: bool) { std.sync.Shared.with_mutex(states) { mut i => i.ahead.has_syncer = is_here } }
+
+/// Waits until something was written, but not longer than so many milliseconds.
+pub fn wait_for_writes(states: std.sync.Shared<std.sync.Mutex<Database>>, most: i64) needs { std.sys.Clock } {
+    let written = std.sync.Shared.with_mutex(states) { mut i => std.sync.Shared.share(i.work.written) }
+    defer std.sync.Shared.release(move written)
+    std.sync.Shared.with(written) { w => let _ = w.acquire_timeout(1, std.time.millis(most)) }
+}
+
+/// Brings what was written to the disk. Says whether there was anything. If this fails, nothing gets written anymore.
+pub fn sync_soon(states: std.sync.Shared<std.sync.Mutex<Database>>) -> bool needs { std.sys.Fs } fails { Broken } {
+    // Whoever waits for a sync comes first. Otherwise this would begin the next one, and he would wait for that too.
+    if std.sync.Shared.with_mutex(states, { mut i => i.ahead.has_waiter }) {
+        let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.millis(1))
+        return true
+    }
+    sync_log(states) ?? fail Broken { what: .Disk }
+}
+
+/// How many blocks wait for their sync, and how often something had to wait for that of others so far
+pub fn ahead(states: std.sync.Shared<std.sync.Mutex<Database>>) -> (u64, u64) {
+    std.sync.Shared.with_mutex(states) { mut i => i.forget_synced(); (i.blocks_ahead(), i.ahead.waits) }
+}

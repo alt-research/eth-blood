@@ -1,18 +1,14 @@
-/// Where each transaction is, in a database beside the store, and which blocks the consensus client has chosen last. The first can
-/// be made anew from the blocks, and the second comes again with the next choice, so nothing here is lost for good.
+/// Where each transaction is, and which blocks the consensus client has chosen last. Both are notes in the store, so they are never
+/// newer than its blocks.
 ///
 ///   t  hash of a transaction     the hash of its block, and its place there
 ///   m                            the block up to which the index is right
 ///   h                            hash and number of the head, the safe and the finalized block, or zeros
 namespace live
 
-pub linear struct Index {
-    priv db: kv.KvDb
-    priv dir: str
+pub struct Index {
     priv tip: Option<uint.U256>
     priv heads: Option<rpc.Heads>
-    /// What was wrong with it when it was opened, or nothing
-    priv note: str
 }
 
 /// How many blocks go into the index at once
@@ -46,49 +42,13 @@ priv fn read_heads(bytes: [u8]) -> Option<rpc.Heads> {
     .Some(rpc.Heads { head, safe: all[1], finalized: all[2] })
 }
 
-/// A file with this name beside the index says that a fault was found in it while the client ran.
-priv fn mark_of(dir: str) -> str { "$dir-damaged" }
-
-/// Opens the index, or begins a new one if it has a fault.
-priv fn open_index(dir: str, tables: Option<kv.Config>) -> Index needs { std.sys.Fs } fails { kv.Error } {
-    // Nobody does the housekeeping of this one, so it has to do that by itself.
-    let config = if tables is .Some(it) { kv.Config { auto_compact: true, ..it } } else { kv.Config { durability: .Ordered } }
-    if !(std.sys.Fs.exists(mark_of(dir)) ?? true) {
-        try { return read_index(kv.KvDb.open_with(dir, config)?, dir)? } catch {
-            kv.Error.Corrupt => {}
-            it => fail it
-        }
-    }
-    try {
-        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
-        if std.sys.Fs.exists(mark_of(dir))? { std.sys.Fs.remove(mark_of(dir))? }
-    } catch { std.sys.IoError { .. } => fail kv.Error.Io }
-    let x = read_index(kv.KvDb.open_with(dir, config)?, dir)?
-    x.note = "the index was damaged and is made anew. The last choice of the head, the safe and the finalized block is lost with it"
-    x
+priv fn open_index(mut s: store.Store) -> Index needs { std.sys.Fs } fails { kv.Error } {
+    let bytes = s.note([0x6d])? ?? []
+    Index { tip: if bytes.len() == 32 { .Some(evm.load_word(bytes, 0)) } else { .None }, heads: read_heads(s.note([0x68])? ?? []) }
 }
 
-priv fn read_index(move db: kv.KvDb, dir: str) -> Index needs { std.sys.Fs } fails { kv.Error } {
-    let bytes = try { db.get([0x6d])? } catch { it => { db.close_quiet(); fail it } }
-    let chosen = try { db.get([0x68])? } catch { it => { db.close_quiet(); fail it } }
-    let tip: Option<uint.U256> = if bytes is .Some(it) && it.len() == 32 { .Some(evm.load_word(it, 0)) } else { .None }
-    let cut_off = db.stats().wal_torn_bytes
-    Index {
-        db: move db, dir: dir.clone(), tip, heads: if chosen is .Some(it) { read_heads(it) } else { .None },
-        note: if cut_off > 0 { "the index has lost $cut_off bytes at its end, perhaps the last choice of the head, the safe and the finalized block" } else { "" },
-    }
-}
-
-fn Index.close_quiet(move x: Index) needs { std.sys.Fs } {
-    let Index { db, .. } = move x
-    db.close_quiet()
-}
-
-/// Leaves a mark, so that the next start makes a new index. Everything in it but the last choice comes from the blocks.
-fn Index.is_damaged(x: Index) needs { std.sys.Fs } { try { std.sys.Fs.write(mark_of(x.dir), [])? } catch { std.sys.IoError { .. } => {} } }
-
-fn Index.find(mut x: Index, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { kv.Error } {
-    let .Some(bytes) = x.db.get(key_of(transaction))? else { return .None }
+priv fn find_transaction(mut s: store.Store, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(bytes) = s.note(key_of(transaction))? else { return .None }
     if bytes.len() != 40 { fail kv.Error.Corrupt }
     .Some(rpc.Found { block: evm.load_word(bytes, 0), index: std.bytes.load_u64_be(bytes, 32) })
 }
@@ -144,19 +104,19 @@ fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8
         }
     }
     if !left.is_empty() {
-        let batch = kv.WriteBatch.new()
+        let notes = store.Notes.new()
         for hash in left {
             for raw in transactions_of(mut s, hash)? {
-                batch.delete(key_of(evm.keccak(raw)))
+                notes.delete(key_of(evm.keccak(raw)))
                 lost.push(raw.clone())
             }
-            batch.put([0x6d], any_header(mut s, hash)?.parent_hash.to_be_bytes())
+            notes.put([0x6d], any_header(mut s, hash)?.parent_hash.to_be_bytes())
         }
-        x.db.write_batch(batch)?
+        s.write_notes(move notes)?
     }
     // The oldest one first, some at once
     while !joined.is_empty() {
-        let batch = kv.WriteBatch.new()
+        let notes = store.Notes.new()
         for _ in 0..BLOCKS_AT_ONCE {
             let .Some(hash) = joined.try_pop() else { break }
             let sent = transactions_of(mut s, hash)?
@@ -164,64 +124,23 @@ fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8
                 let value: Vec<u8> = []
                 value.push_bytes(hash.to_be_bytes())
                 value.push_bytes(uint.U256.from_u64(i).to_be_bytes()[24..])
-                batch.put(key_of(evm.keccak(sent[i])), value)
+                notes.put(key_of(evm.keccak(sent[i])), value)
             }
-            batch.put([0x6d], hash.to_be_bytes())
+            notes.put([0x6d], hash.to_be_bytes())
         }
-        // The last of these batches has the choice with it.
+        // The last of these noteses has the choice with it.
         if joined.is_empty() {
-            batch.put([0x68], write_heads(heads))
+            notes.put([0x68], write_heads(heads))
             x.heads = .Some(heads)
         }
-        x.db.write_batch(batch)?
+        s.write_notes(move notes)?
     }
     if x.heads != .Some(heads) {
-        let batch = kv.WriteBatch.new()
-        batch.put([0x68], write_heads(heads))
-        x.db.write_batch(batch)?
+        let notes = store.Notes.new()
+        notes.put([0x68], write_heads(heads))
+        s.write_notes(move notes)?
         x.heads = .Some(heads)
     }
     x.tip = .Some(head)
     lost
-}
-
-priv fn fill(mut x: Index, heads: rpc.Heads) needs { std.sys.Fs } fails { kv.Error } {
-    assert x.heads is .None && x.tip is .None
-    x.db.put([0x6d], heads.head.hash.to_be_bytes())?
-    x.db.put([0x68], write_heads(heads))?
-}
-
-test "a damaged index is made anew, and says so" {
-    provide { std.sys.MemFs } {
-        let heads = rpc.Heads { head: rpc.Place { hash: uint.U256.from_u64(7), number: 3 }, safe: .None, finalized: .None }
-        {
-            let x = open_index("/index", .None)?
-            defer x.close_quiet()
-            assert x.note.is_empty()
-            fill(mut x, heads)?
-        }
-        {
-            let x = open_index("/index", .None)?
-            defer x.close_quiet()
-            assert x.note.is_empty() && x.heads == .Some(heads) && x.tip == .Some(heads.head.hash)
-            // A fault that shows only later
-            x.is_damaged()
-        }
-        {
-            let x = open_index("/index", .None)?
-            defer x.close_quiet()
-            assert !x.note.is_empty()
-            fill(mut x, heads)?
-        }
-        std.sys.Fs.write("/index/CURRENT", std.bytes.of_str("nonsense"))?
-        {
-            let x = open_index("/index", .None)?
-            defer x.close_quiet()
-            assert !x.note.is_empty()
-            fill(mut x, heads)?
-        }
-        let x = open_index("/index", .None)?
-        defer x.close_quiet()
-        assert x.note.is_empty() && x.heads == .Some(heads)
-    }
 }

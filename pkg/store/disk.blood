@@ -3,8 +3,8 @@
 ///
 /// Nobody holds it for long. A lookup has it while it looks into memory, and searches the files without it. Each table in memory that is
 /// full goes to a file without it, and so do the merges that keep the files in order. Reads and batches go on meanwhile.
-/// Whoever does this work holds one more lock, one for tables and one for merges, and a third one to change the list of files. These come
-/// before the lock of the database.
+/// Whoever does this work holds one more lock: one for tables, one for merges, one to change the list of files, and one to sync the log.
+/// These come before the lock of the database, and that for tables before that of the log.
 namespace store
 
 /// How much of a table in memory may be full before it goes to a file: in a calm moment, or otherwise. With a keeper the rest is there for
@@ -38,34 +38,43 @@ pub linear struct Database {
     priv room: u64
     /// Whether somebody does the housekeeping all the time. If not, whoever writes does it now and then.
     priv has_keeper: bool
+    priv ahead: Ahead
     priv work: Work
 }
 
-/// What the housekeeping has to hold: one for tables, one for merges, one to change the list of files
+/// What the housekeeping has to hold: one for tables, one for merges, one to change the list of files, and one to sync the log
 struct Work {
     tables: std.sync.Shared<std.sync.Mutex<u64>>
     merges: std.sync.Shared<std.sync.Mutex<u64>>
     list: std.sync.Shared<std.sync.Mutex<u64>>
+    log: std.sync.Shared<std.sync.Mutex<kv.LogFile>>
+    /// Whoever syncs the log waits here for something to sync.
+    written: std.sync.Shared<std.sync.Semaphore>
 }
 
 fn Work.share(w: Work) -> Work {
-    Work { tables: std.sync.Shared.share(w.tables), merges: std.sync.Shared.share(w.merges), list: std.sync.Shared.share(w.list) }
+    Work { tables: std.sync.Shared.share(w.tables), merges: std.sync.Shared.share(w.merges), list: std.sync.Shared.share(w.list), log: std.sync.Shared.share(w.log), written: std.sync.Shared.share(w.written) }
 }
 
-fn Work.release(move w: Work) {
-    let Work { tables, merges, list } = move w
+fn Work.release(move w: Work) needs { std.sys.Fs } {
+    let Work { tables, merges, list, log, written } = move w
     std.sync.Shared.release_mutex(move tables)
     std.sync.Shared.release_mutex(move merges)
     std.sync.Shared.release_mutex(move list)
+    std.sync.Shared.release_mutex_with(move log) { move it => it.close() }
+    std.sync.Shared.release(move written)
 }
 
 struct Disk { inside: std.sync.Shared<std.sync.Mutex<Database>> }
 
 /// The database with tables in memory of about so many bytes. It must not write any to a file by itself.
-fn Disk.new(move db: kv.KvDb, room: u64) -> Disk {
-    let work = Work { tables: std.sync.Shared.new_mutex(0), merges: std.sync.Shared.new_mutex(0), list: std.sync.Shared.new_mutex(0) }
+fn Disk.new(move db: kv.KvDb, room: u64, secret: Option<u64>) -> Disk {
+    let work = Work {
+        tables: std.sync.Shared.new_mutex(0), merges: std.sync.Shared.new_mutex(0), list: std.sync.Shared.new_mutex(0),
+        log: std.sync.Shared.new_mutex(kv.LogFile.none()), written: std.sync.Shared.new(std.sync.Semaphore.new(0)),
+    }
     Disk { inside: std.sync.Shared.new_mutex(Database {
-        db: move db, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, room, has_keeper: false, work: move work,
+        db: move db, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, room, has_keeper: false, ahead: Ahead { secret }, work: move work,
     }) }
 }
 
@@ -115,15 +124,17 @@ fn read_kept(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64, key: [u
     .Some(out.into_vec())
 }
 
-/// Writes a batch: all of it, or nothing. Before it there may be some housekeeping, or a short pause for it.
-fn Disk.write_batch(d: Disk, batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+/// Writes a batch: all of it, or nothing. It is on the disk after that, and so is all that was written before. Before it there may be some
+/// housekeeping, or a short pause for it.
+fn Disk.write_batch(d: Disk, mut batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
     make_room(d.inside)?
-    std.sync.Shared.with_mutex(d.inside) { mut i => i.db.write_batch(batch)? }
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.write(mut batch, false, false)? }
 }
 
 fn Disk.put(d: Disk, key: [u8], value: [u8]) needs { std.sys.Fs } fails { kv.Error } {
-    make_room(d.inside)?
-    std.sync.Shared.with_mutex(d.inside) { mut i => i.db.put(key, value)? }
+    let batch = kv.WriteBatch.new()
+    batch.put(key, value)
+    d.write_batch(mut batch)?
 }
 
 // ---- housekeeping
@@ -158,20 +169,27 @@ fn make_room(states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.
     }
 }
 
+/// Begins a new log. What was in memory until now can go to a file then. None if there is nothing.
+priv fn begin_log(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Option<kv.FlushJob> needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(log) = std.sync.Shared.with_mutex(states, { mut i => i.db.begin_flush()? }) else { return .None }
+    log.make()
+    // More batches may have come meanwhile that weren't synced. Each time fewer do, and what is left in the end is synced with the lock.
+    for _ in 0..LOG_TURNS {
+        if !std.sync.Shared.with_mutex(states, { mut i => i.db.is_behind(mut log, LOG_REST) }) { break }
+        log.make()
+    }
+    .Some(std.sync.Shared.with_mutex(states) { mut i => i.db.put_aside(move log)? })
+}
+
 /// Writes the table in memory to a file. If somebody else does so already, this waits until that is over, and does the rest.
 priv fn write_table(states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.Fs } fails { kv.Error } {
     let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
     defer Work.release(move work)
     std.sync.Shared.with_mutex(work.tables) { mut _n =>
-        let .Some(log) = std.sync.Shared.with_mutex(states, { mut i => i.db.begin_flush()? }) else { return }
-        log.make()
-        // Batches that weren't synced may have come meanwhile. Each time fewer do, and what is left in the end is synced with the lock.
-        for _ in 0..LOG_TURNS {
-            if !std.sync.Shared.with_mutex(states, { mut i => i.db.is_behind(mut log, LOG_REST) }) { break }
-            log.make()
-        }
-        let job = std.sync.Shared.with_mutex(states) { mut i => i.db.put_aside(move log)? }
-        change(states, work, kv.FlushJob.run(move job))?
+        // Nobody else may sync the log until the new one has begun. If a sync fails, the system tells whoever has the file open, but not
+        // those who open it later. To them all would look well.
+        let job: Option<kv.FlushJob> = std.sync.Shared.with_mutex(work.log) { mut _f => begin_log(states)? }
+        if move job is .Some(it) { change(states, work, kv.FlushJob.run(move it))? }
     }
 }
 

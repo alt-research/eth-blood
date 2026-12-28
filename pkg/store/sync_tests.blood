@@ -1,0 +1,399 @@
+/// Tests of blocks that have their answer before they are synced
+namespace store
+
+/// The log that batches go to, and its length
+priv fn log_of(dir: str) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = ""
+    for it in std.sys.Fs.list(dir)? { if it.name.starts_with("wal-") && it.name.ends_with(".log") && it.name > found { found = it.name.clone() } }
+    let size = std.sys.Fs.read("$dir/$found")?.len()
+    (move found, size)
+}
+
+/// Copies the store as a loss of power leaves it. Of the log, `sure` bytes were on the disk. Each sector behind that is there or not, and
+/// the file may be shorter too.
+priv fn cut_power(from: str, to: str, log: str, sure: u64, mut seed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(to)?
+    for it in std.sys.Fs.list(from)? {
+        let bytes = std.sys.Fs.read("$from/${it.name}")?
+        if it.name == log {
+            let of_eight = [0u64, 1, 4, 7][next(mut seed) % 4]
+            let at = sure
+            while at < bytes.len() {
+                let end = std.num.min((at / SECTOR + 1) * SECTOR, bytes.len())
+                if next(mut seed) % 8 < of_eight { for i in at..end { bytes[i] = 0 } }
+                at = end
+            }
+            if next(mut seed) % 3 == 0 { bytes.truncate(sure + next(mut seed) % (bytes.len() - sure + 1)) }
+        }
+        std.sys.Fs.write("$to/${it.name}", bytes)?
+    }
+}
+
+/// What came of all the cuts
+@derive(Copy)
+priv struct Cuts { all: u64 = 0, holes: u64 = 0, lost: u64 = 0, most: u64 = 0 }
+
+/// Opens what a loss of power has left after block `last`, where `sure` blocks had been synced. Says what is wrong.
+priv fn look_at_cut(model: Model, last: u64, sure: u64, mut cuts: Cuts) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let s = Store.open("/cut", SMALL)?
+        defer s.close_quiet()
+        cuts.all += 1
+        if s.put_aside > 0 { cuts.holes += 1 }
+        let here = if s.is_new() { 0 } else { s.head().number + 1 }
+        if here < last + 1 { cuts.lost += 1 }
+        cuts.most = std.num.max(cuts.most, last + 1 - here)
+        if here < sure { return .Some("$here blocks, but $sure were synced") }
+        if here > last + 1 { return .Some("$here blocks of ${last + 1}") }
+        if here == 0 { return .None }
+        let head = s.head()
+        if head.root != model.roots[head.number] { return .Some("not the state of block ${head.number}") }
+        if s.examine()? is .Some(wrong) { return .Some(wrong.clone()) }
+        if head.number > 0 { s.back()?; s.again(hash_of(head.number))? }
+        .None
+    } catch {
+        Broken { what } => .Some("broken: $what")
+        OtherRoot { .. } => .Some("another root")
+        it => .Some("the database says $it")
+    }
+}
+
+test "after a loss of power there is the state of an answered block, and no synced one is missing" (first: u64) {
+    let seed = first
+    let cuts = Cuts { }
+    provide { std.sys.MemFs } {
+        // Tables large enough that some blocks follow each other without a new log
+        let config = kv.Config { memtable_bytes: 1 << 20, ..SMALL }
+        let dir = "/db"
+        let s = Store.open(dir, config)?
+        defer s.close_quiet()
+        set_syncer(s.db.inside, true)
+        let model = new_model()
+        // Where the log ended after each block
+        let ends: Vec<(str, u64)> = []
+        for i in 0..90 {
+            step(mut s, mut model, i, first + 1000 * i)?
+            ends.push(log_of(dir)?)
+            let what = next(mut seed) % 40
+            if what == 0 { s.rest()? } else if what < 4 { let _ = sync_log(s.db.inside)? } else if what == 4 {
+                // The program is killed, and starts again.
+                let next = "/db$i"
+                std.sys.Fs.create_dir(next)?
+                for it in std.sys.Fs.list(dir)? { std.sys.Fs.write("$next/${it.name}", std.sys.Fs.read("$dir/${it.name}")?)? }
+                let old = std.mem.replace(mut s, Store.open(next, config)?)
+                old.close_quiet()
+                assert !std.sync.Shared.with_mutex(s.db.inside) { mut i => i.db.is_ahead_of_disk() }
+                set_syncer(s.db.inside, true)
+                dir = move next
+            }
+            let (waiting, _) = ahead(s.db.inside)
+            assert waiting <= MOST_AHEAD
+            let sure = i + 1 - waiting
+            let (log, _) = log_of(dir)?
+            // A log that begins is on the disk, and so is all of the one before it.
+            let from = if sure > 0 && ends[sure - 1].0 == log { ends[sure - 1].1 } else { kv.internal.WAL_SEG_HEADER_LEN }
+            for _ in 0..3 {
+                cut_power(dir, "/cut", log, from, mut seed)?
+                assert look_at_cut(model, i, sure, mut cuts) == .None
+                std.sys.Fs.remove_tree("/cut")?
+            }
+        }
+    }
+    assert cuts.all == 270 && cuts.holes > 20 && cuts.lost > 60 && cuts.lost < 230 && cuts.most > 8 && cuts.most <= 16
+}
+
+/// Blocks beside somebody who syncs all the time. Says what is wrong.
+priv fn blocks_beside(mut s: Store, first: u64, blocks: u64, mut cuts: Cuts) -> str needs { std.sys.Fs } {
+    let seed = first
+    let model = new_model()
+    let ends: Vec<(str, u64)> = []
+    try {
+        for i in 0..blocks {
+            step(mut s, mut model, i, first + 1000 * i)?
+            ends.push(log_of("/db")?)
+            if next(mut seed) % 9 == 0 { s.rest()? }
+            // More of them may be synced by the time of the cut, but not fewer.
+            let sure = i + 1 - ahead(s.db.inside).0
+            let (log, _) = log_of("/db")?
+            let from = if sure > 0 && ends[sure - 1].0 == log { ends[sure - 1].1 } else { kv.internal.WAL_SEG_HEADER_LEN }
+            cut_power("/db", "/cut", log, from, mut seed)?
+            if look_at_cut(model, i, sure, mut cuts) is .Some(what) { return what }
+            std.sys.Fs.remove_tree("/cut")?
+        }
+        ""
+    } catch { _ => "a failure" }
+}
+
+test "blocks go on while others are synced beside them" (first: u64) {
+    let cuts = Cuts { }
+    let wrong = ""
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = Store.open("/db", SMALL)?
+        defer s.close_quiet()
+        set_syncer(s.db.inside, true)
+        let is_over = std.sync.Atomic.new(false)
+        let states = s.states()
+        defer let_go_of(move states)
+        scope {
+            let syncer = fork { while !is_over.load(.Acquire) { let _ = sync_soon(states) ?? false } }
+            wrong = blocks_beside(mut s, first, 60, mut cuts)
+            is_over.store(true, .Release)
+            std.tasks.Task.join_ok(move syncer)
+        }
+    }
+    assert wrong == "" && cuts.all == 60
+}
+
+test "no more than so many bytes wait for the disk" {
+    provide { std.sys.MemFs } {
+        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { durability: .Ordered, memtable_bytes: 1 << 30 })?, 1 << 30, .None)
+        defer d.close_quiet()
+        set_syncer(d.inside, true)
+        let part: Vec<u8> = Vec.zeroed_u8(1 << 20)
+        for i in 0u8..3 {
+            for k in 0u8..4 {
+                // 21 MB each, so three of them are 63 MB and may wait, and a fourth one makes them too many.
+                let batch = kv.WriteBatch.new()
+                for j in 0u8..21 { batch.put([i, k, j], part) }
+                d.write_soon(mut batch, false)?
+                assert ahead(d.inside).1 == i.to_u64()
+            }
+            let last = kv.WriteBatch.new()
+            last.put([i], [1])
+            d.write_soon(mut last, false)?
+            assert ahead(d.inside).1 == i.to_u64() + 1
+            assert sync_log(d.inside)?
+        }
+    }
+}
+
+/// So many batches, each as if it were a block
+priv fn put_blocks(d: Disk, first: u8, count: u8) needs { std.sys.Fs } fails { kv.Error } {
+    for i in first..first + count {
+        let batch = kv.WriteBatch.new()
+        batch.put([i], [i])
+        d.write_soon(mut batch, true)?
+    }
+}
+
+test "who has to wait only waits for the sync that is under way" {
+    let is_fine = false
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { durability: .Ordered })?, 1 << 30, .None)
+        defer d.close_quiet()
+        set_syncer(d.inside, true)
+        put_blocks(d, 0, 1)?
+        let has_begun = std.sync.Semaphore.new(0)
+        scope {
+            let syncer = fork {
+                let _ = sync_log_and(d.inside) {
+                    has_begun.release(1)
+                    while ahead(d.inside).1 == 0 { let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.millis(1)) }
+                    // Whoever syncs all the time stands back now. If it didn't, this would never end.
+                    let _ = sync_soon(d.inside) ?? false
+                } ?? false
+            }
+            has_begun.acquire(1)
+            // With these there are 16, so the last one has to wait. Then the first one is on the disk, and that is enough.
+            is_fine = try { put_blocks(d, 1, 16)?; true } catch { _ => false }
+            std.tasks.Task.join_ok(move syncer)
+        }
+        assert is_fine && ahead(d.inside) == (16, 1)
+    }
+}
+
+test "a gap in what was synced isn't repaired" (first: u64) {
+    let seed = first
+    provide { std.sys.MemFs } {
+        let model = new_model()
+        let sure: u64 = 0
+        {
+            let s = Store.open("/db", kv.Config { durability: .Ordered })?
+            defer s.close_quiet()
+            set_syncer(s.db.inside, true)
+            for i in 0..8 {
+                step(mut s, mut model, i, first + 1000 * i)?
+                if i == 5 { sure = log_of("/db")?.1; assert sync_log(s.db.inside)? }
+            }
+        }
+        let path = "/db/${log_of("/db")?.0}"
+        let log = std.sys.Fs.read(path)?
+        for _ in 0..20 {
+            let spoiled = log.clone()
+            let at = kv.internal.WAL_SEG_HEADER_LEN + next(mut seed) % (sure - kv.internal.WAL_SEG_HEADER_LEN)
+            if next(mut seed) % 2 == 0 { spoiled[at] ^= 1 << (next(mut seed) % 8).to_u8() } else {
+                let from = std.num.max(at / SECTOR * SECTOR, kv.internal.WAL_SEG_HEADER_LEN)
+                for i in from..std.num.min((at / SECTOR + 1) * SECTOR, sure) { spoiled[i] = 0 }
+            }
+            std.sys.Fs.write(path, spoiled)?
+            assert try { let s = Store.open("/db", kv.Config { })?; s.close_quiet(); false } catch { kv.Error.Corrupt => true, it => fail it }
+            assert std.sys.Fs.read(path)? == spoiled
+        }
+    }
+}
+
+priv fn can_read(mut s: Store) -> bool needs { std.sys.Fs } { try { let _ = s.account(small(1000))?; true } catch { _ => false } }
+
+priv fn can_step(mut s: Store, mut model: Model, number: u64, seed: u64) -> bool needs { std.sys.Fs } {
+    try { step(mut s, mut model, number, seed)?; true } catch { _ => false }
+}
+
+/// Runs blocks that don't wait, lets the disk fail at its `at`th write or sync, and cuts the power. Says what is wrong, and whether all
+/// blocks came through before.
+priv fn fail_soon(at: u64, seed: u64, mut is_through: bool) -> Option<str> needs { std.sim.Disk } fails { std.sys.IoError } {
+    let model = new_model()
+    let (done, sure): (u64, u64) = (0, 0)
+    let wrong: Option<str> = .None
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: at % 2 == 0 })
+    provide { std.sys.SimFs } {
+        try {
+            let s = Store.open("/db", SMALL)?
+            defer s.close_quiet()
+            set_syncer(s.db.inside, true)
+            for i in 0..12 {
+                step(mut s, mut model, i, seed + 1000 * i)?
+                done = i + 1
+                if i % 3 == 2 && (try sync_log(s.db.inside)).is_err() {
+                    // What was written is there to read, but nothing more gets in, however often somebody tries.
+                    if s.head().number != i || !can_read(mut s) { wrong = .Some("nothing can be read after a sync that failed") }
+                    for _ in 0..2 { if can_step(mut s, mut model, i + 1, seed) { wrong = .Some("a block was taken after a sync that failed") } }
+                    if (try sync_log(s.db.inside)).is_ok() { wrong = .Some("a later sync counts") }
+                    break
+                }
+                if i % 5 == 4 { s.rest()? }
+                sure = done - ahead(s.db.inside).0
+                if i == 11 { is_through = true }
+            }
+        } catch { _ => () }
+    }
+    if wrong is .Some(_) { return wrong }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    std.sim.Disk.crash(at * 7919 + seed)
+    provide { std.sys.SimFs } {
+        try {
+            let s = Store.open("/db", SMALL)?
+            defer s.close_quiet()
+            let here = if s.is_new() { 0 } else { s.head().number + 1 }
+            if here < sure || here > done + 1 { return .Some("$here blocks after $done, and $sure were synced") }
+            if here > 0 && s.head().root != model.roots[here - 1] { return .Some("not the state of block ${here - 1}") }
+            s.examine()?
+        } catch { Broken { what } => .Some("broken: $what"), it => .Some("the database says $it") }
+    }
+}
+
+test "the disk fails at any write or sync beside the blocks" {
+    let bad = ""
+    let is_through = false
+    let at: u64 = 1
+    while !is_through {
+        if provide { std.sim.SimDisk } { fail_soon(at, 5, mut is_through)? } is .Some(what) { bad.push("$at: $what\n") }
+        at += 1
+    }
+    assert bad == "" && at > 30
+}
+
+test "bytes in a block that look like a batch don't count" {
+    provide { std.sys.MemFs } {
+        {
+            let s = Store.open("/other", TIGHT)?
+            defer s.close_quiet()
+            for it in [77u64, 78] { s.keep_secret("/other", it)? }
+            assert read_secret("/other")? == .Some(77)
+        }
+        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { })?, 1 << 20, .Some(77))
+        defer d.close_quiet()
+        set_syncer(d.inside, true)
+        let id = std.sync.Shared.with_mutex(d.inside) { mut i => i.db.log_id().to_u64() }
+        let first = kv.WriteBatch.new()
+        first.put([1], [1])
+        d.write_soon(mut first, true)?
+        let begins = log_of("/db")?.1
+        // The batch in the middle has batches in it which say that all was synced. Only the secret is wrong.
+        let inner = kv.WriteBatch.new()
+        inner.put(LOG_KEY, Mark { log: id, sure: 1 << 40, secret: 78 }.write())
+        let fake = std.bytes.Bytes.new()
+        kv.internal.wal_encode_frame_into(inner.view_of(), 1, 9, .Xxh64, mut fake)
+        let bytes: Vec<u8> = Vec.filled(1500, 7)
+        for _ in 0..20 { bytes.push_bytes(fake.view_of()) }
+        let middle = kv.WriteBatch.new()
+        middle.put([2], bytes)
+        d.write_soon(mut middle, true)?
+        let last = kv.WriteBatch.new()
+        last.put([3], [3])
+        d.write_soon(mut last, true)?
+        let (log, _) = log_of("/db")?
+        // Either the sector with the header of the batch in the middle is lost, or the one after it.
+        for from in [begins, (begins / SECTOR + 1) * SECTOR] {
+            for (secret, is_cut) in [(Option.Some { value: 77u64 }, true), (Option.Some { value: 78u64 }, from > begins), (Option<u64>.None, from > begins)] {
+                let cut = std.sys.Fs.read("/db/$log")?
+                for i in from..(from / SECTOR + 1) * SECTOR { cut[i] = 0 }
+                std.sys.Fs.write("/spoiled", cut)?
+                assert repair_log("/db", "/spoiled", id, 1, secret)?.is_some() == is_cut
+                assert std.sys.Fs.read("/spoiled")?.len() == (if is_cut { begins } else { cut.len() })
+            }
+        }
+    }
+}
+
+/// How it went with a sync that may fail, and a flush at the worst moment: the system has told somebody of the failure, but the database
+/// doesn't know of it yet.
+priv enum Race { Earlier, Synced, Right, Wrong(str) }
+
+/// The `at`th write or sync fails, once, and what it should have written is gone.
+priv fn flush_beside_sync(at: u64) -> Race needs { std.sim.Disk, std.tasks.Tasks } {
+    let model = new_model()
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+    let how: Race = .Earlier
+    provide { std.sys.SimFs } {
+        try {
+            let s = Store.open("/db", kv.Config { durability: .Ordered })?
+            defer s.close_quiet()
+            set_syncer(s.db.inside, true)
+            for i in 0..6 { step(mut s, mut model, i, 1000 * i)?; if i == 3 { let _ = sync_log(s.db.inside)? } }
+            let states = s.states()
+            defer let_go_of(move states)
+            let is_now = std.sync.Semaphore.new(0)
+            let nobody = std.sync.Semaphore.new(0)
+            let has_begun = std.sync.Atomic.new(false)
+            let is_synced = scope {
+                let flush = fork {
+                    is_now.acquire(1)
+                    if try { write_table(states)?; true } catch { _ => false } { has_begun.store(true, .Release) }
+                }
+                let done = try { sync_log_and(states) { is_now.release(1); let _ = nobody.acquire_timeout(1, std.time.millis(30)) }? } catch { _ => false }
+                std.tasks.Task.join_ok(move flush)
+                done
+            }
+            how = if is_synced { .Synced } else if has_begun.load(.Acquire) { .Wrong("a new log has begun") } else if can_step(mut s, mut model, 6, 1) {
+                .Wrong("a block was taken")
+            } else { .Right }
+        } catch { _ => () }
+    }
+    if how is .Earlier || how is .Synced { return how }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    std.sim.Disk.crash(at)
+    let after: Option<str> = provide { std.sys.SimFs } {
+        try {
+            let s = Store.open("/db", kv.Config { })?
+            defer s.close_quiet()
+            if s.head().number < 3 || s.head().root != model.roots[s.head().number] { .Some("block ${s.head().number}") } else { s.examine()? }
+        } catch { _ => .Some("the store doesn't open") }
+    }
+    if after is .Some(what) { .Wrong(if how is .Wrong(first) { "$first, and then $what" } else { what.clone() }) } else { how }
+}
+
+test "no new log begins after a sync that has failed" {
+    let bad = ""
+    let right: u64 = 0
+    let at: u64 = 1
+    loop {
+        match provide { std.sim.SimDisk, std.tasks.PoolTasks } { flush_beside_sync(at) } {
+            .Earlier => {}
+            .Synced => { break }
+            .Right => { right += 1 }
+            .Wrong(what) => bad.push("$at: $what\n")
+        }
+        at += 1
+    }
+    assert bad == "" && right > 0
+}
