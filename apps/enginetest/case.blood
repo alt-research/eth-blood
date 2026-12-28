@@ -1,0 +1,211 @@
+/// Tests with payloads in a row, and what both sorts of tests begin with
+namespace enginetest
+
+fn value_of(c: std.json.Cursor) -> std.json.Value fails { Stop } {
+    std.json.decode_value_bytes(c.raw() ?? fail broken("a value"), 64) ?? fail broken("a value")
+}
+
+fn raw_of(c: std.json.Cursor) -> str fails { Stop } {
+    std.text.from_utf8_slice(c.raw() ?? fail broken("a value")) ?? fail broken("a value")
+}
+
+fn field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { Stop } { c.field(key) ?? fail broken(key) }
+
+priv fn number_in(v: std.json.Value, key: str) -> uint.U256 fails { Stop } {
+    let s = text_in(v, key) ?? fail broken(key)
+    uint.U256.parse_hex(if s.starts_with("0x") && s.len() > 2 { s[2..].clone() } else { "0" }) ?? fail broken(key)
+}
+
+priv fn small_in(v: std.json.Value, key: str) -> u64 fails { Stop } { number_in(v, key)?.to_u64_checked() ?? fail broken(key) }
+
+/// The first block's header, from the names that the tests give to its fields
+priv fn read_first_header(v: std.json.Value) -> rpc.Header fails { Stop } {
+    rpc.Header {
+        parent_hash: number_in(v, "parentHash")?, ommers_hash: number_in(v, "uncleHash")?, coinbase: number_in(v, "coinbase")?,
+        state_root: number_in(v, "stateRoot")?, transactions_root: number_in(v, "transactionsTrie")?,
+        receipts_root: number_in(v, "receiptTrie")?, bloom: rpc.read_data(text_in(v, "bloom") ?? "?") ?? fail broken("bloom"),
+        difficulty: number_in(v, "difficulty")?, number: small_in(v, "number")?, gas_limit: small_in(v, "gasLimit")?,
+        gas_used: small_in(v, "gasUsed")?, timestamp: small_in(v, "timestamp")?,
+        extra: rpc.read_data(text_in(v, "extraData") ?? "?") ?? fail broken("extraData"), random: number_in(v, "mixHash")?,
+        nonce: small_in(v, "nonce")?, base_fee: .Some(number_in(v, "baseFeePerGas")?),
+        withdrawals_root: .Some(number_in(v, "withdrawalsRoot")?), blob_gas_used: .Some(small_in(v, "blobGasUsed")?),
+        excess_blob_gas: .Some(small_in(v, "excessBlobGas")?), beacon_root: .Some(number_in(v, "parentBeaconBlockRoot")?),
+        requests_hash: .Some(number_in(v, "requestsHash")?), access_list_hash: .None, slot: .None,
+    }
+}
+
+priv fn schedule_of(fork: str, config: std.json.Value) -> Option<evm.Schedule> fails { Stop } {
+    let known = match fork {
+        "Osaka" => evm.OSAKA
+        "BPO1" => evm.BPO1
+        "BPO2" => evm.BPO2
+        _ => return .None
+    }
+    // The tests may bring numbers of their own.
+    if rpc.member(config, "blobSchedule") is .Some(all) && rpc.member(all, fork) is .Some(it) {
+        return .Some(evm.Schedule {
+            target: small_in(it, "target")?, most: small_in(it, "max")?, fraction: small_in(it, "baseFeeUpdateFraction")?,
+        })
+    }
+    .Some(known)
+}
+
+/// The rules of a network such as "Osaka" or "BPO1ToBPO2AtTime15k", or nothing if it has other forks
+fn network_of(name: str, config: std.json.Value) -> Option<rpc.Network> fails { Stop } {
+    let n = rpc.Network { chain_id: small_in(config, "chainid")?, blobs: [] }
+    let parts = name.split("AtTime")
+    let forks = parts[0].split("To")
+    if forks.len() != parts.len() || forks.len() > 2 { return .None }
+    n.blobs.push(rpc.Blobs { from: 0, schedule: schedule_of(forks[0], config)? ?? return .None })
+    if forks.len() == 2 {
+        if !parts[1].ends_with("k") { return .None }
+        let from = std.num.parse_u64(parts[1][..parts[1].len() - 1]) ?? return .None
+        n.blobs.push(rpc.Blobs { from: from * 1000, schedule: schedule_of(forks[1], config)? ?? return .None })
+    }
+    .Some(move n)
+}
+
+const SECRET: [u8; 32] = [0x5a; 32]
+
+/// The node of a test, before its first block after the one it begins with
+fn open_node(it: std.json.Cursor) -> live.Node needs { std.sys.Fs } fails { Stop } {
+    let name = field(it, "network")?.as_str() ?? fail broken("network")
+    let network = network_of(name, value_of(field(it, "config")?)?)? ?? fail skipped("the fork $name")
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let world = try { live.read_accounts(value_of(field(it, "pre")?)?, mut codes, SECRET)? } catch {
+        live.BadGenesis { why } => fail broken(why)
+        it => fail it
+    }
+    let header = read_first_header(value_of(field(it, "genesisBlockHeader")?)?)?
+    let first = live.First { number: header.number, header: header.encode(), world: move world, codes: move codes }
+    try { live.Node.open("/node", live.Options { network: move network, secret: SECRET, extra: [] }, first)? } catch {
+        rpc.Unavailable { why } => fail failed("no node: $why")
+    }
+}
+
+/// Compares a proof with the root of the state: all that the client says of an account and its slots has to follow from it.
+priv fn check_proof(root: uint.U256, key: uint.U256, nodes: std.json.Value) -> Vec<u8> fails { Stop } {
+    let trie = mpt.Trie.new(root)
+    let next: u64 = 0
+    loop {
+        let missing = try {
+            if next != count_of(nodes) { let _ = trie.get(key)?; fail failed("a proof has more nodes than it needs") }
+            return if trie.get(key)? is .Some(value) { std.slice.to_vec(value) } else { [] }
+        } catch { Stop { verdict } => fail Stop { verdict }, it => it }
+        let node = one_of(nodes, next) ?? fail failed("a proof ends too early")
+        let bytes = rpc.read_data(node.as_str() ?? "?") ?? fail failed("a proof has a node that isn't data")
+        trie.reveal(missing, bytes) ?? fail failed("a proof has a wrong node")
+        next += 1
+    }
+}
+
+/// Compares the state after the head with the one that the test wants, account by account and with proofs.
+fn check_state(accounts: std.json.Cursor) needs { rpc.Chain, rpc.Desk } fails { Stop } {
+    let head = ask_for("eth_getBlockByNumber", "[\"latest\",false]")?
+    let root = number_in(head, "stateRoot")?
+    let all = accounts
+    loop {
+        let next = all.next_field() ?? fail broken("postState")
+        let .Some(one) = next else { break }
+        let address = one.key_str() ?? fail broken("postState")
+        let want = value_of(one.value)?
+        let keys: Vec<str> = []
+        let values: Vec<uint.U256> = []
+        if rpc.member(want, "storage") is .Some(slots) && slots is .Object { keys: names, .. } {
+            for i in 0..names.len() {
+                keys.push("\"${rpc.word(uint.U256.parse_hex(if names[i].len() > 2 { names[i][2..].clone() } else { "0" }) ?? fail broken("a slot"))}\"")
+                values.push(number_in(slots, names[i])?)
+            }
+        }
+        let got = ask_for("eth_getProof", "[\"$address\",[${std.text.join(keys, ",")}],\"latest\"]")?
+        for key in ["balance", "nonce"] {
+            // A step may name only some of them.
+            if rpc.member(want, key) is .Some(_) && number_in(got, key)? != number_in(want, key)? { fail failed("$key of $address is ${text_at(got, key)}, not ${text_at(want, key)}") }
+        }
+        let code = ask_for("eth_getCode", "[\"$address\",\"latest\"]")?
+        let code_bytes = rpc.read_data(code.as_str() ?? "?") ?? fail failed("eth_getCode gives no data")
+        if text_in(want, "code") is .Some(c) && !std.slice.eq(code_bytes, rpc.read_data(c) ?? fail broken("code")) { fail failed("the code of $address is another one") }
+
+        let key = state.account_key(number_in(got, "address")?)
+        let leaf = check_proof(root, key, rpc.member(got, "accountProof") ?? fail failed("no accountProof"))?
+        let storage_root = number_in(got, "storageHash")?
+        if !leaf.is_empty() {
+            let r = state.read_record(leaf) ?? fail failed("the proof's account can't be read")
+            if r.balance != number_in(got, "balance")? || r.nonce != small_in(got, "nonce")? || r.root != storage_root
+                || r.code != number_in(got, "codeHash")? || r.code != evm.keccak(code_bytes) {
+                fail failed("the proof of $address says something else")
+            }
+        }
+        let proofs = rpc.member(got, "storageProof") ?? fail failed("no storageProof")
+        if count_of(proofs) != values.len() { fail failed("another number of slots") }
+        for i in 0..values.len() {
+            let one = one_of(proofs, i) ?? fail failed("no slot")
+            if number_in(one, "value")? != values[i] { fail failed("slot ${keys[i]} of $address is ${text_at(one, "value")}, not ${rpc.quantity(values[i])}") }
+            if leaf.is_empty() { continue }
+            let slot = check_proof(storage_root, state.slot_key(number_in(one, "key")?), rpc.member(one, "proof") ?? fail failed("no proof"))?
+            let proved = if slot.is_empty() { uint.U256.ZERO } else { state.read_value(slot) ?? fail failed("a slot's proof can't be read") }
+            if proved != values[i] { fail failed("the proof of slot ${keys[i]} of $address says something else") }
+        }
+    }
+}
+
+/// Runs a test that has its payloads in a row.
+fn run_row(it: std.json.Cursor, node: std.sync.Shared<std.sync.Mutex<live.Node>>) needs { rpc.Chain, rpc.Desk } fails { Stop } {
+    let last = hash_of("latest")?
+    let all = field(it, "engineNewPayloads")?
+    let more = it.opt_field("syncPayload") ?? fail broken("syncPayload")
+    let is_done = false
+    while !is_done {
+        let next = all.next_elem() ?? fail broken("engineNewPayloads")
+        let entry = if next is .Some(some) { some } else {
+            is_done = true
+            more ?? break
+        }
+        let version = field(entry, "newPayloadVersion")?.as_str() ?? fail broken("newPayloadVersion")
+        let params = field(entry, "params")?
+        let hash = field(params.index(0) ?? fail broken("params"), "blockHash")?.as_str() ?? fail broken("blockHash")
+        let v = ask(.Engine, "engine_newPayloadV$version", raw_of(params)?)?
+        if (entry.opt_field("errorCode") ?? fail broken("errorCode")) is .Some(code) {
+            let want = value_of(code)?
+            let number = if want.as_str() is .Some(s) { std.num.parse_i64(s) ?? 0 } else { want.as_i64() ?? 0 }
+            if code_of(v) != number { fail failed("the payload gives error ${code_of(v)}, not $number: ${message_of(v)}") }
+            continue
+        }
+        if code_of(v) != 0 { fail failed("the payload gives error ${code_of(v)}: ${message_of(v)}") }
+        let status = v.get("result") ?? fail failed("no status")
+        let says = text_at(status, "status")
+        if says == "SYNCING" {
+            let why = std.sync.Shared.with_mutex(node) { mut n => n.last_unchecked() }
+            fail if why.is_empty() { failed("the payload is SYNCING") } else { skipped(why) }
+        }
+        let is_wrong = (entry.opt_field("validationError") ?? fail broken("validationError")) is .Some(_)
+        if says != (if is_wrong { "INVALID" } else { "VALID" }) {
+            fail failed("a payload is $says ${text_at(status, "validationError")}, but it should ${if is_wrong { "be" } else { "not be" }} invalid")
+        }
+        let latest = text_at(status, "latestValidHash")
+        if is_wrong {
+            if latest != last && latest != "null" { fail failed("latestValidHash is $latest, but the last valid block is $last") }
+            // An invalid block can't become the head.
+            let update = ask(.Engine, "engine_forkchoiceUpdatedV3", "[${choice(hash)},null]")?
+            let result = update.get("result") ?? fail failed("no answer to the choice of an invalid head")
+            let second = text_at(result.get("payloadStatus") ?? fail failed("no payloadStatus"), "status")
+            // Where the payload named another hash than the block's, the client has never heard of that hash.
+            if second != "INVALID" && !(second == "SYNCING" && latest == "null") { fail failed("an invalid block as the head is $second") }
+        } else {
+            if latest != hash { fail failed("latestValidHash of a valid block is $latest") }
+            let update = ask(.Engine, "engine_forkchoiceUpdatedV3", "[${choice(hash)},null]")?
+            let result = update.get("result") ?? fail failed("forkchoiceUpdated fails: ${message_of(update)}")
+            let second = result.get("payloadStatus") ?? fail failed("no payloadStatus")
+            if text_at(second, "status") != "VALID" || text_at(second, "latestValidHash") != hash { fail failed("a valid block can't become the head") }
+            last = hash
+        }
+        if hash_of("latest")? != last { fail failed("the head is another block than the last valid one") }
+    }
+    if last != (field(it, "lastblockhash")?.as_str() ?? "") && more is .None { fail failed("the last block is $last") }
+    if (it.opt_field("postState") ?? fail broken("postState")) is .Some(accounts) { check_state(accounts)? }
+}
+
+fn choice(head: str) -> str {
+    let zero = rpc.word(uint.U256.ZERO)
+    "{\"headBlockHash\":\"$head\",\"safeBlockHash\":\"$zero\",\"finalizedBlockHash\":\"$zero\"}"
+}

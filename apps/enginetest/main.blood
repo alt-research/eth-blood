@@ -1,0 +1,92 @@
+/// `enginetest [--only TEXT] [--all] PATH...`: runs the tests in these files and folders, and counts what comes of them.
+namespace enginetest
+
+struct Report {
+    passed: u64
+    failed: u64
+    skipped: u64
+    lines: Vec<str>
+}
+
+fn find_files(path: str, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.ends_with(".json") { found.push(path.clone()); return }
+    for entry in std.sys.Fs.list(path)? {
+        let next = "$path/${entry.name}"
+        if entry.kind is .Dir { find_files(next, mut found)? } else if next.ends_with(".json") { found.push(move next) }
+    }
+}
+
+priv fn judge(it: std.json.Cursor) -> Verdict needs { std.sys.Fs } {
+    provide { std.sys.MemFs } {
+        try {
+            let node = std.sync.Shared.new_mutex(open_node(it)?)
+            let verdict = provide { live.NodeChain(node), rpc.Desk.Live } {
+                try {
+                    if (it.opt_field("steps") ?? .None) is .Some(steps) { run_steps(it, steps)? } else { run_row(it, node)? }
+                    Verdict.Passed
+                } catch { Stop { verdict } => verdict }
+            }
+            std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+            verdict
+        } catch { Stop { verdict } => verdict }
+    }
+}
+
+fn run_file(path: str, only: str) -> Report needs { std.sys.Fs } {
+    let r = Report { passed: 0, failed: 0, skipped: 0, lines: [] }
+    let text = std.sys.Fs.read(path) ?? {
+        r.failed = 1
+        r.lines.push("FAILED $path: it can't be read")
+        return r
+    }
+    let all = std.json.Cursor.new(text)
+    loop {
+        let next = all.next_field() ?? {
+            r.failed += 1
+            r.lines.push("FAILED $path: this isn't JSON")
+            break
+        }
+        let .Some(one) = next else { break }
+        let name = one.key_str() ?? "?"
+        if !only.is_empty() && !name.contains(only) && !path.contains(only) { continue }
+        match judge(one.value) {
+            .Passed => r.passed += 1
+            .Failed(why) => { r.failed += 1; r.lines.push("FAILED $name: $why") }
+            .Skipped(why) => { r.skipped += 1; r.lines.push("skipped $name: $why") }
+        }
+    }
+    r
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? {} }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files: Vec<str> = []
+        let only = ""
+        let is_all = false
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--only" && i + 1 < args.len() { only = args[i + 1].clone(); i += 2; continue }
+            if args[i] == "--all" { is_all = true; i += 1; continue }
+            try { find_files(args[i], mut files)? } catch {
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("enginetest: $path: $kind"); return 2 }
+            }
+            i += 1
+        }
+        if files.is_empty() { std.sys.Stdio.eprintln("usage: enginetest [--only TEXT] [--all] PATH..."); return 2 }
+        let start = std.sys.Clock.now()
+        let reports = std.tasks.par_map_dynamic(files, 1) { path => run_file(path, only) }
+        let sum = Report { passed: 0, failed: 0, skipped: 0, lines: [] }
+        for r in reports {
+            sum.passed += r.passed
+            sum.failed += r.failed
+            sum.skipped += r.skipped
+            for line in r.lines { if is_all || line.starts_with("FAILED") { say(line) } }
+        }
+        let seconds = (std.sys.Clock.now() - start) / 1_000_000_000
+        say("${sum.passed} passed, ${sum.failed} failed, ${sum.skipped} skipped, ${files.len()} files, $seconds s")
+        if sum.failed == 0 && sum.passed > 0 { 0 } else { 1 }
+    }
+}

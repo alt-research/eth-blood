@@ -1,0 +1,191 @@
+/// Tests of reorganizations: a tree of blocks, and steps that say what a client may answer. Where the specification leaves a
+/// choice, the next steps depend on the answer.
+namespace enginetest
+
+/// The blocks of a test by their names. Some are built by the client on the way.
+priv struct Book {
+    names: Vec<str>
+    hashes: Vec<str>
+    /// The parameters of `newPayload`
+    params: Vec<str>
+    /// What the client called the payload that it was last told to build
+    order: str
+}
+
+priv fn Book.hash(b: Book, name: str) -> str fails { Stop } {
+    if name == "zero" { return rpc.word(uint.U256.ZERO) }
+    if name == "null" { return "null" }
+    for i in 0..b.names.len() { if b.names[i] == name { return b.hashes[i].clone() } }
+    fail broken("no block $name")
+}
+
+/// The transaction that a step names by its block and its place there, as text
+priv fn Book.transaction(b: Book, v: std.json.Value) -> str fails { Stop } {
+    let name = text_in(v, "block") ?? fail broken("tx")
+    let index = std.num.parse_u64(text_in(v, "index") ?? "?") ?? fail broken("tx")
+    for i in 0..b.names.len() {
+        if b.names[i] != name { continue }
+        let params = std.json.decode_value_bytes(b.params[i], 64) ?? fail broken("params")
+        let payload = one_of(params, 0) ?? fail broken("params")
+        let list = rpc.member(payload, "transactions") ?? fail broken("transactions")
+        let raw = one_of(list, index) ?? fail broken("no transaction $index in $name")
+        return raw.as_str() ?? fail broken("tx")
+    }
+    fail broken("no block $name")
+}
+
+priv fn transaction_hash(raw: str) -> str fails { Stop } { rpc.word(evm.keccak(rpc.read_data(raw) ?? fail broken("tx"))) }
+
+fn run_steps(it: std.json.Cursor, steps: std.json.Cursor) needs { rpc.Chain, rpc.Desk } fails { Stop } {
+    let book = Book { names: ["genesis"], hashes: [hash_of("earliest")?], params: ["[]"], order: "null" }
+    let blocks = field(it, "blocks")?
+    loop {
+        let next = blocks.next_field() ?? fail broken("blocks")
+        let .Some(one) = next else { break }
+        let params = field(field(one.value, "payload")?, "params")?
+        book.names.push(one.key_str() ?? fail broken("blocks"))
+        book.hashes.push(field(params.index(0) ?? fail broken("params"), "blockHash")?.as_str() ?? fail broken("blockHash"))
+        book.params.push(raw_of(params)?)
+    }
+    walk(value_of(steps)?, mut book, "")?
+}
+
+priv fn walk(steps: std.json.Value, mut book: Book, way: str) needs { rpc.Chain, rpc.Desk } fails { Stop } {
+    for i in 0..count_of(steps) {
+        let step = one_of(steps, i) ?? fail broken("steps")
+        let kind = text_in(step, "type") ?? fail broken("type")
+        let here = "$way/$i $kind"
+        let taken = match kind {
+            "newPayload" => {
+                let name = text_in(step, "block") ?? fail broken("block")
+                let at: u64 = 0
+                while at < book.names.len() && book.names[at] != name { at += 1 }
+                if at == book.names.len() { fail broken("no block $name") }
+                let v = ask(.Engine, "engine_newPayloadV4", book.params[at])?
+                choose(step, v, .None, book, "$here $name")?
+            }
+            "forkchoiceUpdated" => {
+                let state = "{\"headBlockHash\":\"${book.hash(text_in(step, "head") ?? "?")?}\",\"safeBlockHash\":\"${book.hash(text_in(step, "safe") ?? "?")?}\",\"finalizedBlockHash\":\"${book.hash(text_in(step, "finalized") ?? "?")?}\"}"
+                let attributes = if rpc.member(step, "payloadAttributes") is .Some(a) { std.json.encode(a) } else { "null" }
+                let before = hash_of("latest")?
+                let v = ask(.Engine, "engine_forkchoiceUpdatedV${text_in(step, "version") ?? "3"}", "[$state,$attributes]")?
+                if rpc.member(v, "result") is .Some(result) { book.order = text_at(result, "payloadId") }
+                choose(step, v, .Some(before), book, "$here ${text_in(step, "head") ?? ""}")?
+            }
+            _ => {
+                look(step, kind, mut book, here)?
+                ""
+            }
+        }
+        if rpc.member(step, "branches") is .Some(all) && rpc.member(all, taken) is .Some(next) { walk(next, mut book, "$here:$taken")? }
+    }
+}
+
+/// Which of the answers that the test allows this one is
+priv fn choose(
+    step: std.json.Value, v: std.json.Value, before: Option<str>, book: Book, here: str,
+) -> str needs { rpc.Chain, rpc.Desk } fails { Stop } {
+    let all = rpc.member(step, "expect") ?? fail broken("expect")
+    let result = v.get("result") ?? std.json.Value.Null
+    let status = if before is .Some(_) { result.get("payloadStatus") ?? std.json.Value.Null } else { result.clone() }
+    for i in 0..count_of(all) {
+        let want = one_of(all, i) ?? fail broken("expect")
+        let id = text_in(want, "id") ?? fail broken("id")
+        if text_in(want, "errorCode") is .Some(code) {
+            if code_of(v) == (std.num.parse_i64(code) ?? 0) { return id }
+            continue
+        }
+        if code_of(v) != 0 || text_at(status, "status") != text_at(want, "status") { continue }
+        if text_in(want, "latestValidHash") is .Some(name) && text_at(status, "latestValidHash") != book.hash(name)? { continue }
+        if text_in(want, "payloadId") is .Some(is_there) && (text_at(result, "payloadId") == "null") != (is_there == "null") { continue }
+        if rpc.member(want, "headMoved") is .Some(moved) && before is .Some(old) {
+            if (hash_of("latest")? != old) != (moved.as_bool() ?? false) { continue }
+        }
+        return id
+    }
+    fail failed("$here: ${if code_of(v) != 0 { "error ${code_of(v)} ${message_of(v)}" } else { std.json.encode(result) }}, but the test allows only ${std.json.encode(all)}")
+}
+
+/// Steps that only look, or that have one right answer
+priv fn look(
+    step: std.json.Value, kind: str, mut book: Book, here: str,
+) needs { rpc.Chain, rpc.Desk } fails { Stop } {
+    match kind {
+        "assertHead" => {
+            for which in ["latest", "safe", "finalized"] {
+                let .Some(name) = text_in(step, which) else { continue }
+                let got = hash_of(which)?
+                if got != book.hash(name)? { fail failed("$here: $which is $got, not $name") }
+            }
+        }
+        "assertCanonical" => {
+            let blocks = rpc.member(step, "blocks") ?? fail broken("blocks")
+            let .Object { keys, .. } = blocks else { fail broken("blocks") }
+            for i in 0..keys.len() {
+                let name = text_in(blocks, keys[i]) ?? "null"
+                let got = hash_of(keys[i])?
+                if got != book.hash(name)? { fail failed("$here: block ${keys[i]} is $got, not $name") }
+            }
+        }
+        "assertLogs" => {
+            let address = text_in(step, "address") ?? fail broken("address")
+            let logs = ask_for("eth_getLogs", "[{\"address\":\"$address\",\"fromBlock\":\"${text_in(step, "fromBlock") ?? "earliest"}\",\"toBlock\":\"${text_in(step, "toBlock") ?? "latest"}\"}]")?
+            let names = rpc.member(step, "blocks") ?? fail broken("blocks")
+            if count_of(logs) != count_of(names) { fail failed("$here: ${count_of(logs)} logs, not ${count_of(names)}") }
+            for i in 0..count_of(logs) {
+                let log = one_of(logs, i) ?? fail broken("logs")
+                let name = one_of(names, i) ?? fail broken("blocks")
+                if text_at(log, "blockHash") != book.hash(name.as_str() ?? "?")? { fail failed("$here: log $i is of another block") }
+            }
+        }
+        "assertReceipt" => {
+            let hash = transaction_hash(book.transaction(rpc.member(step, "tx") ?? fail broken("tx"))?)?
+            let receipt = ask_for("eth_getTransactionReceipt", "[\"$hash\"]")?
+            let want = if text_in(step, "block") is .Some(name) { book.hash(name)? } else { "null" }
+            if text_at(receipt, "blockHash") != want { fail failed("$here: the receipt is of block ${text_at(receipt, "blockHash")}, not $want") }
+        }
+        "assertTxStatus" => {
+            let hash = transaction_hash(book.transaction(rpc.member(step, "tx") ?? fail broken("tx"))?)?
+            let tx = ask_for("eth_getTransactionByHash", "[\"$hash\"]")?
+            let is = if tx.is_null() { "dropped" } else if text_at(tx, "blockHash") == "null" { "pending" } else { "included" }
+            let list = rpc.member(step, "expect") ?? fail broken("expect")
+            let is_right = false
+            for i in 0..count_of(list) { if one_of(list, i) is .Some(one) && (one.as_str() ?? "") == is { is_right = true } }
+            if !is_right { fail failed("$here: the transaction is $is") }
+            if text_in(step, "includedIn") is .Some(name) && text_at(tx, "blockHash") != book.hash(name)? {
+                fail failed("$here: the transaction is in another block")
+            }
+        }
+        "assertState" => {
+            let accounts = rpc.member(step, "accounts") ?? fail broken("accounts")
+            check_state(std.json.Cursor.new(std.json.encode(accounts)))?
+        }
+        "sendRawTransaction" => {
+            let raw = book.transaction(rpc.member(step, "tx") ?? fail broken("tx"))?
+            let v = ask(.Public, "eth_sendRawTransaction", "[\"$raw\"]")?
+            if code_of(v) != 0 { fail failed("$here: ${message_of(v)}") }
+        }
+        "getPayload" => {
+            let v = ask(.Engine, "engine_getPayloadV${text_in(step, "version") ?? "5"}", "[\"${book.order}\"]")?
+            let .Some(built) = rpc.member(v, "result") else { fail failed("$here: ${message_of(v)}") }
+            let payload = rpc.member(built, "executionPayload") ?? fail failed("$here: no payload")
+            if text_at(payload, "parentHash") != book.hash(text_in(step, "parent") ?? "?")? { fail failed("$here: another parent") }
+            let list = rpc.member(payload, "transactions") ?? fail failed("$here: no transactions")
+            let sent: Vec<str> = []
+            for i in 0..count_of(list) { if one_of(list, i) is .Some(one) { sent.push(one.as_str() ?? "") } }
+            for (key, want) in [("transactionsInclude", true), ("transactionsExclude", false)] {
+                let .Some(some) = rpc.member(step, key) else { continue }
+                for i in 0..count_of(some) {
+                    let raw = book.transaction(one_of(some, i) ?? fail broken(key))?
+                    if sent.contains(raw) != want { fail failed("$here: $key isn't kept") }
+                }
+            }
+            // The order that these tests make has this root.
+            let root = "0x00000000000000000000000000000000000000000000000000000000000beac0"
+            book.names.push(text_in(step, "bind") ?? fail broken("bind"))
+            book.hashes.push(text_at(payload, "blockHash"))
+            book.params.push("[${std.json.encode(payload)},[],\"$root\",${std.json.encode(rpc.member(built, "executionRequests") ?? fail failed("$here: no requests"))}]")
+        }
+        _ => fail skipped("this runner doesn't know the step $kind")
+    }
+}
