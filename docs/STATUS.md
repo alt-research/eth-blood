@@ -54,7 +54,7 @@ All of this passes with programs built with and without `--lto full`, but for th
 
 Not done: nobody has audited `pkg/bn254`, `pkg/p256` and `pkg/inverse`. eth-rattle's contracts and these share some ideas, though no code, so a mistake in such an idea could be in both. The official tests and the EVM's plain code are the check against that.
 
-Open: the tests of `pkg/p256` don't notice if one of nine checks of its input or result is taken out. [CRYPTO.md](CRYPTO.md) has more.
+Open: the tests of `pkg/p256` don't notice if one of eight checks of its input or result is taken out. [CRYPTO.md](CRYPTO.md) has more.
 
 ## Amsterdam
 
