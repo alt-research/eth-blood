@@ -1,0 +1,65 @@
+/// The longest messages of other nodes. The tests have plain numbers, not the names of the limits, so whoever changes one has to change its
+/// test too.
+namespace wire
+
+/// Leaves whose keys rise, each with the shortest value that counts
+priv fn many_leaves(count: u64, value: u8) -> Vec<Leaf> {
+    let all: Vec<Leaf> = []
+    for i in 0..count {
+        let key: [u8; 32] = [0; 32]
+        std.bytes.store_u64_be_slice(mut key, 0, i)
+        all.push(Leaf { key, value: [value] })
+    }
+    all
+}
+
+priv fn takes_accounts(leaves: u64, proof: Vec<Vec<u8>>) -> bool {
+    let bytes = Accounts { id: 1, leaves: many_leaves(leaves, 0xc0), proof: proof.clone() }.encode()
+    try { Accounts.decode(bytes)?.leaves.len() == leaves } catch { Bad { .. } => false }
+}
+
+/// So many slots of two accounts
+priv fn takes_slots(first: u64, second: u64, proof: Vec<Vec<u8>>) -> bool {
+    let bytes = Slots { id: 1, accounts: [many_leaves(first, 1), many_leaves(second, 1)], proof: proof.clone() }.encode()
+    try { Slots.decode(bytes)?.accounts.len() == 2 } catch { Bad { .. } => false }
+}
+
+test "131,072 parts of a state in one answer, with 130 nodes of up to 1024 bytes as their proof" {
+    assert takes_accounts(131_072, []) && !takes_accounts(131_073, [])
+    assert takes_slots(131_000, 72, []) && !takes_slots(131_000, 73, [])
+    let node: Vec<u8> = Vec.filled(1024, 7u8)
+    let long: Vec<u8> = Vec.filled(1025, 7u8)
+    let proof: Vec<Vec<u8>> = [node.clone() for _ in 0..130]
+    assert takes_accounts(1, proof) && takes_slots(1, 1, proof)
+    proof.push(move node)
+    assert !takes_accounts(1, proof) && !takes_slots(1, 1, proof)
+    assert !takes_accounts(1, [long.clone()]) && !takes_slots(1, 1, [long.clone()])
+}
+
+test "a record of 300 bytes and a packet of 1280, each right but for its length" {
+    provide { testcurve.Slow } {
+        let key = key_of(KEY_A)?
+        for (size, is_right) in [(300u64, true), (301, false)] {
+            let entries: Vec<Entry> = [entry("id", std.bytes.of_str("v4")), entry("secp256k1", std.slice.to_vec(keys.shorten(key.public)))]
+            let r = Record { number: 1, entries: move entries, signature: [0; 64], public: key.public }
+            r.entries.push(entry("zz", [7]))
+            for more in 100..200u64 { if r.encode().len() < size { r.entries[2] = entry("zz", Vec.filled(more, 7u8)) } }
+            let signature = key.sign(std.crypto.keccak256(as_list(content(1, r.entries)))).get()?
+            r.signature = keys.take_64(signature)
+            let bytes = r.encode()
+            assert bytes.len() == size
+            assert (try { Record.decode(bytes)?.number == 1 } catch { Bad { .. } => false }) == is_right
+        }
+        for (size, is_right) in [(1280u64, true), (1281, false)] {
+            // What comes after the items that are known doesn't count (EIP-8).
+            let body: Vec<u8> = [3]
+            body.append_copy(content_of(Packet.FindNode { target: key.public, until: 5 }))
+            body.append_copy(Vec.filled(size - 97 - body.len(), 0u8))
+            let signature = key.sign(std.crypto.keccak256(body)).get()?
+            let rest = join(signature, body)
+            let bytes = join(std.crypto.keccak256(rest), rest)
+            assert bytes.len() == size
+            assert (try { Received.decode(bytes)?.public == key.public } catch { Bad { .. } => false }) == is_right
+        }
+    }
+}
