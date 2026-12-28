@@ -366,8 +366,14 @@ def compare(one_url, other_url, start, states):
                 both("transactions", "eth_getTransactionByHash", t["hash"])
                 both("single receipts", "eth_getTransactionReceipt", t["hash"])
     some = [a for a, _ in accounts.most_common(60)] + dice.sample(list(accounts), min(states, len(accounts)))
+
+    def lately():
+        """A block whose state both still have, also when this takes long"""
+        head = int(one(urls[0], "eth_blockNumber"), 16)
+        return hex(dice.randrange(max(start, head - 100), min(last, head) + 1)) if head - 100 <= last else hex(head - 2)
+
     for a in some:
-        n = hex(dice.randrange(max(start, last - 100), last + 1))
+        n = lately()
         slots = [hex(i) for i in range(22)] if a in places else ["0x0"]
         both("accounts and slots with proofs", "eth_getProof", a, slots, n, key=lambda p: {**p, "accountProof": sorted(p["accountProof"])})
         both("codes", "eth_getCode", a, n)
@@ -375,7 +381,7 @@ def compare(one_url, other_url, start, states):
         both("numbers of transactions", "eth_getTransactionCount", a, n)
     rich = hexed(address(1))
     for a, data in places.items():
-        n = hex(dice.randrange(max(start, last - 100), last + 1))
+        n = lately()
         both("calls", "eth_call", {"from": rich, "to": a, "input": data}, n)
         both("estimates of gas", "eth_estimateGas", {"from": rich, "to": a, "input": data}, n)
     for n in (last, last - 7):

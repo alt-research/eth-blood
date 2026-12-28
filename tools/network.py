@@ -95,7 +95,15 @@ def rich_addresses():
     return ["0x" + keccak(b"".join(x.to_bytes(32, "big") for x in times(k)))[12:].hex() for k in range(1, RICH + 1)]
 
 
-def make(folder, nodes, slot_ms, program):
+def enode(i, ip):
+    """The name of node i's execution client. The key behind it is just the number 0xEB00 + i."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from drive import times
+
+    return "enode://%s@%s:30303" % (b"".join(x.to_bytes(32, "big") for x in times(0xEB00 + i)).hex(), ip)
+
+
+def make(folder, nodes, slot_ms, program, alone):
     os.makedirs(folder + "/config")
     os.makedirs(folder + "/genesis")
     parts = [dict(zip(("el", "cl", "validators"), n.split("/"))) for n in nodes]
@@ -137,7 +145,7 @@ def make(folder, nodes, slot_ms, program):
         f.write("0x" + secrets.token_hex(32))
     shutil.copy(program, folder + "/ethblood")
     with open(folder + "/net.json", "w") as f:
-        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms}, f)
+        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone}, f)
     docker("network", "create", NETWORK)
     print("begins in %d s" % (begin - time.time()))
 
@@ -171,13 +179,23 @@ class Network:
     def command(self, i, part):
         node, fee = self.nodes[i - 1], "0x" + "%040x" % (0xEB00 + i)
         kind = node["el"] if part == "el" else node["cl"]
+        if part == "el":
+            others = [] if self.alone else [enode(k, self.ip(k)) for k in range(1, len(self.nodes) + 1) if k != i]
         if kind == "ethblood":
-            return kind, ["/net/ethblood", "--genesis", "/net/genesis/metadata/genesis.json", "--folder", "/own/data", "--jwt-secret", "/net/jwt.hex"]
+            os.makedirs("%s/%d/el/data" % (self.folder, i), exist_ok=True)
+            with open("%s/%d/el/data/node.key" % (self.folder, i), "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+                f.write("%064x" % (0xEB00 + i))
+            return kind, [
+                "/net/ethblood", "--genesis", "/net/genesis/metadata/genesis.json", "--folder", "/own/data", "--jwt-secret", "/net/jwt.hex",
+                "--discovery", "off", "--listen", "0.0.0.0:30303", "--public", self.ip(i),
+            ] + (["--peers", ",".join(others)] if others else [])
         if kind == "geth":
+            with open("%s/%d/el/geth.toml" % (self.folder, i), "w") as f:
+                f.write("[Node.P2P]\nStaticNodes = %s\n" % json.dumps(others))
             return kind, [
                 "--override.genesis=/net/genesis/metadata/genesis.json", "--datadir=/own/data", "--syncmode=full", "--gcmode=archive", "--http",
-                "--http.api=engine,net,eth,web3,debug,txpool", "--authrpc.jwtsecret=/net/jwt.hex", "--nodiscover", "--maxpeers=0", "--bootnodes=",
-                "--miner.gasprice=1", "--rpc.allow-unprotected-txs", "--nat=none",
+                "--http.api=admin,net,eth,web3,debug,txpool", "--authrpc.jwtsecret=/net/jwt.hex", "--nodiscover", "--config=/own/geth.toml",
+                "--nodekeyhex=%064x" % (0xEB00 + i), "--maxpeers=%d" % (0 if self.alone else 25), "--bootnodes=", "--miner.gasprice=1", "--rpc.allow-unprotected-txs", "--nat=none",
             ]
         if kind == "lighthouse" and part == "cl":
             ip, enrs = self.ip(i), self.enrs(i)
@@ -188,7 +206,7 @@ class Network:
                 "--enr-quic-port=9001", "--enable-private-discovery", "--execution-endpoints=http://127.0.0.1:8551", "--jwt-secrets=/net/jwt.hex",
                 "--suggested-fee-recipient=" + fee, "--supernode", "--allow-insecure-genesis-sync", "--ignore-ws-check",
                 # Without this, Lighthouse gives no block up to the finalized one to its execution client, which should get those by itself.
-                *(["--disable-optimistic-finalized-sync"] if node["el"] == "ethblood" else []),
+                *(["--disable-optimistic-finalized-sync"] if self.alone else []),
             ] + (["--boot-nodes=" + ",".join(enrs)] if enrs else [])
         if kind == "lighthouse":
             return kind, [
@@ -231,10 +249,12 @@ class Network:
             line = "%d %s/%s: %s" % (i, node["el"], node["cl"], " ".join(sorted(x[6:] for x in up)))
             base = 20000 + 1000 * i
             try:
-                ask = json.dumps([{"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [w, False]} for w in ("latest", "safe", "finalized")])
+                ask = json.dumps([{"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [w, False]} for w in ("latest", "safe", "finalized")]
+                                 + [{"jsonrpc": "2.0", "id": 1, "method": "net_peerCount", "params": []}])
                 q = urllib.request.Request("http://127.0.0.1:%d" % (base + 545), ask.encode(), {"Content-Type": "application/json"})
-                got = [(b.get("result") or {}).get("number", "0x0") for b in fetch(q)]
-                line += " | blocks: head %d, safe %d, finalized %d" % tuple(int(x, 16) for x in got)
+                *got, peers = fetch(q)
+                got = [(b.get("result") or {}).get("number", "0x0") for b in got] + [peers["result"]]
+                line += " | blocks: head %d, safe %d, finalized %d, peers %d" % tuple(int(x, 16) for x in got)
             except OSError as why:
                 line += " | no JSON-RPC (%s)" % why
             try:
@@ -260,14 +280,16 @@ def main():
     p.add_argument("rest", nargs="*")
     p.add_argument("--slot-ms", type=int, default=3000)
     p.add_argument("--ethblood", default="ethblood")
+    p.add_argument("--alone", action="store_true", help="the execution clients don't know each other")
     a = p.parse_args()
     folder = os.path.abspath(a.folder)
     if a.what == "make":
-        return make(folder, a.rest, a.slot_ms, a.ethblood)
+        return make(folder, a.rest, a.slot_ms, a.ethblood, a.alone)
     net = Network(folder)
     if a.what == "start":
-        for i in [int(x) for x in a.rest] or range(1, len(net.nodes) + 1):
+        for i in range(1, len(net.nodes) + 1):
             net.box(i)
+        for i in [int(x) for x in a.rest] or range(1, len(net.nodes) + 1):
             for part in ("el", "cl", "vc"):
                 net.start(i, part)
                 # The next node wants to know the address of this one's consensus client.
