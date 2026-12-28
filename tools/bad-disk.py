@@ -226,7 +226,7 @@ def one_case(program, chain, top, number, kind, turn, dice):
         found = re.search(r"goes on from block (\d+), (0x[0-9a-f]{64})", client.said())
         at = chain.at.get(found[2], -1) if found else None
         if at is None or at < last:
-            wrong.append("a new start says %s, and block %d was chosen" % (client.said().split("\n")[:1], last + 1))
+            wrong.append("a new start says %s, and block %d was chosen" % (client.said().split("\n")[:2], last + 1))
         client.stop(signal.SIGKILL)
         cut = folder + "/cut2"
         gone_later, _ = cut_power(client, log, cut)
