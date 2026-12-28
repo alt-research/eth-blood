@@ -1,0 +1,64 @@
+/// A look at the whole database: whether the flat tables, the tries and the root say the same
+namespace store
+
+priv fn word_at(bytes: [u8], from: u64) -> uint.U256 {
+    let word: [u8; 32] = [0; 32]
+    for i in 0..32 { word[i] = bytes[from + i] }
+    uint.U256.from_be_bytes(word)
+}
+
+/// A trie of these leaves, made anew. It says which nodes there are, and what the root is.
+priv fn whole_trie(leaves: Vec<(uint.U256, Vec<u8>)>) -> (uint.U256, Vec<mpt.Written>) fails { mpt.Missing } {
+    let trie = mpt.Trie.new(mpt.EMPTY_ROOT)
+    for (key, value) in leaves {
+        // Nothing can be missing in a trie that began empty.
+        trie.set(key, value.clone())?
+    }
+    let root = trie.seal()
+    (root, trie.take_written())
+}
+
+/// Compares everything that belongs to the state. Gives what is wrong, or nothing if all is right. It takes as much memory
+/// as the whole state, so it is for tests and small networks.
+pub fn Store.examine(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
+    let accounts: Vec<(uint.U256, Vec<u8>)> = []
+    let _ = s.db.scan_prefix_each([0x61]) { key, value =>
+        accounts.push((word_at(key, 1), std.slice.to_vec(value)))
+    }?
+    let nodes: u64 = 0
+    let slots: u64 = 0
+    for (key, bytes) in accounts {
+        let record = try { state.read_record(bytes)? } catch { evm.NotRlp { } => return .Some("an account's bytes") }
+        let own: Vec<(uint.U256, Vec<u8>)> = []
+        let _ = s.db.scan_prefix_each(word_key(0x73, key)) { place, value =>
+            own.push((word_at(place, 33), std.slice.to_vec(value)))
+        }?
+        slots += own.len()
+        let (root, written) = try { whole_trie(own)? } catch { _ => return .Some("a new trie") }
+        if root != record.root { return .Some("the root of an account's slots") }
+        nodes += written.len()
+        for node in written {
+            let has = s.db.get(node_key(.Some(key), node.place))? ?? []
+            if !std.slice.eq(has, node.bytes) { return .Some("a node of an account's slots") }
+        }
+        if record.code != state.NO_CODE {
+            let code = s.db.get(code_key(record.code))? ?? []
+            if evm.keccak(code) != record.code { return .Some("a code") }
+        }
+    }
+    let (root, written) = try { whole_trie(accounts)? } catch { _ => return .Some("a new trie") }
+    if root != s.head.root { return .Some("the root of the state") }
+    nodes += written.len()
+    for node in written {
+        let has = s.db.get(node_key(.None, node.place))? ?? []
+        if !std.slice.eq(has, node.bytes) { return .Some("a node of the accounts") }
+    }
+    // Nothing may be there that nothing leads to.
+    let all_nodes: u64 = 0
+    let all_slots: u64 = 0
+    for table in b"AS" { let _ = s.db.scan_prefix_each([table]) { _, _ => { all_nodes += 1 } }? }
+    let _ = s.db.scan_prefix_each([0x73]) { _, _ => { all_slots += 1 } }?
+    if all_nodes != nodes { return .Some("$all_nodes nodes, not $nodes") }
+    if all_slots != slots { return .Some("$all_slots slots, not $slots") }
+    .None
+}

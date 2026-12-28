@@ -1,0 +1,261 @@
+/// The state after one block, on disk
+namespace store
+
+/// The database lacks something that it has to have, or has something that can't be right.
+@derive(Copy, Eq, Show)
+pub struct Broken { pub what: What }
+
+@derive(Copy, Eq, Show)
+pub enum What { Head, Account, Slot, Code, Node, Header, Block, Changes, Root }
+
+/// The root of the state is another one than the block says. Nothing has been written.
+@derive(Copy, Eq, Show)
+pub struct OtherRoot { pub root: uint.U256 }
+
+/// The block whose state is here
+@derive(Copy, Eq, Show)
+pub struct Head { pub hash: uint.U256, pub number: u64, pub root: uint.U256 }
+
+const VERSION: u64 = 1
+
+/// Beyond this many nodes the trie in memory starts again from its root. A node takes 200 bytes and what its value takes.
+const MOST_NODES: u64 = 0x40_0000
+
+pub linear struct Store {
+    priv db: kv.KvDb
+    /// What is known of the trie of accounts
+    priv trie: mpt.Trie
+    priv head: Head
+}
+
+/// Opens the database in this folder, or makes one. A new one has no state until `Store.begin`.
+pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let db = kv.KvDb.open_with(dir, config)?
+    let head = try { read_head(mut db)? } catch { it => { db.close_quiet(); fail it } }
+    Store { db: move db, trie: mpt.Trie.new(head.root), head }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } fails { kv.Error } {
+    let Store { db, trie: _, head: _ } = move s
+    db.close()?
+}
+
+pub fn Store.close_quiet(move s: Store) needs { std.sys.Fs } {
+    let Store { db, trie: _, head: _ } = move s
+    db.close_quiet()
+}
+
+priv fn read_head(mut db: kv.KvDb) -> Head needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let .Some(bytes) = db.get(head_key())? else {
+        return Head { hash: uint.U256.ZERO, number: 0, root: mpt.EMPTY_ROOT }
+    }
+    try {
+        let i = evm.read_list(bytes)?
+        if i.len() != 4 || evm.read_u64(bytes, i[0])? != VERSION { fail evm.NotRlp { } }
+        Head {
+            hash: evm.read_exactly(bytes, i[1], 32)?, number: evm.read_u64(bytes, i[2])?,
+            root: evm.read_exactly(bytes, i[3], 32)?,
+        }
+    } catch { evm.NotRlp { } => fail Broken { what: .Head } }
+}
+
+priv fn encode_head(head: Head) -> Vec<u8> {
+    let fields: Vec<u8> = []
+    evm.push_number(mut fields, uint.U256.from_u64(VERSION))
+    evm.push_word(mut fields, head.hash)
+    evm.push_number(mut fields, uint.U256.from_u64(head.number))
+    evm.push_word(mut fields, head.root)
+    evm.as_list(fields)
+}
+
+pub fn Store.head(s: Store) -> Head { s.head }
+
+/// Whether there is no state here yet
+pub fn Store.is_new(s: Store) -> bool { s.head.hash.is_zero() }
+
+pub fn Store.account(mut s: Store, address: uint.U256) -> Option<state.Record>
+    needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let .Some(bytes) = s.db.get(account_key(state.account_key(address)))? else { return .None }
+    try { .Some(state.read_record(bytes)?) } catch { evm.NotRlp { } => fail Broken { what: .Account } }
+}
+
+pub fn Store.slot(mut s: Store, address: uint.U256, key: uint.U256) -> uint.U256
+    needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let at = slot_key(state.account_key(address), state.slot_key(key))
+    let .Some(bytes) = s.db.get(at)? else { return uint.U256.ZERO }
+    try { state.read_value(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Slot } }
+}
+
+/// The code with this hash
+pub fn Store.code(mut s: Store, hash: uint.U256) -> Vec<u8> needs { std.sys.Fs } fails { kv.Error, Broken } {
+    if hash == state.NO_CODE { return [] }
+    s.db.get(code_key(hash))? ?? fail Broken { what: .Code }
+}
+
+pub fn Store.header(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    s.db.get(header_key(hash))?
+}
+
+pub fn Store.block(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    s.db.get(block_key(hash))?
+}
+
+/// The block isn't one of those that lead to the block whose state is here, or it is too long ago.
+@derive(Copy, Eq, Show)
+pub struct NoState { }
+
+/// How many blocks `account_at` and `slot_at` go back at most
+const MOST_BACK: u64 = 1024
+
+/// Goes through the blocks from the last one down to the one after `hash`, and gives `each` what they changed.
+priv fn Store.each_since(mut s: Store, hash: uint.U256, each: |state.Changes| -> ())
+    needs { std.sys.Fs } fails { kv.Error, Broken, NoState } {
+    let bytes = s.header(hash)? ?? fail NoState { }
+    let number = try { evm.read_u64(bytes, evm.read_list(bytes)?[8])? } catch { _ => fail Broken { what: .Header } }
+    if s.hash_at(number)? != .Some(hash) || s.head.number - number > MOST_BACK { fail NoState { } }
+    let at = s.head.number
+    while at > number {
+        let one = s.hash_at(at)? ?? fail Broken { what: .Head }
+        each(s.changes_of(one)?)
+        at -= 1
+    }
+}
+
+/// The account as it was after a block, which has to be one of the last. The root in here isn't one to go on with.
+pub fn Store.account_at(mut s: Store, hash: uint.U256, address: uint.U256) -> Option<state.Record>
+    needs { std.sys.Fs } fails { kv.Error, Broken, NoState } {
+    let found = s.account(address)?
+    let key = state.account_key(address)
+    s.each_since(hash) { changes =>
+        for it in changes.accounts { if it.key == key { found = it.before } }
+    }?
+    found
+}
+
+/// The slot as it was after a block, which has to be one of the last
+pub fn Store.slot_at(mut s: Store, hash: uint.U256, address: uint.U256, slot: uint.U256) -> uint.U256
+    needs { std.sys.Fs } fails { kv.Error, Broken, NoState } {
+    let found = s.slot(address, slot)?
+    let account = state.account_key(address)
+    let key = state.slot_key(slot)
+    s.each_since(hash) { changes =>
+        for it in changes.accounts {
+            if it.key != account { continue }
+            for one in it.slots { if one.key == key { found = one.before } }
+        }
+    }?
+    found
+}
+
+/// The hash of the block with this number among those that lead to the block whose state is here
+pub fn Store.hash_at(mut s: Store, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let .Some(bytes) = s.db.get(number_key(number))? else { return .None }
+    if bytes.len() != 32 { fail Broken { what: .Head } }
+    let word: [u8; 32] = [0; 32]
+    for i in 0..32 { word[i] = bytes[i] }
+    .Some(uint.U256.from_be_bytes(word))
+}
+
+/// A block that goes onto the one whose state is here, or that is the first one. `header` and `block` are its bytes.
+pub struct Next { pub hash: uint.U256, pub number: u64, pub root: uint.U256, pub header: Vec<u8>, pub block: Vec<u8> }
+
+/// Writes the state after a block, and the block itself. If its root is another one than the block says, nothing is
+/// written.
+pub fn Store.put(mut s: Store, move changes: state.Changes, next: Next)
+    needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
+    let batch = kv.WriteBatch.new()
+    batch.put(header_key(next.hash), next.header)
+    batch.put(block_key(next.hash), next.block)
+    s.move_to(move changes, Head { hash: next.hash, number: next.number, root: next.root }, move batch, true)?
+}
+
+/// Goes back to the state before the last block. That block stays here, and so does what it changed.
+pub fn Store.back(mut s: Store) needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
+    let changes = s.changes_of(s.head.hash)?
+    let own = s.header_of(s.head.hash)?
+    let parent = s.header_of(own.parent_hash)?
+    let batch = kv.WriteBatch.new()
+    batch.delete(number_key(s.head.number))
+    s.move_to(changes.reverse(), Head { hash: own.parent_hash, number: parent.number, root: parent.state_root }, move batch, false)?
+}
+
+/// Goes on to a block that was here before and that comes after the one whose state is here.
+pub fn Store.again(mut s: Store, hash: uint.U256) needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
+    let changes = s.changes_of(hash)?
+    let own = s.header_of(hash)?
+    if own.parent_hash != s.head.hash { fail Broken { what: .Header } }
+    s.move_to(move changes, Head { hash, number: own.number, root: own.state_root }, kv.WriteBatch.new(), false)?
+}
+
+/// Whether the block is here, with what it changed
+pub fn Store.knows(mut s: Store, hash: uint.U256) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    s.db.contains(changes_key(hash))?
+}
+
+pub fn Store.header_of(mut s: Store, hash: uint.U256) -> evm.Header needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let bytes = s.header(hash)? ?? fail Broken { what: .Header }
+    try {
+        let at: u64 = 0
+        evm.read_header(bytes, evm.read_item(bytes, mut at, bytes.len())?)?
+    } catch { evm.NotRlp { } => fail Broken { what: .Header } }
+}
+
+priv fn Store.changes_of(mut s: Store, hash: uint.U256) -> state.Changes needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let bytes = s.db.get(changes_key(hash))? ?? fail Broken { what: .Changes }
+    try { state.read_changes(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Changes } }
+}
+
+priv fn read_node(mut db: kv.KvDb, owner: Option<uint.U256>, m: mpt.Missing) -> Vec<u8>
+    needs { std.sys.Fs } fails { kv.Error, Broken } {
+    db.get(node_key(owner, m.place))? ?? fail Broken { what: .Node }
+}
+
+/// Makes the changes, and says that the state is now the one after `to`: all of it at once, or nothing. If the block is
+/// new, its changes are written too.
+priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move batch: kv.WriteBatch, is_new: bool)
+    needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
+    // If anything fails, the trie in memory starts again from the old root.
+    let trie = std.mem.replace(mut s.trie, mpt.Trie.new(s.head.root))
+    let nodes: Vec<state.NodeChanges> = []
+    let root = try {
+        changes.apply(mut trie, mut nodes) { owner, m => read_node(mut s.db, owner, m)? }?
+    } catch {
+        mpt.BadNode { } => fail Broken { what: .Node }
+        state.Unfit { } => fail Broken { what: .Changes }
+        it => fail it
+    }
+    if root != to.root { fail OtherRoot { root } }
+    // Only now do the changes name the new roots of the slots.
+    if is_new { batch.put(changes_key(to.hash), changes.encode()) }
+
+    for it in changes.accounts {
+        if it.after is .Some(r) {
+            batch.put(account_key(it.key), r.encode())
+        } else {
+            batch.delete(account_key(it.key))
+        }
+        for slot in it.slots {
+            if slot.after.is_zero() {
+                batch.delete(slot_key(it.key, slot.key))
+            } else {
+                batch.put(slot_key(it.key, slot.key), state.encode_value(slot.after))
+            }
+        }
+    }
+    for code in changes.codes { batch.put(code_key(code.hash), code.bytes) }
+    // If a place is there twice, the database keeps the later one.
+    for some in nodes {
+        for node in some.nodes {
+            if node.bytes.is_empty() {
+                batch.delete(node_key(some.owner, node.place))
+            } else {
+                batch.put(node_key(some.owner, node.place), node.bytes)
+            }
+        }
+    }
+    batch.put(number_key(to.number), to.hash.to_be_bytes())
+    batch.put(head_key(), encode_head(to))
+    s.db.write_batch(batch)?
+    s.head = to
+    if trie.len() <= MOST_NODES { s.trie = move trie } else { s.trie = mpt.Trie.new(root) }
+}

@@ -1,0 +1,130 @@
+/// Puts blocks onto the state on disk, if they are valid.
+namespace chain
+
+/// How many blobs a block may have, from a time on
+@derive(Copy)
+pub struct Blobs { pub from: u64, pub schedule: evm.Schedule }
+
+/// The rules of a network. Before the first schedule there are other forks, which this client doesn't know.
+pub struct Network { pub chain_id: u64, pub blobs: Vec<Blobs> }
+
+pub fn Network.schedule_at(n: Network, timestamp: u64) -> Option<evm.Schedule> {
+    let found: Option<evm.Schedule> = .None
+    for it in n.blobs { if timestamp >= it.from { found = .Some(it.schedule) } }
+    found
+}
+
+/// The block isn't valid.
+@derive(Copy, Eq, Show)
+pub struct Invalid { pub why: evm.BadBlock }
+
+/// The block may be valid or not: it needs something that this client doesn't have. The state is as before.
+@derive(Copy, Eq, Show)
+pub enum NotChecked {
+    /// Precompiled contracts that the EVM doesn't have, a bit for each number
+    Contracts { missing: u64 }
+    /// A fork before Osaka
+    Fork
+    Parent
+}
+
+pub struct Chain {
+    pub network: Network
+    priv machine: evm.Machine
+    /// What `state.Part` needs
+    priv secret: [u8; 32]
+    /// The hashes of up to 256 blocks up to the one whose state is in the store, the last block's first
+    priv hashes: Vec<uint.U256>
+}
+
+pub fn Chain.new(move network: Network, secret: [u8; 32]) -> Chain {
+    Chain { network: move network, machine: evm.Machine.new(), secret, hashes: [] }
+}
+
+/// The hashes that a block after this one can ask for
+priv fn Chain.load_hashes(mut c: Chain, mut s: store.Store) needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+    let head = s.head()
+    if !c.hashes.is_empty() && c.hashes[0] == head.hash { return }
+    let hashes: Vec<uint.U256> = []
+    for i in 0..256 {
+        if i > head.number { break }
+        let .Some(hash) = s.hash_at(head.number - i)? else { break }
+        hashes.push(hash)
+    }
+    c.hashes = move hashes
+}
+
+/// Puts the state of a network's first block into a new store. The accounts and slots come through `state.Part`: start a
+/// world on an empty one, fill it, answer that nothing was there, and take the changes.
+pub fn begin(mut s: store.Store, move changes: state.Changes, header: Vec<u8>)
+    needs { std.sys.Fs } fails { kv.Error, store.Broken, store.OtherRoot, evm.NotRlp } {
+    let at: u64 = 0
+    let first = evm.read_header(header, evm.read_item(header, mut at, header.len())?)?
+    s.put(move changes, store.Next {
+        hash: first.hash, number: first.number, root: first.state_root, header: header.clone(), block: [],
+    })?
+}
+
+/// Sets the head: moves the state to the one after another block that is here. Each step is written at once, so if the
+/// machine stops on the way, the store has the state after some block between the two.
+pub fn go_to(mut s: store.Store, hash: uint.U256) needs { std.sys.Fs } fails { kv.Error, store.Broken, store.OtherRoot } {
+    let way: Vec<uint.U256> = []
+    let at = hash
+    while at != s.head().hash {
+        let header = s.header_of(at)?
+        if s.hash_at(header.number)? == .Some(at) { break }
+        way.push(at)
+        at = header.parent_hash
+    }
+    while s.head().hash != at { s.back()? }
+    for i in 0..way.len() { s.again(way[way.len() - 1 - i])? }
+}
+
+/// Puts a block onto the state after its parent. Whatever it fails with, the store has the state after some block that it
+/// knew before.
+pub fn Chain.put(mut c: Chain, mut s: store.Store, bytes: [u8]) -> evm.Header
+    needs { std.sys.Fs }
+    fails { Invalid, NotChecked, evm.TooLong, evm.NotRlp, evm.BadSignature, kv.Error, store.Broken, store.OtherRoot } {
+    let block = evm.read_block(bytes)?
+    let header: view evm.Header = block.header
+    if s.knows(header.hash)? { return block.header.clone() }
+    if !s.knows(header.parent_hash)? { fail NotChecked.Parent }
+    let .Some(schedule) = c.network.schedule_at(header.timestamp) else { fail NotChecked.Fork }
+    let parent = s.header_of(header.parent_hash)?
+    // These are cheap to see, so nobody can make the state move with them.
+    if evm.header_problem(schedule, parent, header) is .Some(why) { fail Invalid { why } }
+    go_to(mut s, parent.hash)?
+    c.load_hashes(mut s)?
+
+    let rules = evm.Chain { chain_id: c.network.chain_id, schedule, hashes: c.hashes.clone() }
+    let part = state.Part.new(c.secret)
+    let (problem, w) = run_on(mut part, mut s, wants_of(block)) { mut world, mut codes =>
+        c.machine.missing = 0
+        let problem: Option<evm.BadBlock> = .None
+        try { c.machine.apply_block(mut codes, mut world, rules, parent, block)? } catch {
+            why => { problem = .Some(why) }
+        }
+        problem
+    }?
+    if c.machine.missing != 0 { fail NotChecked.Contracts { missing: c.machine.missing } }
+    if problem is .Some(why) {
+        // The world has only a part of the state, so its root is wrong, and nothing before that was. The store compares
+        // the right one.
+        if why != .StateRoot { fail Invalid { why } }
+    }
+    let changes = try { part.changes(w)? } catch { state.NotLoaded { } => fail store.Broken { what: .Changes } }
+    let first = evm.read_list(bytes)?[0]
+    let next = store.Next {
+        hash: header.hash, number: header.number, root: header.state_root,
+        header: std.slice.to_vec(bytes[first.start..first.to]), block: std.slice.to_vec(bytes),
+    }
+    try { s.put(move changes, next)? } catch {
+        store.OtherRoot { .. } => fail Invalid { why: .StateRoot }
+        it => fail it
+    }
+    let hashes: Vec<uint.U256> = [header.hash]
+    hashes.append_copy(c.hashes)
+    hashes.truncate(256)
+    c.hashes = move hashes
+    block.header.clone()
+}

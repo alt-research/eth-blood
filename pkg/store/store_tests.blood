@@ -1,0 +1,231 @@
+/// The store against a model that is all in memory, and against power cuts
+namespace store
+
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+priv fn small(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+/// The bytes of a header that says no more than the store wants to know
+priv fn header(parent: uint.U256, root: uint.U256, number: u64) -> Vec<u8> {
+    let fields: Vec<u8> = []
+    evm.push_word(mut fields, parent)
+    evm.push_word(mut fields, uint.U256.ZERO)
+    evm.push_bytes(mut fields, evm.address_bytes(uint.U256.ZERO))
+    evm.push_word(mut fields, root)
+    for _ in 0..2 { evm.push_word(mut fields, uint.U256.ZERO) }
+    evm.push_bytes(mut fields, Vec.zeroed_u8(256))
+    evm.push_number(mut fields, uint.U256.ZERO)
+    evm.push_number(mut fields, small(number))
+    for _ in 0..4 { evm.push_number(mut fields, uint.U256.ZERO) }
+    evm.push_word(mut fields, uint.U256.ZERO)
+    evm.push_bytes(mut fields, Vec.zeroed_u8(8))
+    evm.push_number(mut fields, uint.U256.ZERO)
+    evm.push_word(mut fields, uint.U256.ZERO)
+    for _ in 0..2 { evm.push_number(mut fields, uint.U256.ZERO) }
+    for _ in 0..2 { evm.push_word(mut fields, uint.U256.ZERO) }
+    evm.as_list(fields)
+}
+
+priv struct Model { world: evm.World, codes: Vec<evm.Code>, roots: Vec<uint.U256> }
+
+priv fn new_model() -> Model {
+    Model { world: evm.World.new(std.crypto.SipKey.from_bytes([9; 16])), codes: [evm.Code.empty()], roots: [] }
+}
+
+/// What a block of the test does to a world. The same seed does the same in the model and in the part from the store.
+priv fn do_block(mut w: evm.World, mut codes: Vec<evm.Code>, first: u64) {
+    let seed = first
+    for _ in 0..2 + next(mut seed) % 5 {
+        let at = w.find(small(1000 + next(mut seed) % 12))
+        // An account that is gone has no slots, so this comes to those that nobody has given a nonce.
+        let kind = next(mut seed) % 8
+        if kind == 0 && w.accounts[at].nonce == 0 {
+            w.set_balance(at, uint.U256.ZERO)
+            continue
+        }
+        w.set_balance(at, small(1 + next(mut seed) % 1000))
+        if kind < 3 { continue }
+        w.set_nonce(at, w.accounts[at].nonce + 1)
+        if kind == 3 && w.accounts[at].code == 0 {
+            w.set_code(at, codes.len())
+            codes.push(evm.Code.new([0x60, (next(mut seed) % 200).to_u8(), 0x00]))
+        }
+        for _ in 0..next(mut seed) % 6 {
+            let slot = w.find_slot(at, small(next(mut seed) % 20))
+            let value = if next(mut seed) % 3 == 0 { uint.U256.ZERO } else { small(next(mut seed)) }
+            w.set_slot(slot, value)
+        }
+    }
+}
+
+/// Runs a block of the test on the store as a client would: again and again, until nothing is left to load
+priv fn changes_of_block(mut s: Store, seed: u64) -> state.Changes needs { std.sys.Fs } fails { kv.Error, Broken, state.NotLoaded } {
+    let part = state.Part.new([3; 32])
+    loop {
+        let w = part.start()
+        do_block(mut w, mut part.codes, seed)
+        let is_wrong = false
+        for want in part.unloaded(w) {
+            if want.slot is .Some(key) {
+                if part.give_slot(want.address, key, s.slot(want.address, key)?) { is_wrong = true }
+            } else {
+                let record = s.account(want.address)?
+                let code = if record is .Some(r) { s.code(r.code)? } else { [] }
+                if part.give_account(want.address, record, move code) { is_wrong = true }
+            }
+        }
+        if !is_wrong { return part.changes(w)? }
+    }
+}
+
+priv fn hash_of(number: u64) -> uint.U256 { small(0x1_0000 + number) }
+
+/// Puts block `number` on the store, and does the same in the model.
+priv fn step(mut s: Store, mut model: Model, number: u64, seed: u64)
+    needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, state.NotLoaded } {
+    do_block(mut model.world, mut model.codes, seed)
+    let root = evm.state_root(model.codes, model.world)
+    if model.roots.len() == number { model.roots.push(root) }
+    let own = header(if number == 0 { uint.U256.ZERO } else { hash_of(number - 1) }, root, number)
+    let changes = changes_of_block(mut s, seed)?
+    s.put(move changes, Next { hash: hash_of(number), number, root, header: own.clone(), block: move own })?
+}
+
+priv const TIGHT: kv.Config = kv.Config {
+    memtable_bytes: 8192, l0_trigger: 2, l1_max_bytes: 16384, level_ratio: 2, target_file_bytes: 8192,
+}
+
+test "thirty blocks, back to the first and on again" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", TIGHT)?
+        defer s.close_quiet()
+        let model = new_model()
+        assert s.is_new()
+        let earlier = model.world.clone()
+        for i in 0..30 {
+            step(mut s, mut model, i, seed + 1000 * i)?
+            if i % 10 == 0 { assert (s.examine()? ?? "") == "" }
+            if i == 17 { earlier = model.world.clone() }
+        }
+        // The state of a block that others came after
+        for at in 0..earlier.accounts.len() {
+            let address = earlier.accounts[at].address
+            let was = s.account_at(hash_of(17), address)?
+            assert (was is .None) == earlier.is_empty(at)
+            if was is .Some(r) { assert r.balance == earlier.accounts[at].balance && r.nonce == earlier.accounts[at].nonce }
+            for key in 0..20 {
+                let slot = earlier.find_slot(at, small(key))
+                assert s.slot_at(hash_of(17), address, small(key))? == earlier.slots[slot].value
+            }
+        }
+        for i in 1..30 {
+            s.back()?
+            assert s.head().root == model.roots[29 - i] && s.head().number == 29 - i
+            if i % 10 == 0 { assert (s.examine()? ?? "") == "" }
+        }
+        assert s.hash_at(1)? is .None
+        for i in 1..30 { s.again(hash_of(i))? }
+        assert s.head().root == model.roots[29] && (s.examine()? ?? "") == "" && s.hash_at(29)? == .Some(hash_of(29))
+    }
+}
+
+test "a wrong root changes nothing" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", TIGHT)?
+        defer s.close_quiet()
+        let model = new_model()
+        for i in 0..5 { step(mut s, mut model, i, 77 + i)? }
+        let before = s.head()
+        let changes = changes_of_block(mut s, 1234)?
+        let next = Next { hash: hash_of(5), number: 5, root: small(1), header: [], block: [] }
+        assert try { s.put(move changes, next)?; false } catch { OtherRoot { .. } => true, it => fail it }
+        assert s.head() == before && !s.knows(hash_of(5))? && (s.examine()? ?? "") == ""
+        step(mut s, mut model, 5, 99)?
+        assert (s.examine()? ?? "") == ""
+    }
+}
+
+/// Large enough that only every few blocks a table is written, and small enough that it happens
+priv const SMALL: kv.Config = kv.Config { memtable_bytes: 65536, l0_trigger: 2, l1_max_bytes: 131072 }
+
+/// How the disk fails: the power goes before or after a write, or one write fails and later ones don't
+@derive(Copy, Eq, Show)
+priv enum Failure { Before, After, Error }
+
+/// Runs blocks until the `at`th write to the disk, lets that fail, cuts the power, and opens the database again. What
+/// wasn't synced may be there, or not, or in part. Gives what is wrong then. `is_through` says whether all blocks came
+/// through before.
+priv fn fail_at(how: Failure, at: u64, seed: u64, blocks: u64, mut is_through: bool) -> Option<str>
+    needs { std.sim.Disk } fails { std.sys.IoError } {
+    let model = new_model()
+    let done: u64 = 0
+    if how == .Error {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+    } else {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before: how == .Before })?
+    }
+    provide { std.sys.SimFs } {
+        try {
+            let s = Store.open("/db", SMALL)?
+            defer s.close_quiet()
+            for i in 0..blocks {
+                step(mut s, mut model, i, seed + 1000 * i)?
+                done = i + 1
+                if i % 4 == 3 {
+                    for _ in 0..2 { s.back()? }
+                    for n in 0..2 { s.again(hash_of(i - 1 + n))? }
+                }
+            }
+            is_through = true
+        } catch { _ => () }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: at * 7919 + seed })?
+    provide { std.sys.SimFs } {
+        try {
+            let s = Store.open("/db", SMALL)?
+            defer s.close_quiet()
+            let head = s.head()
+            if s.examine()? is .Some(wrong) { return .Some(wrong.clone()) }
+            if s.is_new() { return if done > 0 { .Some("no state after $done blocks") } else { .None } }
+            if head.root != model.roots[head.number] { return .Some("not the state of block ${head.number}") }
+            // Two blocks at most were taken back on purpose.
+            if head.number + 3 < done { return .Some("block ${head.number} after $done blocks") }
+            // It has to go on from here.
+            if head.number > 0 { s.back()?; s.again(hash_of(head.number))? }
+            .None
+        } catch {
+            Broken { what } => .Some("broken: $what")
+            _ => .Some("can't open")
+        }
+    }
+}
+
+/// Lets the disk fail at each `step`th write, from `first` on. Gives how many failures there were, and what was wrong.
+priv fn fail_everywhere(first: u64, step: u64, seed: u64, blocks: u64) -> (u64, str) fails { std.sys.IoError } {
+    let bad = ""
+    let many: u64 = 0
+    for how in [Failure.Before, Failure.After, Failure.Error] {
+        let is_through = false
+        let at = first
+        while !is_through {
+            let wrong = provide { std.sim.SimDisk } { fail_at(how, at, seed, blocks, mut is_through)? }
+            if wrong is .Some(what) { bad.push("$how $at: $what\n") }
+            if !is_through { many += 1 }
+            at += step
+        }
+    }
+    (many, move bad)
+}
+
+test "the disk fails at any write" {
+    let (many, bad) = fail_everywhere(1, 1, 5, 5)?
+    assert bad == "" && many > 60
+}

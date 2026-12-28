@@ -1,0 +1,122 @@
+/// Changes, and the tries that they change
+namespace state
+
+/// The changed nodes of the trie of accounts, or of the slots of the account whose key is `owner`
+pub struct NodeChanges { pub owner: Option<uint.U256>, pub nodes: Vec<mpt.Written> }
+
+/// The changes don't fit the state: an account that has slots would be gone, or one that isn't there would have some.
+@derive(Copy, Eq, Show)
+pub struct Unfit { }
+
+/// Puts the changes into the tries. Gives the root of the state, puts the roots of the slots into the changes, and adds
+/// the changed nodes to `nodes`. `fetch` gives the bytes of a node that is missing in the trie of accounts, or of an
+/// account's slots.
+pub fn Changes.apply(
+    mut c: Changes, mut accounts: mpt.Trie, mut nodes: Vec<NodeChanges>,
+    fetch: |Option<uint.U256>, mpt.Missing| -> Vec<u8> fails E,
+) -> uint.U256 fails { E, Unfit, mpt.BadNode } {
+    for i in 0..c.accounts.len() {
+        let key = c.accounts[i].key
+        if !c.accounts[i].slots.is_empty() {
+            let old = if c.accounts[i].before is .Some(r) { r.root } else { mpt.EMPTY_ROOT }
+            let slots = mpt.Trie.new(old)
+            for slot in c.accounts[i].slots {
+                put(mut slots, slot.key, if slot.after.is_zero() { [] } else { encode_value(slot.after) }) { m =>
+                    fetch(.Some(key), m)?
+                }?
+            }
+            let root = slots.seal()
+            nodes.push(NodeChanges { owner: .Some(key), nodes: slots.take_written() })
+            if c.accounts[i].after is .Some(r) {
+                let with_root = r
+                with_root.root = root
+                c.accounts[i].after = .Some(with_root)
+            } else if root != mpt.EMPTY_ROOT {
+                fail Unfit { }
+            }
+        } else if c.accounts[i].after is .None && c.accounts[i].before is .Some(r) && r.root != mpt.EMPTY_ROOT {
+            fail Unfit { }
+        }
+        let leaf: Vec<u8> = if c.accounts[i].after is .Some(r) { r.encode() } else { [] }
+        put(mut accounts, key, move leaf) { m => fetch(.None, m)? }?
+    }
+    let root = accounts.seal()
+    nodes.push(NodeChanges { owner: .None, nodes: accounts.take_written() })
+    root
+}
+
+/// Sets a key of a trie, or takes it out if the value is empty.
+priv fn put(
+    mut t: mpt.Trie, key: uint.U256, move value: Vec<u8>, fetch: |mpt.Missing| -> Vec<u8> fails E,
+) fails { E, mpt.BadNode } {
+    loop {
+        let missing = try {
+            if value.is_empty() { let _ = t.remove(key)? } else { t.set(key, value.clone())? }
+            return
+        } catch { m => m }
+        let bytes = fetch(missing)?
+        t.reveal(missing, bytes)?
+    }
+}
+
+/// The changes that undo these. The codes stay, since others may use them.
+pub fn Changes.reverse(c: Changes) -> Changes {
+    let accounts: Vec<AccountChange> = []
+    for it in c.accounts {
+        let slots: Vec<SlotChange> = []
+        for slot in it.slots { slots.push(SlotChange { key: slot.key, before: slot.after, after: slot.before }) }
+        accounts.push(AccountChange { key: it.key, before: it.after, after: it.before, slots: move slots })
+    }
+    Changes { accounts: move accounts, codes: [] }
+}
+
+priv fn push_record(mut out: Vec<u8>, record: Option<Record>) {
+    if record is .Some(r) { out.append_copy(r.encode()) } else { out.push(0xc0) }
+}
+
+priv fn read_maybe(bytes: [u8], item: evm.Item) -> Option<Record> fails { evm.NotRlp } {
+    if item.is_list && item.from == item.to { return .None }
+    .Some(read_record(bytes[item.start..item.to])?)
+}
+
+/// The changes of accounts and slots as bytes, from which they can be undone and done again
+pub fn Changes.encode(c: Changes) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for it in c.accounts {
+        let own: Vec<u8> = []
+        evm.push_word(mut own, it.key)
+        push_record(mut own, it.before)
+        push_record(mut own, it.after)
+        let slots: Vec<u8> = []
+        for slot in it.slots {
+            evm.push_word(mut slots, slot.key)
+            evm.push_number(mut slots, slot.before)
+            evm.push_number(mut slots, slot.after)
+        }
+        own.append_copy(evm.as_list(slots))
+        all.append_copy(evm.as_list(own))
+    }
+    evm.as_list(all)
+}
+
+pub fn read_changes(bytes: [u8]) -> Changes fails { evm.NotRlp } {
+    let accounts: Vec<AccountChange> = []
+    for item in evm.read_list(bytes)? {
+        let i = evm.read_items(bytes, item)?
+        if i.len() != 4 { fail evm.NotRlp { } }
+        let words = evm.read_items(bytes, i[3])?
+        if words.len() % 3 != 0 { fail evm.NotRlp { } }
+        let slots: Vec<SlotChange> = []
+        for n in 0..words.len() / 3 {
+            slots.push(SlotChange {
+                key: evm.read_exactly(bytes, words[3 * n], 32)?, before: evm.read_number(bytes, words[3 * n + 1])?,
+                after: evm.read_number(bytes, words[3 * n + 2])?,
+            })
+        }
+        accounts.push(AccountChange {
+            key: evm.read_exactly(bytes, i[0], 32)?, before: read_maybe(bytes, i[1])?, after: read_maybe(bytes, i[2])?,
+            slots: move slots,
+        })
+    }
+    Changes { accounts: move accounts, codes: [] }
+}

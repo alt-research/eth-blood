@@ -1,0 +1,43 @@
+/// Runs on a state that is on disk
+namespace chain
+
+priv fn account(address: uint.U256) -> state.Want { state.Want { address, slot: .None } }
+
+/// Looks one thing up and gives it to the part. Says whether the EVM would have seen it differently before.
+priv fn answer(mut part: state.Part, mut s: store.Store, want: state.Want) -> bool
+    needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+    if want.slot is .Some(key) { return part.give_slot(want.address, key, s.slot(want.address, key)?) }
+    let record = s.account(want.address)?
+    let code = if record is .Some(r) { s.code(r.code)? } else { [] }
+    part.give_account(want.address, record, move code)
+}
+
+/// Loads what will probably be needed. None of it has to be right: it only saves runs. Of an account that runs the code
+/// of another one, that one is loaded too.
+priv fn preload(mut part: state.Part, mut s: store.Store, wants: Vec<state.Want>)
+    needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+    for want in wants {
+        if want.slot is .Some(_) && part.lacks(account(want.address)) { let _ = answer(mut part, mut s, account(want.address))? }
+        if !part.lacks(want) { continue }
+        let codes = part.codes.len()
+        let _ = answer(mut part, mut s, want)?
+        if part.codes.len() == codes { continue }
+        let .Some(other) = part.codes[codes].delegate() else { continue }
+        if part.lacks(account(other)) { let _ = answer(mut part, mut s, account(other))? }
+    }
+}
+
+/// Runs `run` in a world with a part of the state, and again with more of it, until it has read nothing that isn't there.
+/// Gives what came of the last run, and the world that it left.
+pub fn run_on<T>(
+    mut part: state.Part, mut s: store.Store, wants: Vec<state.Want>, run: |mut evm.World, mut Vec<evm.Code>| -> T,
+) -> (T, evm.World) needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+    preload(mut part, mut s, wants)?
+    loop {
+        let w = part.start()
+        let out = run(mut w, mut part.codes)
+        let is_wrong = false
+        for want in part.unloaded(w) { if answer(mut part, mut s, want)? { is_wrong = true } }
+        if !is_wrong { return (move out, move w) }
+    }
+}
