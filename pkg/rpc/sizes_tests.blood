@@ -1,0 +1,96 @@
+/// How long requests, traces and answers may be. The tests have plain numbers, not the names of the limits, so whoever changes one has to
+/// change its test too.
+namespace rpc
+
+priv const MIB: u64 = 1_048_576
+
+/// Whoever runs a message here sees `count` calls with 1 MiB each, which take `size` bytes in memory.
+priv layer Chatty(count: u64, size: u64): Runner needs { Runner } {
+    fn run(at: Point, message: Call, over: Over, wish: Wish, who: Ticket) -> Ran fails { Unavailable, Refused } {
+        let own = Runner.run(at, message, over, wish, who)?
+        if wish.look is .Some(look) {
+            let trace = evm.Trace.new(look)
+            let input: Vec<u8> = Vec.zeroed_u8(MIB)
+            for i in 0..count {
+                trace.calls.push(evm.Seen {
+                    op: 0xf1, parent: if i == 0 { evm.NOT_HERE } else { 0 }, from: uint.U256.ZERO, to: uint.U256.ZERO, value: uint.U256.ZERO,
+                    input: input.clone(), gas: 0, output: [],
+                })
+            }
+            trace.is_too_long = size > look.most
+            own.trace = .Some(move trace)
+        }
+        own
+    }
+    ..
+}
+
+/// The beginning of an answer, and how long it is
+priv fn begin_of(body: [u8], port: Port, limits: Limits) -> (str, u64) needs { Chain, Desk, Runner, Caller } {
+    let out = answer(body, port, limits)
+    let all = out.view_of()
+    let text: str = std.text.from_utf8_slice(all[..std.num.min(all.len(), 200)]) ?? "?"
+    (text.clone(), all.len())
+}
+
+test "how long a request may be" {
+    provide { Script(script_block(400, 0, uint.U256.ZERO), 200), Desk.Live, Echo, Patient } {
+        for (most, limits) in [(5 * MIB, Limits { }), (128 * MIB, ENGINE_LIMITS)] {
+            let text = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}")
+            let body: Vec<u8> = Vec.filled(most, ' ')
+            for i in 0..text.len() { body[i] = text[i] }
+            assert begin_of(body, .Public, limits).0 == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x7\"}"
+            body.push(' ')
+            assert begin_of(body, .Public, limits).0.contains("\"error\":")
+        }
+    }
+}
+
+test "how long a trace and an answer may be" {
+    provide { Script(script_block(400, 0, uint.U256.ZERO), 200), Desk.Live, Echo, Patient } {
+        let body = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"debug_traceCall\",\"params\":[{\"to\":$ONE_ADDRESS},\"latest\",{\"tracer\":\"callTracer\"}]}")
+        for (count, size, why) in [
+            (63u64, 64 * MIB, ""), (1, 64 * MIB + 1, "the trace takes more memory than 64 MiB"), (64, 0, "response too large"),
+            (66, 0, "the trace is longer than 128 MiB"),
+        ] {
+            let (text, long) = provide { Chatty(count, size) } { begin_of(body, .Public, Limits { }) }
+            assert if why == "" { text.contains("\"result\":") && long > 126 * MIB } else { text.contains("\"message\":\"$why\"") && long < 200 }
+        }
+    }
+}
+
+/// A chain whose blocks are all this one. `asked` counts how often somebody wants it.
+priv layer Heavy(own: Vec<u8>, asked: std.sync.Shared<std.sync.Atomic<u64>>): Chain needs { Chain } {
+    fn heads() -> Heads { Heads { head: Place { hash: script_hash(own), number: 2000 }, safe: .None, finalized: .None } }
+    fn hash_at(_number: u64) -> Option<uint.U256> fails { Unavailable } { .Some(script_hash(own)) }
+    fn known(_hash: uint.U256) -> Known fails { Unavailable } { .Valid }
+    fn block(_hash: uint.U256) -> Option<Vec<u8>> fails { Unavailable } {
+        let _ = add_one(asked)
+        .Some(own.clone())
+    }
+    ..
+}
+
+test "bodies for a consensus client end at 256 MiB" {
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    let plain = script_block(400, 0, uint.U256.from_u64(1))
+    let none: Vec<Vec<u8>> = []
+    let transaction: Vec<u8> = Vec.zeroed_u8(MIB)
+    let own = as_block(std.slice.to_vec(header_bytes(plain)?), [transaction], .Some(move none))
+    let hash = "\"${word(script_hash(own))}\""
+    provide { Script(plain, 200), Desk.Live, Echo, Patient } { provide { Heavy(own, asked) } {
+        for (method, few, many) in [
+            ("engine_getPayloadBodiesByHashV1", "[[${"$hash,".repeat(126)}$hash]]", "[[${"$hash,".repeat(1023)}$hash]]"),
+            ("engine_getPayloadBodiesByRangeV1", "[\"0x1\",\"0x7f\"]", "[\"0x1\",\"0x400\"]"),
+        ] {
+            let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":"
+            let (text, long) = begin_of(std.bytes.of_str("$ask$few}"), .Engine, ENGINE_LIMITS)
+            assert text.contains("\"result\":[{") && long > 254 * MIB && count_in(asked) == 127
+            assert begin_of(std.bytes.of_str("$ask$many}"), .Engine, ENGINE_LIMITS).0.contains("\"message\":\"response too large\"")
+            // The rest isn't even read.
+            assert count_in(asked) == 127 + 128
+            std.sync.Shared.with(asked) { it => it.store(0, .Release) }
+        }
+    } }
+}

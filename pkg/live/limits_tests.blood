@@ -1,0 +1,106 @@
+/// What one call may cost a node that somebody asks. The tests have plain numbers, not the names of the limits, so whoever changes one has to
+/// change its test too.
+namespace live
+
+/// The chain of the tests about runs that end early, with contracts that take much
+priv fn hungry_genesis() -> str {
+    let all = ""
+    for (address, code) in [
+        // Goes around as often as its input says, at seven opcodes each time, and ends with one that doesn't exist.
+        ("a1", "5f355b6001900380600257fe"),
+        // Gives back how much gas it has.
+        ("a2", "5a5f5260205ff3"),
+        // Never ends.
+        ("a3", "5b5f56"),
+        // Calls nobody with 1 MiB, as often as its input says.
+        ("a4", "5f355b5f5f621000005f5f60ee5ff150600190038060025700"),
+    ] { all.push("\"${"0".repeat(38)}$address\":{\"balance\":\"0x0\",\"nonce\":\"0x1\",\"code\":\"0x$code\"},") }
+    stop_genesis().replace("\"alloc\":{", "\"alloc\":{$all")
+}
+
+priv fn a_call_with(to: u64, n: u64) -> rpc.Call {
+    let c = a_call(to)
+    c.input = std.slice.to_vec(uint.U256.from_u64(n).to_be_bytes())
+    c
+}
+
+/// What a call gives back, as a number, or why it can't be made
+priv fn told_by(at: uint.U256, c: rpc.Call) -> str needs { rpc.Runner } fails { rpc.Unavailable } {
+    try {
+        let out = rpc.Runner.run(rpc.Point { block: at }, c, no_change(), rpc.Wish { }, rpc.PATIENT)?.outcome
+        if out.output.is_empty() { "nothing" } else { "${uint.U256.from_be_slice(out.output) ?? uint.U256.ZERO}" }
+    } catch {
+        rpc.Refused { why, .. } => why.clone()
+        it => fail it
+    }
+}
+
+/// The same in a block that is only thought of
+priv fn told_in_block(at: uint.U256, c: rpc.Call, shows_transfers: bool) -> str needs { rpc.Runner } {
+    let plan = rpc.Plan { blocks: [rpc.Planned { change: rpc.BlockChange { }, accounts: [], calls: [c.clone()] }], shows_transfers, is_strict: false }
+    try {
+        let out: view rpc.Outcome = rpc.Runner.simulate(at, plan, rpc.PATIENT)?[0].calls[0].outcome
+        if out.output.is_empty() { "nothing" } else { "${uint.U256.from_be_slice(out.output) ?? uint.U256.ZERO}" }
+    } catch { rpc.Refused { why, .. } | rpc.Unavailable { why } => why.clone() }
+}
+
+priv fn check_hunger(head: uint.U256) needs { rpc.Runner } fails { rpc.Unavailable, rpc.Refused } {
+    // 50 million gas, whatever the caller says, less the 21,000 of any transaction and the 2 of the opcode
+    let c = a_call(0xa2)
+    for gas in [Option<u64>.None, .Some(50_000_000), .Some(50_000_001), .Some(std.u64.MAX)] {
+        c.gas = gas
+        assert told_by(head, c)? == "49978998"
+        assert told_in_block(head, c, false) == "49978998" || gas == .Some(std.u64.MAX)
+    }
+    c.gas = .Some(49_999_999)
+    assert told_by(head, c)? == "49978997"
+    // An estimate stops at what a transaction can have.
+    for gas in [Option<u64>.None, .Some(50_000_000)] {
+        c = a_call(0xa3)
+        c.gas = gas
+        assert rpc.Runner.estimate(head, c, no_change(), rpc.PATIENT)? is .Fails { most, .. } && most == 16_777_216
+    }
+    // Six blobs
+    c = a_call(0xa2)
+    let blob = uint.U256.from_u64(1).shl(248)
+    c.blobs = .Some(Vec.filled(6, blob))
+    assert told_by(head, c)? == "49978998"
+    c.blobs = .Some(Vec.filled(7, blob))
+    assert told_by(head, c)? == "blob transaction has too many blobs"
+    // 64 MiB of calls and logs
+    assert told_in_block(head, a_call_with(0xa4, 63), true) == "nothing"
+    assert told_in_block(head, a_call_with(0xa4, 65), true) == "the transfers of a call take more memory than 64 MiB"
+    assert told_in_block(head, a_call_with(0xa4, 65), false) == "nothing"
+    // Up to 50,000 opcodes run again to find out what was wrong.
+    for (times, is_known) in [(7100u64, true), (7200, false)] {
+        let out = rpc.Runner.run(rpc.Point { block: head }, a_call_with(0xa1, times), no_change(), rpc.Wish { }, rpc.PATIENT)?.outcome
+        assert !out.is_ok && !out.is_reverted && (out.fault is .Some(_)) == is_known
+    }
+}
+
+test "what one call may take" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(hungry_genesis()), [7; 32])?
+        let (node, front, states) = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?.share()
+        let board = std.sync.Shared.new(rpc.Board.new(2))
+        let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+        let failed = provide { evm.NoCurves } { provide { NodeRunner(front, states, board) } {
+            try { check_hunger(head)?; "" } catch { rpc.Unavailable { why } | rpc.Refused { why, .. } => why.clone() }
+        } }
+        std.sync.Shared.release(move board)
+        std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        assert failed == ""
+    }
+}
+
+test "256 invalid blocks are remembered" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+        let n = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?
+        for i in 0..300u64 { n.remember_bad(uint.U256.from_u64(i), .None) }
+        assert n.bad.len() == 256 && n.bad[0].hash == uint.U256.from_u64(44) && n.bad[255].hash == uint.U256.from_u64(299)
+        n.close()
+    }
+}
