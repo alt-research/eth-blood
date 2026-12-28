@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Takes a real ethblood with a large made state through a long chain, as a consensus client does, and kills it now and then.
+
+    bigstate make FOLDER apps/ethblood/dev-genesis.json ACCOUNTS SLOTS SEED
+    bigstate blocks COPY apps/ethblood/dev-genesis.json ACCOUNTS SLOTS SEED COUNT FILE
+    tools/big-chain.py ./ethblood FOLDER FILE ACCOUNTS SLOTS_OF_THE_LARGEST [--every 100] [--kills 5] [--readers 2] [--pause 0]
+
+Meanwhile readers ask for balances and slots at random places. After each EVERY blocks it says how long blocks and answers took, how
+much memory and disk the client uses, and how much it has written. After a kill the client has to have the last chosen head. At the end
+it compares balances with their proofs. It fails if anything is wrong; times it only shows.
+"""
+import argparse
+import atexit
+import os
+import random
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import drive
+from drive import ZERO, Port, hexed
+
+BASE = 0xB1 << 152
+
+
+def parts(raw):
+    """What is in an RLP list: bytes for each string, and whole items for lists in it"""
+
+    def item(at):
+        first = raw[at]
+        if first < 0x80:
+            return at, at + 1, False  # The byte itself
+        many = first - (0x80 if first < 0xC0 else 0xC0)
+        start = at + 1
+        if many > 55:
+            start = at + 1 + many - 55
+            many = int.from_bytes(raw[at + 1 : start], "big")
+        return start, start + many, first >= 0xC0
+
+    at, end, _ = item(0)
+    out = []
+    while at < end:
+        start, after, is_list = item(at)
+        out.append(raw[at if is_list else start : after])
+        at = after
+    return out
+
+
+def payload(block):
+    """A block as `engine_newPayloadV4` wants it, and its parent's beacon root"""
+    head, sent, _, returned = parts(block)
+    h = parts(head)
+    number = lambda b: hex(int.from_bytes(b, "big"))
+    names = [("parentHash", 0), ("feeRecipient", 2), ("stateRoot", 3), ("receiptsRoot", 5), ("logsBloom", 6), ("extraData", 12), ("prevRandao", 13)]
+    counts = [("blockNumber", 8), ("gasLimit", 9), ("gasUsed", 10), ("timestamp", 11), ("baseFeePerGas", 15), ("blobGasUsed", 17), ("excessBlobGas", 18)]
+    out = {name: hexed(h[i]) for name, i in names} | {name: number(h[i]) for name, i in counts}
+    out["blockHash"] = hexed(drive.keccak(head))
+    out["transactions"] = [hexed(t) for t in parts(sent)]
+    out["withdrawals"] = [
+        {"index": number(w[0]), "validatorIndex": number(w[1]), "address": hexed(w[2]), "amount": number(w[3])}
+        for w in map(parts, parts(returned))
+    ]
+    return out, hexed(h[19])
+
+
+def read_blocks(path):
+    raw, at, out = open(path, "rb").read(), 0, []
+    while at < len(raw):
+        size = int.from_bytes(raw[at : at + 8], "big")
+        out.append(raw[at + 8 : at + 8 + size])
+        at += 8 + size
+    return out
+
+
+def spread(times):
+    all = sorted(t * 1000 for t in times)
+    if not all:
+        return "none"
+    at = lambda part: all[min(len(all) - 1, int(len(all) * part))]
+    return "half under %.1f, 95 of 100 under %.1f, 99 under %.1f, longest %.1f ms" % (at(0.5), at(0.95), at(0.99), all[-1])
+
+
+class Client(drive.Client):
+    def __init__(self, program, folder, more):
+        self.more = more
+        super().__init__(program, folder)
+
+    def start(self):
+        engine, public, secret = drive.free_port(), drive.free_port(), self.folder + "/jwt.hex"
+        begin = time.time()
+        self.process = subprocess.Popen(
+            [self.program, "--genesis", drive.GENESIS, "--folder", self.folder, "--jwt-secret", secret]
+            + ["--engine-port", str(engine), "--port", str(public)]
+            + self.more,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+        atexit.register(self.process.kill)
+        self.said = []
+        for line in self.process.stderr:
+            self.said.append(line.strip())
+            if "engine on" in line:
+                break
+        else:
+            raise SystemExit("WRONG: the client doesn't start: " + " / ".join(self.said))
+        for port in [engine, public]:
+            while True:  # It says so just before it listens.
+                try:
+                    socket.create_connection(("127.0.0.1", port), 1).close()
+                    break
+                except ConnectionRefusedError:
+                    if self.process.poll() is not None:
+                        raise SystemExit("WRONG: the client ended at once: " + " / ".join(self.said))
+                    time.sleep(0.005)
+        self.started = time.time() - begin
+        threading.Thread(target=self.listen, args=(self.process.stderr,), daemon=True).start()
+        self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
+        self.engine, self.public, self.number = Port(engine, self.key), Port(public), public
+
+    def listen(self, lines):
+        for line in lines:
+            self.said.append(line.strip())
+
+    def use(self):
+        """Memory of its own, with files and at most, and what was read from the disk and written, all in MB"""
+        read = lambda name: dict(line.split(":", 1) for line in open("/proc/%d/%s" % (self.process.pid, name)))
+        s, io = read("status"), read("io")
+        kb = lambda name: int(s[name].split()[0]) / 1000
+        return kb("RssAnon"), kb("VmRSS"), kb("VmHWM"), int(io["read_bytes"]) / 1e6, int(io["write_bytes"]) / 1e6
+
+
+def on_disk(folder):
+    names = [os.path.join(folder, "state", n) for n in os.listdir(folder + "/state")]
+    size = 0
+    for name in names:
+        try:
+            size += os.path.getsize(name)
+        except FileNotFoundError:
+            pass  # It was merged meanwhile.
+    return size / 1e6, sum(n.endswith(".sst") for n in names)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    for name in ["program", "folder", "blocks"]:
+        p.add_argument(name)
+    for name in ["accounts", "largest"]:
+        p.add_argument(name, type=int)
+    for name, value in [("--every", 100), ("--kills", 0), ("--readers", 2), ("--seed", 1), ("--most", 10**9)]:
+        p.add_argument(name, type=int, default=value)
+    p.add_argument("--pause", type=float, default=0, help="seconds to wait after each block")
+    p.add_argument("--more", default="", help="more settings for the client")
+    a = p.parse_args()
+    dice = random.Random(a.seed)
+    blocks = read_blocks(a.blocks)
+    client = Client(os.path.abspath(a.program), a.folder, a.more.split())
+    begun_with = on_disk(a.folder)
+    print("started in %.2f s with %.0f MB in %d tables. %s" % (client.started, *begun_with, " / ".join(client.said[:-1])), flush=True)
+    wrong, asked, over, lock = [], [], threading.Event(), threading.Lock()
+    turn = [client.number]
+
+    def reader(seed):
+        own, port, number = random.Random(seed), None, None
+        while not over.is_set():
+            if number != turn[0]:
+                number = turn[0]
+                port = Port(number) if number else None
+            if not port:
+                time.sleep(0.01)
+                continue
+            begin = time.time()
+            try:
+                if own.random() < 0.5:
+                    port("eth_getBalance", "0x%040x" % (BASE + own.randrange(a.accounts)), "latest")
+                else:
+                    k = int(2 ** (own.random() * 10)) - 1
+                    slot = own.randrange(max(1, a.largest // (k + 1)))
+                    port("eth_getStorageAt", "0x%040x" % (BASE + k), hex(slot), "latest")
+                with lock:
+                    asked.append(time.time() - begin)
+            except AssertionError as e:
+                wrong.append("a reader got %s" % e)
+                return
+            except Exception:
+                number = -1  # The client was killed, or its port is a new one.
+            time.sleep(0.002)
+
+    for i in range(a.readers):
+        threading.Thread(target=reader, args=(a.seed * 100 + i,), daemon=True).start()
+
+    head = int(client.public("eth_blockNumber"), 16)
+    number_of = lambda b: int.from_bytes(parts(parts(b)[0])[8], "big")
+    wanted = [b for b in blocks if number_of(b) > head][: a.most]
+    hashes, first = {head: client.public("eth_getBlockByNumber", hex(head), False)["hash"]}, head + 1
+    kills = set(dice.sample(range(first, first + len(wanted)), min(a.kills, len(wanted))))
+    new, chosen, whole, starts, peak = [], [], [[], [], []], [], 0
+    since, disk, begin = client.use(), begun_with, time.time()
+    i = 0
+    while i < len(wanted) and not wrong:
+        body, root = payload(wanted[i])
+        number = first + i
+        if number in kills:
+            kills.discard(number)
+            # At any time while the block runs, or while it is chosen, or during the housekeeping after that
+            threading.Timer(dice.random() * 0.4, client.process.send_signal, [signal.SIGKILL]).start()
+        try:
+            t = time.time()
+            status = client.engine("engine_newPayloadV4", body, [], root, [])
+            t1 = time.time()
+            if status["status"] != "VALID":
+                wrong.append("block %d: %s" % (number, status))
+                break
+            hashes[number] = body["blockHash"]
+            client.choose(body["blockHash"], safe=hashes.get(number - 32, ZERO), finalized=hashes.get(number - 64, ZERO))
+            new.append(t1 - t)
+            chosen.append(time.time() - t1)
+            i += 1
+        except AssertionError as e:
+            wrong.append("block %d: %s" % (number, e))
+            break
+        except Exception as e:
+            turn[0] = None
+            try:
+                code = client.process.wait(30)
+            except subprocess.TimeoutExpired:
+                wrong.append("block %d: the client didn't answer: %r" % (number, e))
+                break
+            if code != -signal.SIGKILL:
+                wrong.append("the client ended by itself with %s at block %d: %s" % (code, number, client.said[-3:]))
+                break
+            client = Client(client.program, a.folder, client.more)
+            starts.append(client.started)
+            at = int(client.public("eth_blockNumber"), 16)
+            hash = client.public("eth_getBlockByNumber", hex(at), False)["hash"]
+            print("killed at block %d. Started again in %.2f s with block %d. %s" % (number, client.started, at, " / ".join(client.said[:-1])), flush=True)
+            # The block that ran just then may be here or not. All that was chosen before has to be.
+            if at < number - 1 or hash != hashes.get(at, body["blockHash"]) or any("lost" in s for s in client.said):
+                wrong.append("after the kill at block %d the head is %d %s: %s" % (number, at, hash, client.said))
+            turn[0] = client.number
+            i = at + 1 - first
+            since = client.use()
+        if a.pause:
+            time.sleep(a.pause)
+        if len(new) >= a.every:
+            now, grown = client.use(), on_disk(a.folder)
+            with lock:
+                answers = asked[:]
+                asked.clear()
+            peak = max(peak, now[2])
+            count = len(new)
+            print("block %d, %.0f s: new block: %s" % (first + i - 1, time.time() - begin, spread(new)))
+            print("  its choice: %s" % spread(chosen))
+            print("  %d answers to readers: %s" % (len(answers), spread(answers)))
+            print("  memory %.0f MB of its own, %.0f with files, at most %.0f. Load %.1f" % (*now[:3], os.getloadavg()[0]))
+            print(
+                "  disk: %.0f MB in %d tables, %.0f kB more for each block, %.1f MB read and %.1f MB written for each block"
+                % (*grown, (grown[0] - disk[0]) * 1000 / count, (now[3] - since[3]) / count, (now[4] - since[4]) / count),
+                flush=True,
+            )
+            for all, some in zip(whole, [new, chosen, answers]):
+                all.extend(some)
+            new, chosen, since, disk = [], [], now, grown
+    over.set()
+    if not wrong:
+        ask, count = client.public, 0
+        for _ in range(200):
+            address = "0x%040x" % (BASE + dice.randrange(a.accounts))
+            proof = ask("eth_getProof", address, [], "latest")
+            count += (proof["balance"], proof["nonce"]) == (ask("eth_getBalance", address, "latest"), ask("eth_getTransactionCount", address, "latest"))
+        print("%d of 200 accounts are the same with their proofs" % count)
+        if count != 200:
+            wrong.append("accounts differ from their proofs")
+    code = client.process.poll()
+    if code is None:
+        client.process.send_signal(signal.SIGTERM)
+        try:
+            code = client.process.wait(60)
+        except subprocess.TimeoutExpired:
+            wrong.append("the client doesn't end")
+            client.kill()
+    print("%d blocks in %.0f s. New blocks: %s" % (i, time.time() - begin, spread(whole[0])))
+    print("  readers: %s" % spread(whole[2]))
+    ready = ", then ready in %.2f to %.2f s" % (min(starts), max(starts)) if starts else ""
+    print("  %d kills%s. Memory at most %.0f MB. The disk has %.0f MB more. The client ended with %s" % (len(starts), ready, peak, on_disk(a.folder)[0] - begun_with[0], code))
+    for it in wrong:
+        print("WRONG: " + it)
+    sys.exit(bool(wrong))
+
+
+if __name__ == "__main__":
+    main()
