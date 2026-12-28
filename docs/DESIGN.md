@@ -128,6 +128,17 @@ A run ahead has a price beside the transaction's own work: somebody writes down 
 
 None of this decides what is right. That is still only `World.agrees`.
 
+Milliseconds from `newPayload` to `VALID` for blocks that the client itself has built, when it knows their transactions, on a server where nothing else ran (the middle of three times five blocks, in turns; "before" is from a round an hour earlier):
+
+| Block | Without helpers | Before | Now | eth-rattle |
+|---|---:|---:|---:|---:|
+| 2,857 transfers of one sender | 27.2 | 52.2 | 28.8 | 37.8 |
+| 2,857 transfers of as many senders | 85.8 | 100.2 | 76.6 | 89.1 |
+| 550 calls of a token by one sender | 16.4 | 22.4 | 16.4 | 42.8 |
+| 550 calls of a token by as many senders | 26.0 | 28.6 | **30.9** | 26.7 |
+
+The last block is still slower than without helpers: each of its transactions runs in a few microseconds, and that can't be seen before they run. Blocks of the main network stay as they were: 48.5 ms on average for the 147 real ones with 16 cores, 47.4 before, with halves under 45.9 and 46.4 (three rounds in turns). eth-rattle took 33.0 in the round before that one.
+
 ### What a hostile block can do
 
 A block could be made so that nothing that runs ahead is of any use. The worst ones have contracts that read a slot which the transaction before has changed: with the right value they end at once, and with a wrong guess they go on until all of their gas is burnt. Without the limits below such a block took 40 times as long as without runs ahead. So:
@@ -157,7 +168,9 @@ These blocks were made to lose as much time as possible, by eth-rattle's tool fo
 | Hashes its own balance, which each one before has raised | 155.2 | 296.3 | 154.1 | 0.99 |
 | Reads much, and at the end the slot that all write | 79.9 | 238.8 | 47.9 | 0.60 |
 
-So the longest of these blocks lose a tenth, and short ones up to half, which is 3 ms. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
+Since small blocks get fewer helpers, the three kinds with the largest numbers in this table, whose transactions have a million gas each, take 1.02 to 1.04 times as long as alone (1.30 to 1.49 before, measured again on the same day). The worst kind is now the one with 15 million gas each: 1.31 times. With 5 helpers in place of 12, blocks that add one to the same slot became slower: 1.20 times instead of 1.05.
+
+So the longest of these blocks lose a tenth, and short ones up to a third, or a few milliseconds. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
 
 Without a jump there are fewer chances to stop, so more blocks have one step again and again in a line, as long as the code or the gas allows. On a laptop with 5 helpers these blocks take 12 ms alone. Before EXP and reads of the state asked, 300 transactions with EXP made it 32 ms, and with SLOAD of slots that nobody had read 27 ms. Now all of them, with EXP, SLOAD, CODECOPY, MCOPY, LOG0, MULMOD, additions and growing memory, take at most 13.3 ms. That holds for codes of 24,576 bytes. Amsterdam allows longer ones.
 
