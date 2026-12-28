@@ -71,7 +71,7 @@ The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode,
 | Gas | 50 million, as for calls |
 | Memory of one trace | 64 MiB, then an error. A log of steps gets there after a few hundred thousand steps |
 | Bytes of the answer | 128 MiB |
-| Time | None of its own. A watched step takes about 80 ns on a laptop, so 50 million gas took 2 s at most |
+| Opcodes that are watched for one request | 20 million, then an error. That takes 1.6 s on a laptop and 4 s on a server |
 
 Deliberate differences and limits:
 
@@ -158,6 +158,8 @@ Each connection gets its answers one after the other. The two ports have tasks o
 
 A request of the public port that takes longer than 50 ms, or that asks for a run of the EVM or for a proof, needs one of a few places (`pkg/rpc_server/waits.blood`). While others have them it waits, and its task sleeps. So a small question finds a task at once, whatever the others ask. The places aren't given in the order of arrival. Whatever goes through many blocks or receipts looks between them whether its caller is still there and whether its time is over: -32002 "request timed out". A single run of the EVM isn't stopped in between, since its gas is limited.
 
+The others do it like this: Geth ends a call after 5 s and a batch after 30 s, or once its answers have 25 MB. Nethermind has 20 s for a request. Reth limits how many proofs and calls run at the same time. Here one limit of 20 s holds for all that a request asks for, also for a whole batch: what is left of the batch then gets the error.
+
 One thing at a time happens to the node, so it is behind one lock. In front of it is what callers ask for most, behind a lock of its own that is held for a moment only (`pkg/live/front.blood`): the head, the last blocks that lead to it (at most 128, and 64 MB) with their receipts and the places of their transactions, and the pool. Whatever these can answer waits for no block. That is the block number, blocks, headers, receipts, transactions, logs, gas prices, `eth_syncing` and `getBlobs`. Whoever holds the lock in front never asks for the node's.
 
 Balances, nonces, codes, slots, proofs, calls, estimates and new transactions don't ask for the node's lock either (`pkg/live/ask.blood`, `pkg/store/views.blood`). The database has a third, short lock, which is taken for one read, or for one block's batch. After each block the store keeps a snapshot of the database, and one of the head. Whoever asks for a state reads all of it at one snapshot, which stays for as long as that takes. So nobody sees half a block, and a block that runs keeps nobody waiting for longer than its batch takes. While one with 50 million gas was built and imported, 1,300 to 2,200 such questions took 13 ms at most on a laptop, and 3 to 6 ms on a server.
@@ -196,7 +198,8 @@ A block that arrives is read, and its signatures are checked on all cores, befor
 
 ## Known gaps
 
-- A call that ends with an error other than a revert runs a second time, watched, so that the answer can say why. With 50 million gas of cheap opcodes that takes up to 2 s on a laptop, where the first run takes 0.07 s.
+- A call that fails without a revert says why only if that happens within its first 50,000 opcodes. To find out, its beginning runs a second time, watched, which takes 10 ms at most on a server, also for all calls of an `eth_simulateV1` together. After that the error is "execution failed: it broke a rule or ran out of gas". So a loop that uses up its gas has other words than in Geth, and `eth_estimateGas` for it too. The EVM is to name the reason itself later, without a second run.
+- A single run of the EVM can't be stopped once it has begun, not even if its caller has left. With 50 million gas of cheap opcodes it takes 0.1 s at most, and up to 0.6 s with others that were tried.
 - Reads and blocks wait for each single step of the housekeeping. With 400 blocks in a row that write about 2,200 new slots each, on a server with 128 snapshots, one `eth_getBalance` of 100 took longer than 12 ms, one of 1,000 longer than 27 ms, and the longest one 2.2 s. On a laptop with 3 snapshots the longest one took 0.4 s. With usual blocks nobody noticed it.
 - The search for transactions that aren't among the last blocks, or nowhere at all, waits for the node.
 - The trusted setup is there 2.6 s after the start. Until then, a block with a point evaluation and a transaction with blobs wait for it. The proofs of six blobs take 0.03 s then.

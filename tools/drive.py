@@ -446,6 +446,40 @@ def abuse(client):
         begun = time.time()
         out = client.public.full("eth_call", {"input": code}, "latest")
         check(what, "error" in out and time.time() - begun < 5, (out, time.time() - begun))
+    expensive(client)
+
+
+def expensive(client):
+    """What costs most for a few bytes: 50 million gas of the cheapest opcodes, over all methods that run something, and many at once."""
+    loop, long = "0x5b600056", "0x" + "5b" * 24000 + "600056"
+    # Whoever gives up at once is still told why.
+    said = [client.public.full("eth_call", {"input": code}, "latest")["error"]["message"] for code in ("0xfe", "0x600456", "0x5b01")]
+    check("reasons of short failures", said == ["invalid opcode: INVALID", "invalid jump destination", "stack underflow (0 <=> 2)"], said)
+    for method, more in (("eth_call", []), ("eth_estimateGas", []), ("eth_createAccessList", []), ("debug_traceCall", [{"tracer": "callTracer"}]), ("debug_traceCall", [{}])):
+        took, answers = [], []
+        for code in (loop, long):
+            begun = time.time()
+            answers.append(client.public.full(method, {"input": code}, "latest", *more))
+            took.append(time.time() - begun)
+        most = 2 if method in ("eth_call", "eth_estimateGas") else 10
+        check("%s %s with 50 million gas in a loop: %.2f and %.2f s" % (method, more[:1] or "", *took), max(took) < most and "error" in json.dumps(answers), str(answers)[:300])
+    one = {"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"input": long}, "latest"]}
+    begun = time.time()
+    out = json.loads(client.public.post(json.dumps([one] * 100))[1])
+    took = time.time() - begun
+    check("100 of them in a batch: %.1f s, %d say that the time is over" % (took, sum("timed out" in it["error"]["message"] for it in out)), len(out) == 100 and took < 22)
+    # Somebody asks for such batches and leaves. The work for him ends with the call that runs.
+    body = json.dumps([one] * 100).encode()
+    for _ in range(16):
+        with socket.create_connection(("127.0.0.1", client.public.number)) as s:
+            s.sendall(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            time.sleep(0.05)
+    begun = time.time()
+    client.public("eth_chainId")
+    short = time.time() - begun
+    client.public("eth_call", {"input": "0x"}, "latest")
+    took = time.time() - begun
+    check("after 16 who asked for such batches and left: the chain ID in %.3f s, a call in %.2f s" % (short, took), short < 0.2 and took < 5)
 
 
 def fuzz(client, seconds=10):

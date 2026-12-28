@@ -18,6 +18,9 @@ struct Ground {
     logs_before: u64 = 0
     /// The accounts that somebody has changed so that nothing is in them, and that a message has then touched. So they are gone (EIP-161).
     gone: std.Map<uint.U256, bool>
+    /// How many opcodes were watched for this request, and how many ran again only to find out what was wrong
+    watched: u64 = 0
+    again: u64 = 0
 }
 
 fn ground_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, b: Basis) -> Ground
@@ -149,14 +152,24 @@ fn Ground.forget(mut g: Ground) {
     g.world.next_transaction()
 }
 
-/// What a message comes to that nobody watches. If it breaks a rule, it runs again, and then somebody watches and can say which one.
+/// How many opcodes run again for one request to find out which rules its messages broke. That takes 10 ms at most on a server, and so 1 s
+/// for a batch of 100.
+const MOST_AGAIN: u64 = 50_000
+
+/// What a message comes to that nobody watches. If it breaks a rule, its beginning runs again, and then somebody watches and can say which
+/// rule it was, unless that comes too late.
 fn Ground.plainly(
     mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.Map<uint.U256, bool>, c: rpc.Call, gas: u64, how: rpc.Manner,
 ) -> rpc.Outcome needs { std.sys.Fs, evm.Curves } fails { store.Broken, rpc.Refused, rpc.Unavailable } {
     let (out, _) = g.message(states, v, named, c, gas, how, .None)?
-    if out.is_ok || out.is_reverted || out.fault is .Some(_) { return out }
+    if out.is_ok || out.is_reverted || out.fault is .Some(_) || g.again >= MOST_AGAIN { return out }
+    let turns = MOST_AGAIN - g.again
     g.forget()
-    let (again, _) = g.message(states, v, named, c, gas, how, .Some(evm.Look { }))?
+    let (again, trace) = g.message(states, v, named, c, gas, how, .Some(evm.Look { turns }))?
+    if trace is .Some(t) {
+        g.again += t.turns
+        if t.is_cut { return out }
+    }
     again
 }
 
@@ -296,8 +309,8 @@ fn estimate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis
             }?
             if out is .Fails { outcome, most } && outcome.gas_used != 0 && !outcome.is_reverted {
                 // It isn't always gas that it lacks.
-                let (seen, _) = g.message(states, v, named, c, most, rpc.Manner { }, .Some(evm.Look { }))?
-                out = .Fails { outcome: move seen, most }
+                let (seen, trace) = g.message(states, v, named, c, most, rpc.Manner { }, .Some(evm.Look { turns: MOST_AGAIN }))?
+                if trace is .Some(t) && !t.is_cut { out = .Fails { outcome: move seen, most } }
             }
             out
         }?
