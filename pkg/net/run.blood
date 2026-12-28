@@ -1,0 +1,62 @@
+/// A node with tasks of its own for the work that takes longer, so that no connection waits for it
+namespace net
+
+/// Pieces of work that wait for a task, for each task
+priv const WAITING_JOBS: u64 = 4
+
+/// Does what comes until the channel is closed.
+priv fn do_jobs(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { Chain } {
+    loop {
+        let job = jobs.recv() ?? break
+        if done.send(move job.run()) is .Err(_) { break }
+        waker.wake()
+    }
+}
+
+/// The program that runs a node. A closure can't take this place: Blood 0.0.25 refuses to call one inside of `scope`.
+pub service Guide {
+    /// This happens at least ten times a second. It may do anything with the node, such as read its news. False ends it.
+    fn go_on(mut h: Host) -> bool
+}
+
+/// Runs a node with so many tasks beside this one, until the guide says no.
+pub fn Host.run(mut h: Host, workers: u64)
+    needs {
+        Guide, Chain, Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+    } fails { NoStart } requires workers > 0
+{
+    let waker = try { std.sys.Poller.waker(mut h.poll, std.sys.Token { raw: WAKER })? } catch {
+        std.sys.IoError { .. } => fail NoStart { why: "tasks can't be told apart from sockets" }
+    }
+    let jobs = std.sync.Channel.new<Job>(workers * WAITING_JOBS)
+    let done = std.sync.Channel.unbounded<Done>()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { do_jobs(jobs, done, waker) }
+            tasks.push_linear(move task)
+        }
+        h.go_round(jobs, done, workers * WAITING_JOBS)
+        jobs.close()
+        for task in move tasks { std.tasks.Task.join_ok(move task) }
+    }
+    jobs.release()
+    done.release()
+    waker.release()
+}
+
+priv fn Host.go_round(mut h: Host, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, most: u64)
+    needs { Guide, Chain, Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    while Guide.go_on(mut h) {
+        h.step(TICK)
+        while move done.try_recv() is .Ok(it) { h.node.finish(move it) }
+        while !h.node.jobs.is_empty() && jobs.len() < most {
+            let .Some(job) = move take_at(mut h.node.jobs, 0) else { break }
+            // Nobody else puts anything there, so there is room.
+            if jobs.try_send(move job) is .Err(_) { break }
+        }
+        // What was finished just now shouldn't wait for the next round.
+        h.flush()
+    }
+}

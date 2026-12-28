@@ -109,3 +109,80 @@ test "two nodes on this machine's own network" {
         assert catch_up(a, b, last, 1200, 4000)? > 0
     }
 }
+
+/// Runs until one of two nodes has so many blocks and all transactions.
+priv layer Until(
+    move state: std.sync.Shared<std.sync.Mutex<Memory>>,
+    move is_done: std.sync.Shared<std.sync.Atomic<bool>>,
+    count: u64,
+): Guide {
+    fn go_on(mut h: Host) -> bool {
+        h.node.news.clear()
+        // The first node has all of it from the start, and stops when the second one does.
+        if h.node.contact_count() == 1 && height(state) == count && pool_of(state).len() == 60 {
+            is_done.with { it => it.store(true, .Release) }
+        }
+        !is_done.with { it => it.load(.Acquire) }
+    }
+}
+
+test "with tasks of their own, over 127.0.0.1" {
+    provide {
+        testcurve.Slow, Callers.Machine, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live,
+        std.tasks.PoolTasks,
+    } {
+        let (chain, short) = two_chains(60, 1500)?
+        let last = chain.blocks[1500].facts.hash
+        let a = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move a)
+        let b = std.sync.Shared.new_mutex<Memory>(move short)
+        defer std.sync.Shared.release_mutex(move b)
+        let is_done = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move is_done)
+        let port = std.sync.Atomic.new<u16>(0)
+        let public = some_key(1)?.public
+        let _ = all {
+            {
+                let h = Host.open(some_key(1)?, some_plan(0, false, [], []))?
+                port.store(h.port(), .Release)
+                provide { Chain.Memory(a.share()), Until(a.share(), is_done.share(), 1500) } {
+                    h.run(2)?
+                    h.close()
+                }
+            },
+            {
+                while port.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+                let named = wire.Neighbor { at: at_port(port.load(.Acquire)), public }
+                let h = Host.open(some_key(2)?, some_plan(0, false, [], [named]))?
+                provide { Chain.Memory(b.share()), Until(b.share(), is_done.share(), 1500) } {
+                    h.node.want_block(last)
+                    h.run(3)?
+                    h.close()
+                }
+            },
+        }
+        assert height(b) == 1500 && pool_of(b).len() == 60
+    }
+}
+
+test "nodes that know only one of them get connected with all" {
+    provide {
+        testcurve.Slow, Callers.Machine, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(),
+        std.sim.NetEnv, std.sim.SimRandom,
+    } {
+        std.sim.Env.seed(3)
+        std.sim.Env.advance_ns(1_800_000_000_000_000_000)
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(61, 2, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        let hosts: Vec<Host> = [Host.open(some_key(1)?, some_plan(0, true, [], []))?]
+        let first = neighbor(hosts[0])
+        for i in 2..7 { hosts.push(Host.open(some_key(i.to_u8())?, some_plan(0, true, [first], []))?) }
+        let rounds: u64 = 0
+        while rounds < 3000 && hosts.any({ it => it.node.ready().len() < 5 }) {
+            rounds += 1
+            for i in 0..6 { go(mut hosts[i], state, 5) }
+        }
+        for it in hosts { assert it.node.ready().len() == 5 }
+        for i in 0..6 { provide { Chain.Memory(state.share()) } { hosts[i].close() } }
+    }
+}

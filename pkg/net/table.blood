@@ -14,8 +14,9 @@ priv const SEARCHED_AT_ONCE: u64 = 3
 priv const MOST_TRIED: u64 = 500
 priv const MOST_TRIED_CALLERS: u64 = 250
 priv const PINGED_AT_ONCE: u64 = 30
-/// Missing answers in a row until a node is forgotten
+/// Missing answers in a row until a node is forgotten, and until its record is
 priv const MOST_FAILURES: u64 = 3
+priv const MOST_ASKS: u64 = 5
 /// Nodes that others tell of have higher ports than this. At the lower ones are services that aren't meant.
 priv const LOWEST_PORT: u16 = 1024
 /// Packets from one address, and from all, that are looked at in one second. Each costs a signature.
@@ -56,9 +57,12 @@ priv struct Known {
     answered: Option<u64>
     ping: Option<Waiting>
     failures: u64
+    /// The numbers of its newest record, and of the one that is here
+    newest: u64
+    record: u64
     ask: Option<Waiting>
-    /// The number of its record, once that is here
-    record: Option<u64>
+    /// How often this node has asked for the newest one
+    asks: u64
     /// When it was last asked for other nodes, and how many it may still name
     searched: u64
     left: u64
@@ -155,8 +159,8 @@ priv fn Table.add(mut t: Table, it: wire.Neighbor, most: u64) -> Option<u64> {
     if id == t.id || it.at.udp == 0 || !t.reach.allows(it.at.ip, false) { return .None }
     if in_group >= MOST_BESIDE || beside >= MOST_IN_BUCKET || tried >= most { return .None }
     t.nodes.push(Known {
-        public: it.public, id, at: it.at, answered: .None, ping: .None, failures: 0, ask: .None, record: .None,
-        searched: 0, left: 0,
+        public: it.public, id, at: it.at, answered: .None, ping: .None, failures: 0, newest: 0, record: 0, ask: .None,
+        asks: 0, searched: 0, left: 0,
     })
     .Some(t.nodes.len() - 1)
 }
@@ -205,7 +209,7 @@ pub fn Table.tick(mut t: Table, now: u64, date: u64, fork: wire.ForkId, count: u
 }
 
 /// Makes this node's record again, if something in it has changed.
-priv fn Table.renew(mut t: Table, fork: wire.ForkId) needs { keys.Curve } {
+fn Table.renew(mut t: Table, fork: wire.ForkId) needs { keys.Curve } {
     if t.fork == .Some(fork) && !t.record.is_empty() { return }
     t.fork = .Some(fork)
     t.number += 1
@@ -235,8 +239,20 @@ priv fn Table.check(mut t: Table) needs { keys.Curve } {
             pinged += 1
             t.ping(i)
         }
+        t.ask_record(i)
         i += 1
     }
+}
+
+/// Asks for a record that is new. The other node may not know yet that this one is at its address, and then it says
+/// nothing, so this happens again after a while.
+priv fn Table.ask_record(mut t: Table, i: u64) needs { keys.Curve } {
+    if t.nodes[i].newest <= t.nodes[i].record || t.nodes[i].asks >= MOST_ASKS { return }
+    if t.nodes[i].ask is .Some(last) { if last.since + PONG_TIME > t.now { return } }
+    let to = t.nodes[i].at
+    let hash = t.send(wire.Packet.AskRecord { until: t.date + LIFETIME }, to)
+    t.nodes[i].ask = .Some(Waiting { hash, since: t.now, ip: to.ip })
+    t.nodes[i].asks += 1
 }
 
 /// Asks some nodes for those near a random name. Now and then it is this node's own, so that others get to know it.
@@ -323,15 +339,16 @@ priv fn Table.take_pong(mut t: Table, i: u64, at: wire.Endpoint, seen: wire.Endp
     t.nodes[i].at.udp = at.udp
     t.vote(at.ip, seen)
     // A node without a number has no record, and one with a higher number has a new one.
-    let is_new = match t.nodes[i].record { .Some(known) => number > known, .None => number > 0 }
-    if !is_new { return }
-    let hash = t.send(wire.Packet.AskRecord { until: t.date + LIFETIME }, t.nodes[i].at)
-    t.nodes[i].ask = .Some(Waiting { hash, since: t.now, ip: at.ip })
+    if number > t.nodes[i].newest {
+        t.nodes[i].newest = number
+        t.nodes[i].asks = 0
+    }
+    t.ask_record(i)
 }
 
 /// What enough others see is where this node is, unless the user has said it. Each network has one vote, the last one. If
 /// they see another port, something on the way changes it for each of them, and new nodes couldn't reach this one there.
-priv fn Table.vote(mut t: Table, from: std.sys.IpAddr, seen: wire.Endpoint) {
+fn Table.vote(mut t: Table, from: std.sys.IpAddr, seen: wire.Endpoint) {
     if t.is_told || seen.udp != t.at.udp || !is_public(seen.ip) || !is_public(from) { return }
     let group = group_of(from)
     t.votes.retain { it => it.group != group }
@@ -380,7 +397,8 @@ priv fn Table.take_record(mut t: Table, i: u64, ask: [u8; 32], bytes: Vec<u8>) n
     let read: Option<wire.Record> = try { .Some(wire.Record.decode(bytes)?) } catch { wire.Bad { .. } => .None }
     let .Some(record) = read else { return }
     if record.public != t.nodes[i].public { return }
-    t.nodes[i].record = .Some(record.number)
+    // It may be a newer one than it said, or an older one, and then there is nothing to ask for either.
+    t.nodes[i].record = std.num.max(record.number, t.nodes[i].newest)
     let (.Some(fork), .Some(at)) = (record.fork(), record.endpoint()) else { return }
     if at.tcp == 0 || !Chain.accepts(fork) { return }
     // The address is the one that has answered, whatever the record says.

@@ -1,0 +1,197 @@
+/// Discovery among many nodes, and against those who misuse it
+namespace net
+
+priv fn at_port(port: u16) -> wire.Endpoint {
+    wire.Endpoint { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), udp: port, tcp: port }
+}
+
+priv fn some_table(secret: u8, move first: Vec<wire.Neighbor>) -> Table needs { keys.Curve, std.sys.Random } fails { std.NotFound } {
+    Table.new(some_key(secret)?, move first, at_port(2000 + secret.to_u16()), .Machine, 1000, 1_800_000_000).get()?
+}
+
+priv fn deliver(mut t: Table, mut to: Table, from: u16) needs { Chain, keys.Curve } {
+    for it in std.mem.take(mut t.going) {
+        if it.to.port() == to.at.udp { to.take(it.bytes, std.sys.SocketAddr.localhost(from)) }
+    }
+}
+
+test "nodes find each other, and those on another chain are left alone" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let ours = std.sync.Shared.new_mutex<Memory>(some_chain(41, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move ours)
+        let theirs = std.sync.Shared.new_mutex<Memory>(some_chain(42, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move theirs)
+        let first = wire.Neighbor { at: at_port(2001), public: some_key(1)?.public }
+        let tables: Vec<Table> = [some_table(1, [])?]
+        for i in 2..13 { tables.push(some_table(i.to_u8(), [first])?) }
+        let found: Vec<Vec<[u8; 64]>> = Vec.filled(12, [])
+        let time: u64 = 1000
+        for _ in 0..40 {
+            time += 250
+            let going: Vec<(u16, Datagram)> = []
+            for i in 0..12 {
+                // The last three are on the other chain.
+                let state = if i < 9 { ours.share() } else { theirs.share() }
+                provide { Chain.Memory(move state) } {
+                    tables[i].tick(time, 1_800_000_000 + time / 1000, Chain.status().fork, 0)
+                    for it in std.mem.take(mut tables[i].found) {
+                        if !found[i].contains(it.public) { found[i].push(it.public) }
+                    }
+                }
+                for it in std.mem.take(mut tables[i].going) {
+                    going.push((2001 + i.to_u16(), Datagram { to: it.to, bytes: it.bytes.clone() }))
+                }
+            }
+            // All that is on its way arrives, and what is said to it leaves in the next round.
+            for it in going {
+                let i = it.1.to.port().to_u64() - 2001
+                let state = if i < 9 { ours.share() } else { theirs.share() }
+                provide { Chain.Memory(move state) } { tables[i].take(it.1.bytes, std.sys.SocketAddr.localhost(it.0)) }
+            }
+        }
+        for i in 0..12 {
+            // Everybody knows everybody, but only those on the same chain are worth a call.
+            assert tables[i].count() == 11
+            assert found[i].len() == (if i < 9 { 8 } else { 2 })
+            for k in 0..12 {
+                assert found[i].contains(some_key((k + 1).to_u8())?.public) == (k != i && (k < 9) == (i < 9))
+            }
+        }
+        // A node that is gone is forgotten.
+        for _ in 0..1300 {
+            time += 1000
+            provide { Chain.Memory(ours.share()) } { tables[0].tick(time, 1_800_000_000 + time / 1000, Chain.status().fork, 0) }
+            tables[0].going = []
+        }
+        assert tables[0].count() == 0
+    }
+}
+
+test "whoever hasn't shown that it is at its address gets nothing long" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(43, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let t = some_table(1, [])?
+            t.tick(1000, 1_800_000_000, Chain.status().fork, 0)
+            let other = some_key(2)?
+            let (until, here, there) = (1_800_000_020u64, std.sys.SocketAddr.localhost(5000), std.sys.SocketAddr.localhost(5001))
+            let find = wire.Packet.FindNode { target: other.public, until }.sign(other).get()?
+            let ask = wire.Packet.AskRecord { until }.sign(other).get()?
+            t.take(find, here)
+            t.take(ask, here)
+            assert t.going.is_empty()
+
+            // A ping is answered with something that isn't much longer, and with a ping.
+            let ping = wire.Packet.Ping { to: at_port(2001), from: at_port(5000), until, number: 0 }.sign(other).get()?
+            t.take(ping, here)
+            assert t.going.len() == 2 && t.going[0].bytes.len() + t.going[1].bytes.len() < 3 * ping.len()
+            let hash = keys.take_32(t.going[1].bytes)
+            t.going = []
+            // The answer has to come from there, with the right hash, and in time.
+            let pong = wire.Packet.Pong { to: at_port(2001), ping: hash, until, number: 0 }
+            let wrong = wire.Packet.Pong { to: at_port(2001), ping: [1; 32], until, number: 0 }
+            let bytes = wrong.sign(other).get()?
+            t.take(bytes, here)
+            t.take(find, here)
+            let old = wire.Packet.Pong { to: at_port(2001), ping: hash, until: until - 100, number: 0 }
+            bytes = old.sign(other).get()?
+            t.take(bytes, here)
+            t.take(find, here)
+            assert t.going.is_empty()
+            bytes = pong.sign(other).get()?
+            t.take(bytes, here)
+            t.take(ask, here)
+            assert t.going.len() == 1
+            let got = wire.Received.decode(t.going[0].bytes)?
+            assert got.packet is .GiveRecord { ask: name, .. } && name == keys.take_32(ask)
+            t.going = []
+
+            // It names no more nodes than one was asked for, and nothing at all unasked.
+            let nodes: Vec<wire.Neighbor> = []
+            for i in 0..12 { nodes.push(wire.Neighbor { at: at_port(6000 + i.to_u16()), public: some_key((10 + i).to_u8())?.public }) }
+            let named = wire.Packet.Neighbors { nodes: move nodes, until }.sign(other).get()?
+            t.take(named, here)
+            assert t.count() == 1
+            t.tick(2000, 1_800_000_001, Chain.status().fork, 0)
+            for _ in 0..5 { t.take(named, here) }
+            assert t.count() == 13
+
+            // The same key at another port of the same machine is still the same node, but its answers go where it was.
+            t.going = []
+            t.take(find, there)
+            assert t.going.is_empty() || t.going[0].to == there
+        }
+    }
+}
+
+test "packets with random changes, and too many of them" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(44, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (t, seed) = (some_table(1, [])?, 5u64)
+            let (other, until) = (some_key(2)?, 1_800_000_900u64)
+            let all = [
+                wire.Packet.Ping { to: at_port(2001), from: at_port(5000), until, number: 0 }.sign(other).get()?,
+                wire.Packet.FindNode { target: other.public, until }.sign(other).get()?,
+                wire.Packet.Neighbors { nodes: [wire.Neighbor { at: at_port(7000), public: other.public }], until }.sign(other).get()?,
+            ]
+            for i in 0..300 {
+                t.tick(1000 + i * 100, 1_800_000_000 + i / 10, Chain.status().fork, 0)
+                let bytes = all[next(mut seed) % 3].clone()
+                // The hash in front is right again after each change, so that the change gets further.
+                for _ in 0..1 + next(mut seed) % 3 {
+                    let at = 32 + next(mut seed) % (bytes.len() - 32)
+                    bytes[at] = (next(mut seed) & 0xff).to_u8()
+                }
+                let hash = std.crypto.keccak256(bytes[32..])
+                for k in 0..32 { bytes[k] = hash[k] }
+                t.take(bytes, std.sys.SocketAddr.localhost(5000))
+                assert t.count() < 100
+            }
+            // A flood costs no more than so many signatures a second.
+            t.tick(200_000, 1_800_000_000, Chain.status().fork, 0)
+            t.going = []
+            for _ in 0..500 { t.take(all[0], std.sys.SocketAddr.localhost(5000)) }
+            assert t.going.len() <= 2 * MOST_FROM_ONE
+        }
+    }
+}
+
+test "where this node is, by the votes of other networks" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let here = wire.Endpoint { ip: std.sys.IpAddr.parse("0.0.0.0")?, udp: 30_303, tcp: 30_303 }
+        let t = Table.new(some_key(1)?, [], here, .Public, 1000, 1_800_000_000).get()?
+        let seen = wire.Endpoint { ip: std.sys.IpAddr.parse("9.9.9.9")?, udp: 30_303, tcp: 0 }
+        // One network has one vote, however often it votes.
+        for i in 0..10 { t.vote(std.sys.IpAddr.parse("8.8.8.$i")?, seen) }
+        assert t.at.ip == here.ip
+        t.vote(std.sys.IpAddr.parse("8.8.9.1")?, wire.Endpoint { ip: seen.ip, udp: 1, tcp: 0 })
+        t.vote(std.sys.IpAddr.parse("8.8.9.1")?, seen)
+        assert t.at.ip == here.ip
+        t.vote(std.sys.IpAddr.parse("8.8.10.1")?, seen)
+        assert t.at.ip == seen.ip
+        t.renew(wire.ForkId { hash: 1, next: 0 })
+        assert wire.Record.decode(t.record)?.endpoint() == .Some(wire.Endpoint { ip: seen.ip, udp: 30_303, tcp: 30_303 })
+    }
+}
+
+test "which addresses are whose" {
+    for text in ["8.8.8.8", "9.0.0.1", "172.15.0.1", "172.32.0.1", "100.63.0.1", "192.167.1.1", "2a01:4f8::1", "2606:4700::1"] {
+        assert is_public(std.sys.IpAddr.parse(text)?)
+    }
+    for text in [
+        "0.0.0.0", "10.1.2.3", "127.0.0.1", "169.254.1.1", "172.16.0.1", "172.31.255.255", "192.168.0.1", "100.64.0.1",
+        "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1",
+        "fc00::1", "ff02::1", "2001:db8::1", "2002:7f00:1::", "::ffff:8.8.8.8",
+    ] {
+        assert !is_public(std.sys.IpAddr.parse(text)?)
+    }
+    let (home, away) = (std.sys.IpAddr.parse("192.168.0.1")?, std.sys.IpAddr.parse("8.8.8.8")?)
+    assert !is_plausible(home, away) && is_plausible(home, home) && is_plausible(away, home)
+    assert !Reach.Public.allows(home, false) && Reach.Public.allows(home, true) && !Reach.Machine.allows(away, true)
+    assert Reach.Private.allows(home, false) && !Reach.Private.allows(std.sys.IpAddr.parse("224.0.0.1")?, true)
+    assert group_of(std.sys.IpAddr.parse("8.8.8.1")?) == group_of(away) && group_of(home) != group_of(away)
+    assert group_of(std.sys.IpAddr.parse("2a01:4f8:1::1")?) == group_of(std.sys.IpAddr.parse("2a01:4f8:ffff::1")?)
+}
