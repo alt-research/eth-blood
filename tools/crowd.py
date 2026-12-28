@@ -219,6 +219,7 @@ def main():
                 "an estimate": lambda n: ("eth_estimateGas", [{"from": drive.ME, "to": places[0], "data": "0x" + "33" * 32}]),
                 "a block's traces": lambda n: ("debug_traceBlockByNumber", [hex(n), {"tracer": "callTracer"}]),
             }
+            method, params = questions["logs that nobody has"](last)
             if a.only:
                 questions = {name: questions[name] for name in a.only.split(",")}
             if a.steps:
@@ -257,7 +258,6 @@ def main():
                 print("  %-24s %7.1f ms, %-6s %5.0f a second, memory %4.0f to %4.0f MB, others at most %6.1f ms, newPayload %s" % (
                     name, 1000 * sorted(t for t, _ in all)[1], all[0][1][:6], len(crowd.said) / (time.time() - begun), before, peak.most, 1000 * max(crowd.light), shown(took)))
             # Callers that hang up
-            method, params = questions["logs that nobody has"](last)
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
             for _ in range(a.callers):
                 with socket.create_connection(("127.0.0.1", c.public.number)) as s:

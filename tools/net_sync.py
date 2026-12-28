@@ -479,12 +479,21 @@ def stops(town, source, chain):
     middle = town.node("--peers", source.name())
     middle.point(hash_of(chain[-1]))
     assert middle.reach(chain[-1]) is not None
-    new = town.node("--peers", middle.name())
-    new.point(hash_of(chain[-1]))
-    wait(lambda: new.number() >= LENGTH // 4, 30)
-    middle.kill()
-    time.sleep(1)
-    at = new.number()
+    # How long the client needs for all of them depends on the machine. If it was done before the other node ended, one more tries it with
+    # less time.
+    pause = 0.8
+    while True:
+        new = town.node("--peers", middle.name())
+        new.point(hash_of(chain[-1]))
+        time.sleep(pause)
+        middle.kill()
+        time.sleep(1)
+        at = new.number()
+        if at < LENGTH or pause < 0.02:
+            break
+        pause /= 1.5
+        town.leave(new)
+        middle.start()
     check("the other node has stopped, at block %d" % at, at < LENGTH, at)
     check("SYNCING meanwhile", new.point(hash_of(chain[-1])) == "SYNCING" and new.public("eth_syncing") is not False)
     middle.start()
@@ -563,8 +572,20 @@ def busy(town, program, source, chain, nonce):
     out.sort()
     print("        alone: " + alone)
     print("        beside six nodes that ask for everything (%d got it): median %.1f ms, longest %.1f ms" % (done, out[len(out) // 2], out[-1]))
-    check("nobody else holds up the blocks", out[len(out) // 2] < 3 * first[len(first) // 2] + 5 and out[-1] < first[-1] + 200, out)
+    # One block in ten may wait for the disk, or for whatever else this machine does. The part `slow` looks at the disk.
+    usual = first[len(first) // 2]
+    check("nobody else holds up the blocks", out[len(out) // 2] < 3 * usual + 5 and out[len(out) * 9 // 10] < 3 * usual + 50, out)
     town.leave(node, *others)
+
+
+def slow(program):
+    """The same on a disk that takes 200 ms for each sync: no answer may wait for one"""
+    if not sys.platform.startswith("linux"):
+        return skip("the disk can be slowed down only on Linux")
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "slow-disk.py")
+    out = subprocess.run([sys.executable, "-B", tool, program, "--delay", "200", "--blocks", "40", "--most", "150"], capture_output=True, text=True)
+    print("        " + "\n        ".join(line for line in out.stdout.splitlines() if "newPayload" in line or "forkchoiceUpdated" in line))
+    check("no answer waits for a sync of 200 ms", out.returncode == 0, (out.stdout + out.stderr)[-1000:])
 
 
 def snap(town, program, source, chain):
@@ -611,7 +632,7 @@ def beside(town, program, source, chain, nonce):
     town.leave(a, new)
 
 
-PARTS = "silence fetch named moving held branches both killed imported stops lies invalid beside states busy snap sent".split()
+PARTS = "silence fetch named moving held branches both killed imported stops lies invalid beside states busy slow snap sent".split()
 
 
 def make_chain(source):
@@ -711,6 +732,7 @@ def main():
                 ("beside", other_one and (lambda: beside(town, other_one, source, chain, nonce))),
                 ("states", peer and (lambda: states(town, peer, source, chain))),
                 ("busy", peer and (lambda: busy(town, peer, source, chain, nonce))),
+                ("slow", lambda: slow(town.program)),
                 ("snap", other_one and (lambda: snap(town, other_one, source, chain))),
                 ("sent", lambda: sent(town, source, chain, nonce)),
             ]:

@@ -9,10 +9,16 @@ First a client builds a chain, with kills and starts on the way, and with small 
 files all the time.
 
 `cuts` has strace write down each call of the client that changes a file. From that it makes the folder as a disk could have it if
-the power went away at some moment: what was synced is there, and of the rest any part, by pages or sectors. The same goes for the
-names in a folder, of which any number of the last ones that weren't synced may be missing. After each cut the client has to
-start, have every block that it had been told to take as its head, know the right state, and go on with the next blocks. This
-needs Linux and strace, but no root and no disk of its own. What a drive loses although it has called it written isn't covered.
+the power went away at some moment: what was synced is there, and of the rest any part, by pages or sectors, or all but one write
+in the middle. The same goes for the names in a folder, of which any number of the last ones that weren't synced may be missing.
+
+A client answers before a block is synced, so a cut may cost the last blocks. After each cut the client has to start, know the right
+state, and go on with the next blocks. No block may be gone that was the head when a sync of the log began which ended before the cut:
+the calls say so, not the client. At most 16 blocks may be gone (MOST_LOST). And if a write in the middle was missing and blocks are
+gone, the client has to say that something is lost. The other ways can leave a log that ends between two batches, which nobody can see, so
+there the lines only count how often it said so. The blocks are small: that no more than 64 MB wait is a test of pkg/store.
+
+This needs Linux and strace, but no root and no disk of its own. What a drive loses although it has called it written isn't covered.
 
 `logs` cuts off the end of one of the database's logs at any byte, with everything else as it was at some moment. There can be two: the
 older one while its table goes to a file, and a newer one for what comes meanwhile. The older one was on the disk before anything
@@ -50,17 +56,23 @@ CALLS = "openat,creat,write,pwrite64,writev,pwritev,pwritev2,fsync,fdatasync,ren
 CALLS += ",mkdir,mkdirat,ftruncate,truncate,fallocate,close,lseek,dup,dup2,dup3,link,linkat,copy_file_range,sendfile"
 
 
+# How long a sync of the log takes longer than on this disk, in microseconds, for each of the four starts
+DELAYS = 0, 100_000, 700_000, 3_000_000
+
+
 class Quiet(Client):
     """A client that writes its news into a file, with small tables, and maybe under strace"""
 
-    calls = None
+    calls, delay, tables = None, 0, 20_000
 
     def start(self):
         engine, public, secret = free_port(), free_port(), self.folder + "/jwt.hex"
         args = [self.program, "--genesis", self.genesis, "--folder", self.folder + "/data", "--jwt-secret", secret]
-        args += ["--engine-port", str(engine), "--port", str(public), "--test-tables", "20000"]
+        args += ["--engine-port", str(engine), "--port", str(public), "--test-tables", str(self.tables)]
         if self.calls:
-            args = ["strace", "-f", "-qq", "-ttt", "-xx", "-s", "1000000000", "-e", "trace=" + CALLS, "-o", self.calls] + args
+            # With a slow disk, more blocks wait for their sync.
+            held = ["-e", "inject=fdatasync:delay_enter=%d" % self.delay] if self.delay else []
+            args = ["strace", *held, "-f", "-qq", "-ttt", "-xx", "-s", "1000000000", "-e", "trace=" + CALLS, "-o", self.calls] + args
         with open(self.folder + "/said.txt", "w") as said:
             self.process = subprocess.Popen(args, stderr=said, stdout=said)
         until = time.time() + 60
@@ -200,6 +212,8 @@ class File:
     def __init__(self, folder=False):
         # What is safe, and the changes since then. A folder has names, and a file has bytes.
         self.is_folder, self.safe, self.later = folder, {} if folder else b"", []
+        # How many changes are safe
+        self.done = 0
 
     def with_changes(self, count):
         """What is there after the first `count` changes"""
@@ -222,6 +236,7 @@ class File:
 
     def sync(self, count):
         self.safe = self.with_changes(count)
+        self.done += count
         del self.later[:count]
 
 
@@ -230,6 +245,8 @@ class Disk:
 
     def __init__(self, top):
         self.top, self.root, self.open, self.unknown = top, File(True), {}, collections.Counter()
+        # How many files have got a hole
+        self.holes = 0
 
     def find(self, path):
         """The folder of a path and its name there, or nothing if it isn't one of ours"""
@@ -303,12 +320,19 @@ class Disk:
     def torn(self, here, dice, how):
         """What the disk could have of a file or a folder"""
         count = len(here.later)
+        if how == "hole" and not here.is_folder:
+            # The bytes of one write are missing, though the file is as long as it was.
+            gone = dice.randrange(count - 1) if count > 1 else count
+            some, holed = File(), [(at, data and bytes(len(data))) if i == gone else (at, data) for i, (at, data) in enumerate(here.later)]
+            some.safe, some.later = here.safe, holed
+            self.holes += count > 1
+            return some.with_changes(count)
         if how == "none":
             count = 0
-        elif how != "all":
+        elif how not in ("all", "hole"):
             count = dice.randint(0, count)
         new = here.with_changes(count)
-        if here.is_folder or how in ("none", "all", "some"):
+        if here.is_folder or how in ("none", "all", "some", "hole"):
             return new
         old, size = here.safe, 4096 if how == "pages" else 512
         out = bytearray(new)
@@ -327,7 +351,7 @@ class Disk:
                 self.write(to + "/" + name, dice, how, what)
             else:
                 with open(to + "/" + name, "wb") as f:
-                    f.write(self.torn(what, dice, how if how != "any" else dice.choice(("none", "all", "some", "pages", "sectors"))))
+                    f.write(self.torn(what, dice, how if how != "any" else dice.choice(("none", "all", "some", "pages", "sectors", "hole"))))
 
     def whole(self, here=None, before=""):
         out, here = {}, here or self.root
@@ -379,7 +403,15 @@ def watched(program, dice, top):
     client = Quiet.__new__(Quiet)
     os.mkdir(top + "/first")
     client.program, client.folder, client.genesis, client.calls = program, top + "/first", GENESIS, top + "/calls0"
-    client.start()
+    delays = dice.sample(DELAYS, len(DELAYS))
+
+    def start():
+        # A table that becomes a file has the log synced before. So there are few of them where many blocks shall wait.
+        client.delay = delays.pop()
+        client.tables = 20_000 if client.delay < 200_000 else 1_000_000
+        client.start()
+
+    start()
     logs, ready = [client.calls], time.time()
 
     def after(i):
@@ -388,7 +420,7 @@ def watched(program, dice, top):
             client.stop(signal.SIGTERM if i == 31 else signal.SIGKILL)
             client.calls = top + "/calls%d" % len(logs)
             logs.append(client.calls)
-            client.start()
+            start()
 
     chain = Chain(client, 64, dice, after)
     client.stop(signal.SIGKILL)
@@ -417,17 +449,18 @@ def replay(logs, first):
     here, there = disk.whole(), files_in(first)
     # That one is mine.
     del there["said.txt"]
-    other = ["%s (%s bytes by the calls, %s really)" % (k, len(here[k]) if k in here else "no", len(there[k]) if k in there else "no")
-             for k in sorted(here.keys() | there.keys()) if here.get(k) != there.get(k)]
-    assert not other, "strace has missed something: " + ", ".join(other)
+    differs = sorted(here.keys() ^ there.keys()) + ["%s: %d and %d bytes, from %d on" % (
+        k, len(here[k]), len(there[k]), next((i for i, (a, b) in enumerate(zip(here[k], there[k])) if a != b), min(len(here[k]), len(there[k])))
+    ) for k in sorted(here.keys() & there.keys()) if here[k] != there[k]]
+    assert not differs, "strace has missed something: " + ", ".join(differs)
 
 
 HEAD = 32
 
 
-def logs_in(files, store):
-    """The logs of one of the two databases that have more than their heads, the oldest first"""
-    return sorted(f for f, data in files.items() if re.fullmatch(r"data/%s/wal-[0-9a-f]{8}\.log" % store, f) and len(data) > HEAD)
+def logs_in(files):
+    """The database's logs that have more than their heads, the oldest first"""
+    return sorted(f for f, data in files.items() if re.fullmatch(r"data/state/wal-[0-9a-f]{8}\.log", f) and len(data) > HEAD)
 
 
 def in_turns(jobs, finish):
@@ -446,41 +479,82 @@ def chosen_before(chain, now):
     return max([k for k, block in enumerate(chain.blocks) if block[3] < now], default=-1)
 
 
+MOST_LOST = 16
+
+
+class Safe:
+    """Which blocks can't be lost anymore: those whose choice was in the log before a sync of it began that has ended"""
+
+    def __init__(self, chain):
+        self.told, self.waiting, self.last = [block[3] for block in chain.blocks], [], -1
+
+    def look(self, disk, now):
+        folder = disk.get(disk.top + "/data")
+        folder = folder and folder.with_changes(len(folder.later)).get("state")
+        names = folder.with_changes(len(folder.later)) if folder else {}
+        logs = {id(it): it for name, it in names.items() if name.startswith("wal-")}
+        while self.told and self.told[0] < now:
+            self.told.pop(0)
+            self.waiting.append([(it, it.done + len(it.later)) for it in logs.values()])
+        # A log goes only when all of it is in other files, and those are safe.
+        while self.waiting and all(id(it) not in logs or it.done >= many for it, many in self.waiting[0]):
+            self.waiting.pop(0)
+            self.last += 1
+        return self.last
+
+
 def cuts(program, count, dice, top):
     chain, logs, ready = watched(program, dice, top)
     first = top + "/first"
-    calls = [(now, names) for _, _, now, names in replay(logs, first)]
+    safe, calls, risky = Safe(chain), [], []
+    for disk, seen, now, names in replay(logs, first):
+        calls.append((now, names))
+        if safe.look(disk, now) < chosen_before(chain, now):
+            risky.append(seen)
     # The first start makes all files in a few calls, so every fourth cut is there. Names change rarely, and that is where a fault of
-    # their order would be, so another fourth is right before or after such a call.
+    # their order would be, so another fourth is right before or after such a call. A third one is where blocks wait for their sync.
     total, early = len(calls), sum(1 for now, _ in calls if now < ready)
     changes, moments = [i for i, (_, names) in enumerate(calls) if names], collections.Counter()
     for i in range(count):
         near = min(max(dice.choice(changes) + dice.randrange(-2, 3), 0), total - 1)
-        moments[dice.randrange(early) if i % 4 == 0 else near if i % 4 == 1 else dice.randrange(total)] += 1
-    counts, wrong, two, number = collections.Counter(), 0, collections.Counter(), 0
+        moments[dice.randrange(early) if i % 4 == 0 else near if i % 4 == 1 else dice.choice(risky) if i % 4 == 2 and risky else dice.randrange(total)] += 1
+    counts, wrong, two, gone, number = collections.Counter(), 0, collections.Counter(), collections.Counter(), 0
 
-    def one(number, how, had):
+    def one(number, how, had, safe, is_holed):
         what, first = chain.judge(program, top + "/cut%d" % number, 6)
-        return number, how, what, had - first if first is not None else 0
+        if first is None:
+            return number, how, what, 0, False
+        speaks = re.search("lost|put aside", open(top + "/cut%d/said.txt" % number).read()) is not None
+        if first < safe:
+            what += ", but %d blocks are gone that had been synced" % (safe - first)
+        elif had - first > MOST_LOST:
+            what += ", but %d blocks are gone" % (had - first)
+        elif had > first and is_holed and not speaks:
+            what += ", but blocks are gone behind a hole, and it says nothing"
+        elif what == "all right" and had > first:
+            what += ", without the last blocks" + (", as it says" if speaks else "")
+        return number, how, what, had - first, what.startswith("all right") and ", but" not in what
 
     def jobs():
         nonlocal number
+        safe = Safe(chain)
         for disk, seen, now, _ in replay(logs, first):
+            sure = safe.look(disk, now)
             for _ in range(moments[seen]):
-                how = dice.choice(("none", "all", "some", "pages", "sectors", "any", "any", "any"))
+                how = dice.choice(("none", "all", "some", "pages", "sectors", "hole", "hole", "any", "any", "any"))
                 folder = top + "/cut%d" % number
+                disk.holes = 0
                 disk.write(folder, dice, how)
                 files = files_in(folder)
-                for store in ("state", "index"):
-                    both = [f for f in files if re.fullmatch(r"data/%s/wal-[0-9a-f]{8}\.log" % store, f)]
-                    two["two logs" if len(logs_in(files, store)) > 1 else "a second log without a batch" if len(both) > 1 else "one log"] += 1
-                yield one, number, how, chosen_before(chain, now)
+                both = [f for f in files if re.fullmatch(r"data/state/wal-[0-9a-f]{8}\.log", f)]
+                two["two logs" if len(logs_in(files)) > 1 else "a second log without a batch" if len(both) > 1 else "one log"] += 1
+                yield one, number, how, chosen_before(chain, now), sure, how == "hole" and disk.holes > 0
                 number += 1
 
-    def finish(number, how, what, lost):
+    def finish(number, how, what, lost, is_right):
         nonlocal wrong
-        is_wrong = what != "all right" or lost > 0
-        what += ", but %d chosen blocks are gone" % lost if lost > 0 else ""
+        is_wrong = not is_right
+        gone["none" if lost <= 0 else "one" if lost == 1 else "2 to 4" if lost < 5 else "5 to 16" if lost < 17 else "more"] += 1
         counts[how, what] += 1
         wrong += is_wrong
         if is_wrong and wrong <= 10:
@@ -489,48 +563,44 @@ def cuts(program, count, dice, top):
             shutil.rmtree(top + "/cut%d" % number)
 
     in_turns(jobs(), finish)
-    print("%d calls, %d of them in the first start, %d blocks, %d cuts" % (total, early, len(chain.blocks), number))
-    print("databases with " + ", ".join("%s: %d" % it for it in sorted(two.items())))
+    print("%d calls, %d of them in the first start and %d while blocks waited, %d blocks, %d cuts" % (total, early, len(risky), len(chain.blocks), number))
+    print("cuts with " + ", ".join("%s: %d" % it for it in sorted(two.items())))
+    print("blocks that were gone: " + ", ".join("%s: %d" % it for it in sorted(gone.items())))
     return tell(counts, wrong)
 
 
 def logs(program, count, dice, top):
     chain, calls, _ = watched(program, dice, top)
     first = top + "/first"
-    # Which moments have two logs? And where does each batch end? Each is synced by itself.
+    # Which moments have two logs? And where does each batch end? Each is one write.
     # And how long was each log when the list of files was written last? The list says how far the log goes.
-    moments, ends = {"state": ([], []), "index": ([], [])}, collections.defaultdict(set)
-    lists, least = {}, collections.defaultdict(list)
+    single, double, ends = [], [], collections.defaultdict(set)
+    last, least = None, []
     for disk, seen, _, _ in replay(calls, first):
         data = disk.get(first + "/data")
-        for store, (single, double) in moments.items():
-            folder = data and data.with_changes(len(data.later)).get(store)
-            if not folder:
-                continue
-            sizes, names = {}, folder.with_changes(len(folder.later))
-            for name, it in names.items():
-                if name.startswith("wal-") and name.endswith(".log"):
-                    sizes[name] = len(it.with_changes(len(it.later)))
-                    if not it.later:
-                        ends[store, name].add(sizes[name])
-            now = names["CURRENT"].with_changes(len(names["CURRENT"].later)) if "CURRENT" in names else b""
-            if lists.get(store) != now:
-                lists[store] = now
-                least[store].append((seen, sizes))
-            many = sum(size > HEAD for size in sizes.values())
-            if many:
-                (double if many > 1 else single).append(seen)
-    for store, (single, double) in moments.items():
-        print("%s: %d moments with one log, %d with two" % (store, len(single), len(double)))
+        folder = data and data.with_changes(len(data.later)).get("state")
+        if not folder:
+            continue
+        sizes, names = {}, folder.with_changes(len(folder.later))
+        for name, it in names.items():
+            if name.startswith("wal-") and name.endswith(".log"):
+                sizes[name] = len(it.with_changes(len(it.later)))
+                ends[name].add(sizes[name])
+        now = names["CURRENT"].with_changes(len(names["CURRENT"].later)) if "CURRENT" in names else b""
+        if last != now:
+            last = now
+            least.append((seen, sizes))
+        many = sum(size > HEAD for size in sizes.values())
+        if many:
+            (double if many > 1 else single).append(seen)
+    print("%d moments with one log, %d with two" % (len(single), len(double)))
     plan = collections.defaultdict(list)
     for i in range(count):
-        store = ("state", "state", "index")[i % 3]
-        single, double = moments[store]
         which = ("newest", "older", "older gone")[dice.choice((0, 0, 0, 1, 1, 2))] if double and i % 4 else "newest"
-        plan[dice.choice(double if double and (which != "newest" or i % 2) else single)].append((store, which))
+        plan[dice.choice(double if double and (which != "newest" or i % 2) else single)].append(which)
     counts, wrong, number = collections.Counter(), 0, 0
 
-    def one(number, store, which, name, at, had, is_end, is_listed):
+    def one(number, which, name, at, had, is_end, is_listed):
         folder = top + "/log%d" % number
         before = files_in(folder)
         what, first = chain.judge(program, folder, 6)
@@ -542,9 +612,9 @@ def logs(program, count, dice, top):
             is_right = what == "all right" and (lost <= 0 or speaks)
             if what == "all right" and lost > 0:
                 what = "an older head, " + ("and it says so" if speaks else "without a word")
-                # Nobody can see that a log goes on after the end of a batch, but the other database may know better.
-                if not speaks and is_end and store == "index":
-                    what, is_right = what + ", cut between two choices", True
+                # Nobody can see that a log goes on after the end of a batch.
+                if not speaks and is_end:
+                    what, is_right = what + ", cut between two batches", True
             elif not starts and is_listed:
                 what, is_right = what + ", as the list says that the log goes on", True
         elif not starts:
@@ -554,30 +624,28 @@ def logs(program, count, dice, top):
             # The table was in a file already, and the list didn't name this log any more.
             what, is_right = "nothing is lost", True
         else:
-            # The index can be made anew from the blocks.
-            is_right = store == "index" and what == "all right" and speaks
             what += ", and it says that something is lost" if speaks else ", without a word"
-        return number, "%s, %s" % (store, which), what, is_right, "%s at %d" % (name, at)
+        return number, which, what, is_right, "%s at %d" % (name, at)
 
     def jobs():
         nonlocal number
         for disk, seen, now, _ in replay(calls, first):
-            for store, which in plan[seen]:
+            for which in plan[seen]:
                 folder = top + "/log%d" % number
                 disk.write(folder, dice, "all")
-                both = logs_in(files_in(folder), store)
+                both = logs_in(files_in(folder))
                 name = both[-1] if which == "newest" else both[-2]
                 size = os.path.getsize(folder + "/" + name)
                 at = dice.randrange(HEAD, size)
                 if dice.random() < 0.2:
-                    at = dice.choice(sorted(it for it in ends[store, os.path.basename(name)] if HEAD <= it < size) or [at])
+                    at = dice.choice(sorted(it for it in ends[os.path.basename(name)] if HEAD <= it < size) or [at])
                 if which == "older gone":
                     os.remove(folder + "/" + name)
                 else:
                     os.truncate(folder + "/" + name, at)
                 short = os.path.basename(name)
-                said = [sizes for when, sizes in least[store] if when <= seen][-1].get(short, 0)
-                yield one, number, store, which, name, at, chosen_before(chain, now), at in ends[store, short] or at == HEAD, at < said
+                said = [sizes for when, sizes in least if when <= seen][-1].get(short, 0)
+                yield one, number, which, name, at, chosen_before(chain, now), at in ends[short] or at == HEAD, at < said
                 number += 1
 
     def finish(number, kind, what, is_right, where):

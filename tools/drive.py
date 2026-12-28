@@ -170,14 +170,20 @@ class Port:
     def __init__(self, number, key=None):
         self.number, self.key = number, key
         self.connection = http.client.HTTPConnection("127.0.0.1", number, timeout=60)
+        self.last = time.monotonic()
 
     def post(self, body, headers=None):
         all = {"Content-Type": "application/json"}
         if self.key:
             all["Authorization"] = "Bearer " + token(self.key)
+        # The client closes a connection on which nobody has said anything for a minute.
+        if time.monotonic() - self.last > 50:
+            self.connection.close()
         self.connection.request("POST", "/", body, all | (headers or {}))
         answer = self.connection.getresponse()
-        return answer.status, answer.read()
+        read = answer.read()
+        self.last = time.monotonic()
+        return answer.status, read
 
     def full(self, method, *params):
         status, body = self.post(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
@@ -707,22 +713,23 @@ def restart(client):
         check("its safe and its finalized block", marks == [before, first], marks)
         check("the block that wasn't chosen is still known", client.public("eth_getBlockByHash", aside, False) is not None)
 
-    # As after a loss of power that has cost the state its last blocks, but not the index beside it
+    # As after a loss of power that has cost the store its last blocks: the choices that came with them are gone too
     state = client.folder + "/data/state"
     client.kill()
     shutil.copytree(state, client.folder + "/older")
     client.start()
-    last = head
+    older = head
     for i in range(3):
         head = client.build(head, at + 12 * (i + 1))["executionPayload"]["blockHash"]
-        client.choose(head, safe=last, finalized=before)
+        client.choose(head, safe=older, finalized=before)
     client.kill()
     shutil.rmtree(state)
     shutil.move(client.folder + "/older", state)
     client.start()
     marks = [client.public("eth_getBlockByNumber", tag, False)["hash"] for tag in ("safe", "finalized")]
-    check("the safe and the finalized block after a loss of three blocks", marks == [last, before], marks)
+    check("the safe and the finalized block after a loss of three blocks", marks == [before, first], marks)
     head = client.public("eth_getBlockByNumber", "latest", False)["hash"]
+    check("the head after that", head == older, head)
     later = client.make(head, at + 60)["executionPayload"]
     receipts = all(client.public("eth_getTransactionReceipt", h)["status"] == "0x1" for h in sent)
     check("the client goes on after that", receipts and client.public("eth_blockNumber") == later["blockNumber"])
