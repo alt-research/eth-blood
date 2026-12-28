@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Who waits for a slow disk: slow-disk.py PROGRAM [--delay MS] [--calls fsync,fdatasync] [--blocks 60] [--slots 0] [--most MS]
 
-One client builds blocks. Another one gets them, and strace (Linux) holds back each of the named system calls in it for so long, as a busy
-disk does. Prints how long newPayload and forkchoiceUpdated took, how long others waited for answers meanwhile, and what the client asked
-of the disk per block. With --most, it fails if anybody waited longer. --slots N lets each block write about N new slots."""
+One client builds blocks. Another one gets them, and each of the named calls in it is held back for so long, as a busy disk does. Prints
+how long newPayload and forkchoiceUpdated took, how long others waited for answers meanwhile, and what the client asked of the disk. With
+--most, it fails if anybody waited longer. --slots N lets each block write about N new slots.
+
+It needs Linux and a C compiler: a small library is loaded before the C library and stands before its calls. strace can hold calls back too,
+but it stopped the whole program now and then, for up to 230 ms, and so blamed the client for waits that it doesn't have."""
 import argparse
 import collections
 import os
 import re
-import signal
 import subprocess
 import sys
 import tempfile
@@ -20,7 +22,39 @@ import drive
 
 # i = calldata[0]; loop: sstore(keccak(i), i); i += 1; until gas < 30000
 RUN = bytes.fromhex("5f35" "5b" "80" "5f52" "80" "60205f20" "55" "600101" "617530" "5a" "11" "6002" "57" "00")
-SEEN = "fsync,fdatasync,sync_file_range,ftruncate,rename,renameat,renameat2,unlink,unlinkat,pwrite64,write,pwritev,writev,msync"
+HELD = "fdatasync", "fsync", "pwrite"
+# Each call sleeps first if its name is in the environment, and then writes down when it began, how long it took, and for which file.
+LIBRARY = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+static double now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void hold(const char *name) {
+    const char *ms = getenv(name);
+    if (!ms) return;
+    struct timespec t = { atol(ms) / 1000, atol(ms) % 1000 * 1000000 };
+    nanosleep(&t, 0);
+}
+static void note(const char *name, int fd, double begun) {
+    static int log = -1;
+    double end = now();
+    char from[64], file[512], line[700];
+    if (log < 0) log = open(getenv("SLOW_LOG"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    snprintf(from, sizeof from, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(from, file, sizeof file - 1);
+    file[n < 0 ? 0 : n] = 0;
+    n = snprintf(line, sizeof line, "%.6f %.6f %s %s\n", begun, end - begun, name, file);
+    if (write(log, line, n) < 0) abort();
+}
+#define NEXT(name) static __typeof__(name) *real; if (!real) real = (__typeof__(name) *)dlsym(RTLD_NEXT, #name); double begun = now(); hold("SLOW_" #name)
+int fdatasync(int fd) { NEXT(fdatasync); int out = real(fd); note("fdatasync", fd, begun); return out; }
+int fsync(int fd) { NEXT(fsync); int out = real(fd); note("fsync", fd, begun); return out; }
+ssize_t pwrite(int fd, const void *b, size_t n, off_t at) { NEXT(pwrite); ssize_t out = real(fd, b, n, at); note("pwrite", fd, begun); return out; }
+"""
 
 
 def made(program, folder, count, slots):
@@ -72,23 +106,27 @@ def main():
     p = argparse.ArgumentParser(usage=__doc__)
     p.add_argument("program")
     p.add_argument("--delay", type=int, default=0)
-    p.add_argument("--calls", default="fsync,fdatasync")
+    p.add_argument("--calls", default="fsync,fdatasync", help="of " + ", ".join(HELD))
     p.add_argument("--blocks", type=int, default=60)
     p.add_argument("--slots", type=int, default=0)
     p.add_argument("--most", type=float)
     a = p.parse_args()
+    if not set(a.calls.split(",")) <= set(HELD):
+        p.error("--calls takes only " + ", ".join(HELD))
     program = os.path.abspath(a.program)
     with tempfile.TemporaryDirectory() as folder:
         os.mkdir(folder + "/builder")
         blocks = made(program, folder + "/builder", a.blocks, a.slots)
         log, slow = folder + "/calls.txt", folder + "/slow"
-        inject = "-e inject=%s:delay_enter=%d" % (a.calls, 1000 * a.delay) if a.delay else ""
+        with open(folder + "/slow.c", "w") as f:
+            f.write(LIBRARY)
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", folder + "/slow.so", folder + "/slow.c", "-ldl"], check=True)
+        held = ["SLOW_%s=%d" % (name, a.delay) for name in a.calls.split(",") if a.delay]
         with open(slow, "w") as f:
-            f.write('#!/bin/sh\nexec strace -f -y -ttt -T -s 0 --seccomp-bpf -o %s -e trace=%s %s %s "$@"\n' % (log, SEEN, inject, program))
+            f.write('#!/bin/sh\nexec env LD_PRELOAD=%s SLOW_LOG=%s %s %s "$@"\n' % (folder + "/slow.so", log, " ".join(held), program))
         os.chmod(slow, 0o755)
         os.mkdir(folder + "/node")
         c = drive.Client(slow, folder + "/node")
-        inside = int(subprocess.run(["pgrep", "-P", str(c.process.pid)], capture_output=True, text=True, check=True).stdout.split()[0])
         try:
             askers = {
                 "a balance": Asker(c.public.number, "eth_getBalance", drive.ME, "latest"),
@@ -113,23 +151,21 @@ def main():
             for it in askers.values():
                 it.join()
         finally:
-            os.kill(inside, signal.SIGKILL)
-            c.process.wait()
+            c.kill()
         print("%s held back by %d ms, %d blocks" % (a.calls, a.delay, len(blocks)) if a.delay else "a disk as it is, %d blocks" % len(blocks))
         times = {"newPayload": given, "forkchoiceUpdated": chosen} | {name: it.took for name, it in askers.items()}
         for name, took in times.items():
             print("  %-18s %s" % (name, shown(took)))
-        calls = collections.Counter()
+        calls = collections.defaultdict(list)
         for line in open(log):
-            m = re.match(r"\d+ +([\d.]+) (\w+)\((?:\d+<([^>]*)>)?", line)
-            if m is None or float(m[1]) < spans[0][0] or m[3] and not m[3].startswith(folder):
+            begun, took, call, file = line.rstrip("\n").split(" ", 3)
+            begun = float(begun)
+            if begun < spans[0][0]:
                 continue
-            file = re.sub(r"\d+", "N", os.path.relpath(m[3], folder + "/node")) if m[3] else ""
-            begun = float(m[1])
             step = next(("newPayload" if begun < t[1] else "forkchoiceUpdated" for t in spans if t[0] <= begun <= t[2]), "between")
-            calls[step, m[2], file] += 1
-        for (step, call, file), n in sorted(calls.items()):
-            print("  %-18s %6.2f a block  %s %s" % (step, n / len(blocks), call, file))
+            calls[step, call, re.sub(r"[0-9a-f]+(?=\.)", "N", os.path.relpath(file, folder + "/node/data"))].append(float(took))
+        for (step, call, file), took in sorted(calls.items()):
+            print("  %-18s %4d %s %s, %s" % (step, len(took), call, file, shown(took)))
         longest = 1000 * max(max(t) for t in times.values())
         if a.most is not None and longest > a.most:
             sys.exit("somebody waited %.0f ms, more than %.0f" % (longest, a.most))

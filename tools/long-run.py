@@ -34,8 +34,8 @@ def ask(port, method, *params):
 
 
 class Run:
-    def __init__(self, folder, setup, seconds, seed, apart):
-        self.folder, self.setup, self.most_apart = folder, setup, 60 * apart
+    def __init__(self, folder, setup, seconds, seed, apart, only_cuts=False):
+        self.folder, self.setup, self.most_apart, self.only_cuts = folder, setup, 60 * apart, only_cuts
         self.end, self.begun = time.time() + seconds, time.time()
         self.dice = random.Random(seed)
         with open(folder + "/net.json") as f:
@@ -153,6 +153,7 @@ class Run:
     # What happens to them
 
     def cut(self, i, seconds, dies=False):
+        dies = dies and not self.only_cuts
         self.say("node %d is cut off for %d s%s" % (i, seconds, ", and its client is killed meanwhile" if dies else ""))
         self.net("split", i)
         self.wait(seconds / 2)
@@ -165,6 +166,8 @@ class Run:
         self.net("join")
 
     def kill(self, i, seconds, *parts):
+        if self.only_cuts:
+            return self.wait(seconds)
         self.say("%s of node %d killed for %d s" % (" and ".join(parts), i, seconds))
         for part in parts:
             self.net("kill", i, part)
@@ -173,6 +176,8 @@ class Run:
             self.net("go", i, part)
 
     def anew(self, i, has_validators):
+        if self.only_cuts:
+            return
         self.say("node %d begins anew, with nothing" % i)
         if has_validators:
             self.net("stop", i, "vc")
@@ -228,8 +233,9 @@ def main():
     p.add_argument("--seconds", type=float, default=7200)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--minutes-apart", type=float, default=15)
+    p.add_argument("--only-cuts", action="store_true", help="nobody is killed or begins anew, only the time for it passes")
     a = p.parse_args()
-    run = Run(a.folder, a.setup, a.seconds, a.seed, a.minutes_apart)
+    run = Run(a.folder, a.setup, a.seconds, a.seed, a.minutes_apart, a.only_cuts)
     for i in range(1, run.count + 1):
         threading.Thread(target=run.watch, args=(i,), daemon=True).start()
     is_good = True
