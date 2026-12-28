@@ -56,13 +56,22 @@ priv fn head_in(header: [u8], hash: uint.U256) -> Head fails { Broken } {
     } catch { evm.NotRlp { } => fail Broken { what: .Header } }
 }
 
-/// The newest kept state of a block that comes after this one
+/// The kept state of a block that comes after this one, the nearest of them if there are several
 priv fn pin_later(states: std.sync.Shared<std.sync.Mutex<Database>>, block: Head) -> u64 needs { std.sys.Fs } fails { Broken, NoState } {
-    for id in kept(states) {
-        let is_after = read_in(states, id, number_key(block.number))? is .Some(it) && std.slice.eq(it, block.hash.to_be_bytes())
-        if is_after && pin_id(states, id) { return id }
+    let all = kept(states)
+    loop {
+        for (number, id) in all {
+            if number <= block.number || number - block.number > MOST_BEFORE { continue }
+            // Only a pinned state is sure to stay. Those that are gone by now have made room for newer ones.
+            if !pin_id(states, id) { continue }
+            let found = try { read_in(states, id, number_key(block.number))? } catch { it => { unpin(states, id); fail it } }
+            if found is .Some(it) && std.slice.eq(it, block.hash.to_be_bytes()) { return id }
+            unpin(states, id)
+        }
+        let now = kept(states)
+        if now == all { fail NoState { } }
+        all = move now
     }
-    fail NoState { }
 }
 
 /// What was there before the blocks that come after this one, up to the one of the snapshot. Nothing if it is the same block.
@@ -181,14 +190,15 @@ fn unpin(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64) {
     std.sync.Shared.with_mutex(states) { mut i => for at in 0..i.pins.len() { if i.pins[at] == id { let last = i.pins[i.pins.len() - 1]; i.pins[at] = last; i.pins.truncate(i.pins.len() - 1); break } } }
 }
 
-/// The numbers of the kept states, the newest first
-fn kept(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Vec<u64> {
-    std.sync.Shared.with_mutex(states) { mut i =>
-        let all = i.past.view_linear()
-        let out: Vec<u64> = []
-        for at in 0..all.len() { out.push(all[all.len() - 1 - at].id) }
+/// The kept states with the numbers of their blocks, the lowest first
+fn kept(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Vec<(u64, u64)> {
+    let out = std.sync.Shared.with_mutex(states) { mut i =>
+        let out: Vec<(u64, u64)> = []
+        for it in i.past.view_linear() { out.push((it.head.number, it.id)) }
         out
     }
+    out.sort()
+    out
 }
 
 fn head_of(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64) -> Option<Head> {
