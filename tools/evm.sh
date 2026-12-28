@@ -1,7 +1,7 @@
 #!/bin/sh
 # The EVM is a copy of the folder `evm` of evm-blood at the commit in vendor/evm.commit, with the changes in
-# vendor/evm.patch and then those in vendor/evm-reads.patch, which let the EVM ask for state while it runs. evm-blood is a
-# private repository, so this needs a clone of it.
+# vendor/evm.patch, then those in vendor/evm-reads.patch, which let the EVM ask for state while it runs, and then those in
+# vendor/evm-trace.patch, which let somebody watch a message. evm-blood is a private repository, so this needs a clone of it.
 #
 #   tools/evm.sh check CLONE            says whether vendor/evm is just that
 #   tools/evm.sh update CLONE [COMMIT]  makes vendor/evm anew, at another commit if one is given
@@ -16,17 +16,16 @@ trap 'rm -rf "$new"' EXIT
 git -C "$clone" archive "$commit" evm LICENSE > "$new/evm.tar"
 tar -xf "$new/evm.tar" -C "$new"
 mv "$new/LICENSE" "$new/evm/LICENSE"
-patch -s -d "$new/evm" -p1 < "$root/vendor/evm.patch"
-patch -s -d "$new/evm" -p1 < "$root/vendor/evm-reads.patch"
+for part in evm evm-reads evm-trace; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
 case $1 in
 check)
-    diff -r "$new/evm" "$root/vendor/evm" && echo "vendor/evm is evm-blood at $commit with both patches"
+    diff -r "$new/evm" "$root/vendor/evm" && echo "vendor/evm is evm-blood at $commit with its patches"
     ;;
 update)
     rm -rf "$root/vendor/evm"
     cp -R "$new/evm" "$root/vendor/evm"
     echo "$commit" > "$root/vendor/evm.commit"
-    echo "vendor/evm is now evm-blood at $commit with both patches"
+    echo "vendor/evm is now evm-blood at $commit with its patches"
     ;;
 *)
     echo "unknown command: $1" >&2
