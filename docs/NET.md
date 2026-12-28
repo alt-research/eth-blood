@@ -270,14 +270,12 @@ The two always agree on `eth/71`. So `eth/69` and `eth/70` are tested only betwe
 
 ### Finding each other
 
-`tools/discovery.sh` starts Geth 1.17.12 and this client in a container without a network. Each knows only the record of the first one, and in the end all have to be connected with all. Discovery is v4 alone, v5 alone or both, the addresses are 127.0.0.1 or ::1, and Geth isn't there, is the first one, is all of the others, or is both. On 28 December 2026, 23 of these 24 ways passed, 0.5 to 6.5 seconds after the last client had started. Geth always has 127.0.0.1 in its record too, so beside Geth some of the connections went over that one, and in one run of one way all did. This client's own nodes used only ::1 among each other. One way failed, in both runs:
-
-- With v5 alone over IPv6, two Geths that know only this client don't hear of each other, since `vendor/discv5` compares only the IPv4 address of a record, if there is one, with the place a packet came from. So a node with both kinds of addresses that calls over IPv6 doesn't get into its table. A test of the package alone shows the same.
+`tools/discovery.sh` starts Geth 1.17.12 and this client in a container without a network. Each knows only the record of the first one, and in the end all have to be connected with all. Discovery is v4 alone, v5 alone or both, the addresses are 127.0.0.1 or ::1, and Geth isn't there, is the first one, is all of the others, or is both. On 28 December 2026, all of these 24 ways passed, 0.5 to 6.6 seconds after the last client had started. Geth always has 127.0.0.1 in its record too, so beside Geth some of the connections went over that one, and in one run of one way all did. This client's own nodes used only ::1 among each other.
 
 What came of it:
 
 - Two nodes that call each other at the same moment could each end the connection that the other one kept, and then waited for 30 seconds. In random orders of what they say, that happens in 3 of 59 cases. Now one calls again within 5 seconds.
-- In a small network `vendor/discv5` doesn't notice that a node has a new record: every answer puts off the next check, and with few nodes there are answers all the time. With 2, 5 and 12 nodes in memory, nobody had the new record after almost six hours. With 24, all had it after 20 seconds. `pkg/seek` asks each execution client every ten minutes, which brings the new record.
+- Two faults of discovery v5, which our consensus client has put right since: over IPv6, two Geths that knew only this client didn't hear of each other, because only the IPv4 address of a record was compared with the place a packet came from. And in small networks a changed record stayed unknown for hours, because every answer put off the next check.
 
 ### go-ethereum's own tests
 
