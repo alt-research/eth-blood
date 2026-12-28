@@ -1,0 +1,215 @@
+--- a/tools/random_blocks/src/conflicts.rs
++++ b/tools/random_blocks/src/conflicts.rs
+@@ -799,6 +799,173 @@
+         Round::after(name, network, head, dice)
+     }
+ 
++    /// A full block in which each transaction clashes with the one before it, in one of a few ways. COUNT in the
++    /// environment says how many transactions a block of traps has, and SIZE how many bytes a code without jumps.
++    pub fn clashing(kind: &str, gas: u64) -> Round {
++        let number = |name: &str, other: u64| std::env::var(name).map_or(other, |text| text.parse().expect("a number"));
++        let is_new = kind.starts_with("new");
++        let is_trap = is_new || kind.starts_with("trap");
++        let size = number("SIZE", if is_new { 49_152 } else { 24_576 }) as usize;
++        let rules = Rules::BPO2;
++        let mut network = network(rules, true);
++        // A creation costs up to 40 gas for a byte of its code, and 2 for a word.
++        let count = match (is_trap, is_new) {
++            (true, true) => number("COUNT", 300).min((60_000_000 - gas) / (60_000 + 41 * size as u64)),
++            (true, false) => number("COUNT", 300),
++            _ => 60_000_000 / gas,
++        };
++        network.keys = (0..count).map(|i| Account::of_key(77 + i)).collect();
++        let head = first(&mut network, &mut Dice::new(1));
++        // The random contracts are of no use here.
++        let home = [0xee; 20];
++        // Adds one to the slot if that is as the input says, and otherwise does the step until the gas is gone.
++        let filled = |setup: &str, step: &str| {
++            // A creation asks the common contract, which says whether the slot is as it has to be, and adds one then.
++            let ask = if is_new { format!("6700000000000000005f5260205f60205f5f73{}5af1505f51", "ee".repeat(20)) } else { "5f545f3514".into() };
++            let end = if is_new { "5b00" } else { "5b5f546001015f5500" };
++            let head = ask.len() / 2 + 5;
++            let body = format!("{setup}{}00", step.repeat((size - head - end.len() / 2 - setup.len() / 2 - 1) / (step.len() / 2)));
++            format!("{ask}62{:06x}57{body}{end}", head + body.len() / 2)
++        };
++        let line = |setup, step| filled(setup, step).leak() as &str;
++        let code = match kind.replace("new", "trap").as_str() {
++            // Hashes what is in slot 0 as long as the gas lasts, and keeps the last hash there.
++            "slot" => "5f545f525b60205f205f526175305a116004575f515f5500",
++            // The same with its own balance, which goes up each time, and a log
++            "balance" => "475f525b60205f205f526175305a116003575f515f5fa100",
++            // Reads the slots that these hashes name.
++            "path" => "5f545f525b60205f20805f5254506175305a116004575f515f5500",
++            // Nothing in common but the contract
++            "free" => "5f545f525b60205f205f526175305a116004575f515f5fa100",
++            // Nobody but the first one has ether, and each passes on nearly all of it.
++            "ether" => "",
++            // Writes one slot some 50,000 times, and then 1,670 slots.
++            "writes" => "5b5a600155628200005a116000576106865b805a9055600190038060115700",
++            // Writes as many slots as the gas allows, each once.
++            "slots" => "610b545b805a9055600190038060035700",
++            // Reads slots of its own as long as the gas lasts, after a common one that it changes, or before it
++            "reads" => "5f545f523360101b5b8054506001016175305a116008575f516001015f5500",
++            "last" => "3360101b5b8054506001016175305a116004575f546001015f5500",
++            // The same with the balances of accounts that aren't there
++            "accounts" => "5f545f523360101b5b8031506001016175305a116008575f516001015f5500",
++            // Looks at 600 long codes
++            "codes" => "6102585b6001900380730c00000000000000000000000000000000000000013b50806003575f546001015f5500",
++            // Adds one, with little gas
++            "count" => "5f546001015f5500",
++            // Makes contracts without a code as long as the gas lasts, after it has read the common slot
++            "makes" => "5f545f525b5f5f5ff050620186a05a116004575f516001015f5500",
++            // Hashes a megabyte of memory again and again
++            "memory" => "5f545f525b620fffff5f205f52620493e05a116004575f515f5500",
++            // Adds one if the slot is as it has to be, and otherwise burns all of its gas: with hashes in a loop, with long
++            // hashes one after the other, or in a precompiled contract. With a wrong guess that takes long.
++            "trap" => "5f545f35146011575b60205f20506008565b5f546001015f5500",
++            "trapfine" => "5f545f3514601d576300e0000060e01b5f5260405f60d55f60095afa005b5f546001015f5500",
++            // One sender
++            "sender" => "5f545f525b60205f205f526175305a116004575f515f5fa100",
++            // The same without any jump: one step again and again, as often as it fits into a code
++            "trapline" => line("", "620fffff5f2050"),
++            "trapexp" => line("5f195f19", "81810a50"),
++            "trapcode" => line("", "620400005f5f39"),
++            "trapmove" => line("", "6204000060205f5e"),
++            "traplog" => line("", "620100005fa0"),
++            "trapadd" => line("6001", "8001"),
++            "trapmod" => line("5f195f1960011b5f1960021c", "8282820950"),
++            // Memory that grows to 2.9 MB at once, and then nothing but small steps
++            "trapgrow" => line("5f622bf0005250", "5f50"),
++            // Slots that nobody has read
++            "trapread" => line("", "5a5450"),
++            _ => panic!("no such kind"),
++        };
++        let mut accounts: Vec<First> = network.accounts.drain(..).filter(|one| one.address[0] != 0xc0 + (one.address[0] & 7)).collect();
++        accounts.retain(|one| !network.keys.iter().any(|key| key.address == one.address));
++        let rich = U256::from_u128(1 << 80);
++        for (i, key) in network.keys.iter().enumerate() {
++            if kind == "ether" && i > 0 { continue }
++            let balance = rich;
++            accounts.push(First { address: key.address, nonce: 0, balance, code: Vec::new(), storage: BTreeMap::new() });
++        }
++        // A bit less than all of the gas goes into the rounds.
++        let code = code.replace("6300e00000", &format!("63{:08x}", gas / 8 * 7));
++        let code: Vec<u8> = (0..code.len() / 2).map(|i| u8::from_str_radix(&code[2 * i..2 * i + 2], 16).unwrap()).collect();
++        let mut starts = Vec::new();
++        let code = if is_new {
++            starts = code;
++            let text = "5f545f351480156011575f546001015f555b5f5260205ff3";
++            (0..text.len() / 2).map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap()).collect()
++        } else {
++            code
++        };
++        accounts.push(First { address: home, nonce: 1, balance: u256::ZERO, code, storage: (0..if is_trap { 1 } else { 3000 }).map(|i| (U256::from_u64(i), U256::from_u64(7))).collect() });
++        if kind == "codes" {
++            for i in 0..600u64 {
++                let mut address = [0; 20];
++                address[0] = 12;
++                address[12..].copy_from_slice(&i.to_be_bytes());
++                let mut code = vec![0; 24_576];
++                for (j, one) in code.iter_mut().enumerate().skip(1) { *one = (i as usize * 7 + j * (i as usize % 11 + 1)) as u8; }
++                accounts.push(First { address, nonce: 1, balance: u256::ZERO, code, storage: BTreeMap::new() });
++            }
++        }
++        let mut state = State::new();
++        for one in &accounts {
++            state.insert_account(one.address, one.nonce, one.balance, one.code.clone(), one.storage.clone());
++        }
++        network.accounts = accounts;
++        let mut header = head.header.clone();
++        header.gas_limit = 60_000_000;
++        header.gas_used = 30_000_000;
++        header.base_fee = U256::from_u64(GWEI);
++        header.excess_blob_gas = 0;
++        header.blob_gas_used = 0;
++        header.state_root = state.commit().expect("a first state");
++        let (header, _) = Header::decode(&header.encode(rules.fork), &network.config).expect("a first header");
++        let head = Head::new(header, state);
++        let mut candidates = Vec::new();
++        for i in 0..count as usize {
++            let who = if kind == "sender" { 0 } else { i };
++            let mut fields = Vec::new();
++            put_u64(&mut fields, 1);
++            put_u64(&mut fields, if kind == "sender" { i as u64 } else { 0 });
++            put_u64(&mut fields, GWEI);
++            put_u64(&mut fields, 2 * GWEI);
++            let is_ether = kind == "ether";
++            put_u64(&mut fields, if is_ether { 21_000 } else { gas });
++            let to = if is_ether { network.keys[(i + 1) % count as usize].address } else { home };
++            put_bytes(&mut fields, if is_new { &[] } else { &to });
++            let cost = 21_000 * 2 * GWEI as u128;
++            let value = match kind {
++                "ether" => U256::from_u128((1 << 80) - (i as u128 + 1) * cost),
++                "balance" => u256::ONE,
++                _ => u256::ZERO,
++            };
++            put_u256(&mut fields, &value);
++            let mut data = Vec::new();
++            if is_new {
++                data = starts.clone();
++                data[1..9].copy_from_slice(&(7 + i as u64).to_be_bytes());
++            } else if is_trap {
++                data = vec![0; 24];
++                data.extend_from_slice(&(7 + i as u64).to_be_bytes());
++            }
++            put_bytes(&mut fields, &data);
++            put_list(&mut fields, &[]);
++            put_signature(&mut fields, &network.keys[who], Some(2), 0);
++            let mut out = vec![2];
++            put_list(&mut out, &fields);
++            candidates.push(out);
++        }
++        let wanted = Attributes {
++            timestamp: head.header.timestamp + 12, prev_randao: [3; 32], coinbase: [0x99; 20], withdrawals: Vec::new(),
++            parent_beacon_root: [4; 32], slot_number: 1, gas_limit: 60_000_000, listed: Vec::new(),
++        };
++        let built = head.clone().build(&network.config, &wanted, &candidates, Choosing::most(u64::MAX)).expect("a block");
++        assert_eq!(built.transactions.len(), candidates.len(), "all have a place");
++        Round {
++            name: "osaka", network, head, refused: Vec::new(),
++            case: Case { header: built.header, transactions: built.transactions, withdrawals: built.withdrawals, requests: built.requests, list: built.access_list },
++        }
++    }
++
+     /// Another block after this one. `head` is this one, whose state is all in memory.
+     pub fn next(self, head: Head, dice: &mut Dice) -> Option<Round> {
+         Round::after(self.name, self.network, head, dice)
+--- a/tools/random_blocks/src/fixtures.rs
++++ b/tools/random_blocks/src/fixtures.rs
+@@ -154,3 +154,24 @@
+     std::fs::write(&words[2], text).expect("room on the disk");
+     println!("{all} blocks, {valid} valid");
+ }
++
++/// `KIND GAS FILE`: one full block of clashes
++pub fn clash(words: &[String]) {
++    let round = Round::clashing(&words[0], words[1].parse().expect("a number"));
++    let rules = round.network.rules;
++    let raw = round.case.encode(&rules);
++    let found = execute_block(&round.network.config, &round.head, &raw).expect("a valid block");
++    let first = &round.head.header;
++    let mut parts = first.encode(rules.fork);
++    parts.extend_from_slice(&[0xc0; 3]);
++    let mut whole = Vec::new();
++    rlp::put_list(&mut whole, &parts);
++    let text = format!(
++        "{{\"{} {}\":{{\"network\":\"BPO2\",\"genesisRLP\":\"{}\",\"genesisBlockHeader\":{},\"pre\":{{{}}},\"lastblockhash\":\"{}\",\
++         \"config\":{{\"network\":\"BPO2\",\"chainid\":\"0x01\"}},\"blocks\":[{{\"rlp\":\"{}\",\"blockHeader\":{}}}],\"sealEngine\":\"NoProof\"}}}}",
++        words[0], words[1], to_hex(&whole), header(first, rules.fork), accounts(&round.network), to_hex(&found.header.hash), to_hex(&raw),
++        header(&found.header, rules.fork),
++    );
++    std::fs::write(&words[2], text).expect("room on the disk");
++    println!("{} {}: {} transactions, {} gas", words[0], words[1], round.case.transactions.len(), found.header.gas_used);
++}
+--- a/tools/random_blocks/src/main.rs
++++ b/tools/random_blocks/src/main.rs
+@@ -140,6 +140,9 @@
+     if words.len() >= 4 && words[1] == "--hostile" {
+         return hostile::run(&words[2..]);
+     }
++    if words.len() >= 5 && words[1] == "--clash" {
++        return fixtures::clash(&words[2..]);
++    }
+     if words.len() >= 5 && words[1] == "--tests" {
+         return fixtures::write(&words[2..]);
+     }

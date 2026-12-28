@@ -7,3 +7,4 @@
 - `snappy` and `uint`: packages of Blood too, which the build fetches. They aren't in this repository.
 - `vendor/kzg`: the KZG package of eth-cl-blood, GPL-3.0, by the same author. See `vendor/kzg/LICENSE`. The text in its `trusted_setup.blood` is `src/trusted_setup.txt` of c-kzg-4844, under the Apache License 2.0.
 - [blst](https://github.com/supranational/blst) v0.3.17 and [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) v2.1.8, both under the Apache License 2.0. `tools/get_blst.sh` and `tools/get_ckzg.sh` fetch and build them. They aren't in this repository, but every program that runs all precompiled contracts has them inside.
+- `tools/hostile-blocks.patch`: changes for a tool of [eth-rattle](https://github.com/alt-research/eth-rattle), GPL-3.0, by the same author, with some lines of it around them. The tool itself isn't in this repository.

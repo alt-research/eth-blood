@@ -20,7 +20,7 @@ rm -f "$out"/part.*
 [ -n "${READS:-}" ] || blood build apps/reads -o "$out/reads" --lto full > "$out/build.txt" 2>&1 || { tail -5 "$out/build.txt"; exit 1; }
 export out program="${READS:-$out/reads}" BLOOD_THREADS="${TASKS:-6}"
 {
-    echo "$root/apps/reads/blocks 0 1"
+    for part in 0 1 2 3 4; do echo "$root/apps/reads/blocks $part 5"; done
     for fork in bpo1 bpo2 bpo1tobpo2attime15k osaka; do
         of=4
         [ $fork != osaka ] || of=28
@@ -34,5 +34,5 @@ cat "$out"/part.* | awk '
     END {
         for (name in sum) printf "%s %d, ", name, sum[name]
         printf "\n%d passed, %d failed, %d parts, %d of them ended with an error\n", passed, failed, parts, stopped
-        exit failed > 0 || stopped > 0 || parts != 41
+        exit failed > 0 || stopped > 0 || parts != 45
     }'
