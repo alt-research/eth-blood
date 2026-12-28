@@ -94,6 +94,18 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **`Shared.with` hands on no failure**, unlike `Shared.with_mutex`. Let the closure give back a `Result` whose type stands at the `let`.
 - **Locks and atomic values in a `Vec` need detours**, since they are linear: `Vec.new_linear()`, `push_linear`, and `let all: [std.sync.Mutex<T>] = v.view_linear()` before `all[i].with { .. }`. In the end each has to be taken out by hand.
 - **There is no lock for many readers and one writer** in the standard library.
+- **A lock moves what it guards out of its place, and back afterwards.** `Mutex.with` and `Shared.with_mutex` load the whole value, lend it to the closure and store it, all under the lock. So the size of a struct counts, also if the closure reads one number of it, and with many tasks these bytes go from core to core each time. What lies behind a pointer stays where it is. So put a large struct into a `Vec` of one:
+
+  ```
+  struct Wide { many: [u64; 200], n: u64 }
+  let slow = std.sync.Shared.new_mutex(Wide { many: [1; 200], n: 0 })      // moves 1,608 bytes twice for each look
+  struct Slim { one: Vec<Wide> }
+  let quick = std.sync.Shared.new_mutex(Slim { one: [Wide { many: [1; 200], n: 0 }] })     // moves 24
+  ```
+
+  500,000 looks by each of 1, 4 and 12 tasks took 128, 523 and 856 ns each with the first and 81, 296 and 440 with the second. `std.mem.size_of<T>()` says how large a struct is. The client's database had 1,616 bytes there. Now it has about 200, which, with the next point and more maps for each file, brought a full block from 105 to 88 ms.
+- **A lock sends waiting tasks to sleep almost at once.** They look 40 times, and not at all if another one sleeps already. To sleep and be woken up takes longer than most looks. If a lock is held for less than a microsecond, ask some hundred times first with `is_locked` and `try_with`, as `soon` does in `pkg/store/disk.blood`.
+- **Tasks can't share a map of a file.** `std.ReadMap` and `std.SharedReadMap` are declared `linear`, so each map needs a lock. For a file that all read, map it several times.
 - **`std.SecureMap` gives a place only to text and bytes.** `with_value_mut` changes a value at its place, but only `index_of_str_opt` and `index_of_slice_opt` find one. With another type of key, a value has to be taken out and put back, or the map holds places in a list of one's own, as in `pkg/live/pool.blood`.
 - **`match` can't bind a part of an enum so that it can change.** `match turn { .Done { left, times, seen } => { seen = now } }` changes a copy or is refused. Put what changes into a struct beside the enum.
 - **glibc keeps gigabytes.** The runtime sets glibc's threshold for `mmap` to 32 MiB once, so every buffer below that lives in the heap of a thread, which keeps it. With 151 threads and answers of 2 to 30 MB, the client held 5.3 GB, and 1.7 GB with `MALLOC_ARENA_MAX=4`. `std.mem.trim_heap` would have to be called again and again. `pkg/heap` sets the limits with three lines of C instead, after the runtime has made its own settings.
