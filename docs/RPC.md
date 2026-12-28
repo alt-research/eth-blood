@@ -127,6 +127,30 @@ One thing at a time happens to the node, so it is behind one lock. In front of i
 
 Balances, nonces, codes, slots, proofs, calls, estimates and new transactions don't ask for the node's lock either (`pkg/live/ask.blood`, `pkg/store/views.blood`). The database has a third, short lock, which is taken for one read, or for one block's batch. After each block the store keeps a snapshot of the database, and one of the head. Whoever asks for a state reads all of it at one snapshot, which stays for as long as that takes. So nobody sees half a block, and a block that runs keeps nobody waiting for longer than its batch takes. While one with 50 million gas was built and imported, 1,300 to 2,200 such questions took 13 ms at most on a laptop, and 3 to 6 ms on a server.
 
+This is what it brought. A block of 50.3 million gas (KECCAK256 in a loop) is imported, while one client asks for a balance again and again, and another one makes a call. Both
+versions took turns, 7 blocks each, on 28 December 2026. "Before" is commit `bee5354`, "after" `ae70202`. The laptop is an Apple M1 Pro, the server has 32 threads of an
+Intel Xeon with 2.2 GHz and did other work beside.
+
+| | Block | `eth_getBalance`: half, 99 %, longest | `eth_call`: half, 99 %, longest | Answers during one block |
+|---|---|---|---|---|
+| Laptop, before | 336 ms | 312, 328, 328 ms | 312, 328, 328 ms | 1 of each |
+| Laptop, after | 353 ms | 0.1, 0.3, 2.0 ms | 0.1, 0.3, 1.9 ms | about 2,000 of each |
+| Server, before | 662 ms | 642, 1,098, 1,098 ms | 642, 1,098, 1,098 ms | 1 of each |
+| Server, after | 685 ms | 0.6, 1.4, 4.3 ms | 0.7, 1.4, 4.9 ms | about 1,000 of each |
+
+Before, each question waited for the end of the block. Now the block takes 3 to 5 % longer while two clients ask without a pause.
+
+Keeping the states of the last 128 blocks for other nodes (`85da7e3`) seemed to cost much at first: 793 small blocks in 25 s before, and 492 after. That was the machine, which had
+other work the second time. In turns on the laptop, five runs of 10 s each, blocks in each run:
+
+| Commit | Blocks in 10 s |
+|---|---|
+| `4f8d478`, before it | 414, 430, 438, 447, 448 |
+| `85da7e3` | 355, 401, 424, 433, 453 |
+| `2141936`, after it | 423, 435, 439, 443, 444 |
+
+A block takes 2.0 to 2.1 ms with all three on the laptop, and 7.9 to 8.6 ms on the server.
+
 - ethblood keeps 3 of these, or 128 if other nodes can connect to it, since the protocol asks for those.
 - A state up to 128 blocks before a kept one comes from it and from what the blocks since then have changed. The nodes of the tries aren't among that. So a proof for such a block moves the state back and forward again, under the node's lock.
 - Beyond that, the answer is an error, as with Geth. If a read fails, that is an error too, never a zero.
