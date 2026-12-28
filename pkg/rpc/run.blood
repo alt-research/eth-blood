@@ -12,20 +12,30 @@ pub struct Call {
     pub value: uint.U256 = uint.U256.ZERO
     pub input: Vec<u8>
     pub access_list: Vec<evm.Access>
+    /// Whether it has one at all, which may be empty
+    pub has_access_list: bool = false
     pub max_blob_fee: Option<uint.U256>
     pub blobs: Option<Vec<uint.U256>>
     pub authorizations: Option<Vec<evm.Authorization>>
+    /// The same with their signatures, as they would be sent
+    pub signatures: Vec<Authorization> = []
+    pub nonce: Option<u64> = .None
+    pub chain_id: Option<uint.U256> = .None
 }
 
 pub struct Outcome {
     pub is_ok: bool
     /// Whether the contract gave up by itself. If not, and if it isn't ok, it broke a rule or ran out of gas.
     pub is_reverted: bool
+    /// Why it isn't ok, if somebody knows
+    pub fault: Option<evm.Fault> = .None
     pub gas_used: u64
     /// The most gas that it needed at once, before anything came back
     pub most_gas: u64
     pub output: Vec<u8>
 }
+
+priv fn Outcome.nothing() -> Outcome { Outcome { is_ok: false, is_reverted: false, gas_used: 0, most_gas: 0, output: [] } }
 
 pub enum Estimate {
     Gas { gas: u64 }
@@ -38,7 +48,16 @@ pub struct Refused {
     pub why: str
     /// Nobody could ever take it, as with a wrong signature. Otherwise it is only nothing for this client now.
     pub is_wrong: bool = false
+    /// The number of the error in `eth_simulateV1`, which has one for each reason. Elsewhere it is always -32000.
+    pub code: i32 = -32603
+    /// The gas with which the message was to run, if that is where it failed
+    pub gas: Option<u64> = .None
+    /// It was found before anybody tried to run the message.
+    pub is_early: bool = false
 }
+
+/// The number of the error for a message that can't even pay for its own bytes
+const TOO_LITTLE_GAS: i32 = -38013
 
 /// How much gas a call may use if it says nothing, and at most
 pub const CALL_GAS: u64 = 50_000_000
@@ -56,27 +75,47 @@ pub fn env_of(network: Network, h: Header, move hashes: Vec<uint.U256>) -> evm.E
     }
 }
 
-/// The price of the gas. If nobody names one, the gas is free.
-priv fn price_of(env: evm.Env, c: Call) -> uint.U256 fails { Refused } {
-    if c.gas_price is .Some(price) {
-        if !price.is_zero() && price.lt(env.base_fee) { fail too_low(env, price) }
-        return price
-    }
-    if c.max_fee is .None && c.max_tip is .None { return uint.U256.ZERO }
-    let tip = c.max_tip ?? uint.U256.ZERO
-    let most = c.max_fee ?? env.base_fee.saturating_add(tip)
-    if most.lt(tip) {
-        fail Refused {
-            why: "max priority fee per gas higher than max fee per gas: maxPriorityFeePerGas: $tip, maxFeePerGas: $most",
-        }
-    }
-    if most.is_zero() { return most }
-    if most.lt(env.base_fee) { fail too_low(env, most) }
-    env.base_fee.saturating_add(tip).min(most)
+/// How a message runs that nobody signed
+@derive(Copy)
+pub struct Manner {
+    /// It needs the right nonce and a price as in a real block.
+    pub is_strict: bool = false
+    /// Contracts read the block's prices, even if the message pays nothing.
+    pub is_in_block: bool = false
 }
 
-priv fn too_low(env: evm.Env, fee: uint.U256) -> Refused {
-    Refused { why: "max fee per gas less than block base fee: maxFeePerGas: $fee, baseFee: ${env.base_fee}" }
+/// What a message pays for its gas
+@derive(Copy)
+priv struct Price {
+    /// For each unit, and how much of that goes to the coinbase
+    each: uint.U256
+    tip: uint.U256
+    /// What the sender has to have for each unit
+    most: uint.U256
+}
+
+/// The price of the gas. If nobody names one and that is allowed, the gas is free.
+priv fn price_of(env: evm.Env, c: Call, is_strict: bool) -> Price fails { Refused } {
+    let zero = uint.U256.ZERO
+    let (most, tip) = if c.gas_price is .Some(price) {
+        (price, price)
+    } else {
+        let tip = c.max_tip ?? zero
+        (c.max_fee ?? zero, tip)
+    }
+    if !is_strict && most.is_zero() && tip.is_zero() { return Price { each: zero, tip: zero, most: zero } }
+    let who = cased(c.from)
+    if most.lt(tip) {
+        fail Refused {
+            why: "max priority fee per gas higher than max fee per gas: address $who, maxPriorityFeePerGas: $tip, maxFeePerGas: $most",
+            code: -32602,
+        }
+    }
+    if most.lt(env.base_fee) {
+        fail Refused { why: "max fee per gas less than block base fee: address $who, maxFeePerGas: $most, baseFee: ${env.base_fee}", code: -38012 }
+    }
+    let each = env.base_fee.saturating_add(tip).min(most)
+    Price { each, tip: each.wrapping_sub(env.base_fee), most }
 }
 
 /// Lets the signers' accounts run the codes that they name.
@@ -102,58 +141,89 @@ priv fn delegate(
     }
 }
 
-/// Runs a message with this much gas. It costs what a transaction costs, but needs no signature, no right nonce and, if it
-/// names no price, no ether for its gas. `read` gives what isn't in `w` yet. Afterwards `w.undo_transaction()` and
-/// `w.next_transaction()` make the world ready for another message on the same state.
-pub fn run_call(
-    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut env: evm.Env, mut w: evm.World, c: Call, gas: u64,
-    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
-) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Refused } {
-    let price = price_of(env, c)?
-    if price.is_zero() { env.base_fee = uint.U256.ZERO }
-    let blobs: Vec<uint.U256> = []
+const BLOB_GAS: u64 = 0x2_0000
+/// How many blobs a transaction may have
+const MOST_OWN_BLOBS: u64 = 6
+
+/// What is wrong with a message whatever the state is
+pub fn check_form(c: Call, chain_id: u64) fails { Refused } {
+    if c.to is .None {
+        if c.blobs is .Some(_) { fail Refused { why: "blob transaction of type create", code: -32000, is_early: true } }
+        if c.authorizations is .Some(_) { fail Refused { why: "EIP-7702 transaction cannot be used to create contract", code: -32000, is_early: true } }
+    }
+    if c.chain_id is .Some(id) && id != uint.U256.from_u64(chain_id) {
+        fail Refused { why: "chainId does not match node's (have=$id, want=$chain_id)", code: -32000, is_early: true }
+    }
+}
+
+/// What is wrong with the blobs and authorizations of a message
+priv fn check_parts(env: evm.Env, c: Call, is_strict: bool) fails { Refused } {
     if c.blobs is .Some(list) {
-        if c.to is .None { fail Refused { why: "blob transaction of type create" } }
         if list.is_empty() { fail Refused { why: "blob transaction missing blob hashes" } }
-        for hash in list {
-            if hash.shr(248).low_u64() != 1 { fail Refused { why: "blob ${word(hash)} has an unknown version" } }
+        if list.len() > MOST_OWN_BLOBS { fail Refused { why: "blob transaction has too many blobs" } }
+        for i in 0..list.len() {
+            if list[i].shr(248).low_u64() != 1 { fail Refused { why: "blob $i has invalid hash version" } }
         }
-        if c.max_blob_fee is .Some(fee) && !fee.is_zero() && fee.lt(env.blob_base_fee) {
+        let fee = c.max_blob_fee ?? uint.U256.ZERO
+        if (is_strict || !fee.is_zero()) && fee.lt(env.blob_base_fee) {
             fail Refused {
-                why: "max fee per blob gas less than block blob gas fee: maxFeePerBlobGas: $fee, blobBaseFee: ${env.blob_base_fee}",
+                why: "max fee per blob gas less than block blob gas fee: address ${cased(c.from)} blobGasFeeCap: $fee, blobBaseFee: ${env.blob_base_fee}",
             }
         }
-        blobs = list.clone()
     }
     if c.authorizations is .Some(list) {
-        if c.to is .None { fail Refused { why: "a transaction with authorizations can't create a contract" } }
-        if list.is_empty() { fail Refused { why: "empty authorization list" } }
+        if list.is_empty() { fail Refused { why: "EIP-7702 transaction with empty auth list (sender ${cased(c.from)})" } }
     }
     if c.to is .None && c.input.len() > 49152 {
-        fail Refused { why: "max initcode size exceeded: code size ${c.input.len()} limit 49152" }
+        fail Refused { why: "max initcode size exceeded: code size ${c.input.len()} limit 49152", code: -38025 }
     }
+}
 
+/// Runs a message with this much gas. It costs what a transaction costs, but needs no signature, and unless `Manner.is_strict`, no
+/// right nonce and, if it names no price, no ether for its gas. `read` gives what isn't in `w` yet. Afterwards `w.settle()` and
+/// `w.next_transaction()` keep what it did, or `w.undo_transaction()` in between makes the world ready for another message on the same
+/// state.
+pub fn run_call(
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut env: evm.Env, mut w: evm.World, c: Call, gas: u64, how: Manner,
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Refused } {
+    let who = cased(c.from)
+    let sender = w.get(mut codes, c.from, read)?
+    let nonce = w.accounts[sender].nonce
+    if how.is_strict {
+        let own = c.nonce ?? nonce
+        if own > nonce { fail Refused { why: "nonce too high: address $who, tx: $own state: $nonce", code: -38011 } }
+        if own < nonce { fail Refused { why: "nonce too low: address $who, tx: $own state: $nonce", code: -38010 } }
+    }
+    if nonce == std.u64.MAX { fail Refused { why: "nonce has max value: address $who, nonce: $nonce" } }
+    let price = price_of(env, c, how.is_strict)?
+    if price.each.is_zero() && !how.is_in_block { env.base_fee = uint.U256.ZERO }
+    check_parts(env, c, how.is_strict)?
+    let blobs: Vec<uint.U256> = if c.blobs is .Some(list) { list.clone() } else { [] }
+
+    let have = w.accounts[sender].balance
+    let units = uint.U256.from_u64(gas)
+    let blob_gas = uint.U256.from_u64(BLOB_GAS * blobs.len())
+    let blob_fee = c.max_blob_fee ?? uint.U256.ZERO
+    let want = price.most.saturating_mul(units).saturating_add(c.value).saturating_add(blob_fee.saturating_mul(blob_gas))
+    if have.lt(want) {
+        fail Refused { why: "insufficient funds for gas * price + value: address $who have $have want $want", code: -38014 }
+    }
     let (base, floor) = evm.base_costs(evm.Transaction {
-        sender: c.from, nonce: 0, gas, to: c.to, value: c.value, input: c.input.clone(), max_fee: price, max_tip: price,
+        sender: c.from, nonce: 0, gas, to: c.to, value: c.value, input: c.input.clone(), max_fee: price.each, max_tip: price.each,
         chain_id: .None, access_list: c.access_list.clone(), blobs: .None, authorizations: c.authorizations.clone(),
     })
-    let least = if base < floor { floor } else { base }
-    if gas < least { fail Refused { why: "intrinsic gas too low: have $gas, want $least" } }
+    if gas < base { fail Refused { why: "intrinsic gas too low: have $gas, want $base", code: TOO_LITTLE_GAS } }
+    if gas < floor { fail Refused { why: "insufficient gas for floor data gas cost: have $gas, want $floor" } }
 
-    let sender = w.get(mut codes, c.from, read)?
-    let have = w.accounts[sender].balance
-    let cost = price.saturating_mul(uint.U256.from_u64(gas))
-    let want = cost.saturating_add(c.value)
-    if have.lt(want) {
-        fail Refused { why: "insufficient funds for gas * price + value: address ${address(c.from)} have $have want $want" }
-    }
-    let nonce = w.accounts[sender].nonce
-    if nonce == std.u64.MAX { fail Refused { why: "nonce has max value: address ${address(c.from)}" } }
+    if c.blobs is .Some(_) && blob_fee.is_zero() && !how.is_in_block { env.blob_base_fee = uint.U256.ZERO }
+    // Somebody may set a price for blobs above what the message pays at most.
+    let cost = price.each.saturating_mul(units).saturating_add(env.blob_base_fee.saturating_mul(blob_gas)).min(have)
     w.set_balance(sender, have.wrapping_sub(cost))
     w.set_nonce(sender, nonce + 1)
 
     env.origin = c.from
-    env.gas_price = price
+    env.gas_price = price.each
     env.blobs = move blobs
     w.warm_up(sender)
     let coinbase = w.place(env.coinbase)
@@ -180,40 +250,52 @@ pub fn run_call(
     let before = gas - ending.gas
     let refund = if w.refund > 0 { w.refund.to_u64() } else { 0 }
     let back = if refund < before / 5 { refund } else { before / 5 }
-    let used = before - back
+    let used = if before - back < floor { floor } else { before - back }
+    w.add_balance(sender, price.each.wrapping_mul(uint.U256.from_u64(gas - used)))
+    if !price.tip.is_zero() {
+        let _ = w.get(mut codes, env.coinbase, read)?
+        w.add_balance(coinbase, price.tip.wrapping_mul(uint.U256.from_u64(used)))
+    }
     Outcome {
-        is_ok: ending.is_ok, is_reverted: !ending.is_ok && (ending.gas != 0 || !ending.output.is_empty()),
-        gas_used: if used < floor { floor } else { used }, most_gas: if before < floor { floor } else { before },
-        output: std.mem.take(mut ending.output),
+        is_ok: ending.is_ok, is_reverted: !ending.is_ok && (ending.gas != 0 || !ending.output.is_empty()), gas_used: used,
+        most_gas: if before < floor { floor } else { before }, output: std.mem.take(mut ending.output),
     }
 }
 
-/// How much gas a sender can pay for, or nothing if it can't even pay the value
-priv fn payable(balance: uint.U256, value: uint.U256, price: uint.U256) -> Option<u64> {
-    if balance.lt(value) { return .None }
-    if price.is_zero() { return .Some(std.u64.MAX) }
-    .Some(evm.div(balance.wrapping_sub(value), price).to_u64_saturating())
+/// How much gas a sender can pay for after the value and the blobs. Whoever pays nothing for gas is asked for the rest later.
+priv fn payable(balance: uint.U256, c: Call, price: uint.U256) -> u64 fails { Refused } {
+    if price.is_zero() { return std.u64.MAX }
+    if !c.value.lt(balance) { fail Refused { why: "insufficient funds for transfer", code: -32000 } }
+    let rest = balance.wrapping_sub(c.value)
+    if c.blobs is .Some(list) && !list.is_empty() {
+        let fee = (c.max_blob_fee ?? uint.U256.ZERO).saturating_mul(uint.U256.from_u64(BLOB_GAS * list.len()))
+        if !fee.lt(rest) { fail Refused { why: "insufficient funds for gas * price + value", code: -32000 } }
+        rest = rest.wrapping_sub(fee)
+    }
+    evm.div(rest, price).to_u64_saturating()
 }
 
 /// The least gas with which a message succeeds, up to 1.5 %. `try_with` runs it once, on the same state each time.
 pub fn estimate_gas(
-    env: evm.Env, c: Call, balance: uint.U256, try_with: |u64| -> Result<Outcome, Refused> fails E,
+    env: evm.Env, c: Call, balance: uint.U256, has_code: bool, try_with: |u64| -> Result<Outcome, Refused> fails E,
 ) -> Estimate fails { E, Refused } {
     let most = TRANSACTION_GAS
     if env.gas_limit < most { most = env.gas_limit }
-    if c.gas is .Some(gas) && gas >= 21000 && gas < most { most = gas }
-    let price = price_of(env, c)?
-    let .Some(can_pay) = payable(balance, c.value, price) else {
-        let why = "insufficient funds for gas * price + value: address ${address(c.from)} have $balance want ${c.value}"
-        fail Refused { why }
-    }
+    if c.gas is .Some(gas) && gas >= 21000 { most = std.num.min(gas, TRANSACTION_GAS) }
+    let can_pay = payable(balance, c, c.gas_price ?? c.max_fee ?? uint.U256.ZERO)?
     if can_pay < most { most = can_pay }
 
     // Most messages only send ether.
-    let is_plain = c.input.is_empty() && c.to is .Some(_) && c.access_list.is_empty() && c.authorizations is .None
+    let is_plain = c.input.is_empty() && !has_code && c.to is .Some(_) && c.access_list.is_empty() && c.authorizations is .None
     if is_plain && most >= 21000 && succeeds(try_with(21000)?) { return .Gas(21000) }
     let tried = try_with(most)?
-    let first = (move tried)?
+    let first = try { (move tried)? } catch {
+        Refused { why, code, .. } => {
+            // More gas would help, but there isn't more.
+            if code == TOO_LITTLE_GAS { return .Fails { outcome: Outcome.nothing(), most } }
+            fail Refused { why, code, gas: .Some(most) }
+        }
+    }
     if !first.is_ok { return .Fails { outcome: move first, most } }
 
     // `low` is too little and `high` is enough.

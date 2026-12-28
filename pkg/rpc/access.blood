@@ -1,0 +1,130 @@
+/// eth_createAccessList: which accounts and slots a message should name beforehand (EIP-2930)
+namespace rpc
+
+/// How often a message may run until its list stays as it is. A contract can make this go on forever.
+const MOST_ROUNDS: u64 = 32
+
+/// Accounts and their slots
+priv struct Places { all: std.Map<uint.U256, std.Map<uint.U256, bool>> }
+
+priv fn Places.add(mut it: Places, address: uint.U256) { let _ = it.all.ensure(address, std.Map.new()) }
+
+priv fn Places.add_slot(mut it: Places, address: uint.U256, key: uint.U256) {
+    let at = it.all.ensure(address, std.Map.new())
+    it.all.with_value_mut(at) { mut slots => let _ = slots.put(key, true) }
+}
+
+/// As a list, sorted by addresses and keys
+priv fn Places.list(it: Places) -> Vec<evm.Access> {
+    let out: Vec<evm.Access> = []
+    let addresses = it.all.keys()
+    addresses.sort_by { a, b => a.cmp(b) }
+    for address in addresses {
+        let keys: Vec<uint.U256> = if it.all.get_view(address) is .Some(slots) { slots.keys() } else { [] }
+        keys.sort_by { a, b => a.cmp(b) }
+        out.push(evm.Access { address, keys: move keys })
+    }
+    out
+}
+
+priv fn is_same(a: Vec<evm.Access>, b: Vec<evm.Access>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].address != b[i].address || a[i].keys != b[i].keys { return false } }
+    true
+}
+
+/// If a caller names one fee, the others get what a wallet would take. If none is named, all are 0, so that the sender needs no ether.
+priv fn fill_fees(mut c: Call, h: Header) needs { Chain } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    if c.gas_price is .None && c.max_fee is .None && c.max_tip is .None && c.max_blob_fee is .None { return }
+    if c.max_blob_fee is .Some(fee) && fee.is_zero() { fail plain("maxFeePerBlobGas, if specified, must be non-zero") }
+    if c.blobs is .Some(_) && c.max_blob_fee is .None { c.max_blob_fee = .Some(blob_price_in(h).saturating_add(blob_price_in(h))) }
+    if c.gas_price is .Some(price) {
+        if c.authorizations is .Some(_) { fail plain("both gasPrice and authorizationList specified") }
+        if c.blobs is .Some(_) { fail plain("both gasPrice and blobVersionedHashes specified") }
+        if price.is_zero() { fail plain("gasPrice must be non-zero after london fork") }
+        return
+    }
+    if c.max_fee is .Some(fee) && c.max_tip is .Some(_) && fee.is_zero() { fail plain("maxFeePerGas must be non-zero") }
+    let tip = if c.max_tip is .Some(it) { it } else { usual_tip()? }
+    let base = h.base_fee ?? uint.U256.ZERO
+    let most = c.max_fee ?? base.saturating_add(base).saturating_add(tip)
+    if most.lt(tip) { fail plain("maxFeePerGas (${quantity(most)}) < maxPriorityFeePerGas (${quantity(tip)})") }
+    c.max_tip = .Some(tip)
+    c.max_fee = .Some(most)
+}
+
+/// Runs the message again and again, each time with all that it has touched before, since what is named beforehand changes the gas
+/// that contracts see.
+fn answer_access_list(mut w: std.json.Writer, p: Params) needs { Chain, Runner } fails { jsonrpc.RpcError, Unavailable, Refused, evm.NotRlp } {
+    let c = read_call(p.need(0)?)?
+    check_blob_fee(c)?
+    let over = read_over(p.get(2), .None)?
+    over.has_fixed = true
+    let at = find_state(p.get(1))?
+    for it in over.accounts { if it.moves_to is .Some(_) { fail plain("account ${cased(it.address)} is not a precompile") } }
+    fill_fees(mut c, header_of(at)?)?
+    if c.nonce is .None {
+        let nonce = if Chain.account(at, c.from)? is .Some(it) { it.nonce } else { 0 }
+        for it in over.accounts { if it.address == c.from && it.nonce is .Some(own) { nonce = own } }
+        c.nonce = .Some(nonce)
+    }
+    let nonce = c.nonce ?? 0
+    if (c.gas ?? CALL_GAS) >= CALL_GAS { c.gas = .Some(CALL_GAS) }
+
+    // These cost nothing more without being named: the sender, whoever is called, the precompiled contracts and those who authorize.
+    let known: std.Map<uint.U256, bool> = std.Map.new()
+    let _ = known.put(c.from, true)
+    let _ = known.put(c.to ?? evm.created_address(c.from, nonce), true)
+    for i in 1..18 { let _ = known.put(uint.U256.from_u64(i), true) }
+    let _ = known.put(uint.U256.from_u64(0x100), true)
+    let chain_id = Chain.network().chain_id
+    if c.authorizations is .Some(list) {
+        for it in list {
+            if !it.chain_id.is_zero() && it.chain_id != uint.U256.from_u64(chain_id) || it.nonce == std.u64.MAX { continue }
+            if it.signer is .Some(signer) { let _ = known.put(signer, true) }
+        }
+    }
+
+    let first = Places { all: std.Map.new() }
+    for it in c.access_list {
+        if known.get_cloned(it.address) is .Some(_) { continue }
+        first.add(it.address)
+        for key in it.keys { first.add_slot(it.address, key) }
+    }
+    c.access_list = first.list()
+    c.has_access_list = true
+    for _ in 0..MOST_ROUNDS {
+        let ran = try { Runner.run(Point { block: at }, c, over, Wish { look: .Some(evm.Look { places: true, most: MOST_KEPT }) })? } catch {
+            Refused { why, gas, .. } => {
+                if gas is .None { fail plain(why) }
+                let kind: u8 = if c.gas_price is .Some(_) { 1 } else if c.authorizations is .Some(_) { 4 } else if c.blobs is .Some(_) { 3 } else { 2 }
+                let hash = evm.keccak(unsigned_as(c, kind, chain_id, nonce, c.gas ?? CALL_GAS))
+                fail plain("failed to apply transaction: ${word(hash)} err: $why")
+            }
+            it => fail it
+        }
+        let t: view evm.Trace = whole_trace(ran)?
+        let next = Places { all: std.Map.new() }
+        for it in c.access_list {
+            if known.get_cloned(it.address) is .Some(_) { continue }
+            next.add(it.address)
+            for key in it.keys { next.add_slot(it.address, key) }
+        }
+        for address in t.accounts.keys() { if known.get_cloned(address) is .None { next.add(address) } }
+        for address in t.slots.keys() {
+            if t.slots.get_view(address) is .Some(keys) { for key in keys.keys() { next.add_slot(address, key) } }
+        }
+        let list = next.list()
+        if is_same(list, c.access_list) {
+            w.begin_object()
+            w.key("accessList")
+            show_access_list(mut w, list)
+            if ran.outcome.fault is .Some(it) { w.field_str("error", text_of_fault(it)) }
+            w.field_str("gasUsed", number(ran.outcome.gas_used))
+            w.end_object()
+            return
+        }
+        c.access_list = move list
+    }
+    fail plain("the access list still changes after $MOST_ROUNDS rounds")
+}

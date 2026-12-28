@@ -1,0 +1,105 @@
+/// A block that ran already runs again, so that somebody can watch it
+namespace live
+
+/// A block with the bytes of its transactions
+struct Old { hash: uint.U256, block: evm.Block, kinds: Vec<u8> }
+
+fn old_block(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis, hash: uint.U256) -> Old needs { std.sys.Fs } fails { store.Broken, rpc.Unavailable } {
+    let bytes = store.block_of(states, hash)? ?? fail cannot("block ${rpc.word(hash)} isn't here")
+    if bytes.is_empty() { fail cannot("genesis is not traceable") }
+    let header = rpc.header_bytes(bytes) ?? fail store.Broken { what: .Block }
+    check_fork(b, (rpc.read_header(header) ?? fail store.Broken { what: .Header }).timestamp)?
+    let block = evm.read_block(bytes) ?? fail store.Broken { what: .Block }
+    let kinds: Vec<u8> = []
+    let parts = rpc.read_parts(bytes) ?? fail store.Broken { what: .Block }
+    for item in parts.transactions {
+        let first = rpc.transaction_bytes(bytes, item)[0]
+        kinds.push(if first >= 0xc0 { 0 } else { first })
+    }
+    Old { hash, block: move block, kinds: move kinds }
+}
+
+/// Runs the first transactions of a block, up to `end`, on the state before it. The ground is the block's own afterwards. Gives what came
+/// of them, or of `which` alone, if there is a wish for something.
+fn Ground.run_old(
+    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, b: Basis, old: Old, end: u64, which: Option<u64>,
+    wish: rpc.Wish,
+) -> Vec<rpc.Ran> needs { std.sys.Fs, evm.Curves } fails { store.Broken, rpc.Unavailable } {
+    let h: view evm.Header = old.block.header
+    check_fork(b, h.timestamp)?
+    let hashes = shifted(g.env.block_hashes, v.block.hash)
+    let schedule = b.network.schedule_at(h.timestamp) ?? evm.OSAKA
+    let rules = evm.Chain { chain_id: b.network.chain_id, schedule, hashes: hashes.clone() }
+    let out: Vec<rpc.Ran> = []
+    try {
+        let run = chain.Run.begin(mut g.machine, mut g.codes, mut g.world, rules, h) { mut w, mut codes, want => store.give_from(states, v, mut w, mut codes, want)? }?
+        let left: u64 = if wish.look is .Some(look) { look.most } else { 0 }
+        for i in 0..std.num.min(end, old.block.transactions.len()) {
+            let tx: view evm.Transaction = old.block.transactions[i]
+            let is_seen = wish.look is .Some(_) && (which ?? i) == i
+            if is_seen && wish.look is .Some(look) {
+                // All of them together may take so much.
+                let own = look
+                own.most = left
+                g.machine.trace = .Some(evm.Trace.new(own))
+            }
+            let logs_before = run.many_logs()
+            let done = run.try_one(mut g.machine, mut g.codes, mut g.world, tx) { mut w, mut codes, want => store.give_from(states, v, mut w, mut codes, want)? }?
+            check_missing(g.machine)?
+            match move done {
+                .Ok(it) => {
+                    if is_seen {
+                        let trace = std.mem.replace(mut g.machine.trace, .None)
+                        let fault: Option<evm.Fault> = .None
+                        let touched: Vec<rpc.Touch> = []
+                        if trace is .Some(t) {
+                            fault = t.fault
+                            left = left.saturating_sub(t.weight())
+                            if wish.sides && !t.is_too_long {
+                                let first: Vec<uint.U256> = [tx.sender, tx.to ?? evm.created_address(tx.sender, tx.nonce), h.coinbase]
+                                if tx.authorizations is .Some(list) { for a in list { if a.signer is .Some(signer) { first.push(signer) } } }
+                                touched = touched_in(mut g.world, mut g.codes, t, first, tx.to) { mut w, mut codes, want =>
+                                    store.give_from(states, v, mut w, mut codes, want)?
+                                }?
+                            }
+                        }
+                        out.push(rpc.Ran {
+                            outcome: rpc.Outcome {
+                                is_ok: it.receipt.is_ok, is_reverted: fault == .Some(.Reverted), fault, gas_used: it.receipt.gas_used,
+                                most_gas: it.receipt.gas_used, output: it.receipt.output.clone(),
+                            },
+                            trace: move trace, touched: move touched, logs_before,
+                        })
+                    }
+                    run.take(mut g.world, tx, old.kinds[i], move it)
+                }
+                .Err(why) => fail cannot("transaction $i of that block can't run again: $why")
+            }
+        }
+        g.logs_before = run.many_logs()
+    } catch {
+        evm.NotGiven { .. } => fail store.Broken { what: .Account }
+        chain.Invalid { why } => fail cannot("that block can't run again: $why")
+        chain.NotChecked.Contracts { .. } | chain.NotChecked.Fork | chain.NotChecked.Parent | chain.NotChecked.State { .. } => fail cannot("not checked: that block calls precompiled contracts that this client lacks")
+        it => fail it
+    }
+    g.env = rpc.env_of(b.network, rpc.read_header(store.header_of(states, old.hash)? ?? fail no_state()) ?? fail store.Broken { what: .Header }, move hashes)
+    g.hash = old.hash
+    out
+}
+
+fn run_again(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis, hash: uint.U256, which: Option<u64>, wish: rpc.Wish) -> Vec<rpc.Ran>
+    needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable } {
+    try {
+        let old = old_block(states, b, hash)?
+        store.state_at(states, old.block.header.parent_hash) { v =>
+            let g = ground_at(states, v, b)?
+            let end = if which is .Some(i) { i + 1 } else { old.block.transactions.len() }
+            g.run_old(states, v, b, old, end, which, wish)?
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+        it => fail it
+    }
+}

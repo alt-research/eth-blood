@@ -18,6 +18,8 @@ pub fn read_call(v: std.json.Value) -> Call fails { jsonrpc.RpcError, Refused } 
     if member(v, "maxPriorityFeePerGas") is .Some(it) { c.max_tip = .Some(read_amount(it, "maxPriorityFeePerGas")?) }
     if member(v, "maxFeePerBlobGas") is .Some(it) { c.max_blob_fee = .Some(read_amount(it, "maxFeePerBlobGas")?) }
     if member(v, "value") is .Some(it) { c.value = read_amount(it, "value")? }
+    if member(v, "nonce") is .Some(it) { c.nonce = .Some(read_u64(it, "nonce")?) }
+    if member(v, "chainId") is .Some(it) { c.chain_id = .Some(read_amount(it, "chainId")?) }
     let input = member(v, "input")
     let old = member(v, "data")
     if input is .Some(it) { c.input = read_bytes(it, "input")? }
@@ -29,6 +31,7 @@ pub fn read_call(v: std.json.Value) -> Call fails { jsonrpc.RpcError, Refused } 
         c.input = move bytes
     }
     if member(v, "accessList") is .Some(list) {
+        c.has_access_list = true
         for i in 0..read_list(list, "accessList", MOST_ACCESSES)? {
             let it = item(list, i)?
             let .Some(owner) = member(it, "address") else { fail wrong("an access needs an address") }
@@ -48,34 +51,45 @@ pub fn read_call(v: std.json.Value) -> Call fails { jsonrpc.RpcError, Refused } 
     }
     if member(v, "authorizationList") is .Some(list) {
         let all: Vec<evm.Authorization> = []
-        for i in 0..read_list(list, "authorizationList", 1000)? { all.push(read_authorization(item(list, i)?)?) }
+        for i in 0..read_list(list, "authorizationList", 1000)? {
+            let it = read_authorization(item(list, i)?)?
+            all.push(evm.Authorization {
+                chain_id: it.chain_id, address: it.address, nonce: it.nonce,
+                signer: evm.authority_of(it.chain_id, it.address, it.nonce, it.parity, it.r, it.s),
+            })
+            c.signatures.push(move it)
+        }
         c.authorizations = .Some(move all)
     }
     if c.gas_price is .Some(_) && (c.max_fee is .Some(_) || c.max_tip is .Some(_)) {
-        fail Refused { why: "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified" }
-    }
-    if c.max_blob_fee is .Some(_) && (if c.blobs is .Some(list) { list.is_empty() } else { true }) {
-        fail Refused { why: "maxFeePerBlobGas specified without blobVersionedHashes" }
+        fail Refused { why: "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified", code: -32000 }
     }
     c
+}
+
+/// Traces and simulated blocks take a price for blobs without blobs, all others don't, as in Geth.
+fn check_blob_fee(c: Call) fails { Refused } {
+    if c.max_blob_fee is .Some(_) && (if c.blobs is .Some(list) { list.is_empty() } else { true }) {
+        fail Refused { why: "maxFeePerBlobGas specified without blobVersionedHashes", code: -32000 }
+    }
 }
 
 priv fn need_member(v: std.json.Value, key: str) -> view std.json.Value fails { jsonrpc.RpcError } {
     member(v, key) ?? fail wrong("missing $key")
 }
 
-priv fn read_authorization(v: std.json.Value) -> evm.Authorization fails { jsonrpc.RpcError } {
+priv fn read_authorization(v: std.json.Value) -> Authorization fails { jsonrpc.RpcError } {
     let chain_id = read_amount(need_member(v, "chainId")?, "chainId")?
     let target = read_address(need_member(v, "address")?, "address")?
     let nonce = read_u64(need_member(v, "nonce")?, "nonce")?
     let parity = if member(v, "yParity") is .Some(it) { read_amount(it, "yParity")? } else { read_amount(need_member(v, "v")?, "v")? }
     let r = read_amount(need_member(v, "r")?, "r")?
     let s = read_amount(need_member(v, "s")?, "s")?
-    evm.Authorization { chain_id, address: target, nonce, signer: evm.authority_of(chain_id, target, nonce, parity, r, s) }
+    Authorization { chain_id, address: target, nonce, parity, r, s }
 }
 
 /// What a contract says with `revert("...")` or a failed `assert`, as Solidity writes it
-priv fn reason_of(output: Vec<u8>) -> Option<str> {
+fn reason_of(output: Vec<u8>) -> Option<str> {
     if output.len() < 36 { return .None }
     let kind = std.bytes.load_u32_be(output, 0)
     if kind == 0x4e48_7b71 {
@@ -102,27 +116,42 @@ priv fn reason_of(output: Vec<u8>) -> Option<str> {
     .Some(move text)
 }
 
-priv fn failure_of(outcome: Outcome) -> jsonrpc.RpcError {
-    if !outcome.is_reverted { return plain("execution failed: it broke a rule or ran out of gas") }
+fn failure_of(outcome: Outcome) -> jsonrpc.RpcError {
+    if !outcome.is_reverted { return plain(if outcome.fault is .Some(it) { text_of_fault(it) } else { "execution failed: it broke a rule or ran out of gas" }) }
     let why = if reason_of(outcome.output) is .Some(reason) { "execution reverted: $reason" } else { "execution reverted" }
     let e = jsonrpc.RpcError.new(3, move why)
     e.data = .Some("\"${data(outcome.output)}\"")
     e
 }
 
-pub fn answer_call(mut w: std.json.Writer, p: Params) needs { Chain } fails { jsonrpc.RpcError, Unavailable, Refused } {
+/// Why a message can't run, in Geth's words
+fn with_gas(why: str, gas: Option<u64>) -> str { if gas is .Some(it) { "err: $why (supplied gas $it)" } else { why.clone() } }
+
+pub fn answer_call(mut w: std.json.Writer, p: Params) needs { Chain, Runner } fails { jsonrpc.RpcError, Unavailable, Refused } {
     let c = read_call(p.need(0)?)?
-    let outcome = Chain.call(find_state(p.get(1))?, c)?
-    if !outcome.is_ok { fail failure_of(outcome) }
-    w.str(data(outcome.output))
+    check_blob_fee(c)?
+    let over = read_over(p.get(2), p.get(3))?
+    let ran = try { Runner.run(Point { block: find_state(p.get(1))? }, c, over, Wish { })? } catch {
+        Refused { why, gas, .. } => fail plain(with_gas(why, gas))
+        it => fail it
+    }
+    if !ran.outcome.is_ok { fail failure_of(ran.outcome) }
+    w.str(data(ran.outcome.output))
 }
 
-pub fn answer_estimate(mut w: std.json.Writer, p: Params) needs { Chain } fails { jsonrpc.RpcError, Unavailable, Refused } {
+pub fn answer_estimate(mut w: std.json.Writer, p: Params) needs { Chain, Runner } fails { jsonrpc.RpcError, Unavailable, Refused } {
     let c = read_call(p.need(0)?)?
-    match Chain.estimate(find_state(p.get(1))?, c)? {
+    check_blob_fee(c)?
+    let over = read_over(p.get(2), p.get(3))?
+    let estimate = try { Runner.estimate(find_state(p.get(1))?, c, over)? } catch {
+        Refused { why, gas, .. } => fail plain(if gas is .Some(it) { "failed with $it gas: $why" } else { why })
+        it => fail it
+    }
+    match move estimate {
         .Gas(gas) => w.str(number(gas))
         .Fails { outcome, most } => {
-            if outcome.is_reverted { fail failure_of(outcome) }
+            let is_poor = !outcome.is_reverted && (outcome.fault is .None || outcome.fault is .Some(it) && text_of_fault(it).starts_with("out of gas"))
+            if !is_poor { fail failure_of(outcome) }
             fail plain("gas required exceeds allowance ($most)")
         }
     }

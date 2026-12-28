@@ -1,0 +1,309 @@
+/// A state with the changes that a caller wants, on which messages run that change nothing
+namespace live
+
+/// What stays the same for all blocks. `secret` is for the keys of maps.
+struct Basis { network: rpc.Network, secret: [u8; 32] }
+
+/// A state on which messages run, with what was read of it
+struct Ground {
+    machine: evm.Machine
+    world: evm.World
+    codes: Vec<evm.Code>
+    env: evm.Env
+    /// The block whose state or whose fields these are
+    hash: uint.U256
+    /// The precompiled contracts at other addresses than usual: their numbers, or 0 where there is none anymore
+    moved: std.Map<uint.U256, u64>
+    /// How many logs the transactions of the block have that ran on it already
+    logs_before: u64 = 0
+    /// The accounts that somebody has changed so that nothing is in them, and that a message has then touched. So they are gone (EIP-161).
+    gone: std.Map<uint.U256, bool>
+}
+
+fn ground_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, b: Basis) -> Ground
+    needs { std.sys.Fs } fails { store.Broken, rpc.Unavailable } {
+    let h = rpc.read_header(store.header_of(states, v.block.hash)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
+    check_fork(b, h.timestamp)?
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = b.secret[i] }
+    Ground {
+        machine: evm.Machine.new(), world: evm.World.new(std.crypto.SipKey.from_bytes(key)), codes: [evm.Code.empty()],
+        env: rpc.env_of(b.network, h, store.hashes_before(states, v, 256)?), hash: v.block.hash, moved: std.Map.new(), gone: std.Map.new(),
+    }
+}
+
+fn check_fork(b: Basis, timestamp: u64) fails { rpc.Unavailable } {
+    if b.network.fork_at(timestamp) != .Osaka { fail cannot("this client can't run messages in the fork of that block") }
+}
+
+/// Gives a world what it wants, from the state. `named` are the accounts that somebody has changed, and whether all of their slots are then
+/// 0, but for those that the world has.
+fn give_ground(
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.Map<uint.U256, bool>, mut w: evm.World,
+    mut codes: Vec<evm.Code>, want: evm.Want,
+) needs { std.sys.Fs } fails { store.Broken } {
+    if want is .Slot { address, key } && named.get_cloned(address) == .Some(true) {
+        let at = w.find(address)
+        if at != evm.NOT_HERE { w.give_slot(at, key, uint.U256.ZERO) }
+        return
+    }
+    if want is .Account { address } && named.get_cloned(address) == .Some(true) {
+        let record: Option<evm.Record> = if store.account_in(states, v, address)? is .Some(it) { .Some(it.for_evm()) } else { .None }
+        if record is .Some(it) {
+            let bare = it
+            bare.root = evm.NO_SLOTS
+            record = .Some(bare)
+        }
+        w.give_account(mut codes, address, record)
+        return
+    }
+    store.give_from(states, v, mut w, mut codes, want)?
+}
+
+/// Changes the state as if a transaction just before had done it.
+fn Ground.change(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, mut named: std.Map<uint.U256, bool>, over: rpc.Over)
+    needs { std.sys.Fs } fails { store.Broken, rpc.Refused } {
+    let targets: std.Map<uint.U256, bool> = std.Map.new()
+    let these: std.Map<uint.U256, bool> = std.Map.new()
+    for it in over.accounts { let _ = these.put(it.address, true) }
+    for it in over.accounts {
+        let who = rpc.cased(it.address)
+        if targets.get_cloned(it.address) is .Some(_) { fail rpc.Refused { why: "account $who has already been overridden by a precompile", code: -32000, is_early: true } }
+        let own: u64 = if evm.is_builtin(it.address) && !over.has_fixed { it.address.low_u64() } else { 0 }
+        let number = g.moved.get_cloned(it.address) ?? own
+        if it.moves_to is .Some(to) {
+            if number == 0 { fail rpc.Refused { why: "account $who is not a precompile", code: -32000, is_early: true } }
+            if these.get_cloned(to) is .Some(_) { fail rpc.Refused { why: "account ${rpc.cased(to)} is already overridden", code: -32000, is_early: true } }
+            let _ = (g.moved.put(to, number), targets.put(to, true))
+        }
+        if number != 0 { let _ = g.moved.put(it.address, 0) }
+        if it.nonce is .None && it.balance is .None && it.code is .None && !it.is_whole && it.slots.is_empty() { continue }
+        let _ = g.gone.put(it.address, false)
+        let _ = named.put(it.address, it.is_whole || named.get_cloned(it.address) == .Some(true))
+        try {
+            let at = g.world.get_with_code(mut g.codes, it.address) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? }?
+            if it.nonce is .Some(nonce) { g.world.set_nonce(at, nonce) }
+            if it.balance is .Some(balance) { g.world.set_balance(at, balance) }
+            if it.code is .Some(code) {
+                g.world.set_code(at, if code.is_empty() { 0 } else { g.codes.len() })
+                if !code.is_empty() { g.codes.push(evm.Code.new(code.clone())) }
+            }
+            if it.is_whole {
+                for (key, _) in g.world.filled_slots(at) {
+                    let slot = g.world.find_slot(at, key)
+                    g.world.set_slot(slot, uint.U256.ZERO)
+                }
+            }
+            for (key, value) in it.slots {
+                let slot = g.world.get_slot(mut g.codes, at, key) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? }?
+                g.world.set_slot(slot, value)
+            }
+        } catch {
+            evm.NotGiven { .. } => fail store.Broken { what: .Account }
+            it => fail it
+        }
+    }
+    g.world.settle()
+    g.world.next_transaction()
+}
+
+fn check_missing(m: evm.Machine) fails { rpc.Unavailable } {
+    if m.missing != 0 { fail cannot("not checked: this calls precompiled contracts that this client lacks: ${names_of(m.missing)}") }
+}
+
+/// Runs a message with this much gas. What it did is in the world until somebody keeps or undoes it. Somebody watches it only if there
+/// is a wish for that, or if precompiled contracts have moved, which only the one who watches knows.
+fn Ground.message(
+    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.Map<uint.U256, bool>, c: rpc.Call, gas: u64, how: rpc.Manner,
+    look: Option<evm.Look>,
+) -> (rpc.Outcome, Option<evm.Trace>) needs { std.sys.Fs, evm.Curves } fails { store.Broken, rpc.Refused, rpc.Unavailable } {
+    g.machine.missing = 0
+    g.machine.trace = .None
+    if look is .Some(_) || !g.moved.is_empty() {
+        let t = evm.Trace.new(look ?? evm.Look { })
+        t.moved = g.moved.clone()
+        g.machine.trace = .Some(move t)
+    }
+    let own = g.env.clone()
+    let out = try {
+        rpc.run_call(mut g.machine, mut g.codes, mut own, mut g.world, c, gas, how) { mut w, mut codes, want =>
+            give_ground(states, v, named, mut w, mut codes, want)?
+        }?
+    } catch {
+        evm.NotGiven { .. } => fail store.Broken { what: .Account }
+        rpc.Refused { why, code, .. } => fail rpc.Refused { why: why.clone(), code, gas: if code == -32000 { .None } else { .Some(gas) } }
+        it => fail it
+    }
+    check_missing(g.machine)?
+    let trace = std.mem.replace(mut g.machine.trace, .None)
+    if trace is .Some(t) {
+        out.fault = t.fault
+        out.is_reverted = t.fault == .Some(.Reverted)
+    }
+    (move out, if look is .None { .None } else { move trace })
+}
+
+/// Forgets what the last message did. What was read stays.
+fn Ground.forget(mut g: Ground) {
+    g.world.undo_transaction()
+    g.world.next_transaction()
+}
+
+/// What a message comes to that nobody watches. If it breaks a rule, it runs again, and then somebody watches and can say which one.
+fn Ground.plainly(
+    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.Map<uint.U256, bool>, c: rpc.Call, gas: u64, how: rpc.Manner,
+) -> rpc.Outcome needs { std.sys.Fs, evm.Curves } fails { store.Broken, rpc.Refused, rpc.Unavailable } {
+    let (out, _) = g.message(states, v, named, c, gas, how, .None)?
+    if out.is_ok || out.is_reverted || out.fault is .Some(_) { return out }
+    g.forget()
+    let (again, _) = g.message(states, v, named, c, gas, how, .Some(evm.Look { }))?
+    again
+}
+
+/// The bytes of a code by its hash. All codes that a change starts from or leads to are here.
+priv fn code_by(codes: Vec<evm.Code>, hash: uint.U256) -> Vec<u8> {
+    if hash != evm.NO_CODE {
+        for it in codes { if it.hash == hash && it.len != 0 { return std.slice.to_vec(it.view()) } }
+    }
+    []
+}
+
+priv fn side_of(codes: Vec<evm.Code>, it: Option<evm.Record>) -> rpc.Side {
+    let .Some(r) = it else { return rpc.Side { nonce: 0, balance: uint.U256.ZERO, hash: evm.NO_CODE, code: [] } }
+    rpc.Side { nonce: r.nonce, balance: r.balance, hash: r.code, code: code_by(codes, r.code) }
+}
+
+/// The accounts and slots that the last transaction has touched, before and after it, in the order of their addresses. This has to be
+/// asked after `settle` and before anything is kept or undone. `first` are those that it touches without any opcode: the sender, whoever
+/// is called or created, the coinbase and those who authorize.
+fn touched_in(
+    mut w: evm.World, mut codes: Vec<evm.Code>, t: evm.Trace, first: Vec<uint.U256>, to: Option<uint.U256>,
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Vec<rpc.Touch> fails { E, evm.NotGiven } {
+    let changes: std.Map<uint.U256, evm.AccountChange> = std.Map.new()
+    for it in w.changed_by_transaction(codes) { let _ = changes.put(it.address, it.clone()) }
+    let all: std.Map<uint.U256, bool> = std.Map.new()
+    for it in first { let _ = all.put(it, true) }
+    for it in t.accounts.keys() { if t.accounts.get_cloned(it) == .Some(true) { let _ = all.put(it, true) } }
+    for it in t.slots.keys() { let _ = all.put(it, true) }
+    for it in t.delegates.keys() { let _ = all.put(it, true) }
+    for it in t.created.keys() { let _ = all.put(it, true) }
+    let addresses = all.keys()
+    // Whose code ran for the one who was called
+    if to is .Some(called) {
+        let at = w.get_with_code(mut codes, called, read)?
+        let hash = if changes.get_view(called) is .Some(it) { if it.before is .Some(r) { r.code } else { evm.NO_CODE } } else { codes[w.accounts[at].code].hash }
+        let other = evm.Code.new(code_by(codes, hash)).delegate()
+        if other is .Some(it) && all.get_cloned(it) is .None { addresses.push(it) }
+    }
+    addresses.sort_by { a, b => a.cmp(b) }
+    let out: Vec<rpc.Touch> = []
+    for address in addresses {
+        let at = w.get_with_code(mut codes, address, read)?
+        let it = w.accounts[at]
+        let after: Option<evm.Record> = .Some(evm.Record { nonce: it.nonce, balance: it.balance, root: evm.NO_SLOTS, code: codes[it.code].hash })
+        let before = after
+        let own: Vec<evm.SlotChange> = []
+        if changes.get_view(address) is .Some(change) {
+            before = change.before
+            for slot in change.slots { own.push(slot) }
+        }
+        let slots: Vec<evm.SlotChange> = []
+        if t.slots.get_view(address) is .Some(keys) {
+            let named = keys.keys()
+            named.sort_by { a, b => a.cmp(b) }
+            for key in named {
+                if keys.get_cloned(key) != .Some(true) { continue }
+                let slot = w.get_slot(mut codes, at, key, read)?
+                let value = w.slots[slot].value
+                let one = evm.SlotChange { key, before: value, after: value }
+                for change in own { if change.key == key { one = change } }
+                slots.push(one)
+            }
+        }
+        out.push(rpc.Touch { address, before: side_of(codes, before), after: side_of(codes, after), slots: move slots })
+    }
+    out
+}
+
+fn run_at(
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis, at: rpc.Point, c: rpc.Call, over: rpc.Over, wish: rpc.Wish,
+) -> rpc.Ran needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
+    try {
+        // The state before a transaction comes from the one before its block.
+        let block: Option<Old> = if at.before is .Some(_) { .Some(old_block(states, b, at.block)?) } else { .None }
+        let base = if block is .Some(it) { it.block.header.parent_hash } else { at.block }
+        store.state_at(states, base) { v =>
+            let g = ground_at(states, v, b)?
+            let named: std.Map<uint.U256, bool> = std.Map.new()
+            if block is .Some(it) { let _ = g.run_old(states, v, b, it, at.before ?? 0, .None, rpc.Wish { })? }
+            over.block.apply(mut g.env, g.hash)
+            check_fork(b, g.env.timestamp)?
+            g.change(states, v, mut named, over)?
+            rpc.check_form(c, b.network.chain_id)?
+            let gas = std.num.min(c.gas ?? rpc.CALL_GAS, rpc.CALL_GAS)
+            if wish.look is .None { return rpc.Ran { outcome: g.plainly(states, v, named, c, gas, rpc.Manner { })?, trace: .None, touched: [] } }
+            let nonce = {
+                let sender = g.world.get(mut g.codes, c.from) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? } ?? fail store.Broken { what: .Account }
+                g.world.accounts[sender].nonce
+            }
+            let (outcome, trace) = g.message(states, v, named, c, gas, rpc.Manner { }, wish.look)?
+            let touched: Vec<rpc.Touch> = []
+            if wish.sides && trace is .Some(t) && !t.is_too_long {
+                g.world.settle()
+                let first: Vec<uint.U256> = [c.from, c.to ?? evm.created_address(c.from, nonce), g.env.coinbase]
+                // With a price of the old kind the message counts as an old transaction, which authorizes nobody.
+                if c.gas_price is .None && c.authorizations is .Some(list) { for it in list { if it.signer is .Some(signer) { first.push(signer) } } }
+                touched = touched_in(mut g.world, mut g.codes, t, first, c.to) { mut w, mut codes, want =>
+                    give_ground(states, v, named, mut w, mut codes, want)?
+                } ?? fail store.Broken { what: .Account }
+            }
+            rpc.Ran { outcome: move outcome, trace: move trace, touched: move touched, logs_before: g.logs_before }
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+        it => fail it
+    }
+}
+
+fn estimate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis, at: uint.U256, c: rpc.Call, over: rpc.Over) -> rpc.Estimate
+    needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
+    try {
+        store.state_at(states, at) { v =>
+            let g = ground_at(states, v, b)?
+            let named: std.Map<uint.U256, bool> = std.Map.new()
+            over.block.apply(mut g.env, g.hash)
+            check_fork(b, g.env.timestamp)?
+            g.change(states, v, mut named, over)?
+            rpc.check_form(c, b.network.chain_id)?
+            let balance = if store.account_in(states, v, c.from)? is .Some(it) { it.balance } else { uint.U256.ZERO }
+            for it in over.accounts { if it.address == c.from && it.balance is .Some(own) { balance = own } }
+            let env = g.env.clone()
+            let has_code = c.to is .Some(to) && {
+                let called = g.world.get(mut g.codes, to) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? } ?? fail store.Broken { what: .Account }
+                g.world.accounts[called].code != 0
+            }
+            let out = rpc.estimate_gas(env, c, balance, has_code) { gas =>
+                try {
+                    let (out, _) = g.message(states, v, named, c, gas, rpc.Manner { }, .None)?
+                    g.forget()
+                    .Ok(move out)
+                } catch {
+                    rpc.Refused { why, code, .. } => { g.forget(); .Err(rpc.Refused { why: why.clone(), code }) }
+                    it => fail it
+                }
+            }?
+            if out is .Fails { outcome, most } && outcome.gas_used != 0 && !outcome.is_reverted {
+                // It isn't always gas that it lacks.
+                let (seen, _) = g.message(states, v, named, c, most, rpc.Manner { }, .Some(evm.Look { }))?
+                out = .Fails { outcome: move seen, most }
+            }
+            out
+        }?
+    } catch {
+        store.NoState { } => fail no_state()
+        store.Broken { what } => fail faulty(what)
+        it => fail it
+    }
+}

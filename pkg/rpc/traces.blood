@@ -1,0 +1,230 @@
+/// What happened in a transaction, in the three forms that Geth gives it: as a tree of calls, as the state that it touched, and as a
+/// list of its opcodes. Other clients and all explorers know these forms.
+namespace rpc
+
+/// How long the answer to one request for traces may get. The state of a contract's slots alone, which a step log shows again and again,
+/// could make it longer than any memory.
+const MOST_SHOWN: u64 = 0x800_0000
+
+priv fn check_length(w: std.json.Writer) fails { jsonrpc.RpcError } {
+    if w.len() > MOST_SHOWN { fail plain("the trace is longer than ${MOST_SHOWN >> 20} MiB") }
+}
+
+/// The calls that failed, and those that were made by one that failed: whatever they did is undone.
+priv fn undone_calls(t: evm.Trace) -> Vec<bool> {
+    let all: Vec<bool> = []
+    for i in 0..t.calls.len() {
+        let parent = t.calls[i].parent
+        all.push(t.calls[i].fault is .Some(_) || parent != evm.NOT_HERE && all[parent])
+    }
+    all
+}
+
+priv fn show_seen(mut w: std.json.Writer, it: evm.Seen, gas: u64, used: u64) {
+    w.field_str("from", address(it.from))
+    w.field_str("gas", number(gas))
+    w.field_str("gasUsed", number(used))
+    let creates = it.op == 0xf0 || it.op == 0xf5
+    if !creates || it.fault is .None { w.field_str("to", address(it.to)) }
+    w.field_str("input", data(it.input))
+    if it.fault is .Some(fault) {
+        w.field_str("error", text_of_fault(fault))
+        if fault == .Reverted && !it.output.is_empty() {
+            w.field_str("output", data(it.output))
+            if reason_of(it.output) is .Some(why) { w.field_str("revertReason", why) }
+        }
+    } else if !it.output.is_empty() { w.field_str("output", data(it.output)) }
+    if it.op != 0xfa { w.field_str("value", quantity(it.value)) }
+    w.field_str("type", name_of_call(it.op))
+}
+
+/// Closes calls until the last one is `parent`.
+priv fn close_calls(mut w: std.json.Writer, mut open: Vec<u64>, has_calls: Vec<bool>, parent: u64) {
+    while !open.is_empty() && open[open.len() - 1] != parent {
+        if has_calls[open[open.len() - 1]] { w.end_array() }
+        w.end_object()
+        let _ = open.try_pop()
+    }
+}
+
+/// The calls as a tree. `gas` and `used` are the transaction's own, which has paid for more than its first call.
+fn show_calls(mut w: std.json.Writer, ran: Ran, gas: u64, is_top_only: bool, has_logs: bool) fails { jsonrpc.RpcError } {
+    let t: view evm.Trace = whole_trace(ran)?
+    let undone = undone_calls(t)
+    // The logs of each call
+    let logs: Vec<Vec<u64>> = []
+    if has_logs {
+        for _ in 0..t.calls.len() { logs.push([]) }
+        for i in 0..t.logs.len() { if !undone[t.logs[i].call] { logs[t.logs[i].call].push(i) } }
+    }
+    let open: Vec<u64> = []
+    let has_calls: Vec<bool> = Vec.filled(t.calls.len(), false)
+    for i in 0..(if is_top_only { 1 } else { t.calls.len() }) {
+        check_length(w)?
+        let it: view evm.Seen = t.calls[i]
+        if i > 0 {
+            close_calls(mut w, mut open, has_calls, it.parent)
+            if !has_calls[it.parent] { w.key("calls"); w.begin_array(); has_calls[it.parent] = true }
+        }
+        open.push(i)
+        w.begin_object()
+        show_seen(mut w, it, if i == 0 { gas } else { it.gas }, if i == 0 { ran.outcome.gas_used } else { it.gas - it.gas_left })
+        if has_logs && !logs[i].is_empty() {
+            w.key("logs")
+            w.begin_array()
+            for j in logs[i] {
+                let log: view evm.SeenLog = t.logs[j]
+                w.begin_object()
+                w.field_str("address", address(log.log.address))
+                w.key("topics")
+                w.begin_array()
+                for topic in log.log.topics { w.str(word(topic)) }
+                w.end_array()
+                w.field_str("data", data(log.log.data))
+                w.field_str("index", number(ran.logs_before + log.index))
+                w.field_str("position", number(if is_top_only { 0 } else { log.position }))
+                w.end_object()
+            }
+            w.end_array()
+        }
+    }
+    close_calls(mut w, mut open, has_calls, evm.NOT_HERE)
+}
+
+/// The trace, if nothing of it is missing
+fn whole_trace(ran: Ran) -> view evm.Trace fails { jsonrpc.RpcError } {
+    let .Some(t) = ran.trace else { fail plain("there is no trace") }
+    if t.is_too_long { fail plain("the trace takes more memory than ${MOST_KEPT >> 20} MiB") }
+    t
+}
+
+/// What a trace may take in memory
+const MOST_KEPT: u64 = 0x400_0000
+
+priv fn is_nobody(it: Side) -> bool { it.nonce == 0 && it.balance.is_zero() && it.code.is_empty() }
+
+@derive(Copy)
+struct StateLook { is_diff: bool, has_code: bool, has_slots: bool, has_empty: bool }
+
+/// The accounts that a transaction has touched, as they were before it. With `is_diff` only what it has changed, before and after.
+fn show_state(mut w: std.json.Writer, ran: Ran, look: StateLook) fails { jsonrpc.RpcError } {
+    let t: view evm.Trace = whole_trace(ran)?
+    w.begin_object()
+    if look.is_diff {
+        w.key("post")
+        w.begin_object()
+        for it in ran.touched {
+            check_length(w)?
+            if t.destroyed.get_cloned(it.address) is .Some(_) || !is_changed(it, look) { continue }
+            w.key(address(it.address))
+            w.begin_object()
+            if it.after.balance != it.before.balance { w.field_str("balance", quantity(it.after.balance)) }
+            if it.after.hash != it.before.hash {
+                w.field_str("codeHash", word(it.after.hash))
+                if look.has_code { w.field_str("code", data(it.after.code)) }
+            }
+            if it.after.nonce != it.before.nonce && it.after.nonce != 0 { w.field_u64("nonce", it.after.nonce) }
+            if look.has_slots { show_side_slots(mut w, it, { slot => if slot.after == slot.before || slot.after.is_zero() { .None } else { .Some(slot.after) } }) }
+            w.end_object()
+        }
+        w.end_object()
+        w.key("pre")
+        w.begin_object()
+    }
+    for it in ran.touched {
+        check_length(w)?
+        let is_gone = t.destroyed.get_cloned(it.address) is .Some(_)
+        if look.is_diff && !is_gone && !is_changed(it, look) { continue }
+        if !look.has_empty && is_nobody(it.before) { continue }
+        w.key(address(it.address))
+        w.begin_object()
+        w.field_str("balance", quantity(it.before.balance))
+        if !it.before.code.is_empty() {
+            w.field_str("codeHash", word(it.before.hash))
+            if look.has_code { w.field_str("code", data(it.before.code)) }
+        }
+        if it.before.nonce != 0 { w.field_u64("nonce", it.before.nonce) }
+        if look.has_slots {
+            show_side_slots(mut w, it, { slot =>
+                if look.is_diff && !is_gone && (slot.before == slot.after || slot.before.is_zero()) { .None } else { .Some(slot.before) }
+            })
+        }
+        w.end_object()
+    }
+    w.end_object()
+    if look.is_diff { w.end_object() }
+}
+
+priv fn is_changed(it: Touch, look: StateLook) -> bool {
+    if it.before.balance != it.after.balance || it.before.nonce != it.after.nonce || it.before.hash != it.after.hash { return true }
+    if look.has_slots { for slot in it.slots { if slot.before != slot.after { return true } } }
+    false
+}
+
+/// Those slots for which `which` gives a value
+priv fn show_side_slots(mut w: std.json.Writer, it: Touch, which: |evm.SlotChange| -> Option<uint.U256>) {
+    let is_open = false
+    for slot in it.slots {
+        let .Some(value) = which(slot) else { continue }
+        if !is_open { w.key("storage"); w.begin_object(); is_open = true }
+        w.field_str(word(slot.key), word(value))
+    }
+    if is_open { w.end_object() }
+}
+
+/// All opcodes, one after the other. `limit` is how long that text may get, or 0.
+fn show_steps(mut w: std.json.Writer, ran: Ran, has_slots: bool, limit: u64) fails { jsonrpc.RpcError } {
+    let t: view evm.Trace = whole_trace(ran)?
+    w.begin_object()
+    w.field_u64("gas", ran.outcome.gas_used)
+    w.field_bool("failed", !ran.outcome.is_ok)
+    w.field_str("returnValue", if ran.outcome.is_ok || ran.outcome.is_reverted { data(ran.outcome.output) } else { "0x" })
+    w.key("structLogs")
+    w.begin_array()
+    // What each contract's slots held when an opcode last named them
+    let slots: std.Map<uint.U256, std.Map<uint.U256, uint.U256>> = std.Map.new()
+    let start = w.len()
+    // The limit is for the steps without the commas between them.
+    let commas: u64 = 0
+    for i in 0..t.steps.len() {
+        let it = t.steps[i]
+        check_length(w)?
+        if limit != 0 && w.len() - start - commas > limit { break }
+        commas = i
+        w.begin_object()
+        w.field_u64("pc", it.pc)
+        w.field_str("op", name_of_opcode(it.op))
+        w.field_u64("gas", it.gas)
+        w.field_u64("gasCost", it.cost)
+        w.field_u64("depth", it.depth)
+        if it.fault is .Some(fault) { w.field_str("error", text_of_fault(fault)) }
+        if t.look.stack {
+            w.key("stack")
+            w.begin_array()
+            for i in it.stack_from..it.stack_to { w.str(quantity(t.words[i])) }
+            w.end_array()
+        }
+        if it.returned_to > it.memory_to { w.field_str("returnData", data(t.bytes.view_of()[it.memory_to..it.returned_to])) }
+        if it.memory_to > it.memory_from {
+            w.key("memory")
+            w.begin_array()
+            let at = it.memory_from
+            while at < it.memory_to { w.str(data(t.bytes.view_of()[at..at + 32])); at += 32 }
+            w.end_array()
+        }
+        if has_slots && it.touched is .Some(touched) {
+            let own = slots.ensure(touched.address, std.Map.new())
+            slots.with_value_mut(own) { mut all =>
+                let _ = all.put(touched.key, touched.value)
+                w.key("storage")
+                w.begin_object()
+                for key in all.keys() { w.field_str(word(key), word(all.get_cloned(key) ?? uint.U256.ZERO)) }
+                w.end_object()
+            }
+        }
+        if it.refund != 0 { w.field_u64("refund", it.refund) }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

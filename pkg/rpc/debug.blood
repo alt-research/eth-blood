@@ -1,0 +1,153 @@
+/// The methods that show how a transaction or a call ran, as Geth has them
+namespace rpc
+
+/// The form of a trace, and what it needs
+priv enum Form {
+    Calls { is_top_only: bool, has_logs: bool }
+    State { look: StateLook }
+    Steps { has_slots: bool, limit: u64 }
+}
+
+priv struct Tracer { form: Form, wish: Wish }
+
+priv fn flag_in(v: Option<view std.json.Value>, name: str) -> bool fails { jsonrpc.RpcError } {
+    let .Some(it) = v else { return false }
+    if member(it, name) is .Some(flag) { read_flag(flag, name)? } else { false }
+}
+
+/// Which tracer a caller wants. Without a name it is the log of all opcodes.
+priv fn read_tracer(v: Option<view std.json.Value>) -> Tracer fails { jsonrpc.RpcError } {
+    if v is .Some(it) && !it.is_object() { fail wrong("the options of a trace have to be an object") }
+    let name: Option<str> = .None
+    let own: Option<view std.json.Value> = .None
+    let limit: u64 = 0
+    if v is .Some(it) {
+        if member(it, "tracer") is .Some(tracer) { name = .Some(tracer.as_str() ?? fail wrong("tracer has to be a string")) }
+        own = member(it, "tracerConfig")
+        if member(it, "limit") is .Some(most) { limit = most.as_u64() ?? fail wrong("limit has to be a number") }
+    }
+    if own is .Some(it) && !it.is_object() { fail wrong("tracerConfig has to be an object") }
+    let .Some(tracer) = name else {
+        return Tracer {
+            form: .Steps { has_slots: !flag_in(v, "disableStorage")?, limit },
+            wish: Wish {
+                look: .Some(evm.Look {
+                    steps: true, stack: !flag_in(v, "disableStack")?, memory: flag_in(v, "enableMemory")?, returned: flag_in(v, "enableReturnData")?,
+                    most: MOST_KEPT,
+                }),
+            },
+        }
+    }
+    match tracer {
+        "callTracer" => Tracer {
+            form: .Calls { is_top_only: flag_in(own, "onlyTopCall")?, has_logs: flag_in(own, "withLog")? },
+            wish: Wish { look: .Some(evm.Look { calls: true, most: MOST_KEPT }) },
+        }
+        "prestateTracer" => {
+            let look = StateLook {
+                is_diff: flag_in(own, "diffMode")?, has_code: !flag_in(own, "disableCode")?, has_slots: !flag_in(own, "disableStorage")?,
+                has_empty: flag_in(own, "includeEmpty")?,
+            }
+            if look.is_diff && look.has_empty { fail plain("cannot use diffMode with includeEmpty") }
+            Tracer { form: .State { look }, wish: Wish { look: .Some(evm.Look { places: true, most: MOST_KEPT }), sides: true } }
+        }
+        _ => fail plain("this client has no tracer named ${shown(tracer)}, only callTracer, prestateTracer and the log of opcodes that comes without a name")
+    }
+}
+
+/// `gas` is all that the transaction has paid for.
+priv fn show_trace(mut w: std.json.Writer, ran: Ran, form: Form, gas: u64) fails { jsonrpc.RpcError } {
+    match form {
+        .Calls { is_top_only, has_logs } => show_calls(mut w, ran, gas, is_top_only, has_logs)?
+        .State { look } => show_state(mut w, ran, look)?
+        .Steps { has_slots, limit } => show_steps(mut w, ran, has_slots, limit)?
+    }
+}
+
+/// The block that a caller means, with an error that names it if it isn't here
+priv fn need_block(v: Option<view std.json.Value>) -> uint.U256 needs { Chain } fails { jsonrpc.RpcError, Unavailable } {
+    let which = read_which(v)?
+    find_block(which)? ?? fail plain(match which {
+        .Number(n) => "block #$n not found"
+        .Hash { hash, .. } => "block ${word(hash)} not found"
+        _ => "block not found"
+    })
+}
+
+priv fn trace_block(mut w: std.json.Writer, hash: uint.U256, tracer: Tracer) needs { Chain, Runner } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    let block = block_of(hash)?
+    if read_header(header_bytes(block)?)?.number == 0 { fail plain("genesis is not traceable") }
+    let parts = read_parts(block)?
+    let all = Runner.again(hash, .None, tracer.wish)?
+    w.begin_array()
+    for i in 0..all.len() {
+        let tx = read_sent(transaction_bytes(block, parts.transactions[i]))?
+        w.begin_object()
+        w.field_str("txHash", word(tx.hash))
+        w.key("result")
+        show_trace(mut w, all[i], tracer.form, tx.gas)?
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn trace_call(mut w: std.json.Writer, p: Params) needs { Chain, Runner } fails { jsonrpc.RpcError, Unavailable, Refused, evm.NotRlp } {
+    let c = read_call(p.need(0)?)?
+    if read_which(p.get(1))? is .Pending { fail plain("tracing on top of pending is not supported") }
+    let at = Point { block: need_block(p.get(1))? }
+    let tracer = read_tracer(p.get(2))?
+    let over = Over.none()
+    if p.get(2) is .Some(v) {
+        over = read_over(member(v, "stateOverrides"), member(v, "blockOverrides"))?
+        if member(v, "txIndex") is .Some(it) { at.before = .Some(read_u64(it, "txIndex")?) }
+    }
+    if at.before is .Some(index) {
+        let many = read_parts(block_of(at.block)?)?.transactions.len()
+        if index >= many && (index != 0 || many != 0) { fail plain("transaction index $index out of range for block ${word(at.block)}") }
+    }
+    let ran = try { Runner.run(at, c, over, tracer.wish)? } catch {
+        Refused { why, is_early, .. } => fail plain(if is_early { why } else { "tracing failed: $why" })
+        it => fail it
+    }
+    let gas = c.gas ?? CALL_GAS
+    show_trace(mut w, ran, tracer.form, if gas > CALL_GAS { CALL_GAS } else { gas })?
+}
+
+/// Answers such a method, or says that there is none with this name.
+fn answer_debug(
+    mut w: std.json.Writer, method: str, p: Params,
+) -> bool needs { Chain, Runner } fails { jsonrpc.RpcError, Unavailable, Refused, evm.NotRlp } {
+    match method {
+        "debug_traceTransaction" => {
+            p.check(1, 2)?
+            let hash = read_word(p.need(0)?, "transaction hash")?
+            let tracer = read_tracer(p.get(1))?
+            let found = Chain.find(hash)? ?? fail plain("transaction not found")
+            let block = block_of(found.block)?
+            let tx = read_sent(transaction_bytes(block, read_parts(block)?.transactions[found.index]))?
+            let all = Runner.again(found.block, .Some(found.index), tracer.wish)?
+            if all.is_empty() { fail plain("transaction not found") }
+            show_trace(mut w, all[0], tracer.form, tx.gas)?
+        }
+        "debug_traceBlockByHash" | "debug_traceBlockByNumber" => {
+            p.check(1, 2)?
+            let is_hash = method == "debug_traceBlockByHash"
+            if is_hash { let _ = read_word(p.need(0)?, "block hash")? } else { let _ = p.need(0)? }
+            trace_block(mut w, need_block(p.get(0))?, read_tracer(p.get(1))?)?
+        }
+        // The block has to be one that this client has run, since its state is needed.
+        "debug_traceBlock" => {
+            p.check(1, 2)?
+            let block = read_bytes(p.need(0)?, "block")?
+            let hash = evm.keccak(header_bytes(block) ?? fail wrong("the block isn't the RLP of one"))
+            if !(Chain.known(hash)? is .Valid) { fail plain("block ${word(hash)} not found") }
+            trace_block(mut w, hash, read_tracer(p.get(1))?)?
+        }
+        "debug_traceCall" => {
+            p.check(1, 3)?
+            trace_call(mut w, p)?
+        }
+        _ => return false
+    }
+    true
+}

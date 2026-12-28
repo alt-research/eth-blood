@@ -1,0 +1,124 @@
+/// eth_simulateV1: blocks that nobody has built, with whatever calls and changes a caller wants
+namespace rpc
+
+const MOST_BLOCKS: u64 = 256
+const MOST_CALLS_IN_BLOCK: u64 = 5000
+const MOST_CALLS_IN_ALL: u64 = 10_000
+/// How far apart blocks are if nobody says it, in seconds
+const APART: u64 = 12
+
+priv fn numbered(code: i32, move why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(code, move why) }
+
+priv fn read_plan(v: std.json.Value) -> Plan fails { jsonrpc.RpcError, Refused } {
+    if !v.is_object() { fail wrong("the first argument has to be an object") }
+    let plan = Plan { blocks: [], shows_transfers: flag_in(.Some(v), "traceTransfers")?, is_strict: flag_in(.Some(v), "validation")? }
+    let .Some(list) = member(v, "blockStateCalls") else { fail numbered(-32602, "empty input") }
+    if !list.is_array() { fail wrong("blockStateCalls has to be a list") }
+    if list.len() == 0 { fail numbered(-32602, "empty input") }
+    if list.len() > MOST_BLOCKS { fail numbered(-38026, "too many blocks") }
+    let many: u64 = 0
+    for i in 0..list.len() {
+        let it = item(list, i)?
+        if !it.is_object() { fail wrong("a block has to be an object") }
+        let one = Planned { change: BlockChange { }, accounts: [], calls: [] }
+        if member(it, "blockOverrides") is .Some(own) { one.change = read_block_change(own, true)? }
+        if member(it, "stateOverrides") is .Some(own) { one.accounts = read_accounts(own, true)? }
+        if member(it, "calls") is .Some(calls) {
+            if !calls.is_array() { fail wrong("calls has to be a list") }
+            if calls.len() > MOST_CALLS_IN_BLOCK { fail numbered(-38026, "too many calls in block: ${calls.len()} > $MOST_CALLS_IN_BLOCK") }
+            many += calls.len()
+            if many > MOST_CALLS_IN_ALL { fail numbered(-38026, "too many calls: $many > $MOST_CALLS_IN_ALL") }
+            for j in 0..calls.len() { one.calls.push(read_call(item(calls, j)?)?) }
+        }
+        plan.blocks.push(move one)
+    }
+    plan
+}
+
+/// Gives each block its number and its time, and puts empty blocks where numbers are left out.
+fn arrange(move blocks: Vec<Planned>, base: Header) -> Vec<Planned> fails { jsonrpc.RpcError } {
+    let all: Vec<Planned> = []
+    let (last, time) = (uint.U256.from_u64(base.number), base.timestamp)
+    let end = uint.U256.from_u64(base.number.saturating_add(MOST_BLOCKS))
+    blocks.reverse()
+    loop {
+        let .Some(it) = blocks.try_pop() else { break }
+        let number = it.change.number ?? last.wrapping_add(uint.U256.ONE)
+        if !last.lt(number) { fail numbered(-38020, "block numbers must be in order: $number <= $last") }
+        if end.lt(number) { fail numbered(-38026, "too many blocks") }
+        loop {
+            last = last.wrapping_add(uint.U256.ONE)
+            if last == number { break }
+            time = time.saturating_add(APART)
+            all.push(Planned { change: BlockChange { number: .Some(last), time: .Some(time) }, accounts: [], calls: [] })
+        }
+        let own = it.change.time ?? time.saturating_add(APART)
+        if own <= time { fail numbered(-38021, "block timestamps must be in order: $own <= $time") }
+        time = own
+        it.change.number = .Some(number)
+        it.change.time = .Some(time)
+        all.push(move it)
+    }
+    all
+}
+
+priv fn show_tried(mut w: std.json.Writer, it: Tried, at: Setting, index: u64, logs_before: u64) {
+    w.begin_object()
+    w.field_str("returnData", if it.outcome.is_ok { data(it.outcome.output) } else { "0x" })
+    w.key("logs")
+    w.begin_array()
+    for i in 0..it.logs.len() { show_log(mut w, it.logs[i], at, it.hash, index, logs_before + i) }
+    w.end_array()
+    w.field_str("gasUsed", number(it.outcome.gas_used))
+    w.field_str("maxUsedGas", number(it.outcome.most_gas))
+    w.field_str("status", if it.outcome.is_ok { "0x1" } else { "0x0" })
+    if !it.outcome.is_ok {
+        w.key("error")
+        w.begin_object()
+        if it.outcome.is_reverted {
+            w.field_str("message", if reason_of(it.outcome.output) is .Some(why) { "execution reverted: $why" } else { "execution reverted" })
+            w.field_u64("code", 3)
+            w.field_str("data", data(it.outcome.output))
+        } else {
+            let why = if it.outcome.fault is .Some(fault) { text_of_fault(fault) } else { "it broke a rule or ran out of gas" }
+            if it.is_capped { why.push(" (gas limit was capped by the RPC server's global gas cap)") }
+            w.field_str("message", why)
+            w.field_i64("code", -32015)
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+fn answer_simulation(mut w: std.json.Writer, p: Params) needs { Chain, Runner } fails { jsonrpc.RpcError, Unavailable, Refused, evm.NotRlp } {
+    let v = p.need(0)?
+    let blocks = try {
+        let plan = read_plan(v)?
+        let at = find_state(p.get(1))?
+        plan.blocks = arrange(std.mem.take(mut plan.blocks), header_of(at)?)?
+        Runner.simulate(at, plan)?
+    } catch {
+        // Here a reason has a number of its own.
+        Refused { why, code, gas, .. } => fail numbered(code, with_gas(why, gas))
+        it => fail it
+    }
+    let is_full = flag_in(.Some(v), "returnFullTransactions")?
+    w.begin_array()
+    for it in blocks {
+        check_length(w)?
+        w.begin_object()
+        show_block_fields(mut w, it.block, is_full, it.senders)?
+        let head = header_bytes(it.block)?
+        let at = Setting { hash: evm.keccak(head), header: read_header(head)? }
+        w.key("calls")
+        w.begin_array()
+        let logs: u64 = 0
+        for i in 0..it.calls.len() {
+            show_tried(mut w, it.calls[i], at, i, logs)
+            logs += it.calls[i].logs.len()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}

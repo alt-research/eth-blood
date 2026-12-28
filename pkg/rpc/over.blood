@@ -1,0 +1,157 @@
+/// What a caller wants to be different: from the state after a block, and from the block itself
+namespace rpc
+
+/// An account that is different
+pub struct Changed {
+    pub address: uint.U256
+    pub nonce: Option<u64>
+    pub balance: Option<uint.U256>
+    pub code: Option<Vec<u8>>
+    pub slots: Vec<(uint.U256, uint.U256)>
+    /// Whether all other slots are 0. If not, they stay as they are.
+    pub is_whole: bool
+    /// The precompiled contract that is here moves there.
+    pub moves_to: Option<uint.U256>
+}
+
+/// What is different about a block. The last three are only for blocks that `eth_simulateV1` makes.
+pub struct BlockChange {
+    pub number: Option<uint.U256> = .None
+    pub time: Option<u64> = .None
+    pub gas_limit: Option<u64> = .None
+    pub coinbase: Option<uint.U256> = .None
+    pub random: Option<uint.U256> = .None
+    pub base_fee: Option<uint.U256> = .None
+    pub blob_base_fee: Option<uint.U256> = .None
+    pub difficulty: Option<uint.U256> = .None
+    pub beacon_root: Option<uint.U256> = .None
+    pub withdrawals: Option<Vec<evm.Withdrawal>> = .None
+}
+
+pub struct Over {
+    pub accounts: Vec<Changed>
+    pub block: BlockChange
+    /// The precompiled contracts stay where they are, even if somebody puts a code there.
+    pub has_fixed: bool = false
+}
+
+pub fn Over.none() -> Over { Over { accounts: [], block: BlockChange { } } }
+
+/// How many accounts and slots a request may change
+const MOST_CHANGES: u64 = 10_000
+
+const ACCOUNT_KEYS: [str; 6] = ["nonce", "code", "balance", "state", "stateDiff", "movePrecompileToAddress"]
+const BLOCK_KEYS: [str; 10] = [
+    "number", "difficulty", "time", "gasLimit", "feeRecipient", "prevRandao", "baseFeePerGas", "blobBaseFee", "beaconRoot", "withdrawals",
+]
+
+/// In `eth_simulateV1` a name that nobody knows is an error.
+priv fn check_keys(v: std.json.Value, known: [str], what: str) fails { jsonrpc.RpcError } {
+    let .Object { keys, .. } = v else { return }
+    for i in 0..keys.len() {
+        let is_known = false
+        for it in known { if it == keys[i] { is_known = true } }
+        if !is_known { fail wrong("unknown field \"${shown(keys[i])}\" in $what") }
+    }
+}
+
+priv fn keys_of(v: std.json.Value, what: str) -> Vec<str> fails { jsonrpc.RpcError } {
+    match v { .Object { keys, .. } => Vec { items: keys.clone() }, _ => fail wrong("$what has to be an object") }
+}
+
+priv fn read_slots(v: std.json.Value, mut out: Vec<(uint.U256, uint.U256)>, mut many: u64) fails { jsonrpc.RpcError } {
+    let keys = keys_of(v, "the state of an account")?
+    many += keys.len()
+    if many > MOST_CHANGES { fail wrong("more than $MOST_CHANGES accounts and slots are overridden") }
+    for i in 0..keys.len() {
+        let key = read_exactly(keys[i], 32) ?? fail wrong("storage key isn't 32 bytes of data: ${shown(keys[i])}")
+        let value = member(v, keys[i]) ?? fail wrong("a slot needs a value")
+        out.push((key, read_word(value, "the value of a slot")?))
+    }
+}
+
+/// The accounts that are different, in the order of their addresses
+pub fn read_accounts(v: std.json.Value, is_strict: bool) -> Vec<Changed> fails { jsonrpc.RpcError } {
+    let keys = keys_of(v, "the state override")?
+    let many = keys.len()
+    if many > MOST_CHANGES { fail wrong("more than $MOST_CHANGES accounts and slots are overridden") }
+    let places: Vec<(uint.U256, u64)> = []
+    for i in 0..keys.len() { places.push((read_exactly(keys[i], 20) ?? fail wrong("address isn't 20 bytes of data: ${shown(keys[i])}"), i)) }
+    places.sort_by { a, b => a.0.cmp(b.0) }
+    let all: Vec<Changed> = []
+    for (at, i) in places {
+        let c = Changed { address: at, nonce: .None, balance: .None, code: .None, slots: [], is_whole: false, moves_to: .None }
+        let .Some(it) = member(v, keys[i]) else { all.push(move c); continue }
+        if is_strict { check_keys(it, ACCOUNT_KEYS, "state override for ${cased(at)}")? }
+        if member(it, "nonce") is .Some(own) { c.nonce = .Some(read_u64(own, "nonce")?) }
+        if member(it, "balance") is .Some(own) { c.balance = .Some(read_amount(own, "balance")?) }
+        if member(it, "code") is .Some(own) { c.code = .Some(read_bytes(own, "code")?) }
+        if member(it, "movePrecompileToAddress") is .Some(own) { c.moves_to = .Some(read_address(own, "movePrecompileToAddress")?) }
+        let diff = member(it, "stateDiff")
+        if member(it, "state") is .Some(own) {
+            if diff is .Some(_) { fail wrong("account ${cased(at)} has both 'state' and 'stateDiff'") }
+            c.is_whole = true
+            read_slots(own, mut c.slots, mut many)?
+        }
+        if diff is .Some(own) { read_slots(own, mut c.slots, mut many)? }
+        all.push(move c)
+    }
+    all
+}
+
+/// What is different about the block. Only `eth_simulateV1` makes blocks, so elsewhere two of the names have no meaning.
+pub fn read_block_change(v: std.json.Value, makes_block: bool) -> BlockChange fails { jsonrpc.RpcError } {
+    if !v.is_object() { fail wrong("the block override has to be an object") }
+    if makes_block { check_keys(v, BLOCK_KEYS, "block override")? }
+    let c = BlockChange { }
+    if member(v, "number") is .Some(it) { c.number = .Some(read_amount(it, "number")?) }
+    if member(v, "time") is .Some(it) { c.time = .Some(read_u64(it, "time")?) }
+    if member(v, "gasLimit") is .Some(it) { c.gas_limit = .Some(read_u64(it, "gasLimit")?) }
+    if member(v, "feeRecipient") is .Some(it) { c.coinbase = .Some(read_address(it, "feeRecipient")?) }
+    if member(v, "prevRandao") is .Some(it) { c.random = .Some(read_word(it, "prevRandao")?) }
+    if member(v, "baseFeePerGas") is .Some(it) { c.base_fee = .Some(read_amount(it, "baseFeePerGas")?) }
+    if member(v, "blobBaseFee") is .Some(it) { c.blob_base_fee = .Some(read_amount(it, "blobBaseFee")?) }
+    if member(v, "difficulty") is .Some(it) { c.difficulty = .Some(read_amount(it, "difficulty")?) }
+    if member(v, "beaconRoot") is .Some(it) { c.beacon_root = .Some(read_word(it, "beaconRoot")?) }
+    if member(v, "withdrawals") is .Some(it) { c.withdrawals = .Some(read_withdrawals(it)?) }
+    if !makes_block && c.beacon_root is .Some(_) { fail wrong("block override \"beaconRoot\" is not supported for this RPC method") }
+    if !makes_block && c.withdrawals is .Some(_) { fail wrong("block override \"withdrawals\" is not supported for this RPC method") }
+    c
+}
+
+/// Both, from two parameters that may be missing
+pub fn read_over(accounts: Option<view std.json.Value>, block: Option<view std.json.Value>) -> Over fails { jsonrpc.RpcError } {
+    Over {
+        accounts: if accounts is .Some(v) { read_accounts(v, false)? } else { [] },
+        block: if block is .Some(v) { read_block_change(v, false)? } else { BlockChange { } },
+    }
+}
+
+/// Puts the changes into what contracts read of a block. `hash` is that of the block, whose number counts for the hashes of the blocks
+/// before.
+pub fn BlockChange.apply(c: BlockChange, mut env: evm.Env, hash: uint.U256) {
+    if c.number is .Some(number) {
+        // The hashes stay with their numbers. Nobody knows those of the blocks in between.
+        let next = number.to_u64_saturating()
+        let hashes: Vec<uint.U256> = []
+        for i in 1..=256 {
+            if i > next { break }
+            let at = next - i
+            hashes.push(if at > env.number {
+                uint.U256.ZERO
+            } else if at == env.number {
+                hash
+            } else {
+                env.block_hashes.get_cloned(env.number - 1 - at) ?? uint.U256.ZERO
+            })
+        }
+        env.block_hashes = move hashes
+        env.number = next
+    }
+    if c.time is .Some(it) { env.timestamp = it }
+    if c.gas_limit is .Some(it) { env.gas_limit = it }
+    if c.coinbase is .Some(it) { env.coinbase = it }
+    if c.random is .Some(it) { env.random = it }
+    if c.base_fee is .Some(it) { env.base_fee = it }
+    if c.blob_base_fee is .Some(it) { env.blob_base_fee = it }
+}
