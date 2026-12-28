@@ -26,10 +26,12 @@ pub struct Front {
     priv blocks: Vec<Shown>
     priv places: std.Map<uint.U256, rpc.Found>
     priv bytes: u64
+    /// Of the blocks before these
+    notes: Notes
 }
 
 fn Front.new(network: rpc.Network, secret: [u8; 32], heads: rpc.Heads) -> Front {
-    Front { network: network.clone(), secret, pool: Pool.new(secret), heads, blocks: [], places: std.Map.new(), bytes: 0 }
+    Front { network: network.clone(), secret, pool: Pool.new(secret), heads, blocks: [], places: std.Map.new(), bytes: 0, notes: Notes.new() }
 }
 
 fn Front.heads(f: Front) -> rpc.Heads { f.heads }
@@ -52,8 +54,8 @@ fn Front.knows(f: Front, hash: uint.U256) -> bool { f.index_of(hash) is .Some(_)
 
 fn Front.block(f: Front, hash: uint.U256) -> Option<Vec<u8>> { if f.index_of(hash) is .Some(i) { .Some(f.blocks[i].block.clone()) } else { .None } }
 
-fn Front.header(f: Front, hash: uint.U256) -> Option<Vec<u8>> {
-    let .Some(i) = f.index_of(hash) else { return .None }
+fn Front.header(mut f: Front, hash: uint.U256) -> Option<Vec<u8>> {
+    let .Some(i) = f.index_of(hash) else { return f.notes.header(hash) }
     try { .Some(std.slice.to_vec(rpc.header_bytes(f.blocks[i].block)?)) } catch { evm.NotRlp { } => .None }
 }
 
@@ -61,7 +63,7 @@ fn Front.receipts(f: Front, hash: uint.U256) -> Option<Vec<Vec<u8>>> {
     if f.index_of(hash) is .Some(i) { .Some(f.blocks[i].receipts.clone()) } else { .None }
 }
 
-fn Front.hash_at(f: Front, number: u64) -> Option<uint.U256> { if f.at(number) is .Some(i) { .Some(f.blocks[i].hash) } else { .None } }
+fn Front.hash_at(mut f: Front, number: u64) -> Option<uint.U256> { if f.at(number) is .Some(i) { .Some(f.blocks[i].hash) } else { f.notes.hash_at(number) } }
 
 fn Front.find(f: Front, transaction: uint.U256) -> Option<rpc.Found> { f.places.lookup(transaction) }
 
@@ -74,6 +76,8 @@ priv fn Front.forget(mut f: Front, it: Shown) {
 fn Front.go_to(mut f: Front, heads: rpc.Heads, move joined: Vec<Shown>) {
     f.heads = heads
     let next = if joined.is_empty() { heads.head.number + 1 } else { joined[0].number }
+    // Other blocks may have the numbers before it now.
+    if f.blocks.is_empty() || f.blocks[f.blocks.len() - 1].number + 1 != next { f.notes.leave() }
     while !f.blocks.is_empty() && f.blocks[f.blocks.len() - 1].number >= next {
         let gone = f.blocks.try_pop() ?? break
         f.forget(gone)
@@ -139,7 +143,7 @@ priv fn some_heads(hash: u64, number: u64) -> rpc.Heads {
 }
 
 /// The front has exactly these blocks, and the place of the one transaction in each.
-priv fn holds(f: Front, hashes: [u64], first: u64) -> bool {
+priv fn holds(mut f: Front, hashes: [u64], first: u64) -> bool {
     if f.blocks.len() != hashes.len() || f.places.len() != hashes.len() { return false }
     let bytes: u64 = 0
     for i in 0..hashes.len() {
@@ -156,23 +160,23 @@ test "the front follows the head" {
     let network = rpc.Network { chain_id: 1, shanghai: 0, cancun: 0, prague: 0, osaka: 0, amsterdam: 0, blobs: move blobs }
     let f = Front.new(network, [0; 32], some_heads(1, 5))
     f.go_to(some_heads(3, 7), [a_shown(1, 5, 10), a_shown(2, 6, 10), a_shown(3, 7, 10)])
-    assert holds(f, [1, 2, 3], 5)
+    assert holds(mut f, [1, 2, 3], 5)
     // Another branch from block 5 on, and back to a block that is here
     f.go_to(some_heads(12, 6), [a_shown(12, 6, 10)])
-    assert holds(f, [1, 12], 5) && f.heads() == some_heads(12, 6)
+    assert holds(mut f, [1, 12], 5) && f.heads() == some_heads(12, 6)
     f.go_to(some_heads(1, 5), [])
-    assert holds(f, [1], 5)
+    assert holds(mut f, [1], 5)
     // The same head once more, and blocks that don't follow
     f.go_to(some_heads(1, 5), [])
-    assert holds(f, [1], 5)
+    assert holds(mut f, [1], 5)
     f.go_to(some_heads(20, 9), [a_shown(20, 9, 10)])
-    assert holds(f, [20], 9)
+    assert holds(mut f, [20], 9)
     // To a head before all that is here
     f.go_to(some_heads(30, 3), [a_shown(30, 3, 10)])
-    assert holds(f, [30], 3)
+    assert holds(mut f, [30], 3)
     // Large blocks and many blocks push the old ones out, but never the head.
     f.go_to(some_heads(32, 5), [a_shown(31, 4, MOST_SHOWN_BYTES), a_shown(32, 5, MOST_SHOWN_BYTES + 1)])
-    assert holds(f, [32], 5)
+    assert holds(mut f, [32], 5)
     for i in 0..200 { f.go_to(some_heads(40 + i, 6 + i), [a_shown(40 + i, 6 + i, 1)]) }
     assert f.blocks.len() == MOST_SHOWN && f.places.len() == MOST_SHOWN && f.bytes == MOST_SHOWN && f.hash_at(205) == .Some(uint.U256.from_u64(239))
 }

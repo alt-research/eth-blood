@@ -101,10 +101,11 @@ priv layer Slow(work: std.sync.Shared<Asked>): rpc.Chain needs { std.sys.Clock }
 }
 
 /// A message runs here until nobody needs it anymore, or for 5 seconds.
-priv layer Endless(ended: std.sync.Shared<rpc.Ended>, work: std.sync.Shared<Asked>): rpc.Runner needs { std.sys.Clock } {
+priv layer Endless(board: std.sync.Shared<rpc.Board>, work: std.sync.Shared<Asked>): rpc.Runner needs { std.sys.Clock } {
     fn run(_at: rpc.Point, _message: rpc.Call, _over: rpc.Over, _wish: rpc.Wish, who: rpc.Ticket) -> rpc.Ran fails { rpc.Unavailable, rpc.Refused } {
         for _ in 0..1000 {
-            if std.sync.Shared.with(ended, { e => e.has(who) }) { break }
+            rpc.rest(board, who)
+            if std.sync.Shared.with(board, { b => b.has(who) }) { break }
             std.sync.Shared.with(work) { w => let _ = w.asked.fetch_add(1, .AcqRel) }
             std.sys.Clock.sleep(std.time.millis(5))
         }
@@ -146,25 +147,26 @@ const RUN: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_call\",\"params
 const SHORT: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_chainId\"}"
 const SHORT_ANSWER: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x7\"}"
 
-/// Runs both ports on the slow chain while `run` calls them. It gets their numbers: the public one first, and then the engine's.
+/// Runs both ports on the slow chain while `run` calls them. It gets their numbers, the public one first and then the engine's, and
+/// what those at work tell each other.
 @inline
 priv fn with_server(
-    work: std.sync.Shared<Asked>, times: Times, run: |u16, u16| -> () fails E,
+    work: std.sync.Shared<Asked>, times: Times, run: |u16, u16, std.sync.Shared<rpc.Board>| -> () fails E,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { E, std.sys.IoError, http.RouteConflict } {
     let first = http.listen(0)?
     defer std.sys.Net.close_quiet(move first)
     let second = http.listen(0)?
     defer std.sys.Net.close_quiet(move second)
     let numbers = (std.sys.Net.local_port(first)?, std.sys.Net.local_port(second)?)
-    let ended = std.sync.Shared.new(rpc.Ended.new(MOST_CONNECTIONS))
-    defer std.sync.Shared.release(move ended)
-    provide { Slow(work), Endless(ended, work), rpc.Desk.Live } {
+    let board = std.sync.Shared.new(rpc.Board.new(MOST_CONNECTIONS))
+    defer std.sync.Shared.release(move board)
+    provide { Slow(work), Endless(board, work), rpc.Desk.Live } {
         scope {
-            let public = fork { try { serve_on(first, Port { times, first: 32, ..Port.public(0) }, ended)? } catch { _ => {} } }
+            let public = fork { try { serve_on(first, Port { times, first: 32, ..Port.public(0) }, board)? } catch { _ => {} } }
             // Without a key, so that the test needs no tokens
-            let engine = fork { try { serve_on(second, Port { key: .None, times, ..Port.engine(0, [0; 32]) }, ended)? } catch { _ => {} } }
+            let engine = fork { try { serve_on(second, Port { key: .None, times, ..Port.engine(0, [0; 32]) }, board)? } catch { _ => {} } }
             defer { public.cancel(); engine.cancel() }
-            run(numbers.0, numbers.1)?
+            run(numbers.0, numbers.1, board)?
         }
     }
 }
@@ -177,7 +179,7 @@ test "work ends when its caller has gone" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let work = new_work()
         defer std.sync.Shared.release(move work)
-        with_server(work, Times { }) { public, _ =>
+        with_server(work, Times { }) { public, _, _ =>
             for body in [LONG, "[$LONG,$LONG]", RUN, "[$RUN,$RUN]"] {
                 let before = asked(work)
                 let fd = send_to(public, body)?
@@ -198,7 +200,7 @@ test "a request has a time limit, and so has a batch" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let work = new_work()
         defer std.sync.Shared.release(move work)
-        with_server(work, Times { most_ms: 300 }) { public, _ =>
+        with_server(work, Times { most_ms: 300 }) { public, _, _ =>
             let late = "\"error\":{\"code\":-32002,\"message\":\"request timed out\"}"
             assert ask(public, LONG).contains(late)
             let all = ask(public, "[$SHORT,$LONG,$LONG,$SHORT]")
@@ -216,8 +218,40 @@ test "a request has a time limit, and so has a batch" {
     }
 }
 
+test "long requests rest while a block is at work, and short ones go on" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let work = new_work()
+        defer std.sync.Shared.release(move work)
+        with_server(work, Times { most_ms: 3_000 }) { public, _, board =>
+            for body in [LONG, RUN] {
+                let fd = send_to(public, body)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Clock.sleep(std.time.millis(150))
+                std.sync.Shared.with(board) { b => b.begin_block() }
+                std.sys.Clock.sleep(std.time.millis(100))
+                let before = asked(work)
+                assert before > 0
+                for _ in 0..10 { assert ask(public, SHORT).contains(SHORT_ANSWER) }
+                std.sys.Clock.sleep(std.time.millis(300))
+                assert asked(work) == before
+                std.sync.Shared.with(board) { b => b.end_block() }
+                std.sys.Clock.sleep(std.time.millis(150))
+                assert asked(work) > before + 5
+            }
+            // If blocks never stop to come, a request goes on after a while, and it still has its time limit.
+            std.sync.Shared.with(board) { b => b.begin_block() }
+            defer std.sync.Shared.with(board) { b => b.end_block() }
+            let start = std.sys.Clock.now()
+            let before = asked(work)
+            assert ask(public, LONG).contains("request timed out")
+            let took = std.sys.Clock.now() - start
+            assert took > 2_900_000_000 && took < 3_500_000_000 && asked(work) > before + 50
+        }?
+    }
+}
+
 test "only the requests of one connection end with it, and only those so far" {
-    let e = rpc.Ended.new(3)
+    let e = rpc.Board.new(3)
     let one = rpc.Ticket { place: 1, number: 7 }
     e.add(one)
     e.add(rpc.Ticket { place: 1, number: 5 })
@@ -241,7 +275,7 @@ test "those who ask little find a task beside those who ask much" {
         let work = new_work()
         defer std.sync.Shared.release(move work)
         let many = places_for(.Public, std.tasks.Tasks.width()) + 20
-        with_server(work, Times { }) { public, _ =>
+        with_server(work, Times { }) { public, _, _ =>
             scope {
                 let others = fork { ask_all(public, many) }
                 std.sys.Clock.sleep(std.time.millis(200))
@@ -268,7 +302,7 @@ test "the consensus client doesn't wait for the public port" {
         defer std.sync.Shared.release(move work)
         // Nobody counts as slow here, so that all public tasks are busy, one for each connection but one.
         let many = std.num.min(Port.public(0).connections, http.WorkerPool.max_workers()) - 1
-        with_server(work, Times { short_ms: 60_000, most_ms: 2_000 }) { public, engine =>
+        with_server(work, Times { short_ms: 60_000, most_ms: 2_000 }) { public, engine, _ =>
             scope {
                 let others = fork { ask_all(public, many) }
                 std.sys.Clock.sleep(std.time.millis(300))

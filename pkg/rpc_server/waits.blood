@@ -11,7 +11,7 @@ pub struct Times {
 
 /// All callers of a port
 pub struct Waits {
-    /// The place of this port's first connection among those of all ports, in `rpc.Ended`
+    /// The place of this port's first connection among those of all ports, in `rpc.Board`
     priv first: u64
     /// For each connection the number of the request that somebody works on, and when its time is over, or 0
     priv works: Vec<std.sync.Atomic<u64>>
@@ -32,7 +32,9 @@ pub fn Waits.new(first: u64, connections: u64, places: u64, most_long: u64) -> W
     Waits { first, works: move works, until: move until, places: std.sync.Semaphore.new(places), long: std.sync.Atomic.new(0u64), most_long }
 }
 
-fn Waits.ticket(w: Waits, meta: http.RequestMeta) -> rpc.Ticket { rpc.Ticket { place: w.first + meta.conn_id.slot.to_u64(), number: meta.request_id } }
+fn Waits.ticket(w: Waits, meta: http.RequestMeta, long_from: u64) -> rpc.Ticket {
+    rpc.Ticket { place: w.first + meta.conn_id.slot.to_u64(), number: meta.request_id, long_from }
+}
 
 /// Somebody works on this request now, until then.
 fn Waits.begin(w: Waits, it: rpc.Ticket, until: u64) {
@@ -45,13 +47,13 @@ fn Waits.begin(w: Waits, it: rpc.Ticket, until: u64) {
 }
 
 /// Ends all requests whose time is over. This is asked now and then.
-fn Waits.end_late(w: Waits, ended: rpc.Ended, now: u64) {
+fn Waits.end_late(w: Waits, board: rpc.Board, now: u64) {
     for i in 0..w.works.len() {
         let until = w.until[i].load(.SeqCst)
         if until == 0 || now < until { continue }
         let number = w.works[i].load(.SeqCst)
         // If it is another one by now, that one has its own time.
-        if w.until[i].load(.SeqCst) == until { ended.add(rpc.Ticket { place: w.first + i, number }) }
+        if w.until[i].load(.SeqCst) == until { board.add(rpc.Ticket { place: w.first + i, number }) }
     }
 }
 
@@ -75,33 +77,39 @@ priv fn leave(waits: std.sync.Shared<Waits>, place: std.sync.Atomic<u64>) {
 }
 
 /// Whoever has sent this request, whose work has begun at this time
-priv layer Client(waits: std.sync.Shared<Waits>, ended: std.sync.Shared<rpc.Ended>, who: rpc.Ticket, begun: u64, times: Times): rpc.Caller needs { std.sys.Clock } {
+priv layer Client(waits: std.sync.Shared<Waits>, board: std.sync.Shared<rpc.Board>, who: rpc.Ticket, begun: u64, times: Times): rpc.Caller needs { std.sys.Clock } {
     let place: std.sync.Atomic<u64> = std.sync.Atomic.new(NO_PLACE)
     defer leave(waits, place)
 
-    fn check() fails { jsonrpc.RpcError } { if still_waits(ended, who, begun, times)? >= times.short_ms { get_place(waits, ended, who, begun, times, place)? } }
+    fn check() fails { jsonrpc.RpcError } {
+        if still_waits(board, who, begun, times)? < times.short_ms { return }
+        get_place(waits, board, who, begun, times, place)?
+        // Blocks go first.
+        rpc.rest(board, who)
+        let _ = still_waits(board, who, begun, times)?
+    }
 
     fn begin_long() fails { jsonrpc.RpcError } {
-        let _ = still_waits(ended, who, begun, times)?
-        get_place(waits, ended, who, begun, times, place)?
+        let _ = still_waits(board, who, begun, times)?
+        get_place(waits, board, who, begun, times, place)?
     }
 
     fn ticket() -> rpc.Ticket { who }
 }
 
 /// Fails if nobody waits, or not any longer. Otherwise gives the milliseconds since the beginning.
-priv fn still_waits(ended: std.sync.Shared<rpc.Ended>, who: rpc.Ticket, begun: u64, times: Times) -> u64 needs { std.sys.Clock } fails { jsonrpc.RpcError } {
+priv fn still_waits(board: std.sync.Shared<rpc.Board>, who: rpc.Ticket, begun: u64, times: Times) -> u64 needs { std.sys.Clock } fails { jsonrpc.RpcError } {
     // This comes first, since a request whose time is over has ended too.
     let ms = (std.sys.Clock.now() - begun) / 1_000_000
     if ms >= times.most_ms { fail jsonrpc.RpcError.new(-32002, "request timed out") }
     // Nobody reads this answer. A server that ends has no time for it either.
-    if std.tasks.scope_cancelled() || std.sync.Shared.with(ended, { e => e.has(who) }) { fail jsonrpc.RpcError.new(-32002, "nobody waits for this") }
+    if std.tasks.scope_cancelled() || std.sync.Shared.with(board, { b => b.has(who) }) { fail jsonrpc.RpcError.new(-32002, "nobody waits for this") }
     ms
 }
 
 /// Waits for a place for long work, unless this request has one already.
 priv fn get_place(
-    waits: std.sync.Shared<Waits>, ended: std.sync.Shared<rpc.Ended>, who: rpc.Ticket, begun: u64, times: Times, place: std.sync.Atomic<u64>,
+    waits: std.sync.Shared<Waits>, board: std.sync.Shared<rpc.Board>, who: rpc.Ticket, begun: u64, times: Times, place: std.sync.Atomic<u64>,
 ) needs { std.sys.Clock } fails { jsonrpc.RpcError } {
     if place.load(.Relaxed) == HAS_PLACE { return }
     if place.load(.Relaxed) == REFUSED || !std.sync.Shared.with(waits, { w => w.stand_in_line() }) {
@@ -110,6 +118,6 @@ priv fn get_place(
     }
     errdefer { std.sync.Shared.with(waits) { w => let _ = w.long.fetch_sub(1, .AcqRel) } }
     // In short steps, since a caller can go while he stands in line
-    while !std.sync.Shared.with(waits, { w => w.places.acquire_timeout(1, std.time.millis(50)) }) { let _ = still_waits(ended, who, begun, times)? }
+    while !std.sync.Shared.with(waits, { w => w.places.acquire_timeout(1, std.time.millis(50)) }) { let _ = still_waits(board, who, begun, times)? }
     place.store(HAS_PLACE, .Relaxed)
 }

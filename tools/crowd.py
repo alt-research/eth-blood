@@ -178,6 +178,8 @@ def main():
     p.add_argument("--callers", type=int, default=24)
     p.add_argument("--steps", help="numbers of callers, with commas")
     p.add_argument("--only", help="kinds of calls, with commas")
+    p.add_argument("--together", action="store_true", help="only all kinds together")
+    p.add_argument("--pause", type=float, default=0.1, help="seconds between two blocks when all kinds are together")
     p.add_argument("--turns", type=int, default=5, help="how often the crowd comes and goes, for 10 blocks each")
     p.add_argument("--most", type=float)
     a = p.parse_args()
@@ -238,7 +240,7 @@ def main():
             took = give(c, blocks[last : last + 8], 0.1)[0]
             last += 8
             print("  %-24s %s newPayload %s" % ("nobody", " " * 60, shown(took)))
-            for name, question in questions.items():
+            for name, question in ({} if a.together else questions).items():
                 # Anew, so that the memory is this call's
                 c.kill()
                 c.start()
@@ -262,21 +264,24 @@ def main():
                     s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
                     time.sleep(0.005)
             print("%d callers asked and hung up; the next one waited %.1f ms for the chain ID" % (a.callers, 1000 * ask(c.public.number, "eth_chainId", [])[0]))
-            alone, beside, said, light, most = ([], []), ([], []), [], [], 0
+            alone, beside, said, light, most, crowded = ([], []), ([], []), [], [], 0, 0
             for turn in range(a.turns):
-                one, two = give(c, blocks[last : last + 10], 0.1)
+                one, two = give(c, blocks[last : last + 10], a.pause)
                 alone[0].extend(one), alone[1].extend(two)
                 with Peak(c) as peak, Crowd(c, list(questions.values()), a.callers) as crowd:
+                    begun = time.time()
                     time.sleep(0.5)
                     for it in blocks[last + 10 : last + 20]:
-                        one, two = give(c, [it], 0.1)
+                        one, two = give(c, [it], a.pause)
                         beside[0].extend(one), beside[1].extend(two)
                         crowd.newest += 1
+                crowded += time.time() - begun
                 last += 20
                 said, light, most = said + crowd.said, light + crowd.light, max(most, peak.most)
             for name, took in (("alone", alone), ("beside %d callers who never stop" % a.callers, beside)):
                 print("the consensus client %s:\n  newPayload        %s\n  forkchoiceUpdated %s" % (name, *map(shown, took)))
             print("  a block number for somebody else: %s\n  memory at most %.0f MB" % (shown(light), most))
+            print("  the crowd got %.1f answers a second, of them %.1f without an error" % (len(said) / crowded, sum(what == "ok" for _, what in said) / crowded))
             count = {}
             for it in said:
                 count[it] = count.get(it, 0) + 1

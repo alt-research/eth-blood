@@ -38,6 +38,7 @@ pub fn keep_house(
 
 pub layer NodeChain(
     shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>,
+    board: std.sync.Shared<rpc.Board>,
 ): rpc.Chain
     needs { std.sys.Fs, std.tasks.Tasks, evm.Curves, BlobCheck } {
     fn network() -> rpc.Network { std.sync.Shared.with_mutex(front) { mut f => f.network.clone() } }
@@ -58,12 +59,16 @@ pub layer NodeChain(
     fn header(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } {
         let ready = std.sync.Shared.with_mutex(front) { mut f => f.header(hash) }
         if ready is .Some(_) { return ready }
-        header_at(states, hash)?
+        let found = header_at(states, hash)?
+        if found is .Some(it) { std.sync.Shared.with_mutex(front) { mut f => f.notes.keep_header(hash, it.clone()) } }
+        found
     }
     fn hash_at(number: u64) -> Option<uint.U256> fails { rpc.Unavailable } {
-        let (ready, head) = std.sync.Shared.with_mutex(front) { mut f => (f.hash_at(number), f.heads().head) }
+        let (ready, head, turn) = std.sync.Shared.with_mutex(front) { mut f => (f.hash_at(number), f.heads().head, f.notes.turn) }
         if ready is .Some(_) || number > head.number { return ready }
-        number_before(states, head.hash, number)?
+        let found = number_before(states, head.hash, number)?
+        if found is .Some(hash) { std.sync.Shared.with_mutex(front) { mut f => f.notes.keep_hash(turn, number, hash) } }
+        found
     }
     fn receipts(hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { rpc.Unavailable } {
         let ready = std.sync.Shared.with_mutex(front) { mut f => f.receipts(hash) }
@@ -78,11 +83,15 @@ pub layer NodeChain(
     }
     fn import(block: [u8]) -> rpc.Imported fails { rpc.Unavailable } {
         if is_of_amsterdam(std.sync.Shared.with_mutex(front) { mut f => f.network.clone() }, block) { return .NotChecked("this client can't run a block of Amsterdam") }
-        // Nobody waits while the block is read.
+        std.sync.Shared.with(board) { b => b.begin_block() }
+        defer std.sync.Shared.with(board) { b => b.end_block() }
+        // Nobody waits for the node's lock while the block is read.
         let read: Option<Arrived> = try { .Some(read_arrived(block)?) } catch { evm.NotRlp { } => fail cannot("the block can't be read") }
         with_node(shared) { mut n => n.import(std.mem.replace(mut read, .None) ?? fail cannot("the block is gone"))? }?
     }
     fn set_heads(heads: rpc.Heads) fails { rpc.Unavailable } {
+        std.sync.Shared.with(board) { b => b.begin_block() }
+        defer std.sync.Shared.with(board) { b => b.end_block() }
         with_node(shared) { mut n => { n.set_heads(heads)?; n.show()? } }?
     }
     /// Alone, the client has only the blocks that the consensus client gives it.
@@ -100,6 +109,8 @@ pub layer NodeChain(
         prove_at(states, at, address, keys)?
     }
     fn build(parent: uint.U256, attributes: rpc.Attributes) -> rpc.Built fails { rpc.Unavailable } {
+        std.sync.Shared.with(board) { b => b.begin_block() }
+        defer std.sync.Shared.with(board) { b => b.end_block() }
         with_node(shared) { mut n => n.build(parent, attributes)? }?
     }
     fn send(transaction: [u8]) -> uint.U256 fails { rpc.Unavailable, rpc.Refused } {
@@ -125,28 +136,31 @@ pub layer NodeChain(
     }
 }
 
-/// Stops the EVM as soon as nobody needs what it runs for this request.
-priv layer While(ended: std.sync.Shared<rpc.Ended>, who: rpc.Ticket): evm.Curves needs { evm.Curves } {
+/// Stops the EVM as soon as nobody needs what it runs for this request, and lets it rest while a block is at work if it takes long.
+priv layer While(board: std.sync.Shared<rpc.Board>, who: rpc.Ticket): evm.Curves needs { evm.Curves, std.sys.Clock } {
     fn run(number: u64, input: [u8]) -> evm.Answer { evm.Curves.run(number, input) }
-    fn is_stopped() -> bool { std.sync.Shared.with(ended) { e => e.has(who) } || evm.Curves.is_stopped() }
+    fn is_stopped() -> bool {
+        rpc.rest(board, who)
+        std.sync.Shared.with(board) { b => b.has(who) } || evm.Curves.is_stopped()
+    }
 }
 
 /// The same node for messages that change nothing. They need only its states, so they never wait for a block.
 pub layer NodeRunner(
-    front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, ended: std.sync.Shared<rpc.Ended>,
+    front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, board: std.sync.Shared<rpc.Board>,
 ): rpc.Runner
-    needs { std.sys.Fs, evm.Curves } {
+    needs { std.sys.Fs, std.sys.Clock, evm.Curves } {
     fn run(at: rpc.Point, message: rpc.Call, over: rpc.Over, wish: rpc.Wish, who: rpc.Ticket) -> rpc.Ran fails { rpc.Unavailable, rpc.Refused } {
-        provide { While(ended, who) } { run_at(states, basis_of(front), at, message, over, wish)? }
+        provide { While(board, who) } { run_at(states, basis_of(front), at, message, over, wish)? }
     }
     fn estimate(at: uint.U256, message: rpc.Call, over: rpc.Over, who: rpc.Ticket) -> rpc.Estimate fails { rpc.Unavailable, rpc.Refused } {
-        provide { While(ended, who) } { estimate_at(states, basis_of(front), at, message, over)? }
+        provide { While(board, who) } { estimate_at(states, basis_of(front), at, message, over)? }
     }
     fn again(block: uint.U256, which: Option<u64>, wish: rpc.Wish, who: rpc.Ticket) -> Vec<rpc.Ran> fails { rpc.Unavailable } {
-        provide { While(ended, who) } { run_again(states, basis_of(front), block, which, wish)? }
+        provide { While(board, who) } { run_again(states, basis_of(front), block, which, wish)? }
     }
     fn simulate(at: uint.U256, plan: rpc.Plan, who: rpc.Ticket) -> Vec<rpc.TriedBlock> fails { rpc.Unavailable, rpc.Refused } {
-        provide { While(ended, who) } { simulate_at(states, basis_of(front), at, plan)? }
+        provide { While(board, who) } { simulate_at(states, basis_of(front), at, plan)? }
     }
 }
 

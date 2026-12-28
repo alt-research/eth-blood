@@ -13,34 +13,77 @@ pub shareable service Caller {
 
 /// For which request somebody works: the place of its connection, and its number. The numbers of a connection only grow.
 @derive(Copy)
-pub struct Ticket { pub place: u64, pub number: u64 }
+pub struct Ticket {
+    pub place: u64
+    pub number: u64
+    /// From this time on, in nanoseconds, the request counts as one that takes long, and rests while a block is at work.
+    pub long_from: u64 = std.u64.MAX
+}
 
 /// For whoever waits as long as it takes
 pub const PATIENT: Ticket = Ticket { place: std.u64.MAX, number: std.u64.MAX }
 
-/// Which requests nobody needs anymore: they have their answer, or their caller has gone, or their time is up. Anybody may look at any time,
-/// without a lock.
-pub struct Ended {
+/// What those at work tell each other. Anybody may look at any time, without a lock.
+///
+/// It says which requests nobody needs anymore: they have their answer, or their caller has gone, or their time is up. And it says whether a
+/// block is at work.
+pub struct Board {
     /// For each connection, of all ports: the number of its last request that is over. They come one after the other, so those before it are too.
     priv last: Vec<std.sync.Atomic<u64>>
+    /// How long the request there has rested, in nanoseconds
+    priv rested: Vec<std.sync.Atomic<u64>>
+    /// How many blocks are at work
+    priv blocks: std.sync.Atomic<u64>
 }
 
-pub fn Ended.new(places: u64) -> Ended {
-    let last: Vec<std.sync.Atomic<u64>> = []
-    for _ in 0..places { last.push(std.sync.Atomic.new(0u64)) }
-    Ended { last: move last }
+pub fn Board.new(places: u64) -> Board {
+    let (last, rested): (Vec<std.sync.Atomic<u64>>, Vec<std.sync.Atomic<u64>>) = ([], [])
+    for _ in 0..places {
+        last.push(std.sync.Atomic.new(0u64))
+        rested.push(std.sync.Atomic.new(0u64))
+    }
+    Board { last: move last, rested: move rested, blocks: std.sync.Atomic.new(0u64) }
 }
 
-pub fn Ended.add(e: Ended, it: Ticket) {
-    if it.place >= e.last.len() { return }
-    // A later one may be over already.
-    loop {
-        let before = e.last[it.place].load(.Acquire)
-        if before >= it.number || e.last[it.place].compare_exchange(before, it.number, .AcqRel, .Acquire).1 { return }
+/// Somebody works on this request now. The one before it on the connection is over.
+pub fn Board.begin(b: Board, it: Ticket) { if it.place < b.rested.len() { b.rested[it.place].store(0, .Release) } }
+
+pub fn Board.begin_block(b: Board) { let _ = b.blocks.fetch_add(1, .AcqRel) }
+
+pub fn Board.end_block(b: Board) { let _ = b.blocks.fetch_sub(1, .AcqRel) }
+
+/// How long one request rests at most. While the client catches up, one block comes right after the other.
+const MOST_REST: u64 = 2_000_000_000
+
+/// Whether this request has to wait for a block
+priv fn Board.has_to_rest(b: Board, it: Ticket) -> bool {
+    b.blocks.load(.Acquire) > 0 && it.place < b.rested.len() && b.rested[it.place].load(.Acquire) < MOST_REST && !b.has(it)
+}
+
+/// Waits while a block is at work, so that it has the database and the processors for itself. A request that hasn't taken long yet goes on.
+/// Whoever calls this may have a view of a state, since no block waits for that, but no lock.
+pub fn rest(board: std.sync.Shared<Board>, it: Ticket) needs { std.sys.Clock } {
+    if it.long_from == std.u64.MAX || !std.sync.Shared.with(board, { b => b.has_to_rest(it) }) { return }
+    let last = std.sys.Clock.now()
+    if last < it.long_from { return }
+    while std.sync.Shared.with(board, { b => b.has_to_rest(it) }) {
+        std.sys.Clock.sleep(std.time.millis(1))
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with(board) { b => let _ = b.rested[it.place].fetch_add(now - last, .AcqRel) }
+        last = now
     }
 }
 
-pub fn Ended.has(e: Ended, it: Ticket) -> bool { it.place < e.last.len() && e.last[it.place].load(.Acquire) >= it.number }
+pub fn Board.add(b: Board, it: Ticket) {
+    if it.place >= b.last.len() { return }
+    // A later one may be over already.
+    loop {
+        let before = b.last[it.place].load(.Acquire)
+        if before >= it.number || b.last[it.place].compare_exchange(before, it.number, .AcqRel, .Acquire).1 { return }
+    }
+}
+
+pub fn Board.has(b: Board, it: Ticket) -> bool { it.place < b.last.len() && b.last[it.place].load(.Acquire) >= it.number }
 
 /// One who waits as long as it takes: a test, a tool, or the consensus client with a block
 pub layer Patient: Caller {
