@@ -41,7 +41,7 @@ pub fn serve(lane: wire.Lane, id: u64, body: [u8]) -> Message needs { Chain } fa
             } else if id == wire.GET_CODES {
                 codes(wire.GetCodes.decode(body)?).encode()
             } else {
-                nodes(wire.GetNodes.decode(body)?)?.encode()
+                nodes(wire.GetNodes.decode(body)?).encode()
             }
         },
     }
@@ -203,36 +203,49 @@ priv fn codes(g: wire.GetCodes) -> wire.Parts needs { Chain } {
 }
 
 /// The nodes at the ends of ways. A way is in the form of a trie's extension, or a whole key.
-priv fn nodes(g: wire.GetNodes) -> wire.Parts needs { Chain } fails { wire.Bad } {
-    let parts: Vec<Vec<u8>> = []
+///
+/// Others know a node by its hash, and some, like Geth, end the connection if there is one that they haven't asked for. So nothing at all
+/// says that the state isn't here, and an account that isn't in it is left out. Only a way that leads nowhere in a trie that is here
+/// has an empty string as its answer, as with Geth.
+priv fn nodes(g: wire.GetNodes) -> wire.Parts needs { Chain } {
+    let out = wire.Parts { id: g.id, parts: [] }
+    if !has_trie(g.root, .None) { return out }
     let most = std.num.min(g.size, MOST_ANSWER)
     let (size, count) = (0u64, 0u64)
     for ways in g.paths {
         let account: Option<[u8; 32]> = .None
         if ways.len() > 1 {
-            if ways[0].len() != 32 { fail wire.Bad { why: "slots without a whole key of an account" } }
-            account = .Some(keys.take_32(ways[0]))
+            count += 1
+            if count > MOST_WAYS { return out }
+            if ways[0].len() != 32 { continue }
+            let key = keys.take_32(ways[0])
+            if !has_trie(g.root, .Some(key)) { continue }
+            account = .Some(key)
         }
         for i in 0..ways.len() {
             if i == 0 && ways.len() > 1 { continue }
             count += 1
-            if size >= most && size > 0 || count > MOST_WAYS { return wire.Parts { id: g.id, parts: move parts } }
-            let found = Chain.node(g.root, account, steps_of(ways[i])?)
-            // A missing one is an empty string, so that the others keep their places.
+            if size >= most && size > 0 || count > MOST_WAYS { return out }
+            let found: Option<Vec<u8>> = if steps_of(ways[i]) is .Some(steps) { Chain.node(g.root, account, steps) } else { .None }
             let node = found ?? []
             size += node.len() + 1
-            parts.push(move node)
+            out.parts.push(move node)
         }
     }
-    wire.Parts { id: g.id, parts: move parts }
+    out
 }
 
-/// The steps of a way in its short form, or of a whole key
-priv fn steps_of(way: [u8]) -> Vec<u8> fails { wire.Bad } {
-    if way.len() == 32 { return evm.nibbles(way) }
-    if way.is_empty() { return [] }
-    if way.len() > 32 || way[0] >> 4 > 1 { fail wire.Bad { why: "a wrong way" } }
+/// Whether there is such a state, or such an account in it
+priv fn has_trie(root: [u8; 32], account: Option<[u8; 32]>) -> bool needs { Chain } {
+    Chain.row(root, account, [0; 32], [0; 32], 0) is .Some(_)
+}
+
+/// The steps of a way in its short form, or of a whole key. Nothing if it is neither.
+priv fn steps_of(way: [u8]) -> Option<Vec<u8>> {
+    if way.len() == 32 { return .Some(evm.nibbles(way)) }
+    if way.is_empty() { return .Some([]) }
+    if way.len() > 33 || way[0] >> 4 > 1 { return .None }
     let all = evm.nibbles(way)
     let from: u64 = if way[0] >> 4 == 1 { 1 } else { 2 }
-    std.slice.to_vec(all[from..])
+    .Some(std.slice.to_vec(all[from..]))
 }
