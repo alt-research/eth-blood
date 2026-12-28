@@ -1,0 +1,204 @@
+/// The examples of execution-apis: a chain, and requests with the answers that they should get
+namespace enginetest
+
+priv fn word_at(v: std.json.Value, key: str) -> uint.U256 fails { Stop } {
+    let s = text_in(v, key) ?? fail broken(key)
+    uint.U256.parse_hex(if s.len() > 2 { s[2..].clone() } else { "0" }) ?? fail broken(key)
+}
+
+priv fn bytes_of(v: std.json.Value, what: str) -> Vec<u8> fails { Stop } {
+    rpc.read_data(v.as_str() ?? "?") ?? fail broken(what)
+}
+
+/// The accounts after a block, as `example_states.py` writes them
+priv fn read_after(v: std.json.Value) -> Vec<live.After> fails { Stop } {
+    let all: Vec<live.After> = []
+    let .Object { keys, .. } = v else { fail broken("accounts") }
+    for i in 0..keys.len() {
+        let it = rpc.member(v, keys[i]) ?? fail broken("accounts")
+        let slots: Vec<(uint.U256, uint.U256)> = []
+        if rpc.member(it, "storage") is .Some(own) && own is .Object { keys: names, .. } {
+            for k in 0..names.len() {
+                slots.push((uint.U256.parse_hex(names[k][2..].clone()) ?? fail broken("storage"), word_at(own, names[k])?))
+            }
+        }
+        let is_gone = rpc.member(it, "gone") is .Some(_)
+        let code: Vec<u8> = if rpc.member(it, "code") is .Some(c) { bytes_of(c, "code")? } else { [] }
+        all.push(live.After {
+            address: uint.U256.parse_hex(keys[i][2..].clone()) ?? fail broken("accounts"),
+            account: if is_gone { .None } else {
+                .Some(rpc.Account {
+                    nonce: word_at(it, "nonce")?.to_u64_checked() ?? fail broken("nonce"), balance: word_at(it, "balance")?,
+                    code: evm.keccak(code), root: mpt.EMPTY_ROOT,
+                })
+            },
+            code: move code, slots: move slots,
+        })
+    }
+    all
+}
+
+/// A node with the whole chain
+fn open_examples(states: std.json.Value) -> live.Node needs { std.sys.Fs } fails { Stop } {
+    // Its last blocks belong to Amsterdam, which this client doesn't know. Calls in them run by the rules of Osaka.
+    let network = rpc.Network {
+        chain_id: 3_503_995_874_084_926, shanghai: 390, cancun: 420, prague: 450, osaka: 480, amsterdam: rpc.NEVER, blobs: [],
+    }
+    network.blobs.push(rpc.Blobs { from: 420, schedule: evm.Schedule { target: 3, most: 6, fraction: 3_338_477 } })
+    network.blobs.push(rpc.Blobs { from: 450, schedule: evm.OSAKA })
+    network.blobs.push(rpc.Blobs { from: 510, schedule: evm.BPO1 })
+    network.blobs.push(rpc.Blobs { from: 540, schedule: evm.BPO2 })
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let accounts = rpc.member(states, "accounts") ?? fail broken("accounts")
+    let world = try { live.read_accounts(accounts, mut codes, SECRET)? } catch {
+        live.BadGenesis { why } => fail broken(why)
+    }
+    let first = bytes_of(rpc.member(states, "first") ?? fail broken("first"), "first")?
+    let header = std.slice.to_vec(rpc.header_bytes(first) ?? fail broken("first"))
+    try {
+        let node = live.Node.open("/node", live.Options { network: move network, secret: SECRET, extra: [], gas_limit: 60_000_000 },
+            live.First { number: 0, header: move header, world: move world, codes: move codes })?
+        try {
+            let blocks = rpc.member(states, "blocks") ?? fail broken("blocks")
+            for i in 0..count_of(blocks) {
+                let it = one_of(blocks, i) ?? fail broken("blocks")
+                let list = rpc.member(it, "receipts") ?? fail broken("receipts")
+                let receipts: Vec<Vec<u8>> = []
+                for k in 0..count_of(list) { receipts.push(bytes_of(one_of(list, k) ?? fail broken("receipts"), "receipts")?) }
+                let block = bytes_of(rpc.member(it, "rlp") ?? fail broken("rlp"), "rlp")?
+                node.keep(block, receipts, read_after(rpc.member(it, "accounts") ?? fail broken("accounts"))?)?
+            }
+        } catch { it => { node.close(); fail it } }
+        node
+    } catch {
+        rpc.Unavailable { why } => fail failed("the chain of the examples can't be kept: $why")
+        Stop { verdict } => fail Stop { verdict }
+    }
+}
+
+/// Whether two values are the same but for the order of members, and where not
+priv fn difference(got: std.json.Value, want: std.json.Value, at: str) -> Option<str> {
+    match want {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let next = "$at.${keys[i]}"
+                let .Some(b) = want.get_view(keys[i]) else { continue }
+                let .Some(a) = got.get_view(keys[i]) else { return .Some("$next is missing") }
+                if difference(a, b, next) is .Some(it) { return .Some(it) }
+            }
+            if got is .Object { keys: own, .. } {
+                for i in 0..own.len() { if want.get_view(own[i]) is .None { return .Some("$at.${own[i]} is too much") } }
+            } else { return .Some("$at isn't an object") }
+            .None
+        }
+        .List { items } => {
+            if got is .List { items: own } {
+                if own.len() != items.len() { return .Some("$at has ${own.len()} items, not ${items.len()}") }
+                for i in 0..items.len() { if difference(own[i], items[i], "$at[$i]") is .Some(it) { return .Some(it) } }
+                .None
+            } else { .Some("$at isn't a list") }
+        }
+        _ => {
+            let a = std.json.encode(got)
+            let b = std.json.encode(want)
+            if a == b { .None } else { .Some("$at is $a, not $b") }
+        }
+    }
+}
+
+/// Whether two values have the same shape: where the values are up to the client
+priv fn is_alike(got: std.json.Value, want: std.json.Value) -> bool {
+    match want {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let .Some(b) = want.get_view(keys[i]) else { continue }
+                let .Some(a) = got.get_view(keys[i]) else { return false }
+                if !is_alike(a, b) { return false }
+            }
+            true
+        }
+        .List { items } => if got is .List { items: own } { own.len() == 0 || items.len() == 0 || is_alike(own[0], items[0]) } else { false }
+        .Str { .. } => got is .Str { .. }
+        .Bool { .. } => got is .Bool { .. }
+        .Number { .. } => got is .Number { .. }
+        .Null => true
+    }
+}
+
+/// Sends the requests of a file and compares the answers.
+priv fn compare(text: str) -> Verdict needs { rpc.Chain, rpc.Desk } {
+    let is_loose = text.contains("speconly")
+    let got = ""
+    let fault = ""
+    for line in text.split("\n") {
+        if line.starts_with(">> ") {
+            let limits = rpc.Limits { }
+            got = std.text.from_utf8_slice(rpc.answer(line[3..], .Public, limits).view_of()) ?? "?"
+        } else if line.starts_with("<< ") {
+            let a = std.json.decode_value_bytes(got, 64) ?? return .Failed("the answer isn't JSON")
+            let b = std.json.decode_value_bytes(line[3..], 64) ?? return .Failed("the file can't be read")
+            // The client says what it can't do. That is no answer to compare, even where the example has an error too, and what
+            // comes before it in the file may depend on it.
+            let says = message_of(a)
+            if code_of(a) == -32601 && code_of(b) != -32601
+                || code_of(a) == -32000 && (says.starts_with("not checked") || says.contains("fork of that block")) {
+                return .Skipped(says)
+            }
+            if fault.is_empty() { fault = fault_of(a, b, is_loose) ?? "" }
+        }
+    }
+    if fault.is_empty() { .Passed } else { .Failed(fault) }
+}
+
+/// What is wrong with an answer, if anything is
+priv fn fault_of(a: std.json.Value, b: std.json.Value, is_loose: bool) -> Option<str> {
+    if code_of(a) != code_of(b) { return .Some("error ${code_of(a)} ${message_of(a)}, not ${code_of(b)} ${message_of(b)}") }
+    if code_of(b) != 0 {
+        // What an error says is up to the client, but not what the contract gave back.
+        let (e, f) = (rpc.member(a, "error"), rpc.member(b, "error"))
+        if e is .Some(x) && f is .Some(y) && text_at(x, "data") != text_at(y, "data") { return .Some("the error has other data") }
+        return .None
+    }
+    if is_loose { return if is_alike(a, b) { .None } else { .Some("another shape: ${std.json.encode(a)}") } }
+    difference(a, b, "")
+}
+
+/// Examples whose answers are amounts of gas by the rules of Amsterdam
+const BY_AMSTERDAM: [str; 4] = [
+    "/eth_call/call-type-legacy-with-access-list.io", "/eth_estimateGas/estimate-blockhash.io",
+    "/eth_estimateGas/estimate-simple-transfer.io", "/eth_estimateGas/estimate-unfunded-sender.io",
+]
+
+/// Runs all examples in a folder that this client has the methods for.
+fn run_examples(folder: str, states: str, only: str) -> Report needs { std.sys.Fs } {
+    let r = Report.new()
+    let files: Vec<str> = []
+    let text: Vec<u8> = []
+    try {
+        find_files(folder, ".io", mut files)?
+        text = std.sys.Fs.read(states)?
+    } catch { std.sys.IoError { path, kind } => { r.failed = 1; r.lines.push("FAILED $path: $kind"); return r } }
+    files.sort()
+    // The files of the node are in memory, and those of the examples aren't.
+    let texts: Vec<str> = []
+    for file in files { texts.push(std.text.from_utf8_slice(std.sys.Fs.read(file) ?? []) ?? "") }
+    let v = std.json.decode_value_bytes(text, 64) ?? { r.failed = 1; r.lines.push("FAILED $states: this isn't JSON"); return r }
+    provide { std.sys.MemFs } {
+        try {
+            let node = std.sync.Shared.new_mutex(open_examples(v)?)
+            provide { live.NodeChain(node), rpc.Desk.Live } {
+                let last = hash_of("latest") ?? "?"
+                let _ = ask(.Engine, "engine_forkchoiceUpdatedV3", "[{\"headBlockHash\":\"$last\",\"safeBlockHash\":\"$last\",\"finalizedBlockHash\":\"$last\"},null]") ?? std.json.Value.Null
+                for i in 0..files.len() {
+                    let name = files[i][folder.len()..]
+                    if !only.is_empty() && !name.contains(only) { continue }
+                    let is_other = false
+                    for it in BY_AMSTERDAM { if it == name { is_other = true } }
+                    r.add(name, if is_other { .Skipped("the rules of Amsterdam give another amount of gas") } else { compare(texts[i]) })
+                }
+            }
+            std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        } catch { Stop { verdict } => r.add("the chain", verdict) }
+    }
+    r
+}

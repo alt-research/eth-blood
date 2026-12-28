@@ -1,0 +1,59 @@
+/// Blocks that somebody else has run
+namespace live
+
+/// An account after a block. Slots that aren't named here are as they were.
+pub struct After {
+    pub address: uint.U256
+    /// Nothing if there is no account anymore
+    pub account: Option<rpc.Account>
+    pub code: Vec<u8>
+    pub slots: Vec<(uint.U256, uint.U256)>
+}
+
+/// Puts a block onto the last one without running it. All that is given has to fit the roots in its header, but nothing here
+/// says that the block is valid. So this is only for blocks that everybody knows to be so, such as those of a network's past
+/// and of tests, and no request of anybody leads here.
+pub fn Node.keep(mut n: Node, block: [u8], receipts: Vec<Vec<u8>>, after: Vec<After>)
+    needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.settle()?
+    try {
+        let own: [u8] = rpc.header_bytes(block)?
+        let header = rpc.read_header(own)?
+        let parts = rpc.read_parts(block)?
+        let sent: Vec<Vec<u8>> = []
+        for it in parts.transactions { sent.push(std.slice.to_vec(rpc.transaction_bytes(block, it))) }
+        if header.parent_hash != n.store.head().hash { fail cannot("the block doesn't go onto the last one") }
+        if evm.ordered_root(sent) != header.transactions_root { fail cannot("these transactions have another root") }
+        if evm.ordered_root(receipts) != header.receipts_root { fail cannot("these receipts have another root") }
+
+        let changes = state.Changes { accounts: [], codes: [] }
+        for it in after {
+            let before = n.store.account(it.address)?
+            let now: Option<state.Record> = .None
+            if it.account is .Some(a) {
+                let root = if before is .Some(r) { r.root } else { mpt.EMPTY_ROOT }
+                let hash = evm.keccak(it.code)
+                now = .Some(state.Record { nonce: a.nonce, balance: a.balance, root, code: hash })
+                if !it.code.is_empty() { changes.codes.push(state.NewCode { hash, bytes: it.code.clone() }) }
+            }
+            let slots: Vec<state.SlotChange> = []
+            for slot in it.slots {
+                slots.push(state.SlotChange { key: state.slot_key(slot.0), before: n.store.slot(it.address, slot.0)?, after: slot.1 })
+            }
+            changes.accounts.push(state.AccountChange { key: state.account_key(it.address), before, after: now, slots: move slots })
+        }
+        let list: Vec<u8> = []
+        for it in receipts { if it[0] >= 0xc0 { list.append_copy(it) } else { evm.push_bytes(mut list, it) } }
+        n.store.put(move changes, store.Next {
+            hash: evm.keccak(own), number: header.number, root: header.state_root, header: std.slice.to_vec(own),
+            block: std.slice.to_vec(block), receipts: evm.as_list(list),
+        })?
+        let at = n.store.head()
+        n.set_heads(rpc.Heads { head: rpc.Place { hash: at.hash, number: at.number }, safe: .None, finalized: .None })?
+    } catch {
+        rpc.Unavailable { why } => fail cannot(why.clone())
+        evm.NotRlp { } => fail cannot("the block can't be read")
+        store.OtherRoot { root } => fail cannot("the state after the block has another root: ${rpc.word(root)}")
+        _ => fail n.failed("a block can't be written")
+    }
+}
