@@ -1,0 +1,231 @@
+/// Runs a block twice, once on a world that has all of the state and once on one that starts with none of it, and compares
+/// what comes out. Then a few more times with somebody who fails to give what the block reads.
+namespace reads
+
+struct Stopped { }
+
+/// All of the state before a block, and how often somebody has asked for a part of it
+struct Source { world: evm.World, codes: Vec<evm.Code>, asked: u64 }
+
+/// Gives just the one thing that is wanted.
+fn Source.give(mut from: Source, mut w: evm.World, mut codes: Vec<evm.Code>, want: evm.Want) {
+    from.asked += 1
+    match want {
+        .Account { address } => w.give_account(mut codes, address, from.record(address))
+        .Slot { address, key } => {
+            let own = from.world.find(address)
+            let value = from.world.slots[from.world.find_slot(own, key)].value
+            let at = w.find(address)
+            if at != evm.NOT_HERE { w.give_slot(at, key, value) }
+        }
+        .Code { address, .. } => {
+            let own = from.world.find(address)
+            w.give_code(mut codes, address, from.codes[from.world.accounts[own].code].clone())
+        }
+    }
+}
+
+fn Source.record(mut from: Source, address: uint.U256) -> Option<evm.Record> {
+    let at = from.world.find(address)
+    let has_slots = !from.world.filled_slots(at).is_empty()
+    if from.world.is_empty(at) && !has_slots { return .None }
+    let it = from.world.accounts[at]
+    // Only whether there are slots counts here, so any other root will do.
+    .Some(evm.Record {
+        nonce: it.nonce, balance: it.balance, root: if has_slots { uint.U256.ONE } else { evm.NO_SLOTS },
+        code: if it.code == 0 { evm.NO_CODE } else { from.codes[it.code].hash },
+    })
+}
+
+/// What the tests came to
+struct Tally {
+    passed: u64
+    failed: u64
+    lines: Vec<str>
+    blocks: u64
+    transactions: u64
+    asked: u64
+    /// Runs with a reader that failed or that kept something back
+    broken: u64
+    /// How often each opcode has waited
+    waits: [u64; 256]
+}
+
+priv fn is_same_record(a: Option<evm.Record>, b: Option<evm.Record>) -> bool {
+    let .Some(x) = a else { return b is .None }
+    let .Some(y) = b else { return false }
+    x.nonce == y.nonce && x.balance == y.balance && x.code == y.code
+}
+
+priv fn is_same_change(a: Vec<evm.AccountChange>, b: Vec<evm.AccountChange>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].address != b[i].address || !is_same_record(a[i].before, b[i].before) { return false }
+        if !is_same_record(a[i].after, b[i].after) || a[i].slots != b[i].slots { return false }
+    }
+    true
+}
+
+/// Whether the same accounts and slots are warm. `all` is a whole world.
+priv fn is_as_warm(mut all: evm.World, some: evm.World) -> bool {
+    let balance: i64 = 0
+    for i in 0..all.accounts.len() { if all.is_warm(i) { balance += 1 } }
+    for i in 0..some.accounts.len() {
+        if !some.is_warm(i) { continue }
+        balance -= 1
+        if !all.is_warm(all.find(some.accounts[i].address)) { return false }
+    }
+    if balance != 0 { return false }
+    for i in 0..all.slots.len() { if all.is_warm_slot(i) { balance += 1 } }
+    for i in 0..some.slots.len() {
+        if !some.is_warm_slot(i) { continue }
+        balance -= 1
+        let at = all.find(some.accounts[some.slots[i].account].address)
+        if !all.is_warm_slot(all.find_slot(at, some.slots[i].key)) { return false }
+    }
+    balance == 0
+}
+
+fn asking() -> evm.World { evm.World.new(std.crypto.SipKey.from_bytes([0x77; 16])) }
+
+/// What the EVM's own function for blocks says: "" if the block is valid
+priv fn verdict(
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, parent: evm.Header, block: evm.Block,
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> (),
+) -> str needs { evm.Curves } {
+    try {
+        let _ = m.apply_block(mut codes, mut w, rules, parent, block, read)?
+        ""
+    } catch {
+        evm.NotGiven { .. } => "nobody gave something"
+        why => "$why"
+    }
+}
+
+/// Runs the block's transactions one by one in both worlds. Gives the first difference.
+priv fn both(
+    mut m: evm.Machine, mut from: Source, mut all_codes: Vec<evm.Code>, mut all: evm.World, rules: evm.Chain, block: evm.Block,
+    kinds: Vec<u8>, mut tally: Tally,
+) -> Option<str> needs { evm.Curves } fails { evm.NotGiven, chain.Invalid, chain.NotChecked } {
+    let w = asking()
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let n = evm.Machine.new()
+    let one = chain.Run.begin(mut m, mut all_codes, mut all, rules, block.header, evm.nobody)?
+    let two = chain.Run.begin(mut n, mut codes, mut w, rules, block.header) { mut v, mut own, want => from.give(mut v, mut own, want) }?
+    for i in 0..block.transactions.len() {
+        let tx: view evm.Transaction = block.transactions[i]
+        tally.transactions += 1
+        let a = one.try_one(mut m, mut all_codes, mut all, tx, evm.nobody)?
+        let b = two.try_one(mut n, mut codes, mut w, tx) { mut v, mut own, want => from.give(mut v, mut own, want) }?
+        if m.missing != n.missing { return .Some("transaction $i calls other missing contracts") }
+        if !is_as_warm(mut all, w) { return .Some("transaction $i leaves other things warm") }
+        if !is_same_change(all.changed_by_transaction(all_codes), w.changed_by_transaction(codes)) {
+            return .Some("transaction $i changes other things")
+        }
+        let x = match move a { .Ok(it) => it, .Err(why) => {
+            if b is .Err(other) && other == why { return .None }
+            return .Some("transaction $i is refused only in the whole world, or for another reason: $why")
+        } }
+        let y = match move b { .Ok(it) => it, .Err(why) => return .Some("transaction $i is refused: $why") }
+        if x.receipt.is_ok != y.receipt.is_ok || x.receipt.gas_used != y.receipt.gas_used {
+            return .Some("transaction $i: ${x.receipt.is_ok} ${x.receipt.gas_used} and ${y.receipt.is_ok} ${y.receipt.gas_used}")
+        }
+        if x.receipt.output != y.receipt.output { return .Some("transaction $i gives back something else") }
+        one.take(mut all, tx, kinds[i], move x)
+        two.take(mut w, tx, kinds[i], move y)
+    }
+    let p = one.end(mut m, mut all_codes, mut all, block.withdrawals, evm.nobody)?
+    let q = two.end(mut n, mut codes, mut w, block.withdrawals) { mut v, mut own, want => from.give(mut v, mut own, want) }?
+    if p.gas_used != q.gas_used || p.blob_gas_used != q.blob_gas_used || p.bloom != q.bloom || p.receipts != q.receipts || p.requests != q.requests {
+        return .Some("other gas, receipts, logs or requests")
+    }
+    for i in 0..256 { tally.waits[i] += n.waits[i] }
+
+    // The changes, put into the state from before, make the state from after.
+    let after = from.world.clone()
+    let after_codes = from.codes.clone()
+    for it in w.changed(codes) {
+        if !is_same_record(it.before, from.record(it.address)) { return .Some("${it.address} was something else before") }
+        let at = after.find(it.address)
+        let r = it.after ?? evm.Record { nonce: 0, balance: uint.U256.ZERO, root: evm.NO_SLOTS, code: evm.NO_CODE }
+        after.set_nonce(at, r.nonce)
+        after.set_balance(at, r.balance)
+        if it.code == 0 { after.set_code(at, 0) } else {
+            after.set_code(at, after_codes.len())
+            after_codes.push(codes[it.code].clone())
+        }
+        for slot in it.slots {
+            let place = after.find_slot(at, slot.key)
+            if after.slots[place].value != slot.before { return .Some("slot ${slot.key} held something else before") }
+            after.set_slot(place, slot.after)
+        }
+    }
+    if evm.state_root(after_codes, after) != evm.state_root(all_codes, all) { return .Some("another root of the state") }
+    .None
+}
+
+/// Runs a block in all ways. Gives what is wrong. If the block is valid, `w` goes on to the state after it.
+fn run_block(
+    mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, parent: evm.Header, block: evm.Block, kinds: Vec<u8>,
+    mut is_valid: bool, mut tally: Tally,
+) -> Option<str> needs { evm.Curves } {
+    tally.blocks += 1
+    let m = evm.Machine.new()
+    let from = Source { world: w.clone(), codes: codes.clone(), asked: 0 }
+    let old = w.clone()
+    let old_codes = codes.clone()
+    let says = verdict(mut m, mut codes, mut w, rules, parent, block, evm.nobody)
+    is_valid = says.is_empty() && m.missing == 0
+
+    let some = asking()
+    let own: Vec<evm.Code> = [evm.Code.empty()]
+    let n = evm.Machine.new()
+    // Without the whole state there is no root to compare, so that is the caller's.
+    let other = verdict(mut n, mut own, mut some, rules, parent, block) { mut v, mut own, want => from.give(mut v, mut own, want) }
+    let root = "${evm.BadBlock.StateRoot}"
+    if other != says && !(other.is_empty() && says == root) { return .Some("'$says' with everything there, '$other' without") }
+    let many = from.asked
+    tally.asked += many
+
+    // Somebody who fails at one of the reads, or gives nothing for it, or never gives anything.
+    if many > 0 {
+        let from_this = block.header.hash.low_u64()
+        for i in 0..4 {
+            let fails_at = (from_this >> (i * 16)) % many
+            let is_loud = i % 2 == 0
+            let count: u64 = 0
+            let is_stopped = false
+            let part = asking()
+            let part_codes: Vec<evm.Code> = [evm.Code.empty()]
+            try {
+                let _ = n.apply_block(mut part_codes, mut part, rules, parent, block) { mut v, mut own, want =>
+                    count += 1
+                    if count - 1 == fails_at { if is_loud { fail Stopped { } } } else { from.give(mut v, mut own, want) }
+                }?
+            } catch {
+                Stopped { } => { is_stopped = is_loud }
+                evm.NotGiven { .. } => { is_stopped = !is_loud }
+                _ => { }
+            }
+            tally.broken += 1
+            if !is_stopped || count != fails_at + 1 { return .Some("read $fails_at of $many fails, and the block goes on") }
+        }
+        let part = asking()
+        let part_codes: Vec<evm.Code> = [evm.Code.empty()]
+        if verdict(mut n, mut part_codes, mut part, rules, parent, block, evm.nobody) != "nobody gave something" {
+            return .Some("nobody reads, and the block has a result")
+        }
+        tally.broken += 1
+    }
+
+    let problem = try { both(mut m, mut from, mut old_codes, mut old, rules, block, kinds, mut tally)? } catch {
+        // Both stop there only if the one on the whole world does, which comes first.
+        chain.Invalid { why } => if says == "$why" { .None } else { .Some("one by one it is $why, not '$says'") }
+        chain.NotChecked.Contracts { .. } => .None
+        chain.NotChecked.State { .. } => .Some("something wasn't given")
+        chain.NotChecked.Fork => .Some("fork")
+        chain.NotChecked.Parent => .Some("parent")
+        evm.NotGiven { want } => .Some("nobody gave $want")
+    }
+    problem
+}
