@@ -89,6 +89,12 @@ A block is one batch: accounts, slots, codes, nodes, the block, what it changed,
 
 `store.settings()` are the settings for a client: a large table in memory, and a sync that keeps the order of the writes but doesn't wait for the disk's own cache. So a power cut may cost the last blocks, which the consensus client then sends again, but never leaves a state between two blocks. `Store.rest` writes the table in memory out when it is a quarter full. A client calls it between blocks; without it a block has to wait for that now and then.
 
+All files of the database are mapped into memory: the old ones when it opens, and new ones right after they were written (`Database.join` in `pkg/store/disk.blood`). Without that, `kv` searches the index of a file with a system call for each step, which took three times as long for a slot, and keeps each file open: a state of 14 GB has 968 of them, and most systems allow 1,024. It costs three things.
+
+- If the disk can't read a page of a mapped file, the system ends the client (SIGBUS) instead of giving it an error to report. No wrong answer comes of it. A file that is shorter than it should be is found when the store opens, which a test shows, and a file never changes afterwards.
+- A read copies what it wants while it holds the database's lock, and only who holds the lock removes files. So nobody can read in a file that is gone, also not for an old state.
+- The index of all files is in memory, 16 bytes for each block of a table. After each step `kv` makes it anew for all files. The last two grow with the state.
+
 A node from the database isn't compared with its hash when a block is written, since a wrong one leads to a wrong root anyway. Only if the root is wrong, everything is done once more with all nodes compared. If the database is at fault, the error is `Broken` and not an invalid block. For a block that is being built nobody knows the right root, so there the nodes are always compared.
 
 To go back, the changes of a block are turned around and go through the same code as a new block's. The root has to come out as that of the parent, so a fault in the record of a block's changes can't go unseen.
