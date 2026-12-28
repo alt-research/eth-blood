@@ -1,0 +1,71 @@
+namespace rpc
+
+test "hashes of what is empty" {
+    let none: Vec<Vec<u8>> = []
+    assert NO_OMMERS == evm.keccak([0xc0]) && NO_TRIE == evm.keccak([0x80]) && NO_TRIE == evm.ordered_root(none)
+    assert hash_requests([]) == uint.U256.from_be_bytes(std.crypto.sha256([]))
+}
+
+priv fn a_word(mut t: std.Tape) -> uint.U256 {
+    uint.U256.from_limbs([t.draw<u64>(), t.draw<u64>(), t.draw<u64>(), t.draw<u64>()]).shr(t.pick(256))
+}
+
+/// A header with as many fields as the fork number `era` has
+priv fn a_header(mut t: std.Tape, era: u64) -> Header {
+    let extra: Vec<u8> = []
+    for _ in 0..t.pick(33) { extra.push(t.draw<u8>()) }
+    let bloom = Vec.zeroed_u8(256)
+    bloom[t.pick(256)] = t.draw<u8>()
+    let word = a_word(mut t)
+    let small = t.draw<u64>() >> t.pick(64)
+    Header {
+        parent_hash: a_word(mut t), ommers_hash: a_word(mut t), coinbase: a_word(mut t).shr(96), state_root: word,
+        transactions_root: word, receipts_root: a_word(mut t), bloom: move bloom, difficulty: a_word(mut t), number: small,
+        gas_limit: t.draw<u64>(), gas_used: small / 3, timestamp: t.draw<u64>(), extra: move extra, random: word,
+        nonce: t.draw<u64>(), base_fee: if era > 0 { .Some(word) } else { .None },
+        withdrawals_root: if era > 1 { .Some(word) } else { .None }, blob_gas_used: if era > 2 { .Some(small) } else { .None },
+        excess_blob_gas: if era > 2 { .Some(small / 7) } else { .None }, beacon_root: if era > 2 { .Some(word) } else { .None },
+        requests_hash: if era > 3 { .Some(word) } else { .None }, access_list_hash: if era > 4 { .Some(word) } else { .None },
+        slot: if era > 4 { .Some(small) } else { .None },
+    }
+}
+
+test "headers of all forks and whole blocks can be read again" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let era = t.pick(6)
+        let h = a_header(mut t, era)
+        let bytes = h.encode()
+        let again = read_header(bytes)?
+        let sent: Vec<Vec<u8>> = [[0xc1, 0x05], [0x02, 0xc1, 0x07]]
+        let returned: Option<Vec<Vec<u8>>> = .None
+        if era > 1 {
+            returned = .Some([encode_withdrawal(evm.Withdrawal { index: 1, validator: t.draw<u64>(), address: h.coinbase, amount: 9 })])
+        }
+        let block = as_block(bytes, sent, returned)
+        let parts = read_parts(block)?
+        std.slice.eq(again.encode(), bytes) && evm.keccak(header_bytes(block)?) == evm.keccak(bytes) && parts.transactions.len() == 2
+            && std.slice.eq(transaction_bytes(block, parts.transactions[1]), sent[1]) && (parts.withdrawals is .Some(_)) == (era > 1)
+    }
+}
+
+/// Whether reading these bytes fails as it should, and doesn't end the process
+priv fn is_refused(bytes: [u8]) -> bool {
+    let no_header = try { let _ = read_header(bytes)?; false } catch { evm.NotRlp { } => true }
+    let no_block = try { let _ = read_parts(bytes)?; false } catch { evm.NotRlp { } => true }
+    let no_transaction = try { let _ = read_sent(bytes)?; false } catch { evm.NotRlp { } => true }
+    let no_receipt = try { let _ = read_receipt(bytes)?; false } catch { evm.NotRlp { } => true }
+    no_header && no_block && no_transaction && no_receipt
+}
+
+test "bytes that somebody has cut or changed" {
+    assert is_refused([]) && is_refused([0xc0]) && is_refused([0x80]) && is_refused([0xff; 9]) && is_refused([0x02, 0xf9, 0xff, 0xff])
+    verify.property(seed: 3, trials: 400) { mut t =>
+        let era = t.pick(6)
+        let bytes = a_header(mut t, era).encode()
+        let is_cut = t.pick(2) == 0
+        if is_cut { bytes.truncate(t.pick(bytes.len())) } else { bytes[t.pick(3)] = t.draw<u8>() }
+        // Nothing has to be refused if the change was none.
+        let _ = is_refused(bytes)
+        !is_cut || is_refused(bytes)
+    }
+}

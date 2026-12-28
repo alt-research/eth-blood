@@ -1,0 +1,114 @@
+/// Where each transaction is, in a database beside the store. It can be made anew from the blocks, so nothing here is lost
+/// for good.
+///
+///   t  hash of a transaction     the hash of its block, and its place there
+///   m                            the block up to which the index is right
+namespace live
+
+pub linear struct Index { priv db: kv.KvDb, priv tip: Option<uint.U256> }
+
+/// How many blocks go into the index at once
+const BLOCKS_AT_ONCE: u64 = 256
+
+priv fn key_of(hash: uint.U256) -> Vec<u8> {
+    let key: Vec<u8> = [0x74]
+    key.push_bytes(hash.to_be_bytes())
+    key
+}
+
+/// Opens the index, or begins a new one if it has a fault.
+priv fn open_index(dir: str) -> Index needs { std.sys.Fs } fails { kv.Error } {
+    let db = try { kv.KvDb.open_with(dir, kv.Config { })? } catch {
+        kv.Error.Corrupt => {
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => fail kv.Error.Io }
+            kv.KvDb.open_with(dir, kv.Config { })?
+        }
+        it => fail it
+    }
+    let bytes = try { db.get([0x6d])? } catch { it => { db.close_quiet(); fail it } }
+    let tip: Option<uint.U256> = if bytes is .Some(it) && it.len() == 32 { .Some(evm.load_word(it, 0)) } else { .None }
+    Index { db: move db, tip }
+}
+
+fn Index.close_quiet(move x: Index) needs { std.sys.Fs } {
+    let Index { db, .. } = move x
+    db.close_quiet()
+}
+
+fn Index.find(mut x: Index, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(bytes) = x.db.get(key_of(transaction))? else { return .None }
+    if bytes.len() != 40 { fail kv.Error.Corrupt }
+    .Some(rpc.Found { block: evm.load_word(bytes, 0), index: std.bytes.load_u64_be(bytes, 32) })
+}
+
+/// The transactions of a block, as its trie has them
+priv fn transactions_of(mut s: store.Store, hash: uint.U256) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+    let block = s.block(hash)? ?? fail store.Broken { what: .Block }
+    let all: Vec<Vec<u8>> = []
+    // The first block has no bytes, and no transactions either.
+    if block.is_empty() { return all }
+    try {
+        for it in rpc.read_parts(block)?.transactions { all.push(std.slice.to_vec(rpc.transaction_bytes(block, it))) }
+    } catch { evm.NotRlp { } => fail store.Broken { what: .Block } }
+    all
+}
+
+/// Moves the index to another head. Gives the transactions of the blocks that don't lead to it anymore.
+fn Index.go_to(mut x: Index, mut s: store.Store, head: uint.U256) -> Vec<Vec<u8>>
+    needs { std.sys.Fs } fails { kv.Error, store.Broken } {
+    let lost: Vec<Vec<u8>> = []
+    let left: Vec<uint.U256> = []
+    let joined: Vec<uint.U256> = []
+    let below = head
+    if x.tip is .Some(tip) && s.knows(tip)? {
+        let above = tip
+        while above != below {
+            let a = s.header_of(above)?
+            let b = s.header_of(below)?
+            if a.number >= b.number {
+                left.push(above)
+                above = a.parent_hash
+            } else {
+                joined.push(below)
+                below = b.parent_hash
+            }
+            if a.number == 0 && b.number == 0 { break }
+        }
+    } else {
+        loop {
+            joined.push(below)
+            let h = s.header_of(below)?
+            if h.number == 0 || !s.knows(h.parent_hash)? { break }
+            below = h.parent_hash
+        }
+    }
+    if !left.is_empty() {
+        let batch = kv.WriteBatch.new()
+        for hash in left {
+            for raw in transactions_of(mut s, hash)? {
+                batch.delete(key_of(evm.keccak(raw)))
+                lost.push(raw.clone())
+            }
+            batch.put([0x6d], s.header_of(hash)?.parent_hash.to_be_bytes())
+        }
+        x.db.write_batch(batch)?
+    }
+    // The oldest one first, some at once
+    while !joined.is_empty() {
+        let batch = kv.WriteBatch.new()
+        for _ in 0..BLOCKS_AT_ONCE {
+            let .Some(hash) = joined.try_pop() else { break }
+            let sent = transactions_of(mut s, hash)?
+            for i in 0..sent.len() {
+                let value: Vec<u8> = []
+                value.push_bytes(hash.to_be_bytes())
+                value.push_bytes(uint.U256.from_u64(i).to_be_bytes()[24..])
+                batch.put(key_of(evm.keccak(sent[i])), value)
+            }
+            batch.put([0x6d], hash.to_be_bytes())
+        }
+        x.db.write_batch(batch)?
+    }
+    x.tip = .Some(head)
+    lost
+}

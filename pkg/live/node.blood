@@ -1,0 +1,319 @@
+/// The node's own chain: the store with its state, and what a server has to know besides
+namespace live
+
+pub struct Options {
+    pub network: rpc.Network
+    /// 32 random bytes that nobody else may know
+    pub secret: [u8; 32]
+    /// The gas limit that blocks built here go to
+    pub gas_limit: u64 = 60_000_000
+    pub extra: Vec<u8>
+}
+
+/// What the blocks after an older one have changed: what was there before
+priv struct Past {
+    at: uint.U256
+    /// The block whose state the store had then
+    top: uint.U256
+    accounts: std.Map<uint.U256, Option<state.Record>>
+    slots: std.Map<uint.U256, std.Map<uint.U256, uint.U256>>
+}
+
+priv struct Bad { hash: uint.U256, latest_valid: Option<uint.U256> }
+
+pub linear struct Node {
+    priv store: store.Store
+    priv index: Index
+    priv chain: chain.Chain
+    priv options: Options
+    priv heads: rpc.Heads
+    /// The last blocks that were invalid
+    priv bad: Vec<Bad>
+    priv pool: Pool
+    priv machine: evm.Machine
+    priv past: Past
+    /// A write has failed, so nobody knows what is on the disk. The database has to be opened again.
+    priv is_broken: bool
+}
+
+priv fn names_of(missing: u64) -> str {
+    let out = ""
+    for i in 0..64 {
+        if missing >> i & 1 == 0 { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push("$i")
+    }
+    out
+}
+
+/// How many invalid blocks are remembered
+const MOST_BAD: u64 = 256
+/// How many blocks back a call or a proof may ask for the state
+const MOST_BACK: u64 = 128
+/// How often a call may run again because it has read something that wasn't loaded
+const MOST_RUNS: u64 = 1000
+
+priv fn no_past() -> Past { Past { at: uint.U256.ZERO, top: uint.U256.ZERO, accounts: std.Map.new(), slots: std.Map.new() } }
+
+/// The rules for `pkg/chain`. It knows no fork before Osaka.
+priv fn rules_of(network: rpc.Network) -> chain.Network {
+    let blobs: Vec<chain.Blobs> = []
+    for it in network.blobs { if it.from >= network.osaka { blobs.push(chain.Blobs { from: it.from, schedule: it.schedule }) } }
+    chain.Network { chain_id: network.chain_id, blobs: move blobs }
+}
+
+/// Opens the node's folder. A new one gets the state of the network's first block.
+pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { std.sys.Fs } fails { rpc.Unavailable } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let s = store.Store.open("$dir/state", kv.Config { })?
+        let x = try { open_index("$dir/index")? } catch { it => { s.close_quiet(); fail it } }
+        try {
+            if s.is_new() { chain.begin(mut s, state.first_changes(first.world, first.codes)?, first.header)? }
+            if s.hash_at(first.number)? != .Some(evm.keccak(first.header)) { fail rpc.Unavailable { why: "this folder belongs to another network" } }
+            let _ = x.go_to(mut s, s.head().hash)?
+        } catch { it => { x.close_quiet(); s.close_quiet(); fail it } }
+        let at = s.head()
+        let rules = rules_of(options.network)
+        let secret = options.secret
+        Node {
+            store: move s, index: move x, chain: chain.Chain.new(move rules, secret), options: move options,
+            heads: rpc.Heads { head: rpc.Place { hash: at.hash, number: at.number }, safe: .None, finalized: .None },
+            bad: [], pool: Pool.new(), machine: evm.Machine.new(), past: no_past(), is_broken: false,
+        }
+    } catch {
+        std.sys.IoError { .. } => fail rpc.Unavailable { why: "the folder can't be made" }
+        store.Broken { what } => fail rpc.Unavailable { why: "the database lacks something: $what" }
+        store.OtherRoot { root } => fail rpc.Unavailable { why: "the first state has another root: ${rpc.word(root)}" }
+        state.NotLoaded { } => fail rpc.Unavailable { why: "the first state can't be written" }
+        evm.NotRlp { } => fail rpc.Unavailable { why: "the first header isn't one" }
+        rpc.Unavailable { why } => fail rpc.Unavailable { why }
+        it => fail rpc.Unavailable { why: "the database has a fault: $it" }
+    }
+}
+
+pub fn Node.close(move n: Node) needs { std.sys.Fs } {
+    let Node { store, index, .. } = move n
+    index.close_quiet()
+    store.close_quiet()
+}
+
+fn cannot(move why: str) -> rpc.Unavailable { rpc.Unavailable { why } }
+
+/// The database couldn't do what it has to be able to do. Whatever is on the disk, only opening it again can tell.
+fn Node.failed(mut n: Node, what: str) -> rpc.Unavailable {
+    n.is_broken = true
+    cannot("the database has a fault: $what. The client has to start again")
+}
+
+fn no_state() -> rpc.Unavailable { cannot("missing trie node: the state of that block isn't here") }
+
+/// The block with this number among those that lead to the one whose state is in the store
+fn Node.number_in_store(mut n: Node, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.store.hash_at(number) ?? fail n.failed("no hash of block $number")
+}
+
+/// Moves the state in the store to the one after this block, which was run before.
+fn Node.move_to(mut n: Node, hash: uint.U256) needs { std.sys.Fs } fails { rpc.Unavailable } {
+    chain.go_to(mut n.store, hash) ?? fail n.failed("the state can't be moved to block ${rpc.word(hash)}")
+}
+
+fn Node.has(mut n: Node, hash: uint.U256) -> bool needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.store.knows(hash) ?? fail n.failed("nobody knows whether it has block ${rpc.word(hash)}")
+}
+
+fn Node.header_of(mut n: Node, hash: uint.U256) -> evm.Header needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.store.header_of(hash) ?? fail n.failed("no header of block ${rpc.word(hash)}")
+}
+
+/// An account in the state that is in the store
+fn Node.own_account(mut n: Node, address: uint.U256) -> Option<state.Record> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.store.account(address) ?? fail n.failed("no account ${rpc.address(address)}")
+}
+
+fn Node.own_slot(mut n: Node, address: uint.U256, key: uint.U256) -> uint.U256 needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.store.slot(address, key) ?? fail n.failed("no slot of ${rpc.address(address)}")
+}
+
+fn Node.code_of(mut n: Node, hash: uint.U256) -> Vec<u8> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.store.code(hash) ?? fail n.failed("no code ${rpc.word(hash)}")
+}
+
+/// Sees to it that the store has the state after the head, or after a block that comes after the head.
+fn Node.settle(mut n: Node) needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let head = n.heads.head
+    if n.number_in_store(head.number)? != .Some(head.hash) { n.move_to(head.hash)? }
+}
+
+fn Node.known(mut n: Node, hash: uint.U256) -> rpc.Known needs { std.sys.Fs } fails { rpc.Unavailable } {
+    for it in n.bad { if it.hash == hash { return .Invalid(it.latest_valid) } }
+    if n.has(hash)? { .Valid } else { .Unknown }
+}
+
+/// A block's bytes. The store keeps no bytes of the first one, but its header says all.
+fn Node.block(mut n: Node, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let found = n.store.block(hash) ?? fail n.failed("no block ${rpc.word(hash)}")
+    let .Some(bytes) = move found else { return .None }
+    if !bytes.is_empty() { return .Some(move bytes) }
+    let header = n.store.header(hash) ?? fail n.failed("no header of block ${rpc.word(hash)}")
+    let .Some(own) = move header else { return .None }
+    let none: Vec<Vec<u8>> = []
+    .Some(rpc.as_block(own, [], .Some(move none)))
+}
+
+fn Node.hash_at(mut n: Node, number: u64) -> Option<uint.U256>
+    needs { std.sys.Fs } fails { rpc.Unavailable } {
+    if number > n.heads.head.number { return .None }
+    n.settle()?
+    n.number_in_store(number)?
+}
+
+fn Node.receipts(mut n: Node, hash: uint.U256) -> Option<Vec<Vec<u8>>> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let found = n.store.receipts(hash) ?? fail n.failed("no receipts of block ${rpc.word(hash)}")
+    let .Some(list) = move found else { return .None }
+    let all: Vec<Vec<u8>> = []
+    try {
+        // Those with a type are strings in the list.
+        for it in evm.read_list(list)? { all.push(std.slice.to_vec(list[if it.is_list { it.start } else { it.from }..it.to])) }
+    } catch { evm.NotRlp { } => fail n.failed("the receipts of block ${rpc.word(hash)} can't be read") }
+    .Some(move all)
+}
+
+fn Node.find(mut n: Node, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.index.find(transaction) ?? fail n.failed("no index of transactions")
+}
+
+fn Node.remember_bad(mut n: Node, hash: uint.U256, latest_valid: Option<uint.U256>) {
+    if n.bad.len() == MOST_BAD { let _ = n.bad.remove(0) ?? Bad { hash, latest_valid } }
+    n.bad.push(Bad { hash, latest_valid })
+}
+
+/// Runs a block. What the client can't check fully isn't valid and not invalid.
+fn Node.import(mut n: Node, block: [u8]) -> rpc.Imported needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let (hash, parent) = try {
+        let head: [u8] = rpc.header_bytes(block)?
+        (evm.keccak(head), rpc.read_header(head)?.parent_hash)
+    } catch { evm.NotRlp { } => return .Invalid { latest_valid: .None, why: "the header can't be read" } }
+    let why = try {
+        let _ = n.chain.put(mut n.store, block)?
+        return .Valid
+    } catch {
+        chain.Invalid { why } => "$why"
+        chain.NotChecked.Parent => {
+            // An invalid block has no valid ones after it.
+            for it in n.bad {
+                if it.hash == parent {
+                    let latest_valid = it.latest_valid
+                    n.remember_bad(hash, latest_valid)
+                    return .Invalid { latest_valid, why: "a block before it is invalid" }
+                }
+            }
+            return .NotChecked("its parent isn't here")
+        }
+        chain.NotChecked.Fork => return .NotChecked("its fork isn't one of this client's")
+        chain.NotChecked.Contracts { missing } => {
+            return .NotChecked("it calls precompiled contracts that this client lacks: ${names_of(missing)}")
+        }
+        evm.TooLong { } => "the block is too long"
+        evm.NotRlp { } => "the block can't be read"
+        evm.BadSignature { } => "a transaction's signature is wrong"
+        _ => fail n.failed("block ${rpc.word(hash)} can't be written")
+    }
+    // Its parent was run, or the store wouldn't have looked at it.
+    let latest_valid: Option<uint.U256> = if n.has(parent)? { .Some(parent) } else { .None }
+    n.remember_bad(hash, latest_valid)
+    .Invalid { latest_valid, why: move why }
+}
+
+/// The nonces of all accounts that have transactions waiting, in the state that is in the store
+fn Node.nonces_in_state(mut n: Node) -> std.Map<uint.U256, u64> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let all: std.Map<uint.U256, u64> = std.Map.new()
+    for address in n.pool.senders() {
+        let _ = all.put(address, if n.own_account(address)? is .Some(it) { it.nonce } else { 0 })
+    }
+    all
+}
+
+fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let is_new = heads.head.hash != n.heads.head.hash
+    n.heads = heads
+    if !is_new { return }
+    n.settle()?
+    let lost = n.index.go_to(mut n.store, heads.head.hash) ?? fail n.failed("the index of transactions can't be written")
+    let nonces = n.nonces_in_state()?
+    n.pool.forget_old(nonces)
+    // What was in a block that doesn't count anymore waits for the next one.
+    for raw in lost { try { let _ = n.send(raw)? } catch { rpc.Refused { .. } => {}, it => fail it } }
+}
+
+/// Sees to it that the store has the state after the block `at`, or after one of the next 1024.
+fn Node.reach(mut n: Node, at: uint.U256) needs { std.sys.Fs } fails { rpc.Unavailable } {
+    if !n.has(at)? { fail no_state() }
+    let number = n.header_of(at)?.number
+    if n.number_in_store(number)? != .Some(at) {
+        n.settle()?
+        if n.number_in_store(number)? != .Some(at) { fail no_state() }
+    }
+    if n.store.head().number - number > 1024 { fail no_state() }
+}
+
+/// An account after the block `at`. The root in it is right only if that is the block whose state is in the store.
+fn Node.account(mut n: Node, at: uint.U256, address: uint.U256) -> Option<state.Record> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.reach(at)?
+    n.store.account_at(at, address) ?? fail n.failed("no account ${rpc.address(address)}")
+}
+
+fn Node.slot(mut n: Node, at: uint.U256, address: uint.U256, key: uint.U256) -> uint.U256
+    needs { std.sys.Fs } fails { rpc.Unavailable } {
+    n.reach(at)?
+    n.store.slot_at(at, address, key) ?? fail n.failed("no slot of ${rpc.address(address)}")
+}
+
+/// The nodes on the way to a key in the state that is in the store: just those that the trie asks for, since it asks for
+/// each node that has a hash.
+fn Node.prove_key(mut n: Node, owner: Option<uint.U256>, root: uint.U256, key: uint.U256) -> Vec<Vec<u8>>
+    needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let nodes: Vec<Vec<u8>> = []
+    let trie = mpt.Trie.new(root)
+    loop {
+        let missing = try {
+            let _ = trie.get(key)?
+            return nodes
+        } catch { it => it }
+        let found = n.store.node(owner, missing.place) ?? fail n.failed("no node of a trie")
+        let .Some(bytes) = move found else { fail n.failed("a node of a trie is missing") }
+        trie.reveal(missing, bytes) ?? fail n.failed("a node of a trie is another one")
+        nodes.push(move bytes)
+    }
+}
+
+/// How far a block is behind the head, if it leads to it
+fn Node.depth_of(mut n: Node, at: uint.U256) -> u64 needs { std.sys.Fs } fails { rpc.Unavailable } {
+    if !n.has(at)? { fail no_state() }
+    let number = n.header_of(at)?.number
+    if n.hash_at(number)? != .Some(at) { fail no_state() }
+    n.heads.head.number - number
+}
+
+fn Node.prove(mut n: Node, at: uint.U256, address: uint.U256, keys: Vec<uint.U256>) -> rpc.Proof
+    needs { std.sys.Fs } fails { rpc.Unavailable } {
+    if n.depth_of(at)? > MOST_BACK { fail no_state() }
+    // Nodes are here only for one state, so that has to be the right one.
+    n.move_to(at)?
+    let root = n.store.head().root
+    let owner = state.account_key(address)
+    let record = n.own_account(address)?
+    let slots: Vec<rpc.SlotProof> = []
+    for key in keys {
+        let one = rpc.SlotProof { key, value: uint.U256.ZERO, nodes: [] }
+        if record is .Some(it) {
+            one.value = n.own_slot(address, key)?
+            one.nodes = n.prove_key(.Some(owner), it.root, state.slot_key(key))?
+        }
+        slots.push(move one)
+    }
+    let account: Option<rpc.Account> = if record is .Some(it) {
+        .Some(rpc.Account { nonce: it.nonce, balance: it.balance, root: it.root, code: it.code })
+    } else { .None }
+    rpc.Proof { account, nodes: n.prove_key(.None, root, owner)?, slots: move slots }
+}

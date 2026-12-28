@@ -1,0 +1,97 @@
+/// HTTP around `rpc.answer`. Both ports listen on 127.0.0.1 and nowhere else.
+namespace rpc_server
+
+/// What a port allows. A caller that sends more, or slower, gets an error or is cut off.
+pub struct Port {
+    pub number: u16
+    pub kind: rpc.Port
+    pub limits: rpc.Limits
+    /// The key for the tokens, or nothing if anyone on this machine may ask
+    pub key: Option<[u8; 32]>
+    pub connections: u64
+}
+
+pub fn Port.engine(number: u16, key: [u8; 32]) -> Port {
+    Port { number, kind: .Engine, limits: rpc.ENGINE_LIMITS, key: .Some(key), connections: 32 }
+}
+
+pub fn Port.public(number: u16) -> Port {
+    Port { number, kind: .Public, limits: rpc.Limits { }, key: .None, connections: 128 }
+}
+
+/// Whether the name in `Host` is this machine's. A page in a browser could name another one to get past the browser's own
+/// rules, so only numbers and `localhost` are taken.
+pub fn is_own_host(host: str) -> bool {
+    let name: view str = host.trim()
+    if name.starts_with("[") { return name.starts_with("[::1]") }
+    name = name[..name.find(":") ?? name.len()]
+    if name.eq_ignore_ascii_case("localhost") { return true }
+    if name.is_empty() { return false }
+    for c in std.bytes.of_str(name) { if !(c >= '0' && c <= '9' || c == '.') { return false } }
+    true
+}
+
+pub fn is_json(content_type: str) -> bool {
+    let kind: view str = content_type[..content_type.find(";") ?? content_type.len()].trim()
+    for name in ["application/json", "application/json-rpc", "application/jsonrequest"] {
+        if kind.eq_ignore_ascii_case(name) { return true }
+    }
+    false
+}
+
+/// Looks at the head of a request, before any of its body is read.
+pub layer Gate(key: Option<[u8; 32]>): http.HeadGate needs { std.sys.Clock } {
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if req.header("Host") is .Some(host) && !is_own_host(host) { return .Reply(http.Response.text(403, "invalid host specified\n")) }
+        if key is .Some(own) {
+            let .Some(token) = req.bearer() else { return .Reply(http.Response.text(401, "missing token\n")) }
+            if refusal_of(token, own, std.sys.Clock.wall().ns / 1_000_000_000) is .Some(why) {
+                return .Reply(http.Response.text(401, "$why\n"))
+            }
+        }
+        if !is_json(req.header("Content-Type") ?? "") {
+            return .Reply(http.Response.text(415, "invalid content type, only application/json is supported\n"))
+        }
+        http.HeadVerdict.for_head(req.head)
+    }
+}
+
+pub layer Methods(kind: rpc.Port, limits: rpc.Limits): http.App needs { rpc.Chain, rpc.Desk } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/", 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let out = rpc.answer(req.body_bytes(), kind, limits)
+        if out.is_empty() { return http.Response.no_content() }
+        http.Response.bytes(200, (move out).into_vec()).with_content_type("application/json")
+    }
+}
+
+/// Serves a port until the tasks around it are cancelled.
+pub fn serve(port: Port) needs { rpc.Chain, rpc.Desk, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_on(http.LOOPBACK, port.number)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_on(listener, port)?
+}
+
+/// The same on a listener that is there already
+pub fn serve_on(listener: std.os.Fd, port: Port) needs { rpc.Chain, rpc.Desk, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, http.RouteConflict } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let config = http.Config {
+        max_body: port.limits.body, max_chunked_wire: port.limits.body * 2, idle_ms: 60_000, read_progress_ms: 10_000,
+        write_ms: 30_000,
+    }
+    provide { Methods(port.kind, port.limits), Gate(port.key) } {
+        let router = http.compile_app()?
+        let reactor = http.Reactor.open(config, raw, port.connections)?
+        let sockets = http.SocketTransport { listener: raw }
+        defer reactor.close_sockets(sockets)
+        let dates = http.DateCache.new()
+        while !std.tasks.scope_cancelled() {
+            // Wakes up now and then to see whether it should stop.
+            reactor.wait_capped(std.sys.Clock.now() / 1_000_000, 500)?
+            reactor.dispatch_service_gated_sockets(sockets, router, dates.now())?
+        }
+    }
+}

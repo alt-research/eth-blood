@@ -1,0 +1,125 @@
+/// The first block of a network and its rules, from the file that Geth and the other clients read
+namespace live
+
+/// The first block with its state
+pub struct First { pub number: u64, pub header: Vec<u8>, pub world: evm.World, pub codes: Vec<evm.Code> }
+
+/// The file isn't as it has to be, or this client can't start such a network.
+pub struct BadGenesis { pub why: str }
+
+priv fn bad(move why: str) -> BadGenesis { BadGenesis { why } }
+
+/// A number: one of JSON, or a string in base 16 or 10
+priv fn number_in(v: std.json.Value, key: str) -> Option<uint.U256> fails { BadGenesis } {
+    let .Some(it) = rpc.member(v, key) else { return .None }
+    if it.as_u64() is .Some(n) { return .Some(uint.U256.from_u64(n)) }
+    let .Some(s) = it.as_str_view() else { fail bad("$key isn't a number") }
+    if s.starts_with("0x") {
+        // Some files have zeros in front.
+        let digits = s[2..].clone()
+        if digits.len() > 64 { fail bad("$key is too long") }
+        return .Some(uint.U256.parse_hex(if digits.is_empty() { "0" } else { digits }) ?? fail bad("$key isn't a number"))
+    }
+    .Some(uint.U256.parse_dec(s) ?? fail bad("$key isn't a number"))
+}
+
+priv fn u64_in(v: std.json.Value, key: str, other: u64) -> u64 fails { BadGenesis } {
+    let .Some(it) = number_in(v, key)? else { return other }
+    it.to_u64_checked() ?? fail bad("$key is too high")
+}
+
+priv fn data_in(v: std.json.Value, key: str) -> Vec<u8> fails { BadGenesis } {
+    let .Some(it) = rpc.member(v, key) else { return [] }
+    rpc.read_data(it.as_str_view() ?? "?") ?? fail bad("$key isn't data")
+}
+
+priv fn schedule_in(config: std.json.Value, name: str) -> Option<evm.Schedule> fails { BadGenesis } {
+    let .Some(all) = rpc.member(config, "blobSchedule") else { return .None }
+    let .Some(it) = rpc.member(all, name) else { return .None }
+    .Some(evm.Schedule {
+        target: u64_in(it, "target", 0)?, most: u64_in(it, "max", 0)?, fraction: u64_in(it, "baseFeeUpdateFraction", 0)?,
+    })
+}
+
+/// The rules of a network, from the member `config`
+pub fn read_network(config: std.json.Value) -> rpc.Network fails { BadGenesis } {
+    let n = rpc.Network {
+        chain_id: u64_in(config, "chainId", 1)?, shanghai: u64_in(config, "shanghaiTime", rpc.NEVER)?,
+        cancun: u64_in(config, "cancunTime", rpc.NEVER)?, prague: u64_in(config, "pragueTime", rpc.NEVER)?,
+        osaka: u64_in(config, "osakaTime", rpc.NEVER)?, amsterdam: u64_in(config, "amsterdamTime", rpc.NEVER)?, blobs: [],
+    }
+    let usual: [(str, u64, evm.Schedule); 5] = [
+        ("cancun", n.cancun, evm.Schedule { target: 3, most: 6, fraction: 3_338_477 }),
+        ("prague", n.prague, evm.OSAKA), ("osaka", n.osaka, evm.OSAKA),
+        ("bpo1", u64_in(config, "bpo1Time", rpc.NEVER)?, evm.BPO1), ("bpo2", u64_in(config, "bpo2Time", rpc.NEVER)?, evm.BPO2),
+    ]
+    for it in usual {
+        if it.1 == rpc.NEVER { continue }
+        n.blobs.push(rpc.Blobs { from: it.1, schedule: schedule_in(config, it.0)? ?? it.2 })
+    }
+    for name in ["bpo3", "bpo4", "bpo5"] {
+        let from = u64_in(config, "${name}Time", rpc.NEVER)?
+        if from == rpc.NEVER { continue }
+        n.blobs.push(rpc.Blobs { from, schedule: schedule_in(config, name)? ?? fail bad("no blobSchedule for $name") })
+    }
+    // Without a target, a step or a limit there would be divisions by zero later.
+    for it in n.blobs { if it.schedule.fraction == 0 || it.schedule.most < it.schedule.target { fail bad("a blobSchedule can't be right") } }
+    n
+}
+
+/// The accounts of the first block. Code goes behind the first one in `codes`, which is empty.
+priv fn read_accounts(v: std.json.Value, mut codes: Vec<evm.Code>, secret: [u8; 32]) -> evm.World fails { BadGenesis } {
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = secret[i] }
+    let w = evm.World.new(std.crypto.SipKey.from_bytes(key))
+    let .Object { keys, values } = v else { fail bad("alloc isn't an object") }
+    for i in 0..keys.len() {
+        let name: view str = keys[i]
+        let address = rpc.read_exactly(if name.starts_with("0x") { "$name" } else { "0x$name" }, 20) ?? fail bad("$name isn't an address")
+        let it: view std.json.Value = values[i]
+        let at = w.find(address)
+        w.accounts[at].balance = number_in(it, "balance")? ?? uint.U256.ZERO
+        w.accounts[at].nonce = u64_in(it, "nonce", 0)?
+        let code = data_in(it, "code")?
+        if !code.is_empty() {
+            w.accounts[at].code = codes.len()
+            codes.push(evm.Code.new(move code))
+        }
+        let .Some(slots) = rpc.member(it, "storage") else { continue }
+        let .Object { keys: slot_keys, .. } = slots else { fail bad("storage isn't an object") }
+        for j in 0..slot_keys.len() {
+            let slot: view str = slot_keys[j]
+            let digits = if slot.starts_with("0x") { slot[2..].clone() } else { "$slot" }
+            if digits.is_empty() || digits.len() > 64 { fail bad("$slot isn't a slot") }
+            let place = uint.U256.parse_hex(digits) ?? fail bad("$slot isn't a slot")
+            let value = number_in(slots, slot)? ?? uint.U256.ZERO
+            if !value.is_zero() { w.give_slot(at, place, value) }
+        }
+    }
+    w
+}
+
+/// Reads such a file. Only a network that starts with Osaka can be run, since the EVM has no rules before.
+pub fn read_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fails { BadGenesis } {
+    let v = std.json.decode_value_bytes(text, 32) ?? fail bad("this isn't JSON")
+    let network = read_network(rpc.member(v, "config") ?? fail bad("no config"))?
+    let timestamp = u64_in(v, "timestamp", 0)?
+    if network.fork_at(timestamp) != .Osaka { fail bad("this client can only run networks that begin with Osaka") }
+    if network.schedule_at(timestamp) is .None { fail bad("no blobSchedule for the first block") }
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let world = read_accounts(rpc.member(v, "alloc") ?? fail bad("no alloc"), mut codes, secret)?
+    let number = u64_in(v, "number", 0)?
+    let header = rpc.Header {
+        parent_hash: number_in(v, "parentHash")? ?? uint.U256.ZERO, ommers_hash: rpc.NO_OMMERS,
+        coinbase: number_in(v, "coinbase")? ?? uint.U256.ZERO, state_root: evm.state_root(codes, world),
+        transactions_root: rpc.NO_TRIE, receipts_root: rpc.NO_TRIE, bloom: Vec.zeroed_u8(256),
+        difficulty: number_in(v, "difficulty")? ?? uint.U256.ZERO, number, gas_limit: u64_in(v, "gasLimit", 0)?,
+        gas_used: u64_in(v, "gasUsed", 0)?, timestamp, extra: data_in(v, "extraData")?,
+        random: number_in(v, "mixHash")? ?? uint.U256.ZERO, nonce: u64_in(v, "nonce", 0)?,
+        base_fee: .Some(number_in(v, "baseFeePerGas")? ?? uint.U256.from_u64(1_000_000_000)), withdrawals_root: .Some(rpc.NO_TRIE),
+        blob_gas_used: .Some(u64_in(v, "blobGasUsed", 0)?), excess_blob_gas: .Some(u64_in(v, "excessBlobGas", 0)?),
+        beacon_root: .Some(number_in(v, "parentBeaconBlockRoot")? ?? uint.U256.ZERO), requests_hash: .Some(rpc.hash_requests([])),
+        access_list_hash: .None, slot: .None,
+    }
+    (move network, First { number, header: header.encode(), world: move world, codes: move codes })
+}

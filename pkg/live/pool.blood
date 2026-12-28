@@ -1,0 +1,187 @@
+/// Transactions that wait for a block
+namespace live
+
+priv struct Waiting {
+    hash: uint.U256
+    sender: uint.U256
+    nonce: u64
+    gas: u64
+    max_fee: uint.U256
+    max_tip: uint.U256
+    raw: Vec<u8>
+}
+
+pub struct Pool { priv all: Vec<Waiting> }
+
+pub fn Pool.new() -> Pool { Pool { all: [] } }
+
+const MOST_WAITING: u64 = 4096
+const MOST_OF_ONE: u64 = 64
+/// How long a transaction may be
+const MOST_BYTES: u64 = 0x2_0000
+
+pub fn Pool.len(p: Pool) -> u64 { p.all.len() }
+
+pub fn Pool.get(p: Pool, hash: uint.U256) -> Option<Vec<u8>> {
+    for it in p.all { if it.hash == hash { return .Some(it.raw.clone()) } }
+    .None
+}
+
+/// The first nonce from `nonce` on that no transaction here has
+pub fn Pool.next_nonce(p: Pool, sender: uint.U256, nonce: u64) -> u64 {
+    let own: Vec<u64> = []
+    for it in p.all { if it.sender == sender && it.nonce >= nonce { own.push(it.nonce) } }
+    own.sort()
+    let next = nonce
+    for it in own { if it == next { next += 1 } }
+    next
+}
+
+/// Whether a fee is at least a tenth higher than another one
+priv fn is_more(new: uint.U256, old: uint.U256) -> bool {
+    !new.saturating_mul(uint.U256.from_u64(10)).lt(old.saturating_mul(uint.U256.from_u64(11)))
+}
+
+/// Adds a transaction that may go into a block. It takes the place of one with the same nonce if it pays a tenth more.
+fn Pool.add(mut p: Pool, move new: Waiting) fails { rpc.Refused } {
+    let many: u64 = 0
+    let place: Option<u64> = .None
+    for i in 0..p.all.len() {
+        if p.all[i].hash == new.hash { fail rpc.Refused { why: "already known" } }
+        if p.all[i].sender != new.sender { continue }
+        many += 1
+        if p.all[i].nonce == new.nonce { place = .Some(i) }
+    }
+    if place is .Some(i) {
+        if !is_more(new.max_fee, p.all[i].max_fee) || !is_more(new.max_tip, p.all[i].max_tip) {
+            fail rpc.Refused { why: "replacement transaction underpriced" }
+        }
+        p.all[i] = move new
+        return
+    }
+    if many >= MOST_OF_ONE { fail rpc.Refused { why: "too many transactions of this account wait already" } }
+    if p.all.len() >= MOST_WAITING { fail rpc.Refused { why: "txpool is full" } }
+    p.all.push(move new)
+}
+
+/// The accounts that have sent something
+fn Pool.senders(p: Pool) -> Vec<uint.U256> {
+    let seen: std.Map<uint.U256, bool> = std.Map.new()
+    for it in p.all { let _ = seen.put(it.sender, true) }
+    seen.keys()
+}
+
+/// The transactions for a block with this base fee: always the one that pays the most among the next ones of all accounts.
+/// `next` has the nonces of the accounts in the state.
+fn Pool.best(p: Pool, base_fee: uint.U256, gas_limit: u64, move next: std.Map<uint.U256, u64>) -> Vec<Vec<u8>> {
+    let is_used: Vec<bool> = Vec.filled(p.all.len(), false)
+    let picked: Vec<Vec<u8>> = []
+    let gas: u64 = 0
+    // Some use less gas than they say, so there may be more of them than would fit.
+    while gas < gas_limit.saturating_mul(2) {
+        let best: Option<u64> = .None
+        let best_tip = uint.U256.ZERO
+        for i in 0..p.all.len() {
+            if is_used[i] || p.all[i].max_fee.lt(base_fee) || next.lookup(p.all[i].sender) != .Some(p.all[i].nonce) { continue }
+            let tip = p.all[i].max_fee.wrapping_sub(base_fee).min(p.all[i].max_tip)
+            if best is .None || best_tip.lt(tip) {
+                best = .Some(i)
+                best_tip = tip
+            }
+        }
+        let .Some(i) = best else { break }
+        is_used[i] = true
+        let _ = next.put(p.all[i].sender, p.all[i].nonce + 1)
+        gas = gas.saturating_add(p.all[i].gas)
+        picked.push(p.all[i].raw.clone())
+    }
+    picked
+}
+
+/// Forgets the transactions whose nonces are used.
+fn Pool.forget_old(mut p: Pool, nonces: std.Map<uint.U256, u64>) {
+    p.all.retain { it => it.nonce >= (nonces.lookup(it.sender) ?? 0) }
+}
+
+/// Looks at a transaction as far as that needs no state.
+priv fn read_new(raw: [u8], network: rpc.Network, gas_limit: u64) -> (Waiting, evm.Transaction) fails { rpc.Refused } {
+    if raw.is_empty() { fail rpc.Refused { why: "typed transaction too short" } }
+    if raw.len() > MOST_BYTES { fail rpc.Refused { why: "oversized data: transaction size ${raw.len()}, limit $MOST_BYTES" } }
+    if raw[0] == 3 { fail rpc.Refused { why: "transaction type not supported: this client can't check blobs yet" } }
+    if raw[0] > 4 && raw[0] < 0xc0 { fail rpc.Refused { why: "transaction type not supported" } }
+    let sent = try { rpc.read_sent(raw)? } catch { evm.NotRlp { } => fail rpc.Refused { why: "rlp: this isn't a transaction" } }
+    let tx = try { evm.read_transaction(raw)? } catch {
+        evm.NotRlp { } => fail rpc.Refused { why: "rlp: this isn't a transaction" }
+        evm.BadSignature { } => fail rpc.Refused { why: "invalid sender" }
+    }
+    let .Some(chain_id) = sent.chain_id else {
+        fail rpc.Refused { why: "only replay-protected (EIP-155) transactions allowed over RPC" }
+    }
+    let own = uint.U256.from_u64(network.chain_id)
+    if chain_id != own { fail rpc.Refused { why: "invalid chain id for signer: have $chain_id want $own" } }
+    let tip = sent.max_tip ?? sent.max_fee
+    if sent.max_fee.lt(tip) {
+        fail rpc.Refused {
+            why: "max priority fee per gas higher than max fee per gas: maxPriorityFeePerGas: $tip, maxFeePerGas: ${sent.max_fee}",
+        }
+    }
+    if tx.gas > rpc.TRANSACTION_GAS {
+        fail rpc.Refused { why: "transaction gas limit too high (cap: ${rpc.TRANSACTION_GAS}, tx: ${tx.gas})" }
+    }
+    if tx.gas > gas_limit { fail rpc.Refused { why: "exceeds block gas limit" } }
+    if tx.to is .None && tx.input.len() > 49152 {
+        fail rpc.Refused { why: "max initcode size exceeded: code size ${tx.input.len()}, limit 49152" }
+    }
+    let (base, floor) = evm.base_costs(tx)
+    if tx.gas < base { fail rpc.Refused { why: "intrinsic gas too low: gas ${tx.gas}, minimum needed $base" } }
+    if tx.gas < floor { fail rpc.Refused { why: "insufficient gas for floor data gas cost: gas ${tx.gas}, minimum needed $floor" } }
+    if tx.authorizations is .Some(list) {
+        if list.is_empty() { fail rpc.Refused { why: "set code tx must have at least one authorization tuple" } }
+        if tx.to is .None { fail rpc.Refused { why: "a transaction with authorizations can't create a contract" } }
+    }
+    let new = Waiting {
+        hash: sent.hash, sender: tx.sender, nonce: tx.nonce, gas: tx.gas, max_fee: sent.max_fee, max_tip: tip,
+        raw: std.slice.to_vec(raw),
+    }
+    (move new, move tx)
+}
+
+priv fn a_waiting(hash: u64, sender: u64, nonce: u64, fee: u64) -> Waiting {
+    Waiting {
+        hash: uint.U256.from_u64(hash), sender: uint.U256.from_u64(sender), nonce, gas: 21000,
+        max_fee: uint.U256.from_u64(fee), max_tip: uint.U256.from_u64(fee), raw: [hash.to_u8()],
+    }
+}
+
+priv fn some_nonces(p: Pool, usual: u64, of_8: u64) -> std.Map<uint.U256, u64> {
+    let all: std.Map<uint.U256, u64> = std.Map.new()
+    for it in p.senders() { let _ = all.put(it, if it.low_u64() == 8 { of_8 } else { usual }) }
+    all
+}
+
+test "the pool gives an account's transactions in order, and the dearest first" {
+    let p = Pool.new()
+    p.add(a_waiting(1, 7, 1, 90))?
+    p.add(a_waiting(2, 7, 0, 10))?
+    p.add(a_waiting(3, 8, 5, 50))?
+    p.add(a_waiting(4, 8, 7, 99))?
+    p.add(a_waiting(5, 9, 0, 4))?
+    assert p.next_nonce(uint.U256.from_u64(7), 0) == 2 && p.next_nonce(uint.U256.from_u64(8), 5) == 6
+    assert p.next_nonce(uint.U256.from_u64(6), 3) == 3
+    let best = p.best(uint.U256.from_u64(5), 1_000_000, some_nonces(p, 0, 5))
+    assert best.len() == 3 && best[0][0] == 3 && best[1][0] == 2 && best[2][0] == 1
+    assert p.best(uint.U256.from_u64(5), 10_500, some_nonces(p, 0, 5)).len() == 1
+    p.forget_old(some_nonces(p, 1, 6))
+    assert p.len() == 2 && p.get(uint.U256.from_u64(1)) is .Some(_) && p.get(uint.U256.from_u64(4)) is .Some(_)
+}
+
+priv fn why_not(mut p: Pool, hash: u64, fee: u64) -> str {
+    try { p.add(a_waiting(hash, 7, 1, fee))?; "" } catch { rpc.Refused { why } => why.clone() }
+}
+
+test "a transaction takes another one's place if it pays a tenth more" {
+    let p = Pool.new()
+    p.add(a_waiting(1, 7, 1, 100))?
+    assert why_not(mut p, 1, 100) == "already known" && why_not(mut p, 2, 109) == "replacement transaction underpriced"
+    assert why_not(mut p, 2, 110) == "" && p.len() == 1 && p.get(uint.U256.from_u64(1)) is .None
+}
