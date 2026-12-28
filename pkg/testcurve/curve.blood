@@ -1,0 +1,122 @@
+/// `keys.Curve` on the curve code of the EVM, which was written for public numbers. FOR TESTS ONLY.
+namespace testcurve
+
+pub layer Slow: keys.Curve {
+    fn is_safe() -> bool { false }
+
+    fn public_of(secret: [u8; 32]) -> Option<[u8; 64]> {
+        let c = evm.secp256k1()
+        let k = uint.U256.from_be_bytes(secret)
+        if !is_scalar(k, c) { return .None }
+        name_of(c.base.times(k, c), c)
+    }
+
+    fn sign(secret: [u8; 32], hash: [u8; 32]) -> Option<[u8; 65]> {
+        let c = evm.secp256k1()
+        let key = uint.U256.from_be_bytes(secret)
+        if !is_scalar(key, c) { return .None }
+        let z = evm.rem(uint.U256.from_be_bytes(hash), c.n.p)
+        let half = c.n.p.shr(1)
+        let numbers = Numbers.new(secret, z.to_be_bytes())
+        while true {
+            let k = uint.U256.from_be_bytes(numbers.next())
+            if !is_scalar(k, c) { continue }
+            let .Some((x, y)) = c.base.times(k, c).coordinates(c) else { continue }
+            let sum = c.n.plus(c.n.enter(z), c.n.times(c.n.enter(evm.rem(x, c.n.p)), c.n.enter(key)))
+            let s = c.n.leave(c.n.times(c.n.inverse(c.n.enter(k)), sum))
+            if !is_scalar(x, c) || s.is_zero() { continue }
+            let is_high = half.lt(s)
+            if is_high { s = c.n.p.wrapping_sub(s) }
+            let out: [u8; 65] = [0; 65]
+            put(mut out, x.to_be_bytes())
+            put(mut out[32..], s.to_be_bytes())
+            if y.bit(0) != is_high { out[64] = 1 }
+            return .Some(out)
+        }
+        .None
+    }
+
+    fn recover(hash: [u8; 32], signature: [u8; 65]) -> Option<[u8; 64]> {
+        let c = evm.secp256k1()
+        let r = uint.U256.from_be_bytes(keys.take_32(signature))
+        let s = uint.U256.from_be_bytes(keys.take_32(signature[32..]))
+        if signature[64] > 1 || !is_scalar(r, c) || !is_scalar(s, c) { return .None }
+        let .Some(point) = point_at(r, signature[64] == 1, c) else { return .None }
+        let inverse = c.n.inverse(c.n.enter(r))
+        let z = evm.rem(uint.U256.from_be_bytes(hash), c.n.p)
+        let u = c.n.leave(c.n.minus(uint.U256.ZERO, c.n.times(c.n.enter(z), inverse)))
+        let v = c.n.leave(c.n.times(c.n.enter(s), inverse))
+        name_of(c.base.times(u, c).add(point.times(v, c), c), c)
+    }
+
+    fn share(secret: [u8; 32], other: [u8; 64]) -> Option<[u8; 32]> {
+        let c = evm.secp256k1()
+        let k = uint.U256.from_be_bytes(secret)
+        let (x, y) = (keys.take_32(other), keys.take_32(other[32..]))
+        if !is_scalar(k, c) { return .None }
+        let .Some(point) = c.point(uint.U256.from_be_bytes(x), uint.U256.from_be_bytes(y)) else { return .None }
+        let .Some((shared, _)) = point.times(k, c).coordinates(c) else { return .None }
+        .Some(shared.to_be_bytes())
+    }
+
+    fn expand(x: [u8; 32], is_odd: bool) -> Option<[u8; 64]> {
+        let c = evm.secp256k1()
+        let .Some(point) = point_at(uint.U256.from_be_bytes(x), is_odd, c) else { return .None }
+        name_of(point, c)
+    }
+}
+
+priv fn put(mut out: [u8], bytes: [u8; 32]) requires out.len() >= 32 {
+    for i in 0..32 { out[i] = bytes[i] }
+}
+
+priv fn is_scalar(k: uint.U256, c: evm.Curve) -> bool { !k.is_zero() && k.lt(c.n.p) }
+
+priv fn name_of(q: evm.Point, c: evm.Curve) -> Option<[u8; 64]> {
+    let .Some((x, y)) = q.coordinates(c) else { return .None }
+    let out: [u8; 64] = [0; 64]
+    put(mut out, x.to_be_bytes())
+    put(mut out[32..], y.to_be_bytes())
+    .Some(out)
+}
+
+priv fn point_at(x: uint.U256, is_odd: bool, c: evm.Curve) -> Option<evm.Point> {
+    if !x.lt(c.f.p) { return .None }
+    let at = c.f.enter(x)
+    let square = c.f.plus(c.f.times(c.f.times(at, at), at), c.b)
+    // The prime is 3 modulo 4, so this is a root if there is one.
+    let y = c.f.power(square, c.f.p.shr(2).wrapping_add(uint.U256.ONE))
+    if c.f.times(y, y) != square { return .None }
+    if c.f.leave(y).bit(0) != is_odd { y = c.f.minus(uint.U256.ZERO, y) }
+    .Some(evm.Point { x: at, y, z: c.f.one })
+}
+
+/// The random numbers of RFC 6979, which come from the key and the hash
+@derive(Copy)
+priv struct Numbers { key: [u8; 32], value: [u8; 32] }
+
+priv fn Numbers.new(secret: [u8; 32], hash: [u8; 32]) -> Numbers {
+    let n = Numbers { key: [0; 32], value: [1; 32] }
+    for i in 0..2 {
+        let input = std.slice.to_vec(n.value)
+        input.push(i.to_u8())
+        input.push_bytes(secret)
+        input.push_bytes(hash)
+        n.mix(input)
+    }
+    n
+}
+
+priv fn Numbers.mix(mut n: Numbers, input: [u8]) {
+    n.key = std.crypto.hmac_sha256(n.key, input)
+    n.value = std.crypto.hmac_sha256(n.key, n.value)
+}
+
+priv fn Numbers.next(mut n: Numbers) -> [u8; 32] {
+    n.value = std.crypto.hmac_sha256(n.key, n.value)
+    let out = n.value
+    let input = std.slice.to_vec(out)
+    input.push(0)
+    n.mix(input)
+    out
+}

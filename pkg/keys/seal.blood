@@ -1,0 +1,61 @@
+/// Messages that only the owner of a key can read, as in the handshake of RLPx: ECIES with AES-128 and HMAC-SHA-256
+namespace keys
+
+/// How much longer a sealed message is: a key, the start of the counter, and a code
+pub const SEAL_SIZE: u64 = 113
+
+/// The keys for the cipher and for the code
+priv fn message_keys(shared: [u8; 32]) -> ([u8; 16], [u8; 32]) {
+    let input: [u8; 36] = [0; 36]
+    input[3] = 1
+    for i in 0..32 { input[4 + i] = shared[i] }
+    let all = std.crypto.sha256(input)
+    let cipher: [u8; 16] = [0; 16]
+    for i in 0..16 { cipher[i] = all[i] }
+    std.mem.volatile_zero_slice(mut input);
+    (cipher, std.crypto.sha256(all[16..32]))
+}
+
+priv fn code_of(key: [u8; 32], sealed: [u8], beside: [u8]) -> [u8; 32] {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(sealed)
+    mac.update(beside)
+    mac.finish()
+}
+
+/// `message`, sealed for the owner of `to`. The code also covers `beside`, which isn't part of the answer. Nothing comes
+/// back if `to` is no key.
+pub fn seal(message: [u8], to: [u8; 64], beside: [u8]) -> Option<Vec<u8>> needs { Curve, std.sys.Random } {
+    let .Some(once) = Key.fresh() else { return .None }
+    let .Some(shared) = once.share(to) else { return .None }
+    let .Some(random) = draw() else { return .None }
+    let (cipher, code) = message_keys(shared)
+    let start: [u8; 16] = [0; 16]
+    for i in 0..16 { start[i] = random[i] }
+    let out: Vec<u8> = [4]
+    out.push_bytes(once.public)
+    out.push_bytes(start)
+    let hidden = std.slice.to_vec(message)
+    let stream = Stream.new(cipher, start)
+    stream.apply(mut hidden)
+    out.push_bytes(hidden)
+    let mac = code_of(code, out[65..], beside)
+    out.push_bytes(mac)
+    once.wipe()
+    .Some(out)
+}
+
+/// What somebody has sealed for this key, if nobody has changed it
+pub fn Key.open(key: Key, sealed: [u8], beside: [u8]) -> Option<Vec<u8>> needs { Curve } {
+    if sealed.len() < SEAL_SIZE || sealed[0] != 4 { return .None }
+    let .Some(shared) = key.share(take_64(sealed[1..65])) else { return .None }
+    let (cipher, code) = message_keys(shared)
+    let end = sealed.len() - 32
+    if !std.crypto.ct_eq(code_of(code, sealed[65..end], beside), sealed[end..]) { return .None }
+    let start: [u8; 16] = [0; 16]
+    for i in 0..16 { start[i] = sealed[65 + i] }
+    let out = std.slice.to_vec(sealed[81..end])
+    let stream = Stream.new(cipher, start)
+    stream.apply(mut out)
+    .Some(out)
+}

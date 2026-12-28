@@ -1,0 +1,136 @@
+/// AES against the examples of FIPS 197 and NIST SP 800-38A, signatures against known ones, and sealed messages
+namespace keys
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn block_of(bytes: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = bytes[i] }
+    out
+}
+
+test "one block of AES" {
+    let plain = block_of(unhex("00112233445566778899aabbccddeeff"))
+    let short = Aes.new(unhex("000102030405060708090a0b0c0d0e0f"))
+    assert std.enc.hex_str(short.encrypt(plain)) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    let long = Aes.new(unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+    assert std.enc.hex_str(long.encrypt(plain)) == "8ea2b7ca516745bfeafc49904b496089"
+}
+
+test "a stream of AES, in pieces of any size" {
+    let plain = unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+    plain.append_copy(unhex("30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"))
+    let start = block_of(unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"))
+    let keys = [
+        "2b7e151628aed2a6abf7158809cf4f3c",
+        "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+    ]
+    let wanted = [
+        "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee",
+        "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6",
+    ]
+    for which in 0..2 {
+        for size in [1u64, 7, 16, 64] {
+            let bytes = plain.clone()
+            let stream = Stream.new(unhex(keys[which]), start)
+            let at: u64 = 0
+            while at < 64 {
+                let end = std.num.min(at + size, 64)
+                stream.apply(mut bytes[at..end])
+                at = end
+            }
+            assert std.enc.hex_str(bytes) == wanted[which]
+        }
+    }
+}
+
+test "a stream is the same as its blocks, also where the counter overflows" {
+    let key = unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+    let start = block_of(unhex("ffffffffffffffffffffffffffffffee"))
+    let bytes: Vec<u8> = Vec.filled(640, 0)
+    let stream = Stream.new(key, start)
+    stream.apply(mut bytes)
+    let aes = Aes.new(key)
+    let number = start
+    for i in 0..40 {
+        let block = block_of(bytes[16 * i..])
+        assert block == aes.encrypt(number)
+        number = after(number)
+    }
+}
+
+/// The next number, with the last byte as the lowest
+priv fn after(number: [u8; 16]) -> [u8; 16] {
+    let out = number
+    for i in 0..16 {
+        let at = 15 - i
+        if out[at] == 0xff {
+            out[at] = 0
+        } else {
+            out[at] += 1
+            return out
+        }
+    }
+    out
+}
+
+test "public keys, signatures and shared secrets" {
+    provide { testcurve.Slow } {
+        // From the devp2p repository, enr.md. The signature there is of the record's content.
+        let secret = take_32(unhex("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291"))
+        let key = Key.new(secret).get()?
+        assert std.enc.hex_str(shorten(key.public)) == "03ca634cae0d49acb401d8a4c6b6fe8c55b70d115bf400769cc1400f3258cd3138"
+        assert expand(shorten(key.public)).get()? == key.public
+        assert std.enc.hex_32(std.crypto.keccak256(key.public))
+            == "a448f24c6d18e575453db13171562b71999873db5b286df957af199ec94617f7"
+        let hash = std.crypto.keccak256("hello")
+        let signature = key.sign(hash).get()?
+        assert Curve.recover(hash, signature).get()? == key.public
+        // RFC 6979 on this curve, the example that most libraries use: key 1, "Satoshi Nakamoto"
+        let one: [u8; 32] = [0; 32]
+        one[31] = 1
+        let first = Key.new(one).get()?
+        let signed = first.sign(std.crypto.sha256("Satoshi Nakamoto")).get()?
+        assert std.enc.hex_str(signed[0..64])
+            == "934b1ea10a4b3c1757e2b0c017d0b6143ce3c9a7e6a4a49860d7a6ab210ee3d82442ce9d2b916064108014783e923ec36b49743e2ffa1c4496f01a512aafd9e5"
+        assert key.share(first.public).get()? == first.share(key.public).get()?
+        assert key.share(first.public).get()? == take_32(key.public)
+    }
+}
+
+test "numbers that are no keys, and points beside the curve" {
+    provide { testcurve.Slow } {
+        assert Key.new([0; 32]) is .None
+        assert Key.new([0xff; 32]) is .None
+        let key = Key.new([1; 32]).get()?
+        let beside = key.public
+        beside[63] = beside[63] ^ 1
+        assert key.share(beside) is .None
+        assert key.share([0; 64]) is .None
+        let short = shorten(key.public)
+        short[0] = 4
+        assert expand(short) is .None
+        assert expand([]) is .None
+        assert Curve.recover([1; 32], [0; 65]) is .None
+        assert !Curve.is_safe()
+    }
+}
+
+test "sealed messages open only for their owner and unchanged" {
+    provide { testcurve.Slow, std.sys.Random.Fixed } {
+        let owner = Key.new([1; 32]).get()?
+        let other = Key.new([2; 32]).get()?
+        let sealed = seal("a message", owner.public, "beside").get()?
+        assert sealed.len() == 9 + SEAL_SIZE
+        assert owner.open(sealed, "beside").get()? == std.slice.to_vec("a message")
+        assert owner.open(sealed, "besides") is .None
+        assert other.open(sealed, "beside") is .None
+        for at in [0u64, 1, 40, 65, 80, 81, 89, 90, 121] {
+            let changed = sealed.clone()
+            changed[at] = changed[at] ^ 1
+            assert owner.open(changed, "beside") is .None
+        }
+        for size in [0u64, 1, 112] { assert owner.open(sealed[0..size], "beside") is .None }
+        assert seal("a message", [0; 64], "") is .None
+    }
+}
