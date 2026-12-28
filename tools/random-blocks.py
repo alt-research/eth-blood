@@ -6,7 +6,7 @@
 ETHTEST is `apps/ethtest`, built. RANDOM_BLOCKS is eth-rattle's `tools/random_blocks`, built: it makes a first state and a
 block of random transactions, and changes copies of that block, some of them so that all hashes in it still fit. It writes
 them as official tests, together with what eth-rattle says of them. THROUGH is that option of ETHTEST (default: client).
-FOLDER is for the files, and those with a difference stay there.
+FOLDER is for the files, and those with a difference stay there. FORK=amsterdam makes blocks of that fork (osaka).
 
 COUNT is how often it tries. Only some of the tries give blocks, about ten each.
 
@@ -23,6 +23,7 @@ import tempfile
 
 STEP = 4000
 THREADS = int(os.environ.get("THREADS", "16"))
+FORK = os.environ.get("FORK", "osaka")
 
 
 if len(sys.argv) < 5:
@@ -40,7 +41,7 @@ def make(job):
     processors = sorted(os.sched_getaffinity(0))
     at = first // (STEP // 16) * 2
     own = {processors[at % len(processors)], processors[(at + 1) % len(processors)]}
-    command = [maker, "--tests", seed, str(many), path, "osaka", str(first)]
+    command = [maker, "--tests", seed, str(many), path, FORK, str(first)]
     return subprocess.run(command, stdout=subprocess.DEVNULL, preexec_fn=lambda: os.sched_setaffinity(0, own)).returncode
 
 

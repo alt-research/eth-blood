@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [restart] [codes]
+    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [restart] [codes]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
-but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1.
+but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1. For the part amsterdam it is
+amsterdam-genesis.json beside that, which begins with Osaka and comes to Amsterdam with its third block.
 """
 import base64
 import collections
@@ -27,6 +28,7 @@ import threading
 import time
 
 GENESIS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "apps", "ethblood", "dev-genesis.json")
+NEWER = os.path.join(os.path.dirname(GENESIS), "amsterdam-genesis.json")
 CHAIN = 1337
 ZERO = "0x" + "00" * 32
 failed = 0
@@ -226,6 +228,8 @@ def free_port():
 class Client:
     def __init__(self, program, folder, genesis=None):
         self.program, self.folder, self.genesis = program, folder, genesis or GENESIS
+        # From when on the blocks are of Amsterdam, and the gas limit that they should have then
+        self.amsterdam, self.gas_target = json.load(open(self.genesis))["config"].get("amsterdamTime", 2**64), 60_000_000
         self.start()
 
     def start(self):
@@ -265,7 +269,8 @@ class Client:
 
     def choose(self, head, attributes=None, safe=ZERO, finalized=ZERO):
         state = {"headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": finalized}
-        out = self.engine("engine_forkchoiceUpdatedV3", state, attributes)
+        version = 4 if attributes and "slotNumber" in attributes else 3
+        out = self.engine("engine_forkchoiceUpdatedV%d" % version, state, attributes)
         assert out["payloadStatus"] == {"status": "VALID", "latestValidHash": head, "validationError": None}, out
         return out["payloadId"]
 
@@ -283,10 +288,13 @@ class Client:
         root = "0x" + "%064x" % at
         attributes = {"timestamp": hex(at), "prevRandao": root, "suggestedFeeRecipient": "0x" + "aa" * 20}
         attributes |= {"withdrawals": list(withdrawals), "parentBeaconBlockRoot": root}
-        built = self.engine("engine_getPayloadV5", self.choose(parent, attributes))
+        is_new = at >= self.amsterdam
+        if is_new:
+            attributes |= {"slotNumber": hex(at // 12), "targetGasLimit": hex(self.gas_target)}
+        built = self.engine("engine_getPayloadV6" if is_new else "engine_getPayloadV5", self.choose(parent, attributes))
         payload = built["executionPayload"]
         hashes = ["0x01" + hashlib.sha256(bytes.fromhex(c[2:])).hexdigest()[2:] for c in built["blobsBundle"]["commitments"]]
-        status = self.engine("engine_newPayloadV4", payload, hashes, root, built["executionRequests"])
+        status = self.engine("engine_newPayloadV5" if is_new else "engine_newPayloadV4", payload, hashes, root, built["executionRequests"])
         assert status["status"] == "VALID", status
         return built | {"hashes": hashes, "root": root}
 
@@ -338,6 +346,84 @@ def blocks(client):
     check("another one took its place, so it is nowhere", ask("eth_getTransactionReceipt", call) is None and ask("eth_getTransactionByHash", call) is None)
     client.choose(two["blockHash"])
     check("and is in its block again", ask("eth_getTransactionReceipt", call)["blockHash"] == two["blockHash"])
+
+
+HEADER = ["parentHash", "sha3Uncles", "miner", "stateRoot", "transactionsRoot", "receiptsRoot", "logsBloom", "difficulty", "number"]
+HEADER += ["gasLimit", "gasUsed", "timestamp", "extraData", "mixHash", "nonce", "baseFeePerGas", "withdrawalsRoot", "blobGasUsed"]
+HEADER += ["excessBlobGas", "parentBeaconBlockRoot", "requestsHash", "blockAccessListHash", "slotNumber"]
+NUMBERS = {"difficulty", "number", "gasLimit", "gasUsed", "timestamp", "baseFeePerGas", "blobGasUsed", "excessBlobGas", "slotNumber"}
+
+
+def header_hash(block):
+    return hexed(keccak(rlp([int(block[k], 16) if k in NUMBERS else bytes.fromhex(block[k][2:]) for k in HEADER if k in block])))
+
+
+def amsterdam(client):
+    ask = client.public
+    first, at = client.first()
+    # One of Osaka, one more, and then the new fork
+    ask("eth_sendRawTransaction", transaction(0, value=5))
+    one = client.make(first, at + 12)["executionPayload"]
+    two = client.make(one["blockHash"], at + 24)["executionPayload"]
+    check("two blocks of Osaka", len(one["transactions"]) == 1 and "blockAccessList" not in two and at + 36 == client.amsterdam)
+    # Ether to somebody new, whose account costs 183,600 gas for state, and a contract that puts 1 into slot 0 when it is called
+    run = bytes.fromhex("600160005500")
+    sent = [ask("eth_sendRawTransaction", transaction(1, b"\x33" * 20, value=7, gas=400_000))]
+    sent.append(ask("eth_sendRawTransaction", transaction(2, b"", data=bytes.fromhex("6006600c60003960066000f3") + run, gas=1_000_000)))
+    gift = {"index": "0x0", "validatorIndex": "0x1", "address": "0x" + "22" * 20, "amount": "0x5"}
+    client.gas_target = 100_000_000
+    built = client.make(two["blockHash"], at + 36, [gift])
+    three = built["executionPayload"]
+    receipts = [ask("eth_getTransactionReceipt", h) for h in sent]
+    contract = receipts[1]["contractAddress"]
+    check("the first block of Amsterdam", len(three["transactions"]) == 2 and ask("eth_blockNumber") == "0x3" and [r["status"] for r in receipts] == ["0x1"] * 2, receipts)
+    check("its slot, and its gas limit on the way to the wish", int(three["slotNumber"], 16) == (at + 36) // 12
+          and int(three["gasLimit"], 16) == 60_000_000 + 60_000_000 // 1024 - 1, three["gasLimit"])
+    log = receipts[0]["logs"]
+    check("ether that moves leaves a log", len(log) == 1 and log[0]["address"] == "0x" + "ff" * 19 + "fe" and int(log[0]["data"], 16) == 7
+          and log[0]["topics"][1:] == ["0x" + "00" * 12 + a for a in (ME[2:], "33" * 20)], log)
+    paid = [int(r["gasUsed"], 16) for r in receipts]
+    check("the block counts gas for state apart", paid[0] == 12_000 + 9_000 + 183_600 and 183_600 < int(three["gasUsed"], 16) < sum(paid), (paid, three["gasUsed"]))
+    listed = bytes.fromhex(three["blockAccessList"][2:])
+    block = ask("eth_getBlockByNumber", "0x3", False)
+    check("its list of accesses", block["blockAccessListHash"] == hexed(keccak(listed))
+          and all(bytes.fromhex(a) in listed for a in (ME[2:], "33" * 20, "22" * 20, contract[2:])) and b"\x11" * 20 not in listed)
+    check("its hash", header_hash(block) == three["blockHash"], header_hash(block))
+
+    def tell(payload, version=5):
+        return client.engine.full("engine_newPayloadV%d" % version, payload, built["hashes"], built["root"], built["executionRequests"])
+
+    # Another list in the same block has another hash. With a header that fits, only the run shows that it is wrong.
+    other = hexed(listed.replace(b"\x33" * 20, b"\x34" * 20))
+    status = tell(three | {"blockAccessList": other})["result"]
+    check("another list than the header's", status["status"] == "INVALID" and status["latestValidHash"] is None, status)
+    forged = header_hash(block | {"blockAccessListHash": hexed(keccak(bytes.fromhex(other[2:])))})
+    status = tell(three | {"blockAccessList": other, "blockHash": forged})["result"]
+    check("a list that isn't what the block does", status["status"] == "INVALID" and status["latestValidHash"] == two["blockHash"], status)
+    forged = header_hash(block | {"slotNumber": "0x99"})
+    status = tell(three | {"slotNumber": "0x99", "blockHash": forged})["result"]
+    check("another slot is another block, and valid", status["status"] == "VALID" and status["latestValidHash"] == forged, status)
+    codes = [tell(three, 4).get("error", {}).get("code"), tell(two, 5).get("error", {}).get("code")]
+    check("each version is for its fork", codes[0] in (-32602, -38005) and codes[1] in (-32602, -38005), codes)
+
+    ask("eth_sendRawTransaction", transaction(3, bytes.fromhex(contract[2:]), gas=300_000))
+    four = client.make(three["blockHash"], at + 48)["executionPayload"]
+    check("a slot that is new", ask("eth_getStorageAt", contract, "0x0", "latest")[-1] == "1" and int(four["gasUsed"], 16) >= 64 * 1530, four["gasUsed"])
+    client.kill()
+    client.start()
+    ask = client.public
+    check("after a kill", ask("eth_getBlockByNumber", "latest", False)["hash"] == four["blockHash"]
+          and ask("eth_getTransactionReceipt", sent[0])["gasUsed"] == hex(paid[0]))
+    client.gas_target = 60_000_000
+    five = client.make(four["blockHash"], at + 60)["executionPayload"]
+    check("a block without transactions", five["transactions"] == [] and len(five["blockAccessList"]) > 2 and int(five["gasLimit"], 16) < int(four["gasLimit"], 16))
+    # Back to Osaka, and into the fork a second time
+    client.choose(two["blockHash"])
+    check("back before the fork", ask("eth_getCode", contract, "latest") == "0x" and ask("eth_getTransactionReceipt", sent[0]) is None)
+    again = client.make(two["blockHash"], at + 40)["executionPayload"]
+    check("the same transactions on another branch", len(again["transactions"]) == 3 and ask("eth_getStorageAt", contract, "0x0", "latest")[-1] == "1")
+    client.choose(five["blockHash"])
+    check("and back again", ask("eth_getTransactionReceipt", sent[0])["blockHash"] == three["blockHash"])
 
 
 def blobs(client):
@@ -838,7 +924,7 @@ def signers(client):
         other.kill()
 
 
-PARTS = {f.__name__: f for f in (blocks, signers, blobs, crowd, abuse, fuzz, busy, steady, restart, codes)}
+PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, restart, codes)}
 
 
 def main():
@@ -847,7 +933,7 @@ def main():
     for name in sys.argv[2:] or PARTS:
         print("-- " + name)
         with tempfile.TemporaryDirectory() as folder:
-            client = Client(os.path.abspath(sys.argv[1]), folder)
+            client = Client(os.path.abspath(sys.argv[1]), folder, NEWER if name == "amsterdam" else GENESIS)
             try:
                 PARTS[name](client)
             finally:

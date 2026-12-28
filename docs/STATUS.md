@@ -2,7 +2,7 @@
 
 ## Core: tries, state, database, import of blocks
 
-Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network, from Amsterdam on (26 January 2027) are "not checked".
+Blocks of Osaka, BPO1, BPO2 and Amsterdam. Those from before are "not checked". What stands here was measured with Osaka, and [Amsterdam has its own section](#amsterdam).
 
 | What | State |
 |---|---|
@@ -32,7 +32,7 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 ### Next
 
 1. Speed: tries while transactions still run, and less work after the last transaction
-2. Import of Amsterdam's blocks, once the EVM has them ([AMSTERDAM.md](AMSTERDAM.md))
+2. Several cores for Amsterdam's blocks, by their access lists ([AMSTERDAM.md](AMSTERDAM.md#for-later-all-state-by-the-list))
 3. Pruning: changes, blocks and receipts stay forever so far
 
 ### Not tested
@@ -79,22 +79,24 @@ Open: the tests of `pkg/p256` don't notice if one of eight checks of its input o
 | Contract code that looks like a node of a trie (0xc22001) | Code has a key of its own in the database, so the two never meet: tried with starts after SIGKILL, blocks that call and copy it, and the snapshot sync |
 | Power cuts | 3,000 folders as a cut at any moment could leave them, 750 of them from the first start. After each the client starts, has every chosen block and goes on. Before, half a key in the first start could end it for good |
 | Files of different moments, and two changed files | 1,000 folders, none with a wrong answer |
-| Limits that no test holds | LIMITS_LINE |
+| Limits that no test holds | 1 of 157 ([LIMITS.md](LIMITS.md#which-of-these-a-test-holds)) |
 
 What other parts had to fix is in their sections: senders that were recovered for every log, logs without a limit in bytes, calls that ran twice, hashes that were looked for in a list, bodies with millions of items, and questions that waited with up to 16 MiB of one node.
 
 ## Amsterdam
 
-The fork of 26 January 2027. Its blocks are "not checked" until the EVM has it. [AMSTERDAM.md](AMSTERDAM.md) says what changes and what is missing.
+The fork of 26 January 2027. [AMSTERDAM.md](AMSTERDAM.md) says what changes, how a block is checked, and what is missing.
 
 | What | State |
 |---|---|
-| Block access lists (EIP-7928): read, write, hash, build, compare | Done, in `pkg/access_list`. In all blocks of the official tests each list comes back with the same bytes and the hash of the header, and leads from the state before to the state root |
-| Headers, transactions, room in a block, refunds, addresses for requests | Done, in `pkg/amsterdam` |
-| Official tests for Amsterdam with only these parts (tests@v21.0.3) | 12,696 passed, 0 failed, 58,439 not checked. Passed are only tests in which each bad block or transaction is refused for the right reason, and 94 of transactions alone. No valid block counts as passed |
-| Engine API | All methods of the fork answer. `newPayloadV5` refuses what is certainly wrong and says `SYNCING` to the rest, and `forkchoiceUpdatedV4` starts no block |
-| Import | Still "not checked" |
-| EVM, building of blocks, keeping of lists, beginning with a block of this fork | Missing |
+| Official tests for Amsterdam (tests@v21.0.3), on the EVM alone and again through the import with its database | 71,135 passed, 0 failed, 0 skipped: 16,907 of states, 27,040 of blocks, 27,085 with payloads, 9 of syncing, 94 of transactions alone |
+| The same payloads and those with choices of the head, through the Engine API (`enginetest`) | 27,180 passed, 0 failed, 0 skipped |
+| The access list (EIP-7928) | Made by each block, and compared with the header. For each valid block of these tests the list that comes with it has the same bytes, and comes back with the same bytes when it is read and written again |
+| Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes and the same list |
+| Random blocks, against eth-rattle (`FORK=amsterdam tools/random-blocks.py`) | 22,400 blocks: 6,044 valid for both, 16,356 refused by both, 0 different |
+| The real program from Osaka into the fork, back over it and in again, with a kill (`tools/drive.py ETHBLOOD amsterdam`) | 17 checks passed, 0 failed |
+| A heavy block of 60 million gas through `newPayload`, new to the client, on a busy server | 2,800 transfers 94 ms at the median, 326 transfers to new accounts 38 ms, 17,000 new addresses asked for their balance 65 ms, as many slots 42 ms, a loop 65 ms. All on one core, but for the signers |
+| Calls, estimates and traces in blocks of the fork, access lists of older blocks, several cores for one block | Missing |
 
 ## Engine API and JSON-RPC
 
@@ -157,7 +159,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 ### Not tested
 
-- Forks before Osaka, and Amsterdam
+- Forks before Osaka
 - Power cuts on a real disk. `tools/torn-store.py` only makes the files that one would leave
 
 ### Known faults
