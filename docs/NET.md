@@ -160,7 +160,9 @@ With 25 million, making the files was the limit, and with 90 million the nodes t
 
 *Healing.* While 25 million values came, 900 blocks changed 8,900 nodes each, a few more than a block on mainnet does. Then 2.4 million nodes had to be healed. That took 149 s, and the nodes that were asked were the limit again. When one task did all the reading, it took 437 s.
 
-*Mainnet* has 2.13 billion values, by the sync of eth-rattle. By these numbers the fill would take 1.7 to 2.4 hours, healing 3 to 10 minutes and the last look 15 to 25 minutes, with 330 GB on the disk. For that the others have to give 13 to 18 MB a second. Nobody has tried it.
+The same with 90 million values, and with 8 GB of memory for the source and the client together, page cache included. The two states have 32 GB on the disk. 921 blocks changed 10,200 nodes each, and 3.0 million nodes were healed in 304 s. That is 9,700 a second, against 15,900 above, and the source was busy all the time. The last look took 45 s and found everything right. The fill took 39 minutes there, but that says nothing about the client: it waits in this test when the source can't make its blocks fast enough.
+
+*Mainnet* has 2.13 billion values, by the sync of eth-rattle. By these numbers the fill would take 1.7 to 2.4 hours, healing 3 to 11 minutes and the last look 15 to 25 minutes, with 330 GB on the disk. For that the others have to give 13 to 18 MB a second. Nobody has tried it. There the state is also much larger compared to the memory than in any test here, so healing could take longer.
 
 What it doesn't do yet:
 
