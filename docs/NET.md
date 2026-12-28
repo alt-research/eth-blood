@@ -244,8 +244,9 @@ Afterwards the client has to call the newest ten blocks valid, give the same ans
 | Both | 0, 0 | 42, 42 s | 22, 22 |
 | Both | 5, 19 | 85, 192 s | 23, 147 |
 | Both, after discovery v5 and IPv6 had come | 0, 5 | 51, 78 s | 45, 101 |
+| Both, with the store's files in memory maps | 0, 6 | 44, 62 s | 85, 127 |
 
-These are clients that ran beside each other on a machine with other work, so the times only show the order of magnitude. A kill is a SIGKILL at a random moment, up to 22 seconds after the last start, and a new start at once. All 11 came to the right state, and none ever called a block invalid. The whole state was then read again in 92 to 134 seconds each.
+These are clients that ran beside each other on a machine with other work, so the times only show the order of magnitude. A kill is a SIGKILL at a random moment, up to 22 seconds after the last start, and a new start at once. All 13 came to the right state, and none ever called a block invalid. The whole state was then read again in 92 to 134 seconds each.
 
 In memory, `pkg/snap` has the same with small states and hostile nodes: ranges that end too early, have a gap or a forged value, are for another root, or are empty although there is something, wrong codes and nodes, and nodes that are slow, silent, give crumbs or go away. Kills come at random moments in all phases. For the last look, single faults of ten kinds are put into a finished state, and it finds each. Deliberate faults in the code itself show whether the tests see them.
 
