@@ -58,7 +58,7 @@ test "blobs come after their transactions, and the others hear the size that the
         let state = std.sync.Shared.new_mutex<Memory>(some_chain(41, 2, 1)?)
         defer std.sync.Shared.release_mutex(move state)
         provide { Chain.Memory(state.share()) } {
-            let seed: u64 = 12
+            let seed: u64 = 13
             let n = some_node(1, 1000)?
             let p = call_node(mut n, 1, 2, 1000)?
             p.start_with(mut n, 72)?
@@ -72,6 +72,8 @@ test "blobs come after their transactions, and the others hear the size that the
             p.say(mut n, wire.POOLED, g.halves(p)?)?
             let (rounds, here) = (0u64, 0u64)
             let order: Vec<[u8; 32]> = []
+            // Whether a question had room for one more blob, but the next transaction has two of them
+            let had_room = false
             while here < 40 {
                 rounds += 1
                 assert p.count(16 + wire.GET_CELLS) == rounds
@@ -82,12 +84,13 @@ test "blobs come after their transactions, and the others hear the size that the
                 // Each question is as long as it may be, but for the last one.
                 assert size <= BLOBS_AT_ONCE * wire.BLOB_SIZE
                 assert size > (BLOBS_AT_ONCE - 2) * wire.BLOB_SIZE || here + answer.hashes.len() == 40
+                if size < BLOBS_AT_ONCE * wire.BLOB_SIZE && here + answer.hashes.len() < 39 { had_room = true }
                 p.say(mut n, wire.CELLS, answer.encode())?
                 let now = state.with_mutex { m => m.pool.len() }
                 assert now == here + answer.hashes.len()
                 here = now
             }
-            assert order == wire.GetByHash.decode(p.last(wire.GET_POOLED), false)?.hashes
+            assert had_room && order == wire.GetByHash.decode(p.last(wire.GET_POOLED), false)?.hashes
             assert rounds >= 3 && n.wants.is_empty() && n.peers[0].halves.is_empty()
             for k in 0..40 {
                 let it = g.heard[k]
@@ -210,13 +213,15 @@ test "cells that aren't there come from somebody else, and those after them from
                 let q = call_node(mut n, 2, 3, 1000)?
                 q.start_with(mut n, 72)?
                 let _ = heard(mut n)
-                let g = some_goods(mut seed, 5)?
+                // The last node still has some that it wasn't even asked for when it goes.
+                let count: u64 = if which == 4 { 20 } else { 5 }
+                let g = some_goods(mut seed, count)?
                 p.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
                 q.say(mut n, wire.ANNOUNCED, wire.encode_announced(g.heard, 72))?
                 p.say(mut n, wire.POOLED, g.halves(p)?)?
                 let c = g.cells(p)?
-                assert c.hashes.len() == 5
-                let from_other: u64 = 5
+                assert if which == 4 { c.hashes.len() < 17 } else { c.hashes.len() == 5 }
+                let from_other = count
                 if which == 0 {
                     // The first and the third. The second one isn't there, and the last two may have been too much.
                     let some = wire.Cells {
@@ -255,8 +260,8 @@ test "cells that aren't there come from somebody else, and those after them from
                 assert asked.hashes.len() == from_other
                 if which == 0 { assert asked.hashes == [c.hashes[1]] }
                 q.say(mut n, wire.POOLED, g.halves(q)?)?
-                q.say(mut n, wire.CELLS, g.cells(q)?.encode())?
-                assert state.with_mutex { m => m.pool.len() } == 5 && n.wants.is_empty()
+                while !n.wants.is_empty() { q.say(mut n, wire.CELLS, g.cells(q)?.encode())? }
+                assert state.with_mutex { m => m.pool.len() } == count
             }
         }
     }
@@ -305,6 +310,21 @@ test "a node leaves while its answer is looked at, and nothing of it is lost" {
     }
 }
 
+test "nobody is asked for cells who can't know the question" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(50, 2, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            for version in [71u64, 72] {
+                let n = some_node(1, 1000)?
+                let p = call_node(mut n, 1, 2, 1000)?
+                p.start_with(mut n, version)?
+                assert n.ask(1, Question.Cells([Half { hash: [7; 32], bytes: [3], blobs: 1 }])).is_some() == (version == 72)
+            }
+        }
+    }
+}
+
 test "a node with only some cells isn't asked for transactions with blobs" {
     provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
         let state = std.sync.Shared.new_mutex<Memory>(some_chain(44, 2, 1)?)
@@ -348,6 +368,11 @@ test "what a node gives of its pool on version 72" {
     let plain = some_transaction(mut seed, 2)
     let other = announce(plain).get()?
     memory.pool.push(Pooled { it: other, bytes: plain.clone() })
+    for blob in wire.blobs_of(g.all[1])? {
+        let half: Vec<u8> = []
+        for byte in blob { half.push(byte ^ 0xff) }
+        memory.halves.push((blob.clone(), move half))
+    }
     let state = std.sync.Shared.new_mutex<Memory>(move memory)
     defer std.sync.Shared.release_mutex(move state)
     provide { Chain.Memory(state.share()) } {
@@ -361,7 +386,7 @@ test "what a node gives of its pool on version 72" {
         }
         assert !is_question(wire.Lane { protocol: .Eth, version: 71, at: 16, count: 20 }, wire.GET_CELLS)
 
-        // Single cells, from both halves. The second one is the first one again in this chain.
+        // Single cells, from both halves
         let some = wire.Columns { bits: [2, 0, 0, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 0, 0, 0, 0x80] }
         let (a, b) = (g.heard[1].hash, g.heard[2].hash)
         let out = cells_of([a, [5; 32], other.hash, b], some)?
@@ -369,7 +394,10 @@ test "what a node gives of its pool on version 72" {
         for k in 0..2 {
             let right: Vec<u8> = []
             for blob in wire.blobs_of(g.all[k + 1])? {
-                for i in [1u64, 63, 0, 63] { right.push_bytes(blob[i * wire.CELL_SIZE..(i + 1) * wire.CELL_SIZE]) }
+                for i in [1u64, 63] { right.push_bytes(blob[i * wire.CELL_SIZE..(i + 1) * wire.CELL_SIZE]) }
+                let other_half = Chain.second_half(blob)
+                assert std.slice.eq(other_half, blob) == (k == 1)
+                for i in [0u64, 63] { right.push_bytes(other_half[i * wire.CELL_SIZE..(i + 1) * wire.CELL_SIZE]) }
             }
             assert out.groups[k] == right
         }
@@ -387,6 +415,42 @@ test "what a node gives of its pool on version 72" {
         for it in cells_of(all, last)?.groups { made += it.len() / wire.CELL_SIZE }
         assert made == MOST_SECOND_HALVES || made == MOST_SECOND_HALVES + 1
         assert cells_of(all, wire.NO_COLUMNS)?.hashes.is_empty() && cells_of([], wire.ALL_COLUMNS)?.hashes.is_empty()
+    }
+}
+
+test "a short answer doesn't read all of a large pool" {
+    let seed: u64 = 600
+    let long: Vec<u8> = []
+    // Not a real transaction, but with a list of six blobs in the right place
+    let inner: Vec<u8> = []
+    wire.push_number(mut inner, 1)
+    let blobs: Vec<Vec<u8>> = []
+    for _ in 0..wire.MOST_BLOBS { blobs.push(some_bytes(mut seed, wire.BLOB_SIZE)) }
+    let items = wire.as_list(inner)
+    wire.push_number(mut items, 1)
+    wire.push_strings(mut items, blobs)
+    wire.push_list(mut items, [])
+    wire.push_list(mut items, [])
+    long.push(3)
+    long.append_copy(wire.as_list(items))
+    let fitting = (MOST_LOOKED_AT + long.len() - 1) / long.len()
+    assert fitting < 50
+
+    let memory = some_chain(49, 1, 1)?
+    let hashes: Vec<[u8; 32]> = []
+    for k in 0..50u64 {
+        let hash = [(k + 1).to_u8(); 32]
+        hashes.push(hash)
+        memory.pool.push(Pooled { it: wire.Announced { kind: 3, size: long.len(), short: 100, hash }, bytes: long.clone() })
+    }
+    let state = std.sync.Shared.new_mutex<Memory>(move memory)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { Chain.Memory(state.share()) } {
+        let one = wire.Columns { bits: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+        assert cells_of(hashes, one)?.hashes.len() == fitting
+        let lane = wire.Lane { protocol: .Eth, version: 72, at: 16, count: 22 }
+        let question = wire.GetByHash { id: 5, first: 0, hashes: move hashes }
+        assert wire.Answer.decode(serve(lane, wire.GET_POOLED, question.encode(false))?.body, false, 50)?.items.len() == fitting
     }
 }
 
