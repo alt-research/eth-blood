@@ -1,0 +1,458 @@
+/// A node against somebody who breaks the rules
+namespace net
+
+/// The other side of a connection, which says whatever a test wants
+struct Puppet { own: keys.Key, link: wire.Link, conn: u64, now: u64, got: Vec<(u64, Vec<u8>)> }
+
+/// Calls a node, and gets through the handshake.
+priv fn call_node(mut n: Node, conn: u64, secret: u8, now: u64) -> Puppet
+    needs { Chain, keys.Curve, std.sys.Random } fails { std.NotFound, wire.Bad }
+{
+    assert n.open(conn, HOME, .None)
+    let own = keys.Key.new([secret; 32]).get()?
+    let link = wire.Link.dial(own, n.public())?
+    let p = Puppet { own: move own, link: move link, conn, now, got: [] }
+    p.swap(mut n)?
+    p
+}
+
+/// Carries all bytes both ways, and does the node's work.
+fn Puppet.swap(mut p: Puppet, mut n: Node) needs { Chain, keys.Curve, std.sys.Random } fails { wire.Bad } {
+    for _ in 0..4 {
+        if n.wants_bytes(p.conn) {
+            let going = std.mem.take(mut p.link.going)
+            n.feed(p.conn, going)
+        }
+        let _ = work(mut n)
+        let bytes = std.slice.to_vec(n.unsent(p.conn))
+        n.sent(p.conn, bytes.len())
+        p.link.feed(bytes)
+        while p.link.next(p.own)? is .Some(event) {
+            if event is .Message { id, body } { p.got.push((id, body.clone())) }
+        }
+    }
+}
+
+/// Lets some time pass.
+fn Puppet.wait(mut p: Puppet, mut n: Node, time: u64) needs { Chain, keys.Curve, std.sys.Random } fails { wire.Bad } {
+    let end = p.now + time
+    while p.now < end {
+        p.now = std.num.min(p.now + 500, end)
+        n.tick(p.now)
+        p.swap(mut n)?
+    }
+}
+
+fn Puppet.hello(p: Puppet, versions: [u64]) -> wire.Hello {
+    let all: Vec<wire.Capability> = []
+    for v in versions { all.push(wire.Capability { name: std.slice.to_vec(std.bytes.of_str("eth")), version: v }) }
+    all.push(wire.Capability { name: std.slice.to_vec(std.bytes.of_str("snap")), version: 1 })
+    wire.Hello { version: 5, client: [0x1b, 65, 10, 0xff], capabilities: move all, port: 0, public: p.own.public }
+}
+
+/// Goes on until both are ready, with version 71.
+fn Puppet.start(mut p: Puppet, mut n: Node) needs { Chain, keys.Curve, std.sys.Random } fails { wire.Bad } {
+    p.link.send(wire.HELLO, p.hello([69, 71]).encode())?
+    // What comes after both have said Hello is packed.
+    p.link.is_packed = true
+    p.link.most = wire.MOST_MESSAGE
+    p.swap(mut n)?
+    p.link.send(16, Chain.status().encode(71))?
+    p.swap(mut n)?
+}
+
+/// Why the node ended the connection, if it did so itself
+priv fn ending(mut n: Node) -> str {
+    for it in heard(mut n) { if it is .Gone { note, is_theirs: false, .. } { return note.clone() } }
+    "still there"
+}
+
+/// Everything that is wrong before a connection is ready, by number, and what the node says to it
+priv fn start_badly(which: u64, mut p: Puppet, mut n: Node) -> str needs { Chain, keys.Curve, std.sys.Random } fails { wire.Bad } {
+    let hello = p.hello([70])
+    if which == 0 {
+        p.link.send(wire.PING, [0xc0])?
+        return "a message before Hello"
+    }
+    if which == 1 {
+        hello.public = n.public()
+        p.link.send(wire.HELLO, hello.encode())?
+        return "another key in Hello"
+    }
+    if which == 2 {
+        hello.version = 4
+        p.link.send(wire.HELLO, hello.encode())?
+        return "an old version"
+    }
+    if which == 3 {
+        p.link.send(wire.HELLO, p.hello([68, 72]).encode())?
+        return "no version of eth that both speak"
+    }
+    if which == 4 {
+        p.link.send(wire.HELLO, [0xc3, 5, 0x80, 0xc0])?
+        return "not RLP"
+    }
+    if which == 5 {
+        p.link.send(16, [0xc0])?
+        return "a message that nobody has agreed on"
+    }
+    p.link.send(wire.HELLO, hello.encode())?
+    p.link.is_packed = true
+    p.swap(mut n)?
+    let status = Chain.status()
+    if which == 6 {
+        p.link.send(16 + wire.GET_HEADERS, headers_question(1))?
+        return "a message before the status"
+    }
+    if which == 7 {
+        status.network += 1
+        p.link.send(16, status.encode(70))?
+        return "another network"
+    }
+    if which == 8 {
+        status.first_block[0] = status.first_block[0] ^ 1
+        p.link.send(16, status.encode(70))?
+        return "another network"
+    }
+    if which == 9 {
+        status.fork.hash += 1
+        p.link.send(16, status.encode(70))?
+        return "other forks"
+    }
+    if which == 10 {
+        p.link.send(wire.HELLO, hello.encode())?
+        return "a basic message that doesn't exist, or a second Hello"
+    }
+    if which == 11 {
+        // Nothing long counts before both are on the same chain.
+        let long: Vec<u8> = Vec.filled(3000, 7u8)
+        p.link.send(16, long)?
+        return "too long a message"
+    }
+    // Only slowness
+    "too slow at the start"
+}
+
+priv fn headers_question(id: u64) -> Vec<u8> {
+    wire.GetHeaders { id, start: wire.Start.Number(0), limit: 5, skip: 0, is_reverse: false }.encode()
+}
+
+test "whoever starts badly is sent away" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(31, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            for which in 0..13 {
+                let n = some_node(1, 1000)?
+                let p = call_node(mut n, 1, 2, 1000)?
+                let why = start_badly(which, mut p, mut n)?
+                p.swap(mut n)?
+                if which == 12 { p.wait(mut n, 11_000)? }
+                assert ending(mut n) == why
+                assert n.ready().is_empty()
+                // It says why, and then it hangs up, at the latest after two seconds.
+                assert p.got[p.got.len() - 1].0 == wire.DISCONNECT
+                p.wait(mut n, 3000)?
+                assert n.is_over(1)
+                n.lost(1)
+                assert n.peers.is_empty()
+            }
+        }
+    }
+}
+
+/// Everything that is wrong later, by number, and what the node says to it
+priv fn go_on_badly(which: u64, mut p: Puppet) -> str needs { Chain } fails { wire.Bad } {
+    let seed = which
+    match which {
+        0 => {
+            p.link.send(16 + wire.STATUS, Chain.status().encode(71))?
+            "a second status"
+        },
+        1 => {
+            p.link.send(16 + wire.HEADERS, wire.Answer { id: 5, is_cut: false, items: [] }.encode(false))?
+            "an answer to nothing"
+        },
+        2 => {
+            p.link.send(16 + wire.TRANSACTIONS, wire.encode_transactions([some_transaction(mut seed, 3)]))?
+            "blobs that nobody asked for"
+        },
+        3 => {
+            p.link.send(16 + 1, [0xc0])?
+            "a message that this version doesn't have"
+        },
+        4 => {
+            p.link.send(16 + 60, [0xc0])?
+            "a message that nobody has agreed on"
+        },
+        5 => {
+            let long: Vec<u8> = Vec.filled(MOST_ALONE + 1, 0u8)
+            p.link.send(16 + wire.TRANSACTIONS, long)?
+            "too long a message"
+        },
+        6 => {
+            p.link.send(16 + wire.GET_HEADERS, [0xc1, 0x05])?
+            "not RLP"
+        },
+        7 => {
+            p.link.send(9, [0xc0])?
+            "a basic message that doesn't exist, or a second Hello"
+        },
+        8 => {
+            // Longer ones than the limit for hashes
+            let all: Vec<wire.Announced> = Vec.filled(wire.MOST_ANNOUNCED + 1, wire.Announced { kind: 2, size: 9, hash: [1; 32] })
+            p.link.send(16 + wire.ANNOUNCED, wire.encode_announced(all))?
+            "too long a string"
+        },
+        9 => {
+            p.link.is_packed = false
+            p.link.send(16 + wire.RANGE, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff])?
+            "not snappy"
+        },
+        _ => {
+            // 15 MB in a few bytes: snappy's own number of the size, and nothing after it
+            p.link.is_packed = false
+            p.link.send(16 + wire.RANGE, [0x80, 0x80, 0x80, 0x07, 0])?
+            "too long a message"
+        },
+    }
+}
+
+test "whoever breaks a rule later is sent away" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(32, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            for which in 0..11 {
+                let n = some_node(1, 1000)?
+                let p = call_node(mut n, 1, 2, 1000)?
+                p.start(mut n)?
+                // Nothing that a terminal would obey gets into the name.
+                assert n.ready() == [(1, "?A??")]
+                let why = go_on_badly(which, mut p)?
+                p.link.is_packed = true
+                p.swap(mut n)?
+                assert ending(mut n) == why
+                assert n.ready().is_empty()
+            }
+        }
+    }
+}
+
+/// A node with a chain and a puppet that is ready
+priv fn ready_node(secret: u8) -> (Node, Puppet) needs { Chain, keys.Curve, std.sys.Random } fails { std.NotFound, wire.Bad } {
+    let n = some_node(1, 1000)?
+    let p = call_node(mut n, 1, secret, 1000)?
+    p.start(mut n)?
+    let _ = heard(mut n);
+    (move n, move p)
+}
+
+/// How many messages with this number the node has sent
+fn Puppet.count(p: Puppet, id: u64) -> u64 {
+    let count: u64 = 0
+    for it in p.got { if it.0 == id { count += 1 } }
+    count
+}
+
+test "silence, and a connection that takes nothing" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(33, 40, 3)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            p.wait(mut n, 59_000)?
+            assert p.count(wire.PING) == 3 && ending(mut n) == "still there"
+            p.wait(mut n, 3000)?
+            assert ending(mut n) == "silence"
+
+            // It asks for a lot and reads none of it.
+            let (n, p) = ready_node(2)?
+            for id in 0..200 { p.link.send(16 + wire.GET_HEADERS, headers_question(id))? }
+            n.feed(1, p.link.going)
+            let _ = work(mut n)
+            let (time, most) = (1000u64, 0u64)
+            while !n.is_over(1) && time < 100_000 {
+                time += 1000
+                n.tick(time)
+                let _ = work(mut n)
+                most = std.num.max(most, n.unsent(1).len())
+            }
+            assert ending(mut n) == "it takes nothing"
+            assert time < 25_000 && most < MUCH_UNSENT + MOST_ANSWER
+        }
+    }
+}
+
+test "a flood waits, and nothing of it is lost" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(34, 40, 3)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            for id in 0..300 { p.link.send(16 + wire.GET_HEADERS, headers_question(id))? }
+            n.feed(1, p.link.going)
+            p.link.going = []
+            // Only one is being answered, and not many wait.
+            assert n.jobs.len() == 1 && n.peers[0].queue.len() == MOST_QUEUED && !n.wants_bytes(1)
+            p.wait(mut n, 2000)?
+            assert p.count(16 + wire.HEADERS) == 300 && n.wants_bytes(1)
+
+            // Each message costs something, so 30,000 pings are more than somebody may send at once.
+            for _ in 0..30_000 { p.link.send(wire.PING, [0xc0])? }
+            n.feed(1, p.link.going)
+            p.link.going = []
+            assert !n.wants_bytes(1) && n.unsent(1).len() < 2 * MUCH_UNSENT
+            p.wait(mut n, 20_000)?
+            assert n.wants_bytes(1) && n.ready().len() == 1 && ending(mut n) == "still there"
+        }
+    }
+}
+
+test "transactions that aren't what somebody said" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(35, 2, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let seed: u64 = 9
+            // Another kind, and then a wrong size nine times
+            for (kind, more, count) in [(1u8, 0u64, 1u64), (2, 100, 9)] {
+                let (n, p) = ready_node(2)?
+                for round in 0..count {
+                    let transaction = some_transaction(mut seed, 2)
+                    let it = announce(transaction).get()?
+                    it.kind = kind
+                    it.size += more
+                    p.link.send(16 + wire.ANNOUNCED, wire.encode_announced([it]))?
+                    p.swap(mut n)?
+                    let last = p.got.len() - 1
+                    assert p.got[last].0 == 16 + wire.GET_POOLED
+                    let g = wire.GetByHash.decode(p.got[last].1, false)?
+                    assert g.hashes == [it.hash]
+                    let items: Vec<u8> = []
+                    wire.push_transaction(mut items, transaction)
+                    p.link.send(16 + wire.POOLED, wire.Answer { id: g.id, is_cut: false, items: [move items] }.encode(false))?
+                    assert ending(mut n) == "still there" || round == count
+                    p.swap(mut n)?
+                }
+                assert ending(mut n) == "transactions that aren't what it said"
+            }
+
+            // One that never gives what it has said. Another one is asked then.
+            let (n, p) = ready_node(2)?
+            let q = call_node(mut n, 2, 3, 1000)?
+            q.start(mut n)?
+            let _ = heard(mut n)
+            for _ in 0..3 {
+                let transaction = some_transaction(mut seed, 2)
+                let it = announce(transaction).get()?
+                p.link.send(16 + wire.ANNOUNCED, wire.encode_announced([it]))?
+                p.swap(mut n)?
+                q.link.send(16 + wire.ANNOUNCED, wire.encode_announced([it]))?
+                q.swap(mut n)?
+                let before = q.count(16 + wire.GET_POOLED)
+                assert p.got[p.got.len() - 1].0 == 16 + wire.GET_POOLED
+                p.wait(mut n, 16_000)?
+                q.now = p.now
+                q.swap(mut n)?
+                q.link.send(wire.PONG, [0xc0])?
+                q.swap(mut n)?
+                assert q.count(16 + wire.GET_POOLED) == before + 1
+                // An answer that says nothing isn't a fault.
+                let g = wire.GetByHash.decode(q.got[q.got.len() - 1].1, false)?
+                assert g.hashes == [it.hash]
+                q.link.send(16 + wire.POOLED, wire.Answer { id: g.id, is_cut: false, items: [] }.encode(false))?
+                q.swap(mut n)?
+                p.link.send(wire.PONG, [0xc0])?
+                p.swap(mut n)?
+            }
+            p.wait(mut n, 1000)?
+            assert ending(mut n) == "too many questions without an answer"
+        }
+    }
+}
+
+test "transactions that nobody wants" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        for verdict in [Offered.Bad, Offered.Refused] {
+            let memory = some_chain(36, 2, 1)?
+            memory.verdict = .Some(verdict)
+            let state = std.sync.Shared.new_mutex<Memory>(move memory)
+            defer std.sync.Shared.release_mutex(move state)
+            provide { Chain.Memory(state.share()) } {
+                let (n, p) = ready_node(2)?
+                let seed: u64 = 10
+                for _ in 0..JUDGED_AT_ONCE {
+                    p.link.send(16 + wire.TRANSACTIONS, wire.encode_transactions([some_transaction(mut seed, 2)]))?
+                }
+                p.swap(mut n)?
+                if verdict == .Bad {
+                    assert ending(mut n) == "transactions that can't be right"
+                    continue
+                }
+                assert ending(mut n) == "still there" && !n.wants_bytes(1)
+                p.wait(mut n, PAUSE - 500)?
+                assert !n.wants_bytes(1)
+                p.wait(mut n, 1000)?
+                assert n.wants_bytes(1) && n.ready().len() == 1
+            }
+        }
+    }
+}
+
+test "messages with random changes" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let seed: u64 = 37
+        let memory = some_chain(37, 20, 3)?
+        memory.states.push(some_state(mut seed, 30))
+        let (root, hash) = (memory.states[0].root, memory.blocks[7].facts.hash)
+        let account = memory.states[0].slots[0].account
+        let state = std.sync.Shared.new_mutex<Memory>(move memory)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let zero: [u8; 32] = [0; 32]
+            let all: Vec<(u64, Vec<u8>)> = [
+                (16 + wire.GET_HEADERS, headers_question(1)),
+                (16 + wire.GET_BODIES, wire.GetByHash { id: 2, first: 0, hashes: [hash] }.encode(false)),
+                (16 + wire.GET_RECEIPTS, wire.GetByHash { id: 3, first: 1, hashes: [hash, hash] }.encode(true)),
+                (16 + wire.GET_POOLED, wire.GetByHash { id: 4, first: 0, hashes: [hash] }.encode(false)),
+                (16 + wire.TRANSACTIONS, wire.encode_transactions([some_transaction(mut seed, 0), some_transaction(mut seed, 4)])),
+                (16 + wire.ANNOUNCED, wire.encode_announced([wire.Announced { kind: 2, size: 100, hash }])),
+                (16 + wire.RANGE, wire.Range { earliest: 0, latest: 9, hash }.encode()),
+                (36 + wire.GET_ACCOUNTS, wire.GetAccounts { id: 5, root, from: zero, to: [0xff; 32], size: 9999 }.encode()),
+                (36 + wire.GET_SLOTS, wire.GetSlots { id: 6, root, accounts: [account], from: zero, to: hash, size: 999 }.encode()),
+                (36 + wire.GET_CODES, wire.GetCodes { id: 7, hashes: [hash], size: 9999 }.encode()),
+                (36 + wire.GET_NODES, wire.GetNodes { id: 8, root, paths: [[[0x00]], [[0x15]]], size: 9999 }.encode()),
+            ]
+            let (kept, ended) = (0u64, 0u64)
+            let (n, p) = ready_node(2)?
+            for _ in 0..600 {
+                let (id, body) = (all[next(mut seed) % all.len()].0, all[next(mut seed) % all.len()].1.clone())
+                // Mostly a right message with a few wrong bytes, and sometimes one of another kind
+                let k = next(mut seed) % all.len()
+                if next(mut seed) % 4 > 0 {
+                    id = all[k].0
+                    body = all[k].1.clone()
+                }
+                for _ in 0..next(mut seed) % 3 {
+                    let at = next(mut seed) % body.len()
+                    body[at] = (next(mut seed) & 0xff).to_u8()
+                }
+                if next(mut seed) % 8 == 0 { body.truncate(next(mut seed) % body.len()) }
+                p.link.send(id, body)?
+                p.wait(mut n, 100)?
+                if n.ready().len() == 1 {
+                    kept += 1
+                    continue
+                }
+                ended += 1
+                let why = ending(mut n)
+                assert why != "still there"
+                let (next_node, next_puppet) = ready_node(2)?
+                n = move next_node
+                p = move next_puppet
+            }
+            assert kept > 100 && ended > 100
+        }
+    }
+}

@@ -1,0 +1,151 @@
+/// Every kind of question from one node to another
+namespace net
+
+/// Asks b's node through a's, and gives the answer.
+fn Pair.ask(
+    mut p: Pair,
+    a: std.sync.Shared<std.sync.Mutex<Memory>>,
+    b: std.sync.Shared<std.sync.Mutex<Memory>>,
+    move question: Question,
+) -> Option<Reply> needs { keys.Curve, std.sys.Random } {
+    let .Some(id) = p.a.ask(1, move question) else { return .None }
+    p.pass(a, b, 1)
+    let news = heard(mut p.a)
+    if news.len() != 1 { return .None }
+    let .Some(one) = move take_at(mut news, 0) else { return .None }
+    match move one {
+        .Answer { conn: _, id: number, reply } => { if number == id { .Some(move reply) } else { .None } },
+        _ => .None,
+    }
+}
+
+priv fn headers_from(start: wire.Start, limit: u64, skip: u64, is_reverse: bool) -> Question {
+    Question.Headers(wire.GetHeaders { id: 0, start, limit, skip, is_reverse })
+}
+
+priv fn numbers_of(reply: Option<Reply>) -> Vec<u64> {
+    let .Some(.Headers(all)) = reply else { return [999_999] }
+    let out: Vec<u64> = []
+    for it in all { out.push(try { read_facts(it)?.number } catch { wire.Bad { .. } => 888_888 }) }
+    out
+}
+
+test "headers, bodies and receipts" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let chain = some_chain(11, 30, 4)?
+        let facts: Vec<Facts> = []
+        for it in chain.blocks { facts.push(it.facts) }
+        let first = first_part(chain, 0)?
+        let a = std.sync.Shared.new_mutex<Memory>(move first)
+        defer std.sync.Shared.release_mutex(move a)
+        let b = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move b)
+        let p = new_pair(3)?
+        p.pass(a, b, 2)
+        let _ = heard(mut p.a)
+
+        let hash = wire.Start.Hash(facts[10].hash)
+        assert numbers_of(p.ask(a, b, headers_from(.Number(4), 3, 0, false))) == [4, 5, 6]
+        assert numbers_of(p.ask(a, b, headers_from(.Number(4), 9, 0, true))) == [4, 3, 2, 1, 0]
+        assert numbers_of(p.ask(a, b, headers_from(hash, 3, 0, true))) == [10, 9, 8]
+        assert numbers_of(p.ask(a, b, headers_from(hash, 9, 6, false))) == [10, 17, 24]
+        assert numbers_of(p.ask(a, b, headers_from(hash, 9, 3, true))) == [10, 6, 2]
+        assert numbers_of(p.ask(a, b, headers_from(.Number(29), 5, 0, false))) == [29, 30]
+        assert numbers_of(p.ask(a, b, headers_from(.Number(31), 5, 0, false))).is_empty()
+        assert numbers_of(p.ask(a, b, headers_from(.Number(30), 5, std.u64.MAX, false))) == [30]
+        assert numbers_of(p.ask(a, b, headers_from(.Hash([7; 32]), 5, 0, false))).is_empty()
+
+        // One of the hashes means nothing there, so its body is left out.
+        let asked = [facts[1].hash, [7; 32], facts[30].hash]
+        let answer = p.ask(a, b, Question.Bodies([facts[1].hash, [7; 32], facts[30].hash]))
+        let .Some(.Bodies { bodies, roots }) = answer else { assert false }
+        assert bodies.len() == 2 && roots.len() == 2 && asked.len() == 3
+        assert facts[1].has_body(roots[0]) && facts[30].has_body(roots[1])
+
+        let hashes: Vec<[u8; 32]> = []
+        for i in 1..31 { hashes.push(facts[i].hash) }
+        let answer = p.ask(a, b, Question.Receipts { hashes: move hashes, first: 0 })
+        let .Some(.Receipts { lists, is_cut }) = answer else { assert false }
+        assert lists.len() == 30 && !is_cut
+        for i in 0..30 {
+            assert are_receipts_of(facts[i + 1], lists[i])
+            // Two blocks may both have none, and then their receipts are the same.
+            assert !are_receipts_of(facts[(i + 1) % 30 + 1], lists[i]) || lists[i] == [0xc0]
+        }
+        assert p.a.ready().len() == 1 && p.b.ready().len() == 1
+    }
+}
+
+test "a state, part by part" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let seed: u64 = 12
+        let chain = some_chain(12, 2, 1)?
+        let first = first_part(chain, 0)?
+        chain.states.push(some_state(mut seed, 400))
+        let root = chain.states[0].root
+        let accounts = copy_leaves(chain.states[0].accounts)
+        let slots: Vec<MemorySlots> = []
+        for it in chain.states[0].slots {
+            slots.push(MemorySlots { account: it.account, leaves: copy_leaves(it.leaves) })
+        }
+        let code = chain.states[0].codes[3].clone()
+        let a = std.sync.Shared.new_mutex<Memory>(move first)
+        defer std.sync.Shared.release_mutex(move a)
+        let b = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move b)
+        let p = new_pair(4)?
+        p.pass(a, b, 2)
+        let _ = heard(mut p.a)
+
+        // All accounts, in parts of about 5,000 bytes
+        let (found, parts): (Vec<wire.Leaf>, u64) = ([], 0)
+        let from: [u8; 32] = [0; 32]
+        while true {
+            let answer = p.ask(a, b, Question.Accounts { root, from, to: [0xff; 32], size: 5000 })
+            let .Some(.Accounts { leaves, has_more }) = answer else { assert false }
+            parts += 1
+            assert !leaves.is_empty()
+            found.append_move(copy_leaves(leaves))
+            if !has_more { break }
+            from = leaves[leaves.len() - 1].key
+            for i in 0..32 {
+                from[31 - i] = if from[31 - i] == 0xff { 0 } else { from[31 - i] + 1 }
+                if from[31 - i] != 0 { break }
+            }
+        }
+        assert same_leaves(found, accounts)
+        assert parts > 5
+
+        // Slots of several accounts at once, and then only a part of one
+        let (names, roots): (Vec<[u8; 32]>, Vec<[u8; 32]>) = ([], [])
+        for i in 0..5 {
+            names.push(slots[i].account)
+            roots.push(root_of(slots[i].leaves))
+        }
+        let whole = Question.Slots {
+            root, accounts: names.clone(), roots: roots.clone(), from: [0; 32], to: [0xff; 32], size: 1_000_000,
+        }
+        let .Some(.Slots { accounts: got, has_more }) = p.ask(a, b, move whole) else { assert false }
+        assert got.len() == 5 && !has_more
+        for i in 0..5 { assert same_leaves(got[i], slots[i].leaves) }
+        let short = Question.Slots { root, accounts: move names, roots: move roots, from: [0; 32], to: [0xff; 32], size: 200 }
+        let .Some(.Slots { accounts: got, has_more }) = p.ask(a, b, move short) else { assert false }
+        let last = got.len() - 1
+        assert got[last].len() < slots[last].leaves.len() == has_more
+
+        let missing: [u8; 32] = [7; 32]
+        let answer = p.ask(a, b, Question.Codes([std.crypto.keccak256(code), missing, std.crypto.keccak256(code)]))
+        let .Some(.Codes(codes)) = answer else { assert false }
+        assert codes == [.Some(code.clone()), .None, .Some(code.clone())]
+
+        // The node at the root, which is found by an empty way
+        let answer = p.ask(a, b, Question.Nodes { root, paths: [[[0x00]]], hashes: [root] })
+        let .Some(.Nodes(nodes)) = answer else { assert false }
+        assert nodes[0] is .Some(node) && std.crypto.keccak256(node) == root
+
+        // A state that isn't there
+        let answer = p.ask(a, b, Question.Accounts { root: missing, from: [0; 32], to: [0xff; 32], size: 5000 })
+        assert answer is .Some(.NoState)
+        assert p.a.ready().len() == 1 && p.b.ready().len() == 1
+    }
+}
