@@ -172,6 +172,7 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 | Beside eth-rattle 0.3.0 on a chain of 800 blocks that begins with Osaka (`tools/net_sync.py --other`) | eth-rattle fetches it from this client, and a new one of this client from eth-rattle, to the same state root. Transactions go both ways, with blobs from eth-rattle to here |
 | States for others (`tools/net_sync.py`, parts `states` and `snap`) | Whole states after blocks 800, 736 and 673 of 800, with every proof checked by `apps/peer`. eth-rattle 0.3.0 with `--sync snap` gets its state from this client |
 | A state from others, for networks that began before Osaka (`tools/snap_sync.sh`) | A million accounts, three contracts with 150,000 slots each and 20,000 with codes, from Geth 1.17.12, from eth-rattle 0.3.0 and from both, while a block comes every 0.3 to 0.4 seconds. Whole after 42 to 51 seconds, and with up to 19 times SIGKILL after 62 to 192 seconds. 13 of 13 clients had the right state, found by reading all of it again |
+| Speed of such a sync, without a network in between (`apps/syncspeed`) | 90 million accounts and slots in 278 to 358 seconds with 14 tasks, also with only 6 GB of memory. The client's own memory doesn't grow with the state. [More](NET.md#how-fast-a-large-state-comes) |
 | Finding each other, beside Geth 1.17.12 (`tools/discovery.sh`) | Three or four clients that know only one record are all connected with all in 24 of 24 ways, with discovery v4, v5 and both, over IPv4 and IPv6, after 0.5 to 6.6 seconds |
 | go-ethereum's own tests of devp2p, on a chain that begins with Osaka (`tools/devp2p.sh`) | With both kinds of discovery at one port, v4: 15 passed, v5: 10 passed. `eth`: 23 passed, 3 not possible without `eth/72`. `snap/1`: 3 passed, 2 not possible because they have values of another chain in them; Geth 1.17.12 and eth-rattle 0.3.0 give the same answers there |
 | Beside Geth 1.17 behind Lighthouse 9 on a private network (`tools/network.py`) | Comes back to the head from an empty folder in about 30 seconds, 101 blocks, with Geth as its only peer. 137 blocks compared afterwards: no difference |
@@ -181,11 +182,11 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 
 ### Next
 
-1. Speed for states as large as that of mainnet: one task does all of the writing and hashing
+1. A sync from a public network
 2. `eth/72`
 
 ### Not tested
 
 - A public network, and other clients than eth-rattle and Geth
-- A state larger than about 1.5 million values
+- A state larger than 90 million values. Mainnet has 2.1 billion
 - `eth/69` and `eth/70` with another client, IPv6 beyond one machine, speed, and long runs
