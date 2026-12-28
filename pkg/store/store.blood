@@ -23,11 +23,23 @@ const PARTIAL: u64 = 101
 /// Beyond this many nodes the trie in memory starts again from its root. A node takes 200 bytes and what its value takes.
 const MOST_NODES: u64 = 0x40_0000
 
+/// How many bytes of codes stay in memory
+const MOST_CODES: u64 = 0x1000_0000
+
+/// Settings for a client. A block that was put is on the disk, as far as the disk says so. Call `Store.rest` between blocks.
+pub fn settings() -> kv.Config { kv.Config { memtable_bytes: 0x800_0000, durability: .Ordered } }
+
 pub linear struct Store {
     priv db: kv.KvDb
     /// What is known of the trie of accounts
     priv trie: mpt.Trie
     priv head: Head
+    /// Codes that were in use lately, ready to run
+    priv codes: Map<uint.U256, evm.Code>
+    priv codes_size: u64
+    /// How much was written since the database last emptied its table in memory, and how much fits
+    priv written: u64
+    priv room: u64
     /// How many bytes of a batch that hadn't got to the disk in whole `open` has put aside. If there are any, the state
     /// may be that of the block before the last.
     pub put_aside: u64
@@ -47,7 +59,10 @@ pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fai
         it => fail it
     }
     let (head, is_whole) = try { read_head(mut db)? } catch { it => { db.close_quiet(); fail it } }
-    Store { db: move db, trie: mpt.Trie.new(head.root), head, put_aside, is_whole }
+    Store {
+        db: move db, trie: mpt.Trie.new(head.root), head, codes: Map.new(), codes_size: 0, written: 0,
+        room: config.memtable_bytes, put_aside, is_whole,
+    }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } fails { kv.Error } {
@@ -108,6 +123,34 @@ pub fn Store.slot(mut s: Store, address: uint.U256, key: uint.U256) -> uint.U256
 pub fn Store.code(mut s: Store, hash: uint.U256) -> Vec<u8> needs { std.sys.Fs } fails { kv.Error, Broken } {
     if hash == state.NO_CODE { return [] }
     s.db.get(code_key(hash))? ?? fail Broken { what: .Code }
+}
+
+/// The same, ready to run
+pub fn Store.ready_code(mut s: Store, hash: uint.U256) -> evm.Code needs { std.sys.Fs } fails { kv.Error, Broken } {
+    if s.codes.get_cloned(hash) is .Some(code) { return code }
+    let code = evm.Code.new(s.code(hash)?)
+    if code.hash != hash { fail Broken { what: .Code } }
+    if s.codes_size > MOST_CODES {
+        s.codes = Map.new()
+        s.codes_size = 0
+    }
+    s.codes_size += code.len
+    let _ = s.codes.insert(hash, code.clone())
+    code
+}
+
+/// Writes a batch: all of it, or nothing.
+priv fn Store.write(mut s: Store, batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+    s.db.write_batch(batch)?
+    s.written += batch.byte_len()
+}
+
+/// Does the database's housekeeping if it is due soon. Call it between blocks, when nobody waits: otherwise a block has to
+/// wait for it now and then.
+pub fn Store.rest(mut s: Store) needs { std.sys.Fs } fails { kv.Error } {
+    if s.written < s.room / 4 { return }
+    s.db.flush()?
+    s.written = 0
 }
 
 pub fn Store.header(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
@@ -284,7 +327,15 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
         state.Unfit { } => fail Broken { what: .Changes }
         it => fail it
     }
-    if root != to.root { fail OtherRoot { root } }
+    if root != to.root {
+        // Before a block gets the blame, the database has to show that it isn't the one that is wrong.
+        let old = s.head.root
+        let is_sound = try {
+            changes.confirm(old) { owner, m => read_node(mut s.db, owner, m)? }?
+        } catch { mpt.BadNode { } => false, it => fail it }
+        if !is_sound { fail Broken { what: .Node } }
+        fail OtherRoot { root }
+    }
     // Only now do the changes name the new roots of the slots.
     if is_new { batch.put(changes_key(to.hash), changes.encode()) }
 
@@ -315,7 +366,7 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
     }
     batch.put(number_key(to.number), to.hash.to_be_bytes())
     batch.put(head_key(), encode_head(to, s.is_whole))
-    s.db.write_batch(batch)?
+    s.write(batch)?
     s.head = to
     if trie.len() <= MOST_NODES { s.trie = move trie } else { s.trie = mpt.Trie.new(root) }
 }
@@ -328,7 +379,7 @@ pub fn Store.start_at(mut s: Store, head: Head, header: Vec<u8>) needs { std.sys
     batch.put(changes_key(head.hash), state.Changes { accounts: [], codes: [] }.encode())
     batch.put(number_key(head.number), head.hash.to_be_bytes())
     batch.put(head_key(), encode_head(head, false))
-    s.db.write_batch(batch)?
+    s.write(batch)?
     s.head = head
     s.is_whole = false
     s.trie = mpt.Trie.new(head.root)
@@ -344,19 +395,19 @@ pub fn Store.fill(mut s: Store, owner: Option<uint.U256>, parts: Vec<mpt.Seen>) 
             .Leaf { key, value } => batch.put(if owner is .Some(account) { slot_key(account, key) } else { account_key(key) }, value)
         }
     }
-    s.db.write_batch(batch)?
+    s.write(batch)?
 }
 
 /// Puts codes into a store that isn't whole.
 pub fn Store.fill_codes(mut s: Store, codes: Vec<state.NewCode>) needs { std.sys.Fs } fails { kv.Error } {
     let batch = kv.WriteBatch.new()
     for it in codes { batch.put(code_key(it.hash), it.bytes) }
-    s.db.write_batch(batch)?
+    s.write(batch)?
 }
 
 /// Tells a store that isn't whole the hash of an older block.
 pub fn Store.fill_hash(mut s: Store, number: u64, hash: uint.U256) needs { std.sys.Fs } fails { kv.Error } {
     let batch = kv.WriteBatch.new()
     batch.put(number_key(number), hash.to_be_bytes())
-    s.db.write_batch(batch)?
+    s.write(batch)?
 }

@@ -153,7 +153,9 @@ test "a wrong root changes nothing" {
 }
 
 /// Large enough that only every few blocks a table is written, and small enough that it happens
-priv const SMALL: kv.Config = kv.Config { memtable_bytes: 65536, l0_trigger: 2, l1_max_bytes: 131072 }
+priv const SMALL: kv.Config = kv.Config {
+    memtable_bytes: 65536, l0_trigger: 2, l1_max_bytes: 131072, durability: .Ordered,
+}
 
 /// How the disk fails: the power goes before or after a write, or one write fails and later ones don't
 @derive(Copy, Eq, Show)
@@ -178,6 +180,7 @@ priv fn fail_at(how: Failure, at: u64, seed: u64, blocks: u64, mut is_through: b
             for i in 0..blocks {
                 step(mut s, mut model, i, seed + 1000 * i)?
                 done = i + 1
+                if i % 2 == 1 { s.rest()? }
                 if i % 4 == 3 {
                     for _ in 0..2 { s.back()? }
                     for n in 0..2 { s.again(hash_of(i - 1 + n))? }
@@ -294,5 +297,45 @@ test "a store that isn't whole says so, and works with what it got" {
         assert !codes.is_empty() && part.examine()? == .Some("a code")
         part.fill_codes(codes)?
         assert (part.examine()? ?? "") == ""
+    }
+}
+
+/// Changes one entry of the table so that it still can be read but says something else.
+priv fn spoil(mut s: Store, table: u8, which: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let all: Vec<(Vec<u8>, Vec<u8>)> = []
+    let _ = s.db.scan_prefix_each([table]) { key, value => all.push((std.slice.to_vec(key), std.slice.to_vec(value))) }?
+    if which >= all.len() { return false }
+    let (key, value) = all[which]
+    let other = value.clone()
+    // The last byte belongs to a hash, a balance or a value, or it is the empty end of a branch. Then it is one before.
+    let at = if other[other.len() - 1] == 0x80 && other.len() > 40 { other.len() - 3 } else { other.len() - 1 }
+    other[at] ^= 1
+    s.db.put(key, other)?
+    true
+}
+
+test "a wrong database isn't the block's fault" {
+    for table in [0x41u8, 0x53, 0x61, 0x73] {
+        let broken: u64 = 0
+        for which in 0u64..12 {
+            provide { std.sys.MemFs } {
+                let model = new_model()
+                let s = Store.open("/db", kv.Config { })?
+                defer s.close_quiet()
+                for i in 0..5 { step(mut s, mut model, i, 71 + i)? }
+                // Opened again, so that no node is left in memory
+                s.trie = mpt.Trie.new(s.head.root)
+                if !spoil(mut s, table, which)? { continue }
+                let before = s.head()
+                // Some blocks don't come near what is wrong.
+                try { step(mut s, mut model, 5, 76)? } catch {
+                    Broken { .. } => { broken += 1; assert s.head() == before }
+                    OtherRoot { root } => { let _ = root; assert false }
+                    e => fail e
+                }
+            }
+        }
+        // The blocks here write slots without reading them, so a wrong one is just gone afterwards.
+        assert broken > 0 || table == 0x73
     }
 }
