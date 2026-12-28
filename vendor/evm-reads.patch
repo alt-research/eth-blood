@@ -160,37 +160,78 @@
              w.warm_up(other)
              code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
              builtin = 0
-@@ -74,7 +84,7 @@
+@@ -72,31 +82,81 @@
+     } else {
+         Ask { op: 0xf0, gas: message.gas, value: message.value, input: std.mem.take(mut message.input), ..Ask.none() }
      }
-     if first.op == 0xf0 {
+-    if first.op == 0xf0 {
++    let begun = if first.op == 0xf0 {
          let address = created_address(message.caller, w.accounts[caller].nonce - 1)
 -        if m.create(mut codes, mut w, caller, message.caller, address, move first) is .Some(ending) { return ending }
-+        if m.create(mut codes, mut w, caller, message.caller, address, move first, read)? is .Some(ending) { return ending }
++        let _ = w.get(mut codes, address, read)?
++        m.create(mut codes, mut w, caller, message.caller, address, move first)
      } else {
-         if m.call(env, mut w, caller, message.caller, message.caller, message.value, false, move first) is .Some(ending) {
-             return ending
-@@ -84,8 +94,16 @@
+-        if m.call(env, mut w, caller, message.caller, message.caller, message.value, false, move first) is .Some(ending) {
+-            return ending
++        m.call(env, mut w, caller, message.caller, message.caller, message.value, false, move first)
++    }
++    if move begun is .Some(ending) { return ending }
++    // What the machine goes on with: `Lacks` lets the top frame run, `Waits` starts what it asks for, and `Failed` ends it.
++    let next = Exit.Lacks
++    loop {
++        if m.go_on(mut codes, env, mut w, mut next) is .Some(ending) { return ending }
++        if next == .Lacks && !m.can_pay(codes, mut w) {
++            let depth = m.frames.len() - 1
++            m.frames[depth].gas = 0
++            next = .Failed
++            continue
+         }
++        w.fetch(mut codes, read)?
+     }
++}
++
++/// Runs the frames until the message has come to its end, or until something is wanted that isn't here. Then `next` says
++/// what to go on with. This knows nothing of who reads, so messages for which all is here don't pay for that.
++priv fn Machine.go_on(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut next: Exit) -> Option<Ending>
++    needs { Curves } {
++    let exit = next
++    next = .Lacks
+     loop {
          let depth = m.frames.len() - 1
-         let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w)
+-        let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w)
++        if exit == .Lacks {
++            exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w)
++            if exit == .Lacks { return .None }
++        }
          let ended: Option<Ending> = if exit == .Waits {
 -            m.start(mut codes, env, mut w)
-+            m.start(mut codes, env, mut w, read)?
++            let ended = m.start(mut codes, env, mut w, mut next)
++            if next == .Waits { return .None }
++            ended
          } else {
-+            if exit == .Lacks {
-+                if m.can_pay(codes, mut w) {
-+                    w.fetch(mut codes, read)?
-+                    continue
-+                }
-+                m.frames[depth].gas = 0
-+                exit = .Failed
-+            }
              let frame = m.frames.pop() ?? unreachable_frame()
              let ending = Ending { is_ok: exit == .Done, gas: frame.gas, output: std.mem.take(mut frame.output) }
              .Some(finish(mut codes, mut w, frame, move ending))
-@@ -97,6 +115,20 @@
+         }
+         if ended is .Some(ending) {
+-            if m.frames.is_empty() { return ending.clone() }
++            if m.frames.is_empty() { return .Some(ending.clone()) }
+             m.resume(ending)
+         }
++        exit = .Lacks
      }
  }
  
++/// Takes back what an opcode did before it came to something that isn't here, so that the same opcode can run again.
++@cold
++fn Frame.go_back(mut f: Frame, op: u8, pc: u64, sp: u64, gas: u64) {
++    f.pc = pc
++    // What it took off the stack
++    f.sp = sp + if op == 0x3c { 4 } else if op == 0x55 { 2 } else { 0 }
++    // A call has paid for its memory by now, and has written down itself what is left.
++    if op < 0xf0 || op == 0xff { f.gas = gas }
++}
++
 +/// Whether the top frame has the gas for an opcode that wants to read something. If not, the opcode fails, and what it
 +/// wants may be missing for good: a witness has only what was read.
 +priv fn Machine.can_pay(mut m: Machine, codes: Vec<Code>, mut w: World) -> bool {
@@ -208,44 +249,36 @@
  /// A frame that nothing runs. The list of frames is never empty where this is named.
  priv fn unreachable_frame() -> Frame {
      Frame {
-@@ -106,7 +138,10 @@
+@@ -106,7 +166,9 @@
  }
  
  /// Starts what the top frame asks for. If that ends at once, says how.
 -priv fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -> Option<Ending> needs { Curves } {
 +priv fn Machine.start(
-+    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World,
-+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-+) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
++    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut next: Exit,
++) -> Option<Ending> needs { Curves } {
      let depth = m.frames.len() - 1
      let me = m.frames[depth].me
      let address = m.frames[depth].address
-@@ -126,7 +161,7 @@
+@@ -121,10 +183,17 @@
+         if is_poor || nonce == std.u64.MAX || m.frames.len() > DEPTH_LIMIT {
+             return .Some(Ending { is_ok: false, gas: 0, output: [] })
+         }
++        let new = if ask.op == 0xf5 { salted_address(address, ask.salt, ask.input) } else { created_address(address, nonce) }
++        if w.find(new) == NOT_HERE {
++            // It starts again when the account is here.
++            m.waits[ask.op.to_u64()] += 1
++            m.frames[depth].ask = move ask
++            next = .Waits
++            return .None
++        }
+         let all = m.frames[depth].gas
+         ask.gas = all - all / 64
          m.frames[depth].gas = all / 64
-         let new = if ask.op == 0xf5 { salted_address(address, ask.salt, ask.input) } else { created_address(address, nonce) }
+-        let new = if ask.op == 0xf5 { salted_address(address, ask.salt, ask.input) } else { created_address(address, nonce) }
          w.set_nonce(me, nonce + 1)
--        return m.create(mut codes, mut w, me, address, new, move ask)
-+        return m.create(mut codes, mut w, me, address, new, move ask, read)?
+         return m.create(mut codes, mut w, me, address, new, move ask)
      }
-     if is_poor || m.frames.len() > DEPTH_LIMIT {
-         return .Some(Ending { is_ok: false, gas: ask.gas, output: [] })
-@@ -164,8 +199,15 @@
- /// Starts the creation of a contract. The creator's nonce went up already.
- priv fn Machine.create(
-     mut m: Machine, mut codes: Vec<Code>, mut w: World, from: u64, creator: uint.U256, address: uint.U256, move ask: Ask,
--) -> Option<Ending> {
-+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-+) -> Option<Ending> fails { E, NotGiven } {
-     let me = w.find(address)
-+    if me == NOT_HERE {
-+        // A transaction that creates isn't an opcode.
-+        if !m.frames.is_empty() { m.waits[ask.op.to_u64()] += 1 }
-+        w.fetch(mut codes, read)?
-+        me = w.find(address)
-+    }
-     w.warm_up(me)
-     if !w.is_free(me) { return .Some(failed()) }
-     let mark = w.mark()
 --- a/frame.blood
 +++ b/frame.blood
 @@ -80,4 +80,6 @@
@@ -795,22 +828,18 @@
                  let is_new = w.is_empty(heir) && !w.accounts[f.me].balance.is_zero()
                  let cost = 5000 + (if w.warm_up(heir) { COLD_ACCOUNT } else { 0 }) + if is_new { NEW_ACCOUNT } else { 0 }
                  if !pay(mut gas, cost) { break }
-@@ -495,6 +500,14 @@
+@@ -495,6 +500,10 @@
              _ => { break }
          }
      }
 +    if exit == .Failed && w.is_waiting() {
-+        // The same opcode runs again when the state is here, so what it took off the stack goes back.
-+        f.pc = pc
-+        f.sp = sp + if code[pc] == 0x3c { 4 } else if code[pc] == 0x55 { 2 } else { 0 }
-+        // A call has paid for its memory by now, and has written down itself what is left.
-+        if code[pc] < 0xf0 || code[pc] == 0xff { f.gas = gas }
++        f.go_back(code[pc], pc, sp, gas)
 +        return .Lacks
 +    }
      f.pc = pc
      f.sp = sp
      f.gas = if exit == .Failed { 0 } else { gas }
-@@ -541,6 +554,7 @@
+@@ -541,6 +550,7 @@
  priv fn store(mut w: World, me: u64, key: uint.U256, new: uint.U256, mut gas: u64) -> bool {
      if gas <= STIPEND { return false }
      let at = w.find_slot(me, key)
@@ -818,7 +847,7 @@
      let cold = if w.warm_slot(at) { COLD_SLOT } else { 0 }
      let old = w.slots[at].value
      let original = w.slots[at].original
-@@ -617,6 +631,11 @@
+@@ -617,6 +627,11 @@
      let sends = !value.is_zero()
      if op == 0xf1 && f.is_static && sends { return false }
      let at = w.find(to)
@@ -1116,7 +1145,7 @@
      World {
          accounts: [],
          account_at: std.SecureMap.with_key(key),
-@@ -100,23 +178,183 @@
+@@ -100,23 +178,186 @@
          passing: [],
          passing_at: std.SecureMap.with_key(key),
          changes: [],
@@ -1135,11 +1164,14 @@
 +/// yet is empty.
  pub fn World.find(mut w: World, address: uint.U256) -> u64 {
 -    if w.account_at.get_cloned(Address { word: address }) is .Some(at) { return at }
-+    if w.account_at.get_cloned(Address { word: address }) is .Some(at) {
-+        if w.accounts[at].is_here { return at }
-+    } else if w.is_whole {
-+        return w.add_account(address)
-+    }
++    if w.account_at.get_cloned(Address { word: address }) is .Some(at) { if w.accounts[at].is_here { return at } }
++    w.find_new(address)
++}
++
++/// The same for an account that isn't here
++@cold
++priv fn World.find_new(mut w: World, address: uint.U256) -> u64 {
++    if w.is_whole && w.account_at.get_cloned(Address { word: address }) is .None { return w.add_account(address) }
 +    w.wanted = .Some(Want.Account { address })
 +    NOT_HERE
 +}
@@ -1303,7 +1335,7 @@
  pub fn World.is_empty(w: World, at: u64) -> bool {
      w.accounts[at].nonce == 0 && w.accounts[at].code == 0 && w.accounts[at].balance.is_zero()
  }
-@@ -156,9 +394,9 @@
+@@ -156,9 +397,9 @@
      w.accounts[at].code = code
  }
  
@@ -1315,7 +1347,7 @@
  }
  
  pub fn World.start_creation(mut w: World, at: u64) {
-@@ -179,18 +417,38 @@
+@@ -179,18 +420,39 @@
      }
  }
  
@@ -1337,6 +1369,7 @@
 +    w.add_slot(account, key, true)
 +}
 +
++@cold
 +priv fn World.want_slot(mut w: World, account: u64, key: uint.U256) -> u64 {
 +    w.wanted = .Some(Want.Slot { address: w.accounts[account].address, key })
 +    NOT_HERE
@@ -1356,7 +1389,7 @@
      })
      w.accounts[account].slots = at + 1
      w.slot_at.insert(Place { account, key }, at)
-@@ -216,11 +474,16 @@
+@@ -216,11 +478,16 @@
      w.put_slot(at, value)
  }
  
@@ -1375,7 +1408,7 @@
  }
  
  pub fn World.passing(w: World, account: u64, key: uint.U256) -> uint.U256 {
-@@ -246,41 +509,63 @@
+@@ -246,41 +513,63 @@
          let last = w.changes.len() - 1
          let change = w.changes[last]
          w.changes.truncate(last)
@@ -1459,7 +1492,7 @@
  }
  
  /// Gives the logs away, and keeps none.
-@@ -289,6 +574,7 @@
+@@ -289,6 +578,7 @@
  /// Makes the world ready for another transaction, after `settle`.
  pub fn World.next_transaction(mut w: World) {
      w.turn += 1
@@ -1467,7 +1500,7 @@
      w.logs.clear()
      w.refund = 0
      w.passing.clear()
-@@ -305,4 +591,95 @@
+@@ -305,4 +595,95 @@
          next = slot.next
      }
      found

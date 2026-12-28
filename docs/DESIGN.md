@@ -49,7 +49,7 @@ evm-blood is a private repository, and the machines that build this one have no 
 
 A block starts with an empty world and gets each account, slot and code from the database when the EVM comes to it. `World.new` makes such a world. In one of `World.whole` everything is there from the start, and what isn't there is empty; tests and the first state of a network use that.
 
-`World.find` and `World.find_slot` give `NOT_HERE` for what wasn't read, and note it as a `Want`: an account, a slot, or the code with a hash. The loop in `run.blood` then leaves with `Exit.Lacks`, before it has paid for the opcode or marked anything as warm. The machine lets the caller's `read` give just that one thing and runs the same opcode again. What a caller has to know:
+`World.find` and `World.find_slot` give `NOT_HERE` for what wasn't read, and note it as a `Want`: an account, a slot, or the code with a hash. The loop in `run.blood` then leaves with `Exit.Lacks`, before it has paid for the opcode or marked anything as warm. The machine lets the caller's `read` give just that one thing and runs the same opcode again. `Machine.go_on`, the loop over the frames, knows nothing of `read`, so that messages for which all is here cost what they did before. What a caller has to know:
 
 - **Nothing is taken for empty.** If `read` fails, that error comes out. If it gives nothing, or there is nobody to read, the error is `NotGiven`. `World.undo_transaction` then undoes what the transaction has done so far. `pkg/chain` makes `NotChecked.State` out of `NotGiven`, so such a block is neither valid nor invalid.
 - **Nothing is paid or marked twice.** A call to an account with a delegation (EIP-7702) needs two accounts and two codes. It asks for all of them before it pays for the first one.

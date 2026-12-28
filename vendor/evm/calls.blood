@@ -82,37 +82,65 @@ pub fn Machine.execute(
     } else {
         Ask { op: 0xf0, gas: message.gas, value: message.value, input: std.mem.take(mut message.input), ..Ask.none() }
     }
-    if first.op == 0xf0 {
+    let begun = if first.op == 0xf0 {
         let address = created_address(message.caller, w.accounts[caller].nonce - 1)
-        if m.create(mut codes, mut w, caller, message.caller, address, move first, read)? is .Some(ending) { return ending }
+        let _ = w.get(mut codes, address, read)?
+        m.create(mut codes, mut w, caller, message.caller, address, move first)
     } else {
-        if m.call(env, mut w, caller, message.caller, message.caller, message.value, false, move first) is .Some(ending) {
-            return ending
-        }
+        m.call(env, mut w, caller, message.caller, message.caller, message.value, false, move first)
     }
+    if move begun is .Some(ending) { return ending }
+    // What the machine goes on with: `Lacks` lets the top frame run, `Waits` starts what it asks for, and `Failed` ends it.
+    let next = Exit.Lacks
+    loop {
+        if m.go_on(mut codes, env, mut w, mut next) is .Some(ending) { return ending }
+        if next == .Lacks && !m.can_pay(codes, mut w) {
+            let depth = m.frames.len() - 1
+            m.frames[depth].gas = 0
+            next = .Failed
+            continue
+        }
+        w.fetch(mut codes, read)?
+    }
+}
+
+/// Runs the frames until the message has come to its end, or until something is wanted that isn't here. Then `next` says
+/// what to go on with. This knows nothing of who reads, so messages for which all is here don't pay for that.
+priv fn Machine.go_on(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut next: Exit) -> Option<Ending>
+    needs { Curves } {
+    let exit = next
+    next = .Lacks
     loop {
         let depth = m.frames.len() - 1
-        let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w)
+        if exit == .Lacks {
+            exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w)
+            if exit == .Lacks { return .None }
+        }
         let ended: Option<Ending> = if exit == .Waits {
-            m.start(mut codes, env, mut w, read)?
+            let ended = m.start(mut codes, env, mut w, mut next)
+            if next == .Waits { return .None }
+            ended
         } else {
-            if exit == .Lacks {
-                if m.can_pay(codes, mut w) {
-                    w.fetch(mut codes, read)?
-                    continue
-                }
-                m.frames[depth].gas = 0
-                exit = .Failed
-            }
             let frame = m.frames.pop() ?? unreachable_frame()
             let ending = Ending { is_ok: exit == .Done, gas: frame.gas, output: std.mem.take(mut frame.output) }
             .Some(finish(mut codes, mut w, frame, move ending))
         }
         if ended is .Some(ending) {
-            if m.frames.is_empty() { return ending.clone() }
+            if m.frames.is_empty() { return .Some(ending.clone()) }
             m.resume(ending)
         }
+        exit = .Lacks
     }
+}
+
+/// Takes back what an opcode did before it came to something that isn't here, so that the same opcode can run again.
+@cold
+fn Frame.go_back(mut f: Frame, op: u8, pc: u64, sp: u64, gas: u64) {
+    f.pc = pc
+    // What it took off the stack
+    f.sp = sp + if op == 0x3c { 4 } else if op == 0x55 { 2 } else { 0 }
+    // A call has paid for its memory by now, and has written down itself what is left.
+    if op < 0xf0 || op == 0xff { f.gas = gas }
 }
 
 /// Whether the top frame has the gas for an opcode that wants to read something. If not, the opcode fails, and what it
@@ -139,9 +167,8 @@ priv fn unreachable_frame() -> Frame {
 
 /// Starts what the top frame asks for. If that ends at once, says how.
 priv fn Machine.start(
-    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World,
-    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
+    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut next: Exit,
+) -> Option<Ending> needs { Curves } {
     let depth = m.frames.len() - 1
     let me = m.frames[depth].me
     let address = m.frames[depth].address
@@ -156,12 +183,19 @@ priv fn Machine.start(
         if is_poor || nonce == std.u64.MAX || m.frames.len() > DEPTH_LIMIT {
             return .Some(Ending { is_ok: false, gas: 0, output: [] })
         }
+        let new = if ask.op == 0xf5 { salted_address(address, ask.salt, ask.input) } else { created_address(address, nonce) }
+        if w.find(new) == NOT_HERE {
+            // It starts again when the account is here.
+            m.waits[ask.op.to_u64()] += 1
+            m.frames[depth].ask = move ask
+            next = .Waits
+            return .None
+        }
         let all = m.frames[depth].gas
         ask.gas = all - all / 64
         m.frames[depth].gas = all / 64
-        let new = if ask.op == 0xf5 { salted_address(address, ask.salt, ask.input) } else { created_address(address, nonce) }
         w.set_nonce(me, nonce + 1)
-        return m.create(mut codes, mut w, me, address, new, move ask, read)?
+        return m.create(mut codes, mut w, me, address, new, move ask)
     }
     if is_poor || m.frames.len() > DEPTH_LIMIT {
         return .Some(Ending { is_ok: false, gas: ask.gas, output: [] })
@@ -199,15 +233,8 @@ priv fn Machine.call(
 /// Starts the creation of a contract. The creator's nonce went up already.
 priv fn Machine.create(
     mut m: Machine, mut codes: Vec<Code>, mut w: World, from: u64, creator: uint.U256, address: uint.U256, move ask: Ask,
-    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-) -> Option<Ending> fails { E, NotGiven } {
+) -> Option<Ending> {
     let me = w.find(address)
-    if me == NOT_HERE {
-        // A transaction that creates isn't an opcode.
-        if !m.frames.is_empty() { m.waits[ask.op.to_u64()] += 1 }
-        w.fetch(mut codes, read)?
-        me = w.find(address)
-    }
     w.warm_up(me)
     if !w.is_free(me) { return .Some(failed()) }
     let mark = w.mark()
