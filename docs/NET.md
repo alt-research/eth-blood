@@ -135,7 +135,7 @@ Where a run begins, some nodes have leaves in the run before. They go into the b
 
 **When the head moves on**, others forget old states after 128 blocks. When the pivot is 112 blocks behind the head, or isn't in the chain anymore, a newer one takes its place. Answers for the old one don't count from then on, but ranges that are whole already stay.
 
-**Whom it asks.** The node that will probably be done first, by how fast it was so far, with at most 4 questions for each and 32 in all. Who answers fast gets asked for more at once, up to 512 KiB, and who gives only crumbs counts as slow. One that has nothing for this state rests for 5 seconds, or until the pivot moves. One that lies has to go at once: a wrong proof, a gap, a value too many, or a range that ends too early. So does one that leaves three questions in a row without an answer, each for 15 seconds.
+**Whom it asks.** The node that will probably be done first, by how fast it was so far, with at most 4 questions for each and 32 in all. Who answers fast gets asked for more at once, up to 512 KiB, and who gives only crumbs counts as slow. One that has nothing for this state rests for 5 seconds, or until the pivot moves. One that lies has to go at once: a wrong proof, a gap, a value too many, or a range that ends too early. There is one exception. A list of slots without a proof says that it is whole. Geth 1.17.12 sometimes gives such a list with slots missing. From its code, that happens when a block comes in while it reads. So this client drops that list and all after it, uses the lists before it, each of which has the right root, and asks again. Ten of them in a row end the connection, or more than a fifth of all: if every second list is wrong, that is after 12 of them, at most 6 MB. So does one that leaves three questions in a row without an answer, each for 15 seconds.
 
 **Meanwhile** the store has a mark of its own, which a kill doesn't take away. With it, no block runs, the pool is empty, questions about the state get an error, and other nodes get no states. `--sync blocks` refuses such a folder.
 
@@ -143,7 +143,22 @@ Where a run begins, some nodes have leaves in the run before. They go into the b
 
 **`snap/2`** (EIP-8189), which comes with Amsterdam, gives the access lists of blocks instead of nodes of tries. Then the fourth phase would become the second: bring the leaves to one state with the access lists of the blocks in between, and only then make the tries. The other phases stay.
 
-@@SPEED@@
+#### How fast a large state comes
+
+`apps/syncspeed` has nodes in its own process, so there is no network between them. They read a state from one folder, and the sync puts it into another. Measured on 28 December 2026 on a machine with 32 threads and other work, with 14 tasks at the lowest priority. Values are accounts and slots, four slots for each account:
+
+| Values | Fill | Values a second | Own memory at the end | On the disk | Last look |
+|---|---|---|---|---|---|
+| 5.0 million | 16 s | 304,000 | 0.9 GB | 0.8 GB | 2.6 s |
+| 25.0 million | 71 s | 350,000 | 1.4 GB | 3.8 GB | 8.8 s |
+| 90.0 million | 358 s | 252,000 | 1.6 GB | 14 GB | 37 s |
+| 90.0 million, with 6 GB of memory for everything, files included | 278 s | 323,000 | 1.7 GB | 14 GB | 37 s |
+
+With 25 million, making the files was the limit, and with 90 million the nodes that were asked. The one task with the sync needs 2.6 µs for a value, and one file maker takes about 40 MB a second. While other work kept 120 to 220 threads busy, 25 million took up to 172 s. Ten times SIGKILL in one fill of 25 million left a state that was whole after 49 healed nodes.
+
+*Healing.* While 25 million values came, 900 blocks changed 8,900 nodes each, a few more than a block on mainnet does. Then 2.4 million nodes had to be healed. That took 149 s, and the nodes that were asked were the limit again. When one task did all the reading, it took 437 s.
+
+*Mainnet* has 2.13 billion values, by the sync of eth-rattle. By these numbers the fill would take 1.7 to 2.4 hours, healing 3 to 10 minutes and the last look 15 to 25 minutes, with 330 GB on the disk. For that the others have to give 13 to 18 MB a second. Nobody has tried it.
 
 What it doesn't do yet:
 
