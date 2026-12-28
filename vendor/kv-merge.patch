@@ -1,0 +1,2865 @@
+--- a/backing.blood
++++ b/backing.blood
+@@ -70,28 +70,6 @@
+     backing_from_pread(move fd, len)
+ }
+ 
+-/// Map `b`'s open descriptor read-only via [[backing_map_same_fd]] (re-statting it through
+-/// `std.sys.Fs.stat_fd` so a file shrunk or extended since open fails `Error.Corrupt`), then
+-/// always close `b`.
+-priv fn map_validated(move b: TableBacking) -> TableBacking needs { std.sys.Fs } fails { Error } {
+-    let mapped: std.Result<TableBacking, Error> = try {
+-        std.Result.Ok { value: backing_map_same_fd(b)? }
+-    } catch { e => std.Result.Err { error: e } }
+-    match move mapped {
+-        .Err(error) => { let _ = (try backing_close(move b)).ok(); fail error }
+-        .Ok(value) => backing_with_fd(move value, move b)
+-    }
+-}
+-
+-/// The map of `made` with the open file of `from`: the index and the filter come from the map, and blocks from the file.
+-priv fn backing_with_fd(move made: TableBacking, move from: TableBacking) -> TableBacking needs { std.sys.Fs } {
+-    let TableBacking { kind, map, fd: none, len, bytes } = move made
+-    let TableBacking { map: empty, fd, .. } = move from
+-    let _ = (try empty.close()).ok()
+-    kv_fd_close_quiet(move none)
+-    TableBacking { kind, map, fd: move fd, len, bytes }
+-}
+-
+ /// Maps the file `b`'s descriptor already names, read-only, leaving `b` open: the map covers the
+ /// very file that was validated, never whatever a path names now.
+ priv fn backing_map_same_fd(b: TableBacking) -> TableBacking needs { std.sys.Fs } fails { Error } {
+@@ -165,13 +143,15 @@
+         backing_read_exact_slice(b, off, len, mut dst)?
+         return
+     }
+-    backing_pread(b, off, len, mut dst)?
++    match b.fd {
++        .Some(fd) => fd_read_exact(fd, backing_len(b), off, len, mut dst)?
++        .None => { dst.clear(); fail if fits_to(backing_len(b), off, len) { Error.Io } else { Error.Corrupt } }
++    }
+ }
+ 
+-/// The same, but always with the open file
+-priv fn backing_pread(b: TableBacking, off: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
++/// The same from an open file of `total` bytes
++priv fn fd_read_exact(fd: std.os.Fd, total: u64, off: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+     errdefer dst.clear()
+-    let total: u64 = backing_len(b)
+     if !fits_to(total, off, len) { fail Error.Corrupt }
+     dst.clear()
+     if len == 0u64 { return }
+@@ -179,10 +159,7 @@
+     let got: u64 = 0u64
+     while got < len {
+         let before: u64 = dst.len()
+-        let n: u64 = match b.fd {
+-            .Some(fd) => try { std.sys.Fs.read_at(fd, off + got, len - got, mut dst)? } catch { _ => fail Error.Io }
+-            .None => fail Error.Io
+-        }
++        let n: u64 = try { std.sys.Fs.read_at(fd, off + got, len - got, mut dst)? } catch { _ => fail Error.Io }
+         if n == 0u64 || n > len - got || dst.len() != before + n { fail Error.Corrupt }
+         got = got + n
+     }
+--- a/beside.blood
++++ b/beside.blood
+@@ -0,0 +1,662 @@
++/// Flushes and merges whose work is done beside the database. Reads and writes wait only for the short moments between, which take
++/// no longer if the files are larger. The caller has the database behind a lock and does the steps in this order:
++///
++///   a flush:  begin_flush, with the lock;  NewLog.make, without;  put_aside, with;  FlushJob.run, without
++///   a merge:  begin_merge, with the lock;  MergeJob.run, without
++///   and then the change that comes of it:  stage, with the lock;  Change.commit, without;  install, with;  Change.finish, without
++///
++/// One flush and one merge may be under way at the same time, each in a task of its own. But from `stage` to `install` there may be
++/// only one change, since each writes the whole list of files: the caller has a second lock for this. Whatever was begun has to be
++/// brought to its end. A fault on the way travels with the change, and `finish` fails with it.
++///
++/// While a flush is under way, the table in memory that it writes is put aside, and nothing in it changes anymore. What is
++/// written meanwhile goes into a new table and a new log. The older log is on the disk by then. Opening finds the newer one by itself: its
++/// header says that it begins right after the last entry of the older one. The list of files names the older one until its entries
++/// are in a file.
++///
++/// The list that a change writes says how far the log goes only up to where it was surely on the disk. So nobody has to sync the log
++/// for a merge.
++namespace kv
++
++/// How far a flush or a merge may go beyond what it was begun with, in numbers for files
++priv const SPARE_IDS: u64 = 16u64
++/// The most files of level 0 that one merge takes. The oldest ones go first.
++priv const MOST_L0_AT_ONCE: u64 = 8u64
++
++/// The log for what comes after a flush, while it is being made
++pub linear struct NewLog {
++    priv dir: str,
++    priv id: u32,
++    priv checksum: ChecksumKind,
++    /// The older log, and how far it had been written when this began. That much is on the disk after `make`.
++    priv old_id: u32,
++    priv old_len: u64,
++    priv old_seq: u64,
++    /// Whether an earlier flush has already put a table aside, and failed after that
++    priv is_again: bool,
++    priv writer: Option<WalWriter>,
++    /// The older log couldn't be synced. Nobody may trust it anymore.
++    priv is_old_bad: bool,
++    priv fault: Option<Error>,
++}
++
++/// A flush, without the database
++pub linear struct FlushJob {
++    priv dir: str,
++    priv opts: Config,
++    priv mem: std.sync.Shared<MemTable>,
++    priv end: FlushEnd,
++    priv ids: IdRange,
++}
++
++@derive(Copy)
++priv struct FlushEnd { priv seq: u64, priv wal_id: u32 }
++
++@derive(Copy)
++priv struct IdRange { priv first: u32, priv end: u32 }
++
++/// A merge, without the database
++pub linear struct MergeJob {
++    priv dir: str,
++    priv opts: Config,
++    /// The files that go in, those of the upper level first
++    priv inputs: Vec<SstFileMeta>,
++    priv dst_level: u8,
++    priv oldest_snap: u64,
++    priv is_bottom: bool,
++    /// The file can go down as it is.
++    priv is_move: bool,
++    /// The files may go down as they are, if they are still what the flushes wrote.
++    priv is_run: bool,
++    priv ids: IdRange,
++}
++
++/// What a flush or a merge changes: some files go, and others come.
++pub linear struct Change {
++    priv dir: str,
++    /// Files that go, or that change their level
++    priv gone: Vec<u32>,
++    priv made: Vec<SstFileMeta>,
++    /// New files that take the place of an old one: the new number and the old one
++    priv places: Vec<(u32, u32)>,
++    priv made_blobs: Vec<BlobFileMeta>,
++    /// The new files for scans, and the same for lookups. After `install` the old ones.
++    priv tables: Vec<OpenTable>,
++    priv blobs: Vec<OpenBlob>,
++    priv look_tables: Vec<LookTable>,
++    priv look_blobs: Vec<LookBlob>,
++    /// The set of files for lookups: at first the one before the change, then the one after it, and after `install` the one before again
++    priv files: Option<std.sync.Shared<Files>>,
++    /// The list of files with the change. After `install` the old one.
++    priv list: ManifestState,
++    /// The table in memory that is in a file now
++    priv mem: Option<std.sync.Shared<MemTable>>,
++    priv flush: Option<FlushEnd>,
++    /// Logs that nobody needs anymore
++    priv logs: Vec<u32>,
++    priv is_merge: bool,
++    priv is_staged: bool,
++    /// The list may be on the disk or not. Nothing can be removed then.
++    priv is_unclear: bool,
++    priv is_done: bool,
++    priv fault: Option<Error>,
++}
++
++fn Change.new(move dir: str) -> Change {
++    Change {
++        dir, gone: Vec.new<u32>(), made: Vec.new<SstFileMeta>(), places: Vec.new<(u32, u32)>(), made_blobs: Vec.new<BlobFileMeta>(),
++        tables: Vec.new_linear<OpenTable>(), blobs: Vec.new_linear<OpenBlob>(),
++        look_tables: Vec.new_linear<LookTable>(), look_blobs: Vec.new_linear<LookBlob>(),
++        files: Option<std.sync.Shared<Files>>.None, list: ManifestState.empty(), mem: Option<std.sync.Shared<MemTable>>.None,
++        flush: Option<FlushEnd>.None, logs: Vec.new<u32>(), is_merge: false, is_staged: false, is_unclear: false, is_done: false, fault: Option<Error>.None,
++    }
++}
++
++/// A state of the list with nothing in it, that gives out only these numbers
++fn plan_with(ids: IdRange) -> ManifestState {
++    let st: ManifestState = ManifestState.empty()
++    st.next_file_id = ids.first
++    st
++}
++
++/// Takes so many numbers for files out of the list's, so that somebody can use them without the database.
++fn ManifestState.reserve(mut st: ManifestState, count: u64) -> IdRange fails { Error } {
++    let first: u32 = st.next_file_id
++    if count >= 0xffff_ffffu64 - first.to_u64() { fail Error.Exhausted }
++    st.next_file_id = first + count.to_u32()
++    IdRange { first, end: st.next_file_id }
++}
++
++/// Syncs a log by its path. What was written before is on the disk then.
++priv fn sync_log(path: str) needs { std.sys.Fs } fails { Error } {
++    let OpenedRegular { fd, .. } = fs_open_rw_nofollow(path, true, Option<std.sys.FileId>.None)?
++    let synced: std.Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
++    kv_fd_close_quiet(Option.Some { value: move fd })
++    if synced.is_err() { fail Error.Io }
++}
++
++// ---- a flush
++
++/// Begins a flush. None if there is nothing in memory, or if one is under way already.
++pub fn KvDb.begin_flush(mut db: KvDb) -> Option<NewLog> fails { Error } {
++    if db.wal.is_poisoned() { fail Error.Poisoned }
++    let is_again: bool = db.aside is .Some(_)
++    if db.is_flushing || (!is_again && db.mem.is_empty()) { return Option<NewLog>.None }
++    let id: u32 = if is_again { 0u32 } else { db.manifest.alloc_id()? }
++    db.is_flushing = true
++    Option.Some { value: NewLog {
++        dir: db.dir.clone(), id, checksum: db.opts.checksum, old_id: db.wal.id(), old_len: db.wal.written_bytes,
++        old_seq: db.manifest.next_seq - 1u64, is_again,
++        writer: Option<WalWriter>.None, is_old_bad: false, fault: Option<Error>.None,
++    } }
++}
++
++/// Syncs the older log, and makes the new one, whose header names the older one. As long as nothing is in it, it is as if it weren't there.
++pub fn NewLog.make(mut l: NewLog) needs { std.sys.Fs } {
++    if l.is_again { return }
++    if (try sync_log(wal_file_path(l.dir, l.old_id))) is .Err(error) {
++        l.is_old_bad = true
++        l.fault = Option.Some { value: error }
++        return
++    }
++    let path: str = wal_file_path(l.dir, l.id)
++    let header: Vec<u8> = wal_encode_next_header(l.id, l.old_id)
++    try {
++        fs_write_durable(path, header.view_of())?
++        let none: Option<WalWriter> = std.mem.replace(mut l.writer, Option.Some { value: kv.internal.wal_open(path, l.id, l.checksum, WAL_SEG_HEADER_LEN)? })
++        if move none is .Some(w) { let _ = (try w.close()).ok() }
++    } catch { error => l.fault = Option.Some { value: error } }
++}
++
++/// Puts the table in memory aside and begins the new log. From here on the database can take new entries while `run` writes the old ones.
++pub fn KvDb.put_aside(mut db: KvDb, move l: NewLog) -> FlushJob needs { std.sys.Fs } fails { Error } {
++    let NewLog { id, old_id, old_len, old_seq, is_again, writer, is_old_bad, fault, .. } = move l
++    if !is_again {
++        let ready: std.Result<(), Error> = try {
++            if is_old_bad { db.wal.distrust() }
++            if fault is .Some(error) { fail error }
++            if db.wal.is_poisoned() || db.wal.id() != old_id { fail Error.Poisoned }
++            // Only what has come since `make` and wasn't synced by whoever wrote it. If this fails, the log is poisoned, and no new one
++            // may begin.
++            if db.wal.written_bytes != old_len && db.wal.is_ahead() || db.wal.pending_buf.len() > 0u64 || db.wal.untruncated_tail {
++                db.wal.sync_stable()?
++                old_seq = db.manifest.next_seq - 1u64
++            }
++            if writer is .None { fail Error.Io }
++        }
++        if ready is .Err(error) {
++            if move writer is .Some(w) { let _ = (try w.close()).ok() }
++            if id != 0u32 { fs_remove_quiet(wal_file_path(db.dir, id)) }
++            db.is_flushing = false
++            fail error
++        }
++        if move writer is .Some(w) { WalWriter.take_over(mut db.wal, move w) }
++        let full: std.sync.Shared<MemTable> = std.sync.Shared.new(std.mem.replace(mut db.mem, MemTable.new()))
++        if move std.mem.replace(mut db.aside, Option.Some { value: full }) is .Some(m) { std.sync.Shared.release(move m) }
++        db.aside_seq = db.manifest.next_seq - 1u64
++        db.sure_seq = std.num.max(db.sure_seq, old_seq)
++    } else if move writer is .Some(w) {
++        let _ = (try w.close()).ok()
++    }
++    let .Some(m) = db.aside else { db.is_flushing = false; fail Error.Usage }
++    let size: u64 = std.sync.Shared.with(m) { t => t.byte_size() }
++    // Any number that isn't used is lost, and there are enough of them.
++    match (try db.manifest.reserve(SPARE_IDS + 2u64 * (size / db.opts.blob_file_max_bytes))) {
++        .Ok(ids) => FlushJob {
++            dir: db.dir.clone(), opts: db.opts, mem: std.sync.Shared.share(m), end: FlushEnd { seq: db.aside_seq, wal_id: db.wal.id() }, ids,
++        }
++        .Err(error) => { db.is_flushing = false; fail error }
++    }
++}
++
++/// Writes the table to a file of level 0.
++pub fn FlushJob.run(move j: FlushJob) -> Change needs { std.sys.Fs } {
++    let FlushJob { dir, opts, mem, end, ids } = move j
++    let c: Change = Change.new(dir.clone())
++    let plan: ManifestState = plan_with(ids)
++    let made: std.Result<(SstFileMeta, OpenTable, Vec<OpenBlob>), Error> = std.sync.Shared.with(mem) { m =>
++        try flush_mem_to_level(dir, opts, m, mut plan, 0u8)
++    }
++    match move made {
++        .Ok((fm, table, blobs)) => {
++            c.made.push(move fm)
++            c.made_blobs = std.mem.replace(mut plan.blobs, Vec.new<BlobFileMeta>())
++            let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
++            tables.push_linear(move table)
++            if plan.next_file_id > ids.end { c.fault = Option.Some { value: Error.Exhausted } }
++            c.take_new(opts.verify_on_open, move tables, move blobs)
++        }
++        .Err(error) => c.fault = Option.Some { value: error }
++    }
++    c.flush = Option.Some { value: end }
++    std.sync.Shared.release(move mem)
++    c
++}
++
++/// Maps the new files twice: once for scans, and once with the open file for lookups.
++fn Change.take_new(mut c: Change, verify: VerifyMode, move tables: Vec<OpenTable>, move blobs: Vec<OpenBlob>)
++    needs { std.sys.Fs } {
++    for t in move tables {
++        match move (try table_maps(t, verify)) {
++            .Ok((scan, meta, look)) => {
++                let (a, b) = table_pair(move t, move scan, meta, move look)
++                c.tables.push_linear(move a)
++                c.look_tables.push_linear(move b)
++            }
++            .Err(error) => { c.tables.push_linear(move t); c.fault = Option.Some { value: error } }
++        }
++    }
++    for b in move blobs {
++        match move (try backing_map_same_fd(b.backing)) {
++            .Ok(map) => {
++                c.blobs.push_linear(OpenBlob { id: b.id, backing: move map, seal: b.seal })
++                c.look_blobs.push_linear(LookBlob { id: b.id, file: std.sync.Mutex.new(move b.backing) })
++            }
++            .Err(error) => { c.blobs.push_linear(move b); c.fault = Option.Some { value: error } }
++        }
++    }
++}
++
++/// Two maps of a file: a verified one, and one more
++priv fn table_maps(t: OpenTable, verify: VerifyMode) -> (TableBacking, TableMeta, TableBacking) needs { std.sys.Fs } fails { Error } {
++    let (scan, meta) = remap_table_backing(t.backing, t.meta, verify)?
++    match move (try backing_map_same_fd(t.backing)) {
++        .Ok(look) => (scan, meta, look)
++        .Err(error) => { let _ = (try backing_close(move scan)).ok(); fail error }
++    }
++}
++
++/// One table with the first map for scans, and one with the second map, its index in memory and the open file for lookups
++priv fn table_pair(move t: OpenTable, move scan: TableBacking, meta: TableMeta, move look: TableBacking) -> (OpenTable, LookTable) needs { std.sys.Fs } {
++    let first: OpenTable = OpenTable { id: t.id, backing: move scan, meta, shape: t.shape, bit_off: 0u64 }
++    (first, LookTable.new(move t, meta, move look))
++}
++
++// ---- a merge
++
++/// Which files to merge next. Of level 0 it takes only the oldest ones, so that a merge doesn't grow with how far they are behind.
++priv fn pick_beside(st: ManifestState, opts: Config) -> Option<CompactPick> {
++    let .Some(pick) = pick_level_compaction(st, opts) else { return Option<CompactPick>.None }
++    if pick.src_level != 0u64 || pick.src_ids.len() <= MOST_L0_AT_ONCE { return Option.Some { value: pick } }
++    pick.src_ids.truncate(MOST_L0_AT_ONCE)
++    let (lo, hi) = bounds_of_files(st.levels[0u64].view_of(), pick.src_ids.view_of())
++    pick.dst_ids = overlapping_ids(st.levels[1u64].view_of(), lo.view_of(), hi.view_of())
++    pick.min_key = lo
++    pick.max_key = hi
++    Option.Some { value: pick }
++}
++
++/// How many bytes the table in memory has, and the one that was put aside
++pub fn KvDb.fill(db: KvDb) -> (u64, u64) {
++    (db.mem.byte_size(), if db.aside is .Some(m) { std.sync.Shared.with(m) { t => t.byte_size() } } else { 0u64 })
++}
++
++/// How many files of level 0 wait to be merged. Each lookup may have to look into all of them.
++pub fn KvDb.waiting_files(db: KvDb) -> u64 { db.manifest.levels[0u64].len() }
++
++/// Begins a merge. None if none is due, or if one is under way already.
++pub fn KvDb.begin_merge(mut db: KvDb) -> Option<MergeJob> fails { Error } {
++    if db.wal.is_poisoned() { fail Error.Poisoned }
++    if db.is_merging { return Option<MergeJob>.None }
++    let .Some(pick) = pick_beside(db.manifest, db.opts) else { return Option<MergeJob>.None }
++    let inputs: Vec<SstFileMeta> = Vec.new<SstFileMeta>()
++    let size: u64 = 0u64
++    let is_run: bool = pick.src_level == 0u64 && pick.dst_ids.len() == 0u64
++    for (l, ids) in [(pick.src_level, pick.src_ids.clone()), (pick.dst_level, pick.dst_ids.clone())] {
++        for i: u64 in 0u64..db.manifest.levels[l].len() {
++            let m: SstFileMeta = db.manifest.levels[l][i]
++            if !id_in_slice(ids.view_of(), m.id) { continue }
++            size = sat_add_u64(size, m.file_size)
++            if is_run {
++                // They have to be one after the other, each with other keys than those before.
++                let follows: bool = inputs.is_empty()
++                    || std.bytes.cmp(inputs[inputs.len() - 1u64].max_key.view_of(), m.min_key.view_of()) is std.Ordering.Less
++                let slot: u64 = lookup_table_slot(db.tables.view_linear(), db.slots, m.id)?
++                is_run = follows && db.tables[slot].shape is FlushShape.IncreasingPuts
++            }
++            inputs.push(dup_sst_meta(m))
++        }
++    }
++    let (lo, hi) = bounds_of_all_files(inputs.view_of())
++    let ids: IdRange = db.manifest.reserve(SPARE_IDS + inputs.len() + 8u64 * (size / db.opts.target_file_bytes))?
++    db.is_merging = true
++    db.merging_to = Option.Some { value: (pick.dst_level.to_u8(), KeyRange { first: owned_vec(lo.view_of()), last: owned_vec(hi.view_of()) }) }
++    Option.Some { value: MergeJob {
++        dir: db.dir.clone(), opts: db.opts, dst_level: pick.dst_level.to_u8(), oldest_snap: oldest_snap_seq(db),
++        is_bottom: is_bottom_for_range(db.manifest, pick.dst_level, lo.view_of(), hi.view_of()),
++        is_move: pick.src_level >= 1u64 && pick.dst_ids.len() == 0u64 && (pick.src_level >= 3u64 || pick.dst_level < 3u64),
++        is_run, inputs, ids,
++    } }
++}
++
++/// Opens the files of a merge for itself, so that it needs nothing of the database.
++fn open_inputs(dir: str, inputs: [SstFileMeta]) -> Vec<OpenTable> needs { std.sys.Fs } fails { Error } {
++    let out: Vec<OpenTable> = Vec.new_linear<OpenTable>()
++    let opened: std.Result<(), Error> = try {
++        for i: u64 in 0u64..inputs.len {
++            let raw: TableBacking = open_pread_backing(sst_file_path(dir, inputs[i].id))?
++            match (try sst_validate_backing(raw, VerifyMode.Fast)) {
++                .Ok(meta) => out.push_linear(OpenTable { id: inputs[i].id, backing: move raw, meta, bit_off: 0u64 })
++                .Err(error) => { let _ = (try backing_close(move raw)).ok(); fail error }
++            }
++            if !std.crypto.ct_eq(out[i].meta.seal, inputs[i].seal) { fail Error.Corrupt }
++        }
++    }
++    if opened is .Err(error) { close_all_tables(move out); fail error }
++    out
++}
++
++/// Whether the files are still what the flushes wrote, all of their bytes
++priv fn are_whole(tables: [OpenTable], inputs: [SstFileMeta]) -> bool needs { std.sys.Fs } fails { Error } {
++    for i: u64 in 0u64..inputs.len {
++        if !std.crypto.ct_eq(sst_validate_backing(tables[i].backing, VerifyMode.Full)?.seal, inputs[i].seal) { return false }
++    }
++    true
++}
++
++/// Writes the files of the next level.
++pub fn MergeJob.run(move j: MergeJob) -> Change needs { std.sys.Fs } {
++    let MergeJob { dir, opts, inputs, dst_level, oldest_snap, is_bottom, is_move, is_run, ids } = move j
++    let c: Change = Change.new(dir.clone())
++    c.is_merge = true
++    let names: Vec<u32> = Vec.new<u32>()
++    for i: u64 in 0u64..inputs.len() { names.push(inputs[i].id) }
++    try {
++        if !is_move {
++            let tables: Vec<OpenTable> = open_inputs(dir, inputs.view_of())?
++            defer close_all_tables(move tables)
++            if is_run && !are_whole(tables.view_linear(), inputs.view_of())? { fail Error.Corrupt }
++            if !is_run {
++                let plan: ManifestState = plan_with(ids)
++                let (metas, new) = merge_tables_into(
++                    dir, opts, mut plan, tables.view_linear(), names.view_of(), dst_level, oldest_snap, is_bottom,
++                )?
++                c.made = metas
++                if plan.next_file_id > ids.end { c.fault = Option.Some { value: Error.Exhausted } }
++                c.take_new(opts.verify_on_open, move new, Vec.new_linear<OpenBlob>())
++            }
++        }
++        if is_move || is_run {
++            for i: u64 in 0u64..inputs.len() {
++                let m: SstFileMeta = dup_sst_meta(inputs[i])
++                m.level = dst_level
++                c.made.push(move m)
++            }
++        }
++    } catch { error => c.fault = Option.Some { value: error } }
++    c.gone = names
++    c
++}
++
++// ---- the change
++
++/// The file whose place a new one takes, or 0
++priv fn Change.old_of(c: Change, id: u32) -> u32 {
++    for i: u64 in 0u64..c.places.len() { if c.places[i].0 == id { return c.places[i].1 } }
++    0u32
++}
++
++/// Whether a file only goes to another level
++priv fn Change.is_kept(c: Change, id: u32) -> bool {
++    for i: u64 in 0u64..c.made.len() { if c.made[i].id == id { return true } }
++    false
++}
++
++/// Makes the list of files with this change. No other change may be staged until this one is installed.
++pub fn KvDb.stage(mut db: KvDb, mut c: Change) needs { std.sys.Fs } {
++    if c.fault is .Some(_) || c.gone.is_empty() && c.made.is_empty() && c.flush is .None { return }
++    if db.is_staged { c.fault = Option.Some { value: Error.Usage }; return }
++    if db.wal.is_poisoned() { c.fault = Option.Some { value: Error.Poisoned }; return }
++    let next: ManifestState = dup_manifest(db.manifest)
++    let touched: [bool; 5] = [false; 5]
++    if c.gone.len() > 0u64 {
++        for l: u64 in 0u64..NUM_LEVELS {
++            let old: Vec<SstFileMeta> = std.mem.replace(mut next.levels[l], Vec.new<SstFileMeta>())
++            for m in move old {
++                if !id_in_slice(c.gone.view_of(), m.id) { next.levels[l].push(move m); continue }
++                for i: u64 in 0u64..c.made.len() { if c.old_of(c.made[i].id) == m.id { next.levels[l].push(dup_sst_meta(c.made[i])) } }
++            }
++        }
++    }
++    for i: u64 in 0u64..c.made.len() {
++        if c.old_of(c.made[i].id) != 0u32 { continue }
++        next.levels[c.made[i].level.to_u64()].push(dup_sst_meta(c.made[i]))
++        touched[c.made[i].level.to_u64()] = true
++    }
++    for l: u64 in 1u64..NUM_LEVELS { if touched[l] { sort_level_by_min_key(mut next.levels[l]) } }
++    for i: u64 in 0u64..c.made_blobs.len() { next.blobs.push(c.made_blobs[i]) }
++    if c.flush is .Some(end) {
++        next.flushed_seq = end.seq
++        c.logs.push(next.wal_id)
++        next.wal_id = end.wal_id
++    }
++    next.next_seq = std.num.max(db.sure_seq, next.flushed_seq) + 1u64
++    // The list itself takes the next number.
++    if (try db.manifest.reserve(1u64)) is .Err(error) { c.fault = Option.Some { value: error }; return }
++    db.is_staged = true
++    c.is_staged = true
++    c.list = next
++    if db.files_version == db.manifest.version_id && db.files is .Some(f) {
++        swap_files(mut c.files, Option.Some { value: std.sync.Shared.share(f) })
++    }
++}
++
++/// Whether the files of each level below the first are in order, and none begins before the one before it ends
++priv fn are_levels_apart(st: ManifestState) -> bool {
++    for l: u64 in 1u64..NUM_LEVELS {
++        for i: u64 in 1u64..st.levels[l].len() {
++            if !(std.bytes.cmp(st.levels[l][i - 1u64].max_key.view_of(), st.levels[l][i].min_key.view_of()) is std.Ordering.Less) { return false }
++        }
++    }
++    true
++}
++
++/// Writes the list, and makes the new set of files for lookups. From here on a new start sees the change.
++pub fn Change.commit(mut c: Change) needs { std.sys.Fs } {
++    if !c.is_staged { return }
++    // A list that nobody could open again must never be written.
++    if !are_levels_apart(c.list) { c.fault = Option.Some { value: Error.Corrupt }; return }
++    let before: Option<std.sync.Shared<Files>> = std.mem.replace(mut c.files, Option<std.sync.Shared<Files>>.None)
++    if before is .None {
++        // This database has no such set. Lookups go to the tables themselves.
++        for i: u64 in 0u64..c.tables.len_linear() { populate_table_index(mut c.tables[i]) }
++        if (try manifest_commit_tracked(c.dir, mut c.list, mut c.is_unclear)) is .Err(error) { c.fault = Option.Some { value: error } }
++        if move before is .Some(f) { close_files(move f) }
++        return
++    }
++    let set: std.Result<Files, Error> = try Files.next(
++        before, c.list,
++        std.mem.replace(mut c.look_tables, Vec.new_linear<LookTable>()), std.mem.replace(mut c.look_blobs, Vec.new_linear<LookBlob>()),
++    )
++    if move before is .Some(f) { close_files(move f) }
++    match move set {
++        .Err(error) => c.fault = Option.Some { value: error }
++        .Ok(files) => match (try manifest_commit_tracked(c.dir, mut c.list, mut c.is_unclear)) {
++            .Ok(_) => {
++                files.version = c.list.version_id
++                swap_files(mut c.files, Option.Some { value: std.sync.Shared.new(move files) })
++            }
++            .Err(error) => { Files.close(move files); c.fault = Option.Some { value: error } }
++        }
++    }
++}
++
++/// Lets the database use the new files. The old ones go into the change, for `finish` to close and remove.
++pub fn KvDb.install(mut db: KvDb, mut c: Change) {
++    if c.flush is .Some(_) { db.is_flushing = false }
++    if c.is_merge { db.is_merging = false; db.merging_to = .None }
++    if c.is_staged { db.is_staged = false }
++    if c.fault is .Some(_) {
++        if c.is_unclear { db.current_ambiguous = true; WalWriter.mark_poisoned(mut db.wal) }
++        return
++    }
++    // Nothing has changed.
++    if !c.is_staged { return }
++    let list: ManifestState = std.mem.replace(mut c.list, ManifestState.empty())
++    list.next_seq = db.manifest.next_seq
++    list.next_file_id = std.num.max(list.next_file_id, db.manifest.next_file_id)
++    c.list = std.mem.replace(mut db.manifest, move list)
++    db.current_ambiguous = false
++    let new_tables: Vec<OpenTable> = std.mem.replace(mut c.tables, Vec.new_linear<OpenTable>())
++    let new_blobs: Vec<OpenBlob> = std.mem.replace(mut c.blobs, Vec.new_linear<OpenBlob>())
++    let first_new: u64 = db.tables.len_linear()
++    if c.gone.len() > c.made.len() || new_tables.len_linear() > 0u64 && c.gone.len() > 0u64 {
++        let all: Vec<OpenTable> = std.mem.replace(mut db.tables, Vec.new_linear<OpenTable>())
++        for t in move all {
++            if id_in_slice(c.gone.view_of(), t.id) && !c.is_kept(t.id) { c.tables.push_linear(move t) } else { db.tables.push_linear(move t) }
++        }
++        first_new = db.tables.len_linear()
++    }
++    append_open_tables(mut db.tables, move new_tables)
++    db.mark_unverified(first_new)
++    db.slots = build_table_slot_index(db.tables.view_linear())
++    let had_blobs: u64 = db.blobs.len_linear()
++    append_open_blobs(mut db.blobs, move new_blobs)
++    db.index_blobs_from(had_blobs)
++    db.refresh_level_index()
++    std.mem.swap(mut db.files, mut c.files)
++    db.files_version = if db.files is .Some(_) { db.manifest.version_id } else { 0u32 }
++    if c.flush is .Some(_) { std.mem.swap(mut db.aside, mut c.mem) }
++    c.is_done = true
++}
++
++/// Gives the tables from this slot on their flags in `verified`. Those of tables that are gone stay until they are most of all. Then all
++/// flags begin anew, which costs one more checksum for each block.
++fn KvDb.mark_unverified(mut db: KvDb, first: u64) {
++    let used: u64 = 0u64
++    for i: u64 in 0u64..db.tables.len_linear() { used += db.tables[i].meta.block_count.to_u64() / 64u64 + 1u64 }
++    let from: u64 = first
++    if db.verified.len() > 4u64 * used + 1024u64 { db.verified = Vec.new<u64>(); from = 0u64 }
++    for slot: u64 in from..db.tables.len_linear() { db.tables[slot].bit_off = bitset_append(mut db.verified, db.tables[slot].meta.block_count) }
++}
++
++/// Closes and removes what nobody needs anymore, and fails if the change has failed.
++pub fn Change.finish(move c: Change) needs { std.sys.Fs } fails { Error } {
++    let Change { dir, gone, made, made_blobs, tables, blobs, look_tables, look_blobs, files, mem, logs, is_unclear, is_done, fault, .. } = move c
++    close_all_tables(move tables)
++    close_all_blobs(move blobs)
++    close_look_tables(move look_tables)
++    close_look_blobs(move look_blobs)
++    if move files is .Some(f) { close_files(move f) }
++    if move mem is .Some(m) { std.sync.Shared.release(move m) }
++    if is_done {
++        for i: u64 in 0u64..gone.len() {
++            if !made.any({ m => m.id == gone[i] }) { fs_remove_quiet(sst_file_path(dir, gone[i])) }
++        }
++        for i: u64 in 0u64..logs.len() { fs_remove_quiet(wal_file_path(dir, logs[i])) }
++    } else if !is_unclear {
++        for i: u64 in 0u64..made.len() { if !id_in_slice(gone.view_of(), made[i].id) { fs_remove_quiet(sst_file_path(dir, made[i].id)) } }
++        for i: u64 in 0u64..made_blobs.len() { fs_remove_quiet(blob_file_path(dir, made_blobs[i].id)) }
++    }
++    if fault is .Some(error) { fail error }
++}
++
++/// Brings a flush that has put a table aside to its end, all in one go. The calls that do everything at once begin with this.
++fn KvDb.settle(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
++    if db.is_flushing || db.is_merging || db.is_staged { fail Error.Usage }
++    if db.aside is .None { return }
++    let .Some(l) = db.begin_flush()? else { return }
++    let c: Change = db.put_aside(move l)?.run()
++    db.stage(mut c)
++    c.commit()
++    db.install(mut c)
++    c.finish()?
++}
++
++/// Before the database closes: the table that was put aside, if there is one, is in the older log, which has to be on the disk as surely as
++/// the newer one. If the newer one isn't to be trusted anymore, its entries go into a file, and those of the older one first.
++fn KvDb.settle_to_close(mut db: KvDb) -> Option<Error> needs { std.sys.Fs } {
++    if db.aside is .None { return .None }
++    if !wal_is_durability_uncertain(db.wal) { return (try sync_log(wal_file_path(db.dir, db.manifest.wal_id))).err() }
++    if db.current_ambiguous { return .Some(Error.Io) }
++    // A flush of the older table never touches the newer log.
++    db.wal.poisoned = false
++    let done: std.Result<(), Error> = try db.settle()
++    db.wal.poisoned = true
++    done.err()
++}
++
++// ---- opening with two logs
++
++/// The log that goes on where the named one ends, if anything is in it. One without entries is as good as none, since the older log
++/// goes on then. A log that says nothing sensible, though something is in it, is a fault of the disk.
++priv fn find_next_log(dir: str, st: ManifestState) -> Option<u32> needs { std.sys.Fs } fails { Error } {
++    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Error.Io }
++    let found: Option<u32> = .None
++    for i: u64 in 0u64..entries.len() {
++        let ArtifactName.Wal { id } = parse_artifact_name(entries[i].name) else { continue }
++        if id <= st.wal_id || !(entries[i].kind is std.sys.FileKind.File) { continue }
++        let .Some(opened) = fs_open_regular_read_opt(std.path.join(dir, entries[i].name))? else { continue }
++        let OpenedRegular { fd, len, .. } = move opened
++        let head: std.bytes.Bytes = std.bytes.Bytes.new()
++        let read: std.Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, 0u64, WAL_SEG_HEADER_LEN, mut head)
++        kv_fd_close_quiet(Option.Some { value: move fd })
++        if read.is_err() { fail Error.Io }
++        if len <= WAL_SEG_HEADER_LEN { continue }
++        let .Some((before, _)) = wal_read_header(head.view_of(), id) else { fail Error.Corrupt }
++        // Without a log before it, it was made for a list of files that never came.
++        if before == 0u32 { continue }
++        if before != st.wal_id || found is .Some(_) { fail Error.Corrupt }
++        found = .Some(id)
++    }
++    if found is .Some(_) {
++        // Nothing went into the newer log before all of the older one was on the disk.
++        let scan: WalScan = wal_stream_verify_for(wal_file_path(dir, st.wal_id), as_older_log(st))?
++        if scan.had_torn_tail || scan.frame_count == 0u64 { fail Error.Corrupt }
++    }
++    found
++}
++
++/// What the older of two logs has to be like: where it begins, but not how far it goes. The list may have been written when the newer one
++/// had entries already, and then these two together have to reach as far as it says.
++priv fn as_older_log(st: ManifestState) -> ManifestState {
++    let s: ManifestState = ManifestState.empty()
++    s.version_id = st.version_id
++    s.wal_id = st.wal_id
++    s.flushed_seq = st.flushed_seq
++    s.next_seq = st.flushed_seq + 1u64
++    s
++}
++
++/// Replays both logs, the older one into the table that a flush was writing. Gives that with its last entry, and the newer one's replay.
++priv fn replay_both_logs(dir: str, id: u32, mut st: ManifestState) -> (MemTable, u64, WalReplay) needs { std.sys.Fs } fails { Error } {
++    let least: u64 = st.next_seq
++    let first: ManifestState = as_older_log(st)
++    let older: WalReplay = replay_active_wal(dir, mut first)?
++    st.next_seq = first.next_seq
++    let newer: WalReplay = replay_next_log(dir, id, least, mut st)?
++    (older.mem, first.next_seq - 1u64, newer)
++}
++
++/// Replays the log `id`, which goes on where the one before it has just ended, and has to reach the sequence before `least`.
++priv fn replay_next_log(dir: str, id: u32, least: u64, mut st: ManifestState) -> WalReplay needs { std.sys.Fs } fails { Error } {
++    let next: ManifestState = ManifestState.empty()
++    next.version_id = st.version_id
++    next.wal_id = id
++    next.flushed_seq = st.next_seq - 1u64
++    next.next_seq = std.num.max(least, st.next_seq)
++    let replay: WalReplay = replay_active_wal(dir, mut next)?
++    st.next_seq = next.next_seq
++    if st.next_file_id <= id { st.next_file_id = id + 1u32 }
++    replay
++}
++
++/// Whether the log of this list, or both of them, reach as far as it says, without changing anything. Fails with `Error.Corrupt` if not.
++priv fn verify_logs(dir: str, st: ManifestState) needs { std.sys.Fs } fails { Error } {
++    let .Some(id) = find_next_log(dir, st)? else {
++        let _ = wal_stream_verify_for(wal_file_path(dir, st.wal_id), st)?
++        return
++    }
++    let second: ManifestState = as_older_log(st)
++    second.wal_id = id
++    second.flushed_seq = wal_stream_verify_for(wal_file_path(dir, st.wal_id), as_older_log(st))?.last_seq
++    second.next_seq = std.num.max(st.next_seq, second.flushed_seq + 1u64)
++    let _ = wal_stream_verify_for(wal_file_path(dir, id), second)?
++}
++
++/// The newest log that has entries, or else the one that the list of files names, and the sequence that its first entry has to have.
++/// Fails with `Error.Corrupt` if an older one of two isn't whole.
++pub fn kv.internal.newest_log(dir: str, st: ManifestState) -> (u32, u64) needs { std.sys.Fs } fails { Error } {
++    let .Some(id) = find_next_log(dir, st)? else { return (st.wal_id, st.flushed_seq + 1u64) }
++    (id, wal_stream_verify_for(wal_file_path(dir, st.wal_id), as_older_log(st))?.last_seq + 1u64)
++}
+--- a/beside_tests.blood
++++ b/beside_tests.blood
+@@ -0,0 +1,469 @@
++/// Flushes and merges beside the database: all steps in random order with writes and reads between them, compared with a model, and the
++/// power cut at any moment.
++namespace kv
++
++priv const BT_KEYS: u64 = 18u64
++
++/// Where a flush or a merge is
++priv linear enum BtStep {
++    Idle,
++    Log { l: NewLog, is_made: bool },
++    Flush { j: FlushJob },
++    Merge { j: MergeJob },
++    Made { c: Change, at: u64 },
++}
++
++/// A lookup or a range that has begun and isn't finished, with what it has to find
++priv linear struct BtLook { priv l: Look, priv key: Vec<u8>, priv out: std.bytes.Bytes, priv want: Option<Vec<u8>> }
++priv linear struct BtRows { priv r: Rows, priv want: ModelSnap }
++
++/// Which of the two it is, and whether it may begin anew
++@derive(Copy)
++priv enum BtKind { Flush, Merge, Last }
++
++/// Goes one step further. A fault ends it.
++priv fn bt_step(mut db: KvDb, move s: BtStep, kind: BtKind, mut is_turn_taken: bool, mut fault: Option<Error>) -> BtStep needs { std.sys.Fs } {
++    match move (try bt_try(mut db, move s, kind, mut is_turn_taken)) {
++        .Ok(next) => next
++        .Err(error) => { fault = Option.Some { value: error }; BtStep.Idle }
++    }
++}
++
++priv fn bt_try(mut db: KvDb, move s: BtStep, kind: BtKind, mut is_turn_taken: bool) -> BtStep needs { std.sys.Fs } fails { Error } {
++    match move s {
++        .Idle => {
++            if kind is .Flush { if move db.begin_flush()? is .Some(l) { return BtStep.Log { l, is_made: false } } }
++            if kind is .Merge { if move db.begin_merge()? is .Some(j) { return BtStep.Merge { j } } }
++            BtStep.Idle
++        }
++        .Log { l, is_made } => {
++            if is_made { return BtStep.Flush { j: db.put_aside(move l)? } }
++            l.make()
++            BtStep.Log { l, is_made: true }
++        }
++        .Flush { j } => BtStep.Made { c: FlushJob.run(move j), at: 0u64 }
++        .Merge { j } => BtStep.Made { c: MergeJob.run(move j), at: 0u64 }
++        .Made { c, at } => {
++            if at == 0u64 {
++                if is_turn_taken { return BtStep.Made { c, at } }
++                is_turn_taken = true
++                db.stage(mut c)
++            } else if at == 1u64 {
++                c.commit()
++            } else if at == 2u64 {
++                db.install(mut c)
++                is_turn_taken = false
++            } else {
++                Change.finish(move c)?
++                return BtStep.Idle
++            }
++            BtStep.Made { c, at: at + 1u64 }
++        }
++    }
++}
++
++/// Consumes what is left. True if nothing was.
++priv fn bt_leave(mut db: KvDb, move s: BtStep) -> bool needs { std.sys.Fs } {
++    match move s {
++        .Idle => return true
++        .Log { l, .. } => if move (try db.put_aside(move l)) is .Ok(j) { let _ = (try Change.finish(FlushJob.run(move j))).ok() }
++        .Flush { j } => { let _ = (try Change.finish(FlushJob.run(move j))).ok() }
++        .Merge { j } => { let _ = (try Change.finish(MergeJob.run(move j))).ok() }
++        .Made { c, .. } => { let _ = (try Change.finish(move c)).ok() }
++    }
++    false
++}
++
++priv fn bt_want(rows: [ModelRow], key: [u8]) -> Option<Vec<u8>> {
++    for i in 0u64..rows.len { if std.bytes.eq(rows[i].key.view_of(), key) { return Option.Some { value: owned_vec(rows[i].val.view_of()) } } }
++    Option<Vec<u8>>.None
++}
++
++priv fn bt_same(found: bool, got: [u8], want: Option<Vec<u8>>) -> bool {
++    match want { .Some(v) => found && std.bytes.eq(got, v.view_of()), .None => !found }
++}
++
++priv fn bt_end_look(move h: BtLook) -> bool needs { std.sys.Fs } fails { Error } {
++    let BtLook { l, key, out, want } = move h
++    let found: bool = Look.finish(move l, key.view_of(), mut out)?
++    bt_same(found, out.view_of(), want)
++}
++
++/// Whether the rows are the first ones of `want`, and all of them if none is left
++priv fn bt_end_rows(move h: BtRows) -> bool needs { std.sys.Fs } fails { Error } {
++    let BtRows { r, want } = move h
++    let at: u64 = 0u64
++    let is_right: bool = true
++    let next: Option<Vec<u8>> = Rows.each(move r) { key, value =>
++        is_right = is_right && at < want.rows.len() && std.bytes.eq(want.rows[at].key.view_of(), key)
++            && std.bytes.eq(want.rows[at].val.view_of(), value)
++        at += 1u64
++        true
++    }?
++    is_right && (next is .Some(_) || at == want.rows.len())
++}
++
++/// The last number that is reached from the first one in steps of this size
++priv fn bt_last(r: (u64, u64), step: u64) -> u64 { r.0 + (r.1 - r.0) / step * step }
++
++/// The keys from one number to another
++priv fn bt_range(first: u64, last: u64) -> KeyRange { KeyRange { first: ct_key(first), last: ct_key(last) } }
++
++/// Brings a change into the database, all steps at once. Nothing else may be between `stage` and `install`.
++priv fn bt_change(mut db: KvDb, move c: Change) needs { std.sys.Fs } fails { Error } {
++    db.stage(mut c)
++    c.commit()
++    db.install(mut c)
++    c.finish()?
++}
++
++priv fn bt_flush(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
++    let .Some(l) = db.begin_flush()? else { return }
++    l.make()
++    let c: Change = FlushJob.run(db.put_aside(move l)?)
++    bt_change(mut db, move c)?
++}
++
++/// Writes files with every `step`th key of these ranges, and adds them. True if they are refused.
++priv fn bt_add(mut db: KvDb, ranges: [(u64, u64)], step: u64, tag: u64, mut rows: Vec<ModelRow>) -> bool needs { std.sys.Fs } fails { Error } {
++    let files: Vec<NewFile> = Vec.new_linear<NewFile>()
++    let made: std.Result<(), Error> = try {
++        for (first, last) in ranges {
++            let f: FileMaker = FileMaker.new(db.new_place()?)?
++            let i: u64 = first
++            let added: std.Result<(), Error> = try {
++                while i <= last {
++                    let value: Vec<u8> = ct_val(tag, i, false)
++                    f.add(ct_key(i).view_of(), value.view_of())?
++                    m_set(mut rows, ct_key(i).view_of(), value.view_of())
++                    i += step
++                }
++            }
++            if added is .Err(error) { f.leave(); fail error }
++            if move f.finish()? is .Some(n) { files.push_linear(move n) }
++        }
++    }
++    if made is .Err(error) { for f in move files { f.leave() }; fail error }
++    let (c, is_refused) = db.begin_add(move files).run()
++    bt_change(mut db, move c)?
++    is_refused
++}
++
++/// Compares everything that is in the database with the model, in each way of reading.
++priv fn bt_check(mut db: KvDb, rows: [ModelRow]) -> Option<str> needs { std.sys.Fs } fails { Error } {
++    let want: ModelSnap = m_snap(rows)
++    if !m_matches(db.scan(.None, .None)?.view_of(), want) { return .Some("scan") }
++    let out: std.bytes.Bytes = std.bytes.Bytes.new()
++    for i: u64 in 0u64..BT_KEYS {
++        let key: Vec<u8> = ct_key(i)
++        let v: Option<Vec<u8>> = bt_want(rows, key.view_of())
++        if !bt_same(db.get_into(key.view_of(), mut out)?, out.view_of(), v) { return .Some("get") }
++        let l: Look = db.look(key.view_of(), mut out)?
++        if !bt_same(Look.finish(move l, key.view_of(), mut out)?, out.view_of(), v) { return .Some("look") }
++    }
++    // Ranges, three rows at a time
++    let from: Vec<u8> = Vec.new<u8>()
++    let at: u64 = 0u64
++    let is_right: bool = true
++    loop {
++        let .Some(r) = db.rows(from.view_of(), b"\xff\xff")? else { return .Some("no set of files") }
++        let first: u64 = at
++        let next: Option<Vec<u8>> = Rows.each(move r) { key, value =>
++            is_right = is_right && at < want.rows.len() && std.bytes.eq(want.rows[at].key.view_of(), key)
++                && std.bytes.eq(want.rows[at].val.view_of(), value)
++            at += 1u64
++            at < first + 3u64
++        }?
++        let .Some(n) = next else { break }
++        from = n
++    }
++    if !is_right || at != want.rows.len() { return .Some("rows") }
++    .None
++}
++
++/// How many files the folder has that aren't the list of files, the lock and `CURRENT`
++priv fn bt_count_files(dir: str) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
++    let (tables, logs) = (0u64, 0u64)
++    for e in (try { std.sys.Fs.list(dir)? } catch { _ => fail Error.Io }) {
++        match parse_artifact_name(e.name) {
++            ArtifactName.Sst { .. } | ArtifactName.Blob { .. } => tables += 1u64
++            ArtifactName.Wal { .. } => logs += 1u64
++            _ => ()
++        }
++    }
++    (tables, logs)
++}
++
++priv struct BtResult {
++    priv history: Vec<ModelSnap>,
++    /// The newest state that was surely on the disk when the power went
++    priv sure: u64,
++    /// The power went while bytes of the log weren't surely on the disk. If some of them got lost and later ones didn't, the log isn't only
++    /// shorter, and opening refuses it. Somebody has to shorten the newest log then, as the client does.
++    priv is_log_open: bool,
++    priv trouble: str,
++}
++
++priv fn bt_has_cut() -> bool needs { std.sim.Disk } {
++    match (try std.sim.Disk.run(std.sim.SimOp.CutState)) { .Ok(std.sim.SimOut.Cut { hit, .. }) => hit, _ => false }
++}
++
++/// Random steps. Without faults nothing may fail. With faults anything may, but what the database says has to be right.
++priv fn bt_run(mut t: std.Tape, dir: str, cfg: Config, steps: u64, has_faults: bool) -> BtResult needs { std.sys.Fs, std.sim.Disk } fails { Error } {
++    let out: BtResult = BtResult { history: Vec.new<ModelSnap>(), sure: 0u64, is_log_open: false, trouble: "" }
++    let model: Vec<ModelRow> = Vec.new<ModelRow>()
++    out.history.push(m_snap(model.view_of()))
++    let db: KvDb = KvDb.open_mapped(dir, cfg)?
++    let flush: BtStep = BtStep.Idle
++    let merge: BtStep = BtStep.Idle
++    // Whether the database has never had anything for a key, not since the last time that its range was cleared either
++    let clean: [bool; 18] = [true; 18]
++    let looks: Vec<BtLook> = Vec.new_linear<BtLook>()
++    let ranges: Vec<BtRows> = Vec.new_linear<BtRows>()
++    let is_turn_taken: bool = false
++    let is_over: bool = false
++    let is_async: bool = cfg.durability is .Async
++    let fault: Option<Error> = Option<Error>.None
++    for step: u64 in 0u64..steps {
++        if is_over || out.trouble != "" || t.draw_limit_hit() { break }
++        let what: u64 = t.pick(23u64)
++        let had_cut: bool = bt_has_cut()
++        let is_log_open: bool = db.wal.is_ahead()
++        let was_aside: bool = db.aside is .Some(_)
++        let done: std.Result<(), Error> = try {
++            if what < 7u64 {
++                let batch: WriteBatch = WriteBatch.new()
++                let next: Vec<ModelRow> = m_snap(model.view_of()).rows
++                for n: u64 in 0u64..1u64 + t.pick(3u64) {
++                    let place: u64 = t.pick(BT_KEYS)
++                    let key: Vec<u8> = ct_key(place)
++                    clean[place] = false
++                    if t.pick(4u64) == 0u64 {
++                        batch.delete(key.view_of())
++                        m_del(mut next, key.view_of())
++                    } else {
++                        let value: Vec<u8> = ct_val(step, n, t.pick(5u64) == 0u64)
++                        batch.put(key.view_of(), value.view_of())
++                        m_set(mut next, key.view_of(), value.view_of())
++                    }
++                }
++                out.history.push(m_snap(next.view_of()))
++                is_log_open = true
++                db.write_batch(batch)?
++                model = next
++                if !bt_has_cut() && !is_async { out.sure = out.history.len() - 1u64 }
++            } else if what < 11u64 {
++                flush = bt_step(mut db, move flush, .Flush, mut is_turn_taken, mut fault)
++                // What is put aside is on the disk.
++                if !was_aside && db.aside is .Some(_) && !bt_has_cut() { out.sure = out.history.len() - 1u64 }
++            } else if what < 15u64 {
++                merge = bt_step(mut db, move merge, .Merge, mut is_turn_taken, mut fault)
++            } else if what == 15u64 {
++                let key: Vec<u8> = ct_key(t.pick(BT_KEYS))
++                let found: std.bytes.Bytes = std.bytes.Bytes.new()
++                let l: Look = db.look(key.view_of(), mut found)?
++                let want: Option<Vec<u8>> = bt_want(model.view_of(), key.view_of())
++                looks.push_linear(BtLook { l, key, out: found, want })
++            } else if what == 16u64 {
++                if looks.try_pop() is .Some(h) { if !bt_end_look(move h)? { out.trouble = "a lookup that took long" } }
++            } else if what == 17u64 {
++                if db.rows(b"", b"\xff\xff")? is .Some(r) { ranges.push_linear(BtRows { r, want: m_snap(model.view_of()) }) }
++            } else if what == 18u64 {
++                if ranges.try_pop() is .Some(h) { if !bt_end_rows(move h)? { out.trouble = "a range that took long" } }
++            } else if what == 19u64 {
++                if bt_check(mut db, model.view_of())? is .Some(way) { out.trouble = way }
++            } else if what <= 21u64 && !is_turn_taken {
++                // Files from outside, one or two, whose ranges may overlap
++                let first: u64 = t.pick(BT_KEYS)
++                let last: u64 = std.num.min(first + t.pick(5u64), BT_KEYS - 1u64)
++                let ranges: Vec<(u64, u64)> = [(first, last)]
++                if t.bool() { let other: u64 = t.pick(BT_KEYS); ranges.push((other, std.num.min(other + t.pick(3u64), BT_KEYS - 1u64))) }
++                let next: Vec<ModelRow> = m_snap(model.view_of()).rows
++                let stride: u64 = 1u64 + t.pick(3u64)
++                let (is_clean, has_row) = (true, false)
++                for (a, b) in ranges { for i: u64 in a..bt_last((a, b), stride) + 1u64 {
++                    is_clean = is_clean && clean[i]
++                    has_row = has_row || bt_want(model.view_of(), ct_key(i).view_of()) is .Some(_)
++                } }
++                if ranges.len() == 2u64 && ranges[0u64].0 <= bt_last(ranges[1u64], stride) && ranges[1u64].0 <= bt_last(ranges[0u64], stride) { is_clean = false; has_row = true }
++                // Written twice, because nobody knows whether they are there if the power goes meanwhile.
++                let later: Vec<ModelRow> = m_snap(next.view_of()).rows
++                for (a, b) in ranges { let i: u64 = a; while i <= b { m_set(mut later, ct_key(i).view_of(), ct_val(step, i, false).view_of()); i += stride } }
++                out.history.push(m_snap(later.view_of()))
++                let is_refused: bool = bt_add(mut db, ranges.view_of(), stride, step, mut next)?
++                if is_refused && is_clean { out.trouble = "files are refused without a reason" }
++                if !is_refused && has_row { out.trouble = "files are taken though there are rows between theirs" }
++                if !is_refused {
++                    for (a, b) in ranges { for i: u64 in a..b + 1u64 { if bt_want(next.view_of(), ct_key(i).view_of()) is .Some(_) { clean[i] = false } } }
++                    model = next
++                    if !bt_has_cut() { out.sure = out.history.len() - 1u64 }
++                } else {
++                    out.history.push(m_snap(model.view_of()))
++                }
++            } else if what == 22u64 && merge is .Idle && flush is .Idle {
++                let first: u64 = t.pick(BT_KEYS)
++                let ranges: Vec<(u64, u64)> = [(first, std.num.min(first + t.pick(9u64), BT_KEYS - 1u64))]
++                if t.bool() { let other: u64 = t.pick(BT_KEYS); ranges.push((other, std.num.min(other + t.pick(3u64), BT_KEYS - 1u64))) }
++                let next: Vec<ModelRow> = m_snap(model.view_of()).rows
++                let keys: Vec<KeyRange> = Vec.new<KeyRange>()
++                for (a, b) in ranges {
++                    keys.push(bt_range(a, b))
++                    for i: u64 in a..b + 1u64 { m_del(mut next, ct_key(i).view_of()) }
++                }
++                let is_there: bool = false
++                for i: u64 in 0u64..keys.len() { is_there = is_there || db.is_in_memory(keys[i])? }
++                if is_there { bt_flush(mut db)? }
++                out.history.push(m_snap(next.view_of()))
++                bt_change(mut db, db.begin_clear(move keys).run())?
++                for (a, b) in ranges { for i: u64 in a..b + 1u64 { clean[i] = true } }
++                model = next
++                if !bt_has_cut() { out.sure = out.history.len() - 1u64 }
++            }
++        }
++        if !had_cut && bt_has_cut() { out.is_log_open = is_log_open }
++        if done is .Err(_) || fault is .Some(_) {
++            fault = Option<Error>.None
++            // Whether a batch that failed is there, nobody knows. So nothing more can be compared with the model.
++            if !has_faults { out.trouble = "a step failed" }
++            if what < 7u64 || what > 19u64 || db.is_poisoned() { is_over = true }
++        }
++    }
++    // Everything that was begun comes to its end, also after a fault.
++    if !bt_has_cut() { out.is_log_open = db.wal.is_ahead() }
++    for h in move looks { match (try bt_end_look(move h)) { .Ok(true) => (), .Ok(false) => out.trouble = "the last lookups", .Err(_) => if !has_faults { out.trouble = "the last lookups failed" } } }
++    for h in move ranges { match (try bt_end_rows(move h)) { .Ok(true) => (), .Ok(false) => out.trouble = "the last ranges", .Err(_) => if !has_faults { out.trouble = "the last ranges failed" } } }
++    for _i: u64 in 0u64..12u64 {
++        flush = bt_step(mut db, move flush, .Last, mut is_turn_taken, mut fault)
++        merge = bt_step(mut db, move merge, .Last, mut is_turn_taken, mut fault)
++    }
++    if fault is .Some(_) && !has_faults { out.trouble = "the last steps failed" }
++    let is_flush_over: bool = bt_leave(mut db, move flush)
++    let is_merge_over: bool = bt_leave(mut db, move merge)
++    if !is_flush_over || !is_merge_over { out.trouble = "a flush or a merge without an end" }
++    if !has_faults && out.trouble == "" {
++        if (try bt_check(mut db, model.view_of())) is .Ok(.None) {
++            let (files, logs) = match (try bt_count_files(dir)) { .Ok(n) => n, .Err(_) => (0u64, 0u64) }
++            if files != db.manifest.total_sst_count() + db.manifest.blobs.len() { out.trouble = "files that nobody needs" }
++            if logs != (if db.aside is .Some(_) { 2u64 } else { 1u64 }) { out.trouble = "logs that nobody needs" }
++        } else { out.trouble = "the end" }
++    }
++    let closed: std.Result<(), Error> = try db.close()
++    if closed.is_err() && !has_faults && out.trouble == "" { out.trouble = "closing" }
++    out
++}
++
++priv fn bt_config(mut t: std.Tape) -> Config {
++    Config {
++        memtable_bytes: 1_048_576u64, blob_threshold: 1024u64, l0_trigger: 2u32, l1_max_bytes: 4096u64, level_ratio: 2u64, target_file_bytes: 4096u64,
++        checksum: if t.bool() { ChecksumKind.Xxh64 } else { ChecksumKind.Blake3 }, verify_on_open: VerifyMode.Full, auto_compact: false,
++        durability: if t.pick(3u64) == 0u64 { Durability.Async } else { Durability.Stable },
++    }
++}
++
++/// Shortens the newest log that has entries until the database opens.
++priv fn bt_repair(dir: str, cfg: Config) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
++    let (path, newest) = ("", 0u32)
++    let bytes: Vec<u8> = Vec.new<u8>()
++    for e in std.sys.Fs.list(dir)? {
++        let ArtifactName.Wal { id } = parse_artifact_name(e.name) else { continue }
++        let content: Vec<u8> = std.sys.Fs.read(std.path.join(dir, e.name))?
++        if id > newest && content.len() > WAL_SEG_HEADER_LEN { path = std.path.join(dir, e.name); newest = id; bytes = content }
++    }
++    let len: u64 = bytes.len()
++    while len >= WAL_SEG_HEADER_LEN {
++        std.sys.Fs.write(path, owned_vec(bytes.view_of()[0u64..len]))?
++        match ct_open(dir, cfg) {
++            .Ok(db) => { let _ = (try db.close()).ok(); return true }
++            .Err(_) => len -= 1u64
++        }
++    }
++    false
++}
++
++test "steps of a flush and of a merge in any order give what the model says" {
++    let proof: verify.Proof<()> = verify.check(name: "kv_beside_steps", seed: 0x3c6e_f372_fe94_f82bu64, trials: 200u64, shrink_replays: 200u64) { mut t =>
++        let cfg: Config = bt_config(mut t)
++        provide { std.sim.SimDisk } {
++            provide { std.sys.SimFs } {
++                match (try bt_run(mut t, "/beside", cfg, 120u64, false)) {
++                    .Ok(r) => {
++                        t.show("trouble", r.trouble)
++                        // Closed without a fault, so all of it is there, with a table that was put aside too.
++                        r.trouble == "" && verify_matches_prefix("/beside", cfg, r.history.view_of(), r.history.len() - 1u64)
++                    }
++                    .Err(_) => false
++                }
++            }
++        }
++    }
++    proof.assert_ok()
++}
++
++test "the power goes at any step of a flush and of a merge" {
++    let proof: verify.Proof<()> = verify.check(name: "kv_beside_cuts", seed: 0xa54f_f53a_5f1d_36f1u64, trials: 1500u64, shrink_replays: 200u64) { mut t => bt_cut(mut t) }
++    proof.assert_ok()
++}
++
++/// One run until the power goes. Whether the database is as it was after one of the changes, and after the last one that was sure or later
++priv fn bt_cut(mut t: std.Tape) -> bool {
++    let cfg: Config = bt_config(mut t)
++    let at: u64 = 1u64 + t.pick(260u64)
++    let is_before: bool = t.bool()
++    let seed: u64 = t.pick(1000u64)
++    t.show("cut", at)
++    provide { std.sim.SimDisk } {
++        let _ = (try std.sim.Disk.run(std.sim.SimOp.Cut { at, before: is_before })).ok()
++        let r: BtResult = provide { std.sys.SimFs } {
++            match (try bt_run(mut t, "/beside", cfg, 90u64, true)) {
++                .Ok(r) => r
++                // The power went before the database was open.
++                .Err(_) => BtResult { history: [m_snap(Vec.new<ModelRow>().view_of())], sure: 0u64, is_log_open: false, trouble: "" }
++            }
++        }
++        t.show("trouble", r.trouble)
++        t.show("sure", r.sure)
++        let _ = (try std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })).ok()
++        let _ = (try std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })).ok()
++        provide { std.sys.SimFs } {
++            let bad: Option<str> = check_matches_prefix("/beside", cfg, r.history.view_of(), r.sure)
++            if r.is_log_open && bad is .Some("reopen") {
++                let files: str = bt_show("/beside", cfg)
++                let _ = (try bt_repair("/beside", cfg)).ok()
++                bad = check_matches_prefix("/beside", cfg, r.history.view_of(), r.sure)
++                t.show("before the repair", files)
++            }
++            if bad is .None && !bt_is_swept("/beside", cfg) { bad = .Some("files that are in no list") }
++            if bad is .Some(stage) { t.show("stage", stage); t.show("files", bt_show("/beside", cfg)) }
++            r.trouble == "" && bad is .None
++        }
++    }
++}
++
++/// Whether each file with rows is one of the database's
++priv fn bt_is_swept(dir: str, cfg: Config) -> bool needs { std.sys.Fs } {
++    let (names, count): (u64, u64) = (0u64, 0u64)
++    match move (try KvDb.open_with(dir, cfg)) {
++        .Ok(db) => {
++            for l: u64 in 0u64..NUM_LEVELS { count += db.manifest.levels[l].len() }
++            let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(dir)).ok() ?? Vec.new<std.sys.DirEntry>()
++            for e in entries { if parse_artifact_name(e.name) is .Sst { .. } { names += 1u64 } }
++            let _ = (try db.close()).ok()
++        }
++        .Err(_) => return false
++    }
++    names == count
++}
++
++/// What is in the folder, for a test that has failed
++priv fn bt_show(dir: str, cfg: Config) -> str needs { std.sys.Fs } {
++    let text: str = match move (try KvDb.open_with(dir, cfg)) {
++        .Ok(db) => { let _ = (try db.close()).ok(); "opens" }
++        .Err(e) => "${e}"
++    }
++    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
++        for x in entries {
++            match (try std.sys.Fs.read(std.path.join(dir, x.name))) { .Ok(b) => text.push(" ${x.name}:${b.len()}"), .Err(_) => text.push(" ${x.name}:-") }
++        }
++    }
++    text
++}
+--- a/bring.blood
++++ b/bring.blood
+@@ -0,0 +1,303 @@
++/// Files that somebody else writes, with rows in order, and the database takes as they are. And ranges that it lets go of at once.
++///
++/// Both are changes of the list of files, like a merge, and they go through the same steps: [[KvDb.begin_add]] or [[KvDb.begin_clear]] with
++/// the lock, `run` without it, and then the [[Change]]. But from the beginning to `install` nobody else may change the list. And for as
++/// long as ranges are being cleared, no merge may be under way.
++///
++/// The rows of such a file count as older than everything else. So a snapshot from before sees them too.
++namespace kv
++
++/// What a new file needs of the database
++pub struct FilePlace { priv dir: str, priv opts: Config, priv id: u32 }
++
++/// A file that is being written. Several may be at the same time, each by its own task.
++pub linear struct FileMaker { priv dir: str, priv id: u32, priv sink: SstSink, priv last: std.bytes.Bytes }
++
++/// A file that is whole and on the disk, but not yet in the database. If it never gets there, opening the database removes it.
++pub linear struct NewFile { priv dir: str, priv meta: SstFileMeta, priv table: OpenTable }
++
++/// New files on their way into the list
++pub linear struct AddJob { priv c: Change, priv files: Vec<NewFile>, priv set: Option<std.sync.Shared<Files>>, priv verify: VerifyMode, priv is_refused: bool }
++
++/// Ranges on their way out
++pub linear struct ClearJob {
++    priv c: Change,
++    priv opts: Config,
++    priv ranges: Vec<KeyRange>,
++    /// Files that a range ends in, as far as their first and last keys tell
++    priv cuts: Vec<SstFileMeta>,
++    priv set: Option<std.sync.Shared<Files>>,
++    priv ids: IdRange,
++}
++
++/// All keys from the first to the last one, both included
++pub struct KeyRange { pub first: Vec<u8>, pub last: Vec<u8> }
++
++priv fn is_less(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is std.Ordering.Less }
++
++priv fn KeyRange.has(r: KeyRange, key: [u8]) -> bool { !is_less(key, r.first.view_of()) && !is_less(r.last.view_of(), key) }
++
++/// A number for a new file. This needs the lock of the database, and everything until [[KvDb.begin_add]] doesn't.
++pub fn KvDb.new_place(mut db: KvDb) -> FilePlace fails { Error } { FilePlace { dir: db.dir.clone(), opts: db.opts, id: db.manifest.alloc_id()? } }
++
++pub fn FileMaker.new(p: FilePlace) -> FileMaker needs { std.sys.Fs } fails { Error } {
++    let f: FileMaker = FileMaker { dir: p.dir.clone(), id: p.id, sink: SstSink.new(), last: std.bytes.Bytes.new() }
++    // Such files are large and stay as they are for long, so they are like those of the lower levels.
++    let begun: std.Result<(), Error> = try SstSink.open(
++        mut f.sink, p.dir, p.id, sst_opts_for_level(p.opts, 3u8), p.opts.target_file_bytes, p.opts.target_file_bytes / 64u64, SST_STREAM_BOUND,
++    )
++    if begun is .Err(error) { f.leave(); fail error }
++    f
++}
++
++/// Adds a row. Each key has to come after the one before. Fails with `Error.Usage` if it doesn't, or if the value is so long that the
++/// database would keep it apart.
++pub fn FileMaker.add(mut f: FileMaker, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
++    if key.len == 0u64 || key.len > MAX_KEY_LEN || value.len >= 1024u64 { fail Error.Usage }
++    if f.sink.entries() > 0u64 && !is_less(f.last.view_of(), key) { fail Error.Usage }
++    f.sink.add(key, 0u64, ValueKind.Put, value)?
++    assign_bytes(mut f.last, key)
++}
++
++/// About how many bytes the file has by now
++pub fn FileMaker.size(f: FileMaker) -> u64 { f.sink.estimated_file_bytes() }
++
++/// Writes the rest. The file is on the disk then. None if it has no rows.
++pub fn FileMaker.finish(move f: FileMaker) -> Option<NewFile> needs { std.sys.Fs } fails { Error } {
++    let FileMaker { dir, id, sink, .. } = move f
++    let made: std.Result<Option<(SstFileMeta, OpenTable)>, Error> = try sink.install_if_entries(dir, id, 0u8)
++    sink.close()
++    match move made {
++        .Ok(.Some((meta, table))) => Option.Some { value: NewFile { dir, meta, table } }
++        .Ok(.None) => Option<NewFile>.None
++        .Err(error) => fail error
++    }
++}
++
++pub fn FileMaker.leave(move f: FileMaker) needs { std.sys.Fs } {
++    let FileMaker { sink, .. } = move f
++    sink.close()
++}
++
++/// Removes a file that isn't wanted after all.
++pub fn NewFile.leave(move f: NewFile) needs { std.sys.Fs } {
++    let NewFile { dir, table, .. } = move f
++    close_and_remove_table(dir, move table)
++}
++
++/// Sees to it that everything that was written before is on the disk, so that no later change gets there without it.
++priv fn KvDb.sync_before(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
++    if db.wal.is_poisoned() { fail Error.Poisoned }
++    if db.wal.is_ahead() { db.wal.sync_stable()? }
++    db.sure_seq = db.manifest.next_seq - 1u64
++}
++
++/// Whether a table in memory has any version of a key in this range, also a deletion
++priv fn mem_has_between(t: MemTable, r: KeyRange) -> bool fails { Error } {
++    if t.is_empty() { return false }
++    let it: MemIter = MemIter.new()
++    it.seek(t, r.first.view_of())?
++    it.valid() && r.has(t.iter_key(it))
++}
++
++/// Whether something in memory lies in this range. It has to go to a file before the range can be cleared.
++pub fn KvDb.is_in_memory(db: KvDb, r: KeyRange) -> bool fails { Error } {
++    if mem_has_between(db.mem, r)? { return true }
++    let .Some(m) = db.aside else { return false }
++    match std.sync.Shared.with(m, { t => try mem_has_between(t, r) }) {
++        .Ok(found) => found
++        .Err(error) => fail error
++    }
++}
++
++/// Whether a file has any version of a key in this range. Its first and last keys may be on both sides of it.
++priv fn LookTable.has_between(t: LookTable, r: KeyRange) -> bool needs { std.sys.Fs } fails { Error } {
++    let it: TableIter = TableIter.new_raw()
++    let sought: std.Result<(), Error> = std.sync.Mutex.with(t.map) { mut m => try table_iter_seek_parts(mut it, m, t.meta, r.first.view_of()) }
++    if sought is .Err(error) { fail error }
++    it.valid() && r.has(it.key_view())
++}
++
++/// The same for any of the files
++fn Files.has_between(f: Files, r: KeyRange) -> bool needs { std.sys.Fs } fails { Error } {
++    for i: u64 in 0u64..f.rows.len() {
++        let row: FileRow = f.rows[i]
++        if f.begins_after(row, r.last.view_of(), key_prefix_be(r.last.view_of())) || f.ends_before(row, r.first.view_of(), key_prefix_be(r.first.view_of())) { continue }
++        if f.has_at(row.slot.to_u64(), r)? { return true }
++    }
++    false
++}
++
++fn Files.file_has(f: Files, id: u32, r: KeyRange) -> bool needs { std.sys.Fs } fails { Error } {
++    let .Some(slot) = f.table_slots.get_cloned(id) else { fail Error.Corrupt }
++    f.has_at(slot, r)?
++}
++
++priv fn Files.has_at(f: Files, slot: u64, r: KeyRange) -> bool needs { std.sys.Fs } fails { Error } {
++    match std.sync.Shared.with(f.tables[slot], { t => try t.has_between(r) }) {
++        .Ok(found) => found
++        .Err(error) => fail error
++    }
++}
++
++// ---- adding files
++
++/// Begins to add files, all of them or none. They are refused if the database has anything between the first and the last key of one, or
++/// if two of them overlap. `run` finds that out in the files, and this in memory.
++pub fn KvDb.begin_add(mut db: KvDb, move files: Vec<NewFile>) -> AddJob needs { std.sys.Fs } {
++    let j: AddJob = AddJob { c: Change.new(db.dir.clone()), files, set: .None, verify: db.opts.verify_on_open, is_refused: false }
++    let done: std.Result<(), Error> = try {
++        if !db.has_files() || db.is_staged { fail Error.Usage }
++        db.sync_before()?
++        for i: u64 in 0u64..j.files.len_linear() {
++            let r: KeyRange = KeyRange { first: owned_vec(j.files[i].meta.min_key.view_of()), last: owned_vec(j.files[i].meta.max_key.view_of()) }
++            if db.is_in_memory(r)? { j.is_refused = true }
++            for n: u64 in 0u64..i {
++                if ranges_overlap(j.files[n].meta.min_key.view_of(), j.files[n].meta.max_key.view_of(), r.first.view_of(), r.last.view_of()) { j.is_refused = true }
++            }
++            j.files[i].meta.level = db.lowest_free_level(r)
++        }
++        if db.files is .Some(f) { swap_files(mut j.set, Option.Some { value: std.sync.Shared.share(f) }) }
++    }
++    if done is .Err(error) { j.c.fault = Option.Some { value: error } }
++    j
++}
++
++/// The lowest level where no file overlaps with these keys, and none will when the merge that is under way ends
++priv fn KvDb.lowest_free_level(db: KvDb, r: KeyRange) -> u8 {
++    let l: u64 = NUM_LEVELS - 1u64
++    while l > 0u64 {
++        let is_soon_taken: bool = false
++        if db.merging_to is .Some((level, m)) {
++            is_soon_taken = level.to_u64() == l && ranges_overlap(m.first.view_of(), m.last.view_of(), r.first.view_of(), r.last.view_of())
++        }
++        if !is_soon_taken && overlapping_ids(db.manifest.levels[l].view_of(), r.first.view_of(), r.last.view_of()).is_empty() { return l.to_u8() }
++        l -= 1u64
++    }
++    0u8
++}
++
++/// Looks into the files that are there, and maps the new ones. True beside the change if they are refused. Then nothing changes, and the
++/// new files are gone.
++pub fn AddJob.run(move j: AddJob) -> (Change, bool) needs { std.sys.Fs } {
++    let AddJob { c, files, set, verify, is_refused } = move j
++    if c.fault is .None && !is_refused {
++        let found: std.Result<bool, Error> = try {
++            let found: bool = false
++            for i: u64 in 0u64..files.len_linear() {
++                let r: KeyRange = KeyRange { first: owned_vec(files[i].meta.min_key.view_of()), last: owned_vec(files[i].meta.max_key.view_of()) }
++                if set is .Some(f) {
++                    match std.sync.Shared.with(f, { x => try x.has_between(r) }) { .Ok(it) => found = found || it, .Err(error) => fail error }
++                }
++            }
++            found
++        }
++        match found { .Ok(it) => is_refused = it, .Err(error) => c.fault = Option.Some { value: error } }
++    }
++    if move set is .Some(f) { close_files(move f) }
++    if is_refused || c.fault is .Some(_) {
++        for f in move files { f.leave() }
++        return (c, is_refused)
++    }
++    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
++    for f in move files {
++        let NewFile { meta, table, .. } = move f
++        c.made.push(move meta)
++        tables.push_linear(move table)
++    }
++    c.take_new(verify, move tables, Vec.new_linear<OpenBlob>())
++    (c, false)
++}
++
++// ---- clearing ranges
++
++/// Begins to clear ranges. None of their keys may be in memory. See [[KvDb.is_in_memory]].
++pub fn KvDb.begin_clear(mut db: KvDb, move ranges: Vec<KeyRange>) -> ClearJob needs { std.sys.Fs } {
++    let j: ClearJob = ClearJob {
++        c: Change.new(db.dir.clone()), opts: db.opts, ranges, cuts: Vec.new<SstFileMeta>(), set: .None, ids: IdRange { first: 0u32, end: 0u32 },
++    }
++    let done: std.Result<(), Error> = try {
++        if !db.has_files() || db.is_staged || db.is_merging { fail Error.Usage }
++        for i: u64 in 0u64..j.ranges.len() { if db.is_in_memory(j.ranges[i])? { fail Error.Usage } }
++        db.sync_before()?
++        db.is_merging = true
++        j.c.is_merge = true
++        for l: u64 in 0u64..NUM_LEVELS {
++            for i: u64 in 0u64..db.manifest.levels[l].len() {
++                let m: SstFileMeta = db.manifest.levels[l][i]
++                if j.ranges.any({ r => r.has(m.min_key.view_of()) && r.has(m.max_key.view_of()) }) { j.c.gone.push(m.id); continue }
++                if j.ranges.any({ r => ranges_overlap(m.min_key.view_of(), m.max_key.view_of(), r.first.view_of(), r.last.view_of()) }) { j.cuts.push(dup_sst_meta(m)) }
++            }
++        }
++        // What is left of a file can come in as many parts as there are ranges, and one more.
++        j.ids = db.manifest.reserve(1u64 + j.cuts.len() * (j.ranges.len() + 1u64))?
++        if db.files is .Some(f) { swap_files(mut j.set, Option.Some { value: std.sync.Shared.share(f) }) }
++    }
++    if done is .Err(error) { j.c.fault = Option.Some { value: error } }
++    j
++}
++
++/// Writes what is left of the files that lie in a range only in part. A file that only begins before a range and ends after it stays.
++pub fn ClearJob.run(move j: ClearJob) -> Change needs { std.sys.Fs } {
++    let ClearJob { c, opts, ranges, cuts, set, ids } = move j
++    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
++    if c.fault is .None {
++        let plan: ManifestState = plan_with(ids)
++        let done: std.Result<(), Error> = try {
++            for i: u64 in 0u64..cuts.len() {
++                let is_hit: bool = false
++                if set is .Some(f) {
++                    for n: u64 in 0u64..ranges.len() {
++                        match std.sync.Shared.with(f, { x => try x.file_has(cuts[i].id, ranges[n]) }) {
++                            .Ok(it) => is_hit = is_hit || it
++                            .Err(error) => fail error
++                        }
++                    }
++                }
++                if !is_hit { continue }
++                c.gone.push(cuts[i].id)
++                c.cut_file(opts, cuts[i], ranges.view_of(), mut plan, mut tables)?
++            }
++        }
++        if done is .Err(error) { c.fault = Option.Some { value: error } }
++        if plan.next_file_id > ids.end { c.fault = Option.Some { value: Error.Exhausted } }
++    }
++    if move set is .Some(f) { close_files(move f) }
++    c.take_new(opts.verify_on_open, move tables, Vec.new_linear<OpenBlob>())
++    c
++}
++
++/// Copies the rows of a file that lie in no range. Where rows are left out, a new file begins, so that none of them spans a range.
++priv fn Change.cut_file(mut c: Change, opts: Config, old: SstFileMeta, ranges: [KeyRange], mut plan: ManifestState, mut tables: Vec<OpenTable>)
++    needs { std.sys.Fs } fails { Error } {
++    let inputs: Vec<OpenTable> = open_inputs(c.dir, [dup_sst_meta(old)])?
++    defer close_all_tables(move inputs)
++    let sink: SstSink = SstSink.new()
++    defer sink.close()
++    let it: TableIter = TableIter.new_raw()
++    table_iter_seek_first_parts(mut it, inputs[0u64].backing, inputs[0u64].meta)?
++    let id: u32 = 0u32
++    while it.valid() {
++        let is_out: bool = false
++        for r in ranges { if r.has(it.key_view()) { is_out = true } }
++        if is_out {
++            if id != 0u32 { c.end_part(mut sink, id, old, mut tables)?; id = 0u32 }
++        } else {
++            if id == 0u32 {
++                id = plan.alloc_id()?
++                SstSink.open(mut sink, c.dir, id, sst_opts_for_level(opts, old.level), old.file_size, old.entries, SST_STREAM_BOUND)?
++            }
++            sink.add(it.key_view(), it.seq(), it.kind(), it.val_view())?
++        }
++        table_iter_next_parts(mut it, inputs[0u64].backing, inputs[0u64].meta)?
++    }
++    if id != 0u32 { c.end_part(mut sink, id, old, mut tables)? }
++}
++
++priv fn Change.end_part(mut c: Change, mut sink: SstSink, id: u32, old: SstFileMeta, mut tables: Vec<OpenTable>) needs { std.sys.Fs } fails { Error } {
++    let (meta, table) = sink.install(c.dir, id, old.level)?
++    c.made.push(move meta)
++    tables.push_linear(move table)
++    // It takes the place of the old one, which counts in level 0.
++    c.places.push((id, old.id))
++}
+--- a/db/open.blood
++++ b/db/open.blood
+@@ -74,10 +74,6 @@
+     load_files(dir, st, verify, |move raw: TableBacking| -> std.Result<TableBacking, Error> { std.Result.Ok { value: raw } })?
+ }
+ 
+-priv fn load_mapped_files(dir: str, st: ManifestState, verify: VerifyMode) -> (Vec<OpenTable>, Vec<OpenBlob>) needs { std.sys.Fs } fails { Error } {
+-    load_files(dir, st, verify, |move raw: TableBacking| -> std.Result<TableBacking, Error> { try map_validated(move raw) })?
+-}
+-
+ /// Prepare each open descriptor (retain or turn into a read-only map when non-empty), then verify it once.
+ @inline
+ priv fn load_files(
+@@ -245,10 +241,6 @@
+     mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+ ) -> LookupHit needs { std.sys.Fs } fails { Error } {
+-    if table_reads_blocks(t) {
+-        let packed = table_get_packed(t, key, key_hash, snap_seq, mut scratch, mut out, mut cache.decode_scratch, mut cache.decode_out)?
+-        return unpack_lookup_hit(packed, out.view_of())?
+-    }
+     if use_cache && ((t.meta.compression is CompressionKind.Zstd) || backing_is_pread(t.backing)) {
+         return sst_get_cached_into_hashed(t.backing, t.meta, mut cache, t.id.to_u64(), key, key_hash, key_be, snap_seq, mut scratch, mut out)?
+     }
+@@ -297,9 +289,6 @@
+     mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+ ) -> u64 needs { std.sys.Fs } fails { Error } {
+-    if table_reads_blocks(t) {
+-        return table_get_packed(t, key, key_hash, snap_seq, mut scratch, mut out, mut cache.decode_scratch, mut cache.decode_out)?
+-    }
+     if (t.backing.kind is TableBackingKind.Mapped) && (t.meta.compression is CompressionKind.None) && !t.meta.has_split_key {
+         return sst_get_mapped_packed(t, mut bits, key, key_hash, snap_seq, mut out)?
+     }
+--- a/db.blood
++++ b/db.blood
+@@ -92,6 +92,23 @@
+     /// confirmed unchanged, or cleanup fails, or a pre-swap failure where `new_id == old_id` or a
+     /// staged manifest cannot be durably removed and synced), so `close` never flushes over it.
+     priv current_ambiguous: bool,
++    /// The table in memory that a flush writes to a file now. Nothing changes in it, and `wal` begins after its last entry.
++    priv aside: Option<std.sync.Shared<MemTable>>,
++    /// The last entry of `aside`
++    priv aside_seq: u64,
++    /// The last entry that was surely on the disk when somebody last knew
++    priv sure_seq: u64,
++    /// Whether a flush, a merge or a change of the list of files is under way beside the database (see `beside.blood`)
++    priv is_flushing: bool,
++    priv is_merging: bool,
++    /// Where the files of that merge will go, and between which keys
++    priv merging_to: Option<(u8, KeyRange)>,
++    priv is_staged: bool,
++    /// All files for lookups, if they are mapped, and the list of files that this set belongs to (see `look.blood`)
++    priv files: Option<std.sync.Shared<Files>>,
++    priv files_version: u32,
++    /// Counts the lookups that go on without the database.
++    priv turn: u64,
+ }
+ 
+ /// The pieces an open loads under the exclusive `LOCK`, before the handle that owns the lock
+@@ -104,6 +121,9 @@
+     priv tables: Vec<OpenTable>,
+     priv blobs: Vec<OpenBlob>,
+     priv torn_bytes: u64,
++    priv aside: Option<std.sync.Shared<MemTable>>,
++    priv aside_seq: u64,
++    priv sure_seq: u64,
+ }
+ 
+ priv fn kv_is_dir_sep(c: u8, is_win: bool, verbatim: bool) -> bool {
+@@ -285,6 +305,9 @@
+         .Ok((t, b)) => (move t, move b)
+         .Err(error) => fail error
+     }
++    let sure_seq: u64 = st.next_seq - 1u64
++    let older: Option<MemTable> = Option<MemTable>.None
++    let aside_seq: u64 = 0u64
+     let tail: std.Result<(WalReplay, WalWriter), Error> = try {
+         if st.wal_id == 0u32 {
+             bootstrap_verify_no_data(dir)?
+@@ -307,19 +330,32 @@
+                 value: (WalReplay { mem: MemTable.new(), wal_len: WAL_SEG_HEADER_LEN, torn_bytes: 0u64, wal_file_id: Option<std.sys.FileId>.None }, wal),
+             }
+         } else {
+-            let replay: WalReplay = replay_active_wal(dir, mut st)?
++            let next_log: Option<u32> = find_next_log(dir, st)?
++            let wal_id: u32 = next_log ?? st.wal_id
++            let replay: WalReplay = if next_log is .Some(id) {
++                let (first, last, second) = replay_both_logs(dir, id, mut st)?
++                aside_seq = last
++                older = Option.Some { value: first }
++                second
++            } else { replay_active_wal(dir, mut st)? }
+             // A prior manifest commit may have renamed `CURRENT` and failed its trailing dir sync;
+             // land pending directory entries before sweeping orphans or accepting new WAL writes.
+             fs_sync_dir(dir)?
+-            manifest_sweep_orphans(dir, st)?
++            manifest_sweep_but(dir, st, wal_id)?
+             let wal: WalWriter = kv.internal.wal_open_pinned(
+-                wal_file_path(dir, st.wal_id), st.wal_id, opts.checksum, replay.wal_len, replay.wal_file_id,
++                wal_file_path(dir, wal_id), wal_id, opts.checksum, replay.wal_len, replay.wal_file_id,
+             )?
+             std.Result<(WalReplay, WalWriter), Error>.Ok { value: (replay, wal) }
+         }
+     } catch { e => std.Result<(WalReplay, WalWriter), Error>.Err { error: e } }
+     match tail {
+-        std.Result.Ok { value: (WalReplay { mem, torn_bytes, .. }, wal) } => KvDbTail { mem, wal, manifest: st, tables, blobs, torn_bytes }
++        std.Result.Ok { value: (WalReplay { mem, torn_bytes, .. }, wal) } => {
++            let aside: Option<std.sync.Shared<MemTable>> = match older {
++                .Some(m) => Option.Some { value: std.sync.Shared.new(m) }
++                .None => Option<std.sync.Shared<MemTable>>.None
++            }
++            KvDbTail { mem, wal, manifest: st, tables, blobs, torn_bytes, aside, aside_seq, sure_seq }
++        }
+         .Err(error) => {
+             close_all_tables(move tables)
+             close_all_blobs(move blobs)
+@@ -342,7 +378,7 @@
+     let LockedManifest { lock_fd, manifest } = move locked
+     let loaded = try KvDbTail.load(dir, opts, move manifest, move files)
+     match loaded {
+-        .Ok(KvDbTail { mem, wal, manifest, tables, blobs, torn_bytes }) => {
++        .Ok(KvDbTail { mem, wal, manifest, tables, blobs, torn_bytes, aside, aside_seq, sure_seq }) => {
+             let db: KvDb = KvDb {
+                 dir: dir.clone(), opts, lock_fd, wal, mem, manifest,
+                 tables, blobs, cache: block_cache_new(opts.block_cache_slots),
+@@ -358,6 +394,8 @@
+                 auto_compact_faults: 0u64,
+                 last_auto_compact_fault: Option<Error>.None,
+                 current_ambiguous: false,
++                aside, aside_seq, sure_seq, is_flushing: false, is_merging: false, merging_to: .None, is_staged: false,
++                files: Option<std.sync.Shared<Files>>.None, files_version: 0u32, turn: 0u64,
+             }
+             db.reindex_tables()
+             db.reindex_blobs()
+@@ -376,16 +414,16 @@
+ }
+ 
+ /// Appends clear verified-block flags for the table at `slot` and populates its in-memory
+-/// table index.
++/// table index, unless lookups go to the set of files, whose tables have their own.
+ priv fn KvDb.index_table_at(mut db: KvDb, slot: u64) {
+     db.tables[slot].bit_off = bitset_append(mut db.verified, db.tables[slot].meta.block_count)
+-    populate_table_index(mut db.tables[slot])
++    if db.files is .None { populate_table_index(mut db.tables[slot]) }
+ }
+ 
+ /// Rebuilds the level fence index (`lvl_slots`, `lvl_off`, `lvl_max`, `lvl_ver`, `lvl_ready`)
+ /// from `manifest.levels`, resolving each table through `db.slots` (or linear scan below
+ /// `KV_INDEX_MIN`). Clears `lvl_slots` and leaves `lvl_ready` false if a table id is missing.
+-priv fn KvDb.refresh_level_index(mut db: KvDb) {
++fn KvDb.refresh_level_index(mut db: KvDb) {
+     db.lvl_slots.clear()
+     db.lvl_off[0u64] = 0u32
+     db.lvl_max = 0u64
+@@ -451,7 +489,7 @@
+     db.blob_slots = build_blob_slot_index(db.blobs.view_linear())
+ }
+ 
+-priv fn KvDb.index_blobs_from(mut db: KvDb, prev_len: u64) {
++fn KvDb.index_blobs_from(mut db: KvDb, prev_len: u64) {
+     let n: u64 = db.blobs.len_linear()
+     if n < KV_INDEX_MIN { return }
+     if db.blob_slots.is_empty() {
+@@ -499,22 +537,22 @@
+ }
+ 
+ pub fn KvDb.remap_tables(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
++    if db.is_flushing || db.is_merging || db.is_staged { fail Error.Usage }
+     let fault: Option<Error> = .None
+     let verify: VerifyMode = db.opts.verify_on_open
++    let look_tables: Vec<LookTable> = Vec.new_linear<LookTable>()
++    let look_blobs: Vec<LookBlob> = Vec.new_linear<LookBlob>()
+     let prev_t: Vec<OpenTable> = std.mem.replace(mut db.tables, Vec.new_linear<OpenTable>())
+     for t in move prev_t {
+         if fault is .Some(_) || (t.backing.kind is TableBackingKind.Mapped) {
+             db.tables.push_linear(move t)
+             continue
+         }
+-        let tid: u32 = t.id
+-        let mapped: std.Result<(TableBacking, TableMeta), Error> = try {
+-            .Ok(remap_table_backing(t.backing, t.meta, verify)?)
+-        } catch { e => .Err(e) }
+-        match move mapped {
+-            .Ok((nb, new_meta)) => {
+-                let OpenTable { backing, shape, bit_off: bits_at, idx_prefixes: _p, idx_pfx: _x, .. } = move t
+-                db.tables.push_linear(OpenTable { id: tid, backing: backing_with_fd(move nb, move backing), meta: new_meta, shape, bit_off: bits_at })
++        match move (try table_maps(t, verify)) {
++            .Ok((scan, meta, look)) => {
++                let (a, b) = table_pair(move t, move scan, meta, move look)
++                db.tables.push_linear(move a)
++                look_tables.push_linear(move b)
+             }
+             .Err(err) => {
+                 fault = .Some(err)
+@@ -522,10 +560,8 @@
+             }
+         }
+     }
+-    db.reindex_tables()
+     // A cached block was decoded from the old backing; every read after a remap comes from the map.
+     block_cache_clear(mut db.cache)
+-    if fault is .Some(err) { fail err }
+     let blob_meta_idx: std.Map<u32, u64> = build_blob_meta_index(db.manifest.blobs.view_of())
+     let prev_b: Vec<OpenBlob> = std.mem.replace(mut db.blobs, Vec.new_linear<OpenBlob>())
+     for b in move prev_b {
+@@ -533,16 +569,10 @@
+             db.blobs.push_linear(move b)
+             continue
+         }
+-        let bid: u32 = b.id
+-        let seal: [u8; 32] = b.seal
+-        let mapped: std.Result<TableBacking, Error> = try {
+-            .Ok(remap_blob_backing(b.backing, bid, seal, db.manifest.blobs.view_of(), blob_meta_idx, verify)?)
+-        } catch { e => .Err(e) }
+-        match move mapped {
+-            .Ok(nb) => {
+-                let OpenBlob { backing, .. } = move b
+-                let _ = (try backing_close(move backing)).ok()
+-                db.blobs.push_linear(OpenBlob { id: bid, backing: move nb, seal })
++        match move (try remap_blob_backing(b.backing, b.id, b.seal, db.manifest.blobs.view_of(), blob_meta_idx, verify)) {
++            .Ok(map) => {
++                db.blobs.push_linear(OpenBlob { id: b.id, backing: move map, seal: b.seal })
++                look_blobs.push_linear(LookBlob { id: b.id, file: std.sync.Mutex.new(move b.backing) })
+             }
+             .Err(err) => {
+                 fault = .Some(err)
+@@ -550,9 +580,21 @@
+             }
+         }
+     }
++    let before: Option<std.sync.Shared<Files>> = std.mem.replace(mut db.files, Option<std.sync.Shared<Files>>.None)
++    match move (try Files.next(before, db.manifest, move look_tables, move look_blobs)) {
++        .Ok(files) => {
++            db.files_version = files.version
++            swap_files(mut db.files, Option.Some { value: std.sync.Shared.new(move files) })
++        }
++        // Without the set, lookups go to the tables themselves. That is slower, and as right.
++        .Err(error) => if fault is .None { fault = .Some(error) }
++    }
++    if move before is .Some(f) { close_files(move f) }
++    db.reindex_tables()
+     db.reindex_blobs()
+     if fault is .Some(err) { fail err }
+ }
++
+ /// Whether a remapped table's footer `got` describes the very table the handle validated (`want`).
+ priv fn table_meta_same(got: TableMeta, want: TableMeta) -> bool {
+     got.entries == want.entries && got.min_seq == want.min_seq && got.max_seq == want.max_seq
+@@ -588,8 +630,14 @@
+ /// Opens `dir` and maps all immutable SSTables and blob files via `std.sys.Fs.mmap_ro_fd`.
+ pub fn KvDb.open_mapped(dir: str, config: Config) -> KvDb needs { std.sys.Fs } fails { Error } {
+     let locked = lock_manifest(dir, config)?
+-    let files = try load_mapped_files(dir, locked.manifest, config.verify_on_open)
+-    KvDb.open_locked(dir, config, move locked, move files)?
++    // The maps are verified as `config` asks, and so the files needn't be before.
++    let files = try load_tables_and_blobs(dir, locked.manifest, VerifyMode.Fast)
++    let db: KvDb = KvDb.open_locked(dir, config, move locked, move files)?
++    if (try db.remap_tables()) is .Err(error) {
++        db.close_quiet()
++        fail error
++    }
++    db
+ }
+ 
+ /// Makes every acknowledged write durable, closes the WAL, all mapped/pread table & blob handles,
+@@ -598,11 +646,12 @@
+ /// truncated and synced here before closing; a failed repair, sync, or active WAL close still
+ /// releases all tables, blobs, and the lock, and then reports the fault.
+ pub fn KvDb.close(move db: KvDb) needs { std.sys.Fs } fails { Error } {
++    let aside_err: Option<Error> = db.settle_to_close()
+     let sync_err: Option<Error> = if wal_is_durability_uncertain(db.wal) {
+         // After a sync failure while unretained bytes were already written to the WAL descriptor,
+         // the OS may have discarded those dirty pages so a bare retry sync cannot be trusted.
+         // Persist `db.mem` into a fresh SST/manifest when `CURRENT` is clean; otherwise fail.
+-        if !db.current_ambiguous && !db.mem.is_empty() {
++        if !db.current_ambiguous && !db.mem.is_empty() && db.aside is .None {
+             match (try db.flush_inner(0u8, false, true)) {
+                 std.Result.Ok { .. } => Option<Error>.None
+                 .Err(error) => Option<Error>.Some { value: error }
+@@ -623,13 +672,16 @@
+         }
+     } else { Option<Error>.None }
+     let closed: std.Result<(), Error> = try close_parts(move db)
++    if aside_err is .Some(error) { fail error }
+     if sync_err is .Some(error) { fail error }
+     if closed is .Err(error) { fail error }
+ }
+ 
+ priv fn close_parts(move db: KvDb) needs { std.sys.Fs } fails { Error } {
+     match db {
+-        KvDb { wal, tables, blobs, lock_fd, snap_life, .. } => {
++        KvDb { wal, tables, blobs, lock_fd, snap_life, aside, files, .. } => {
++            if move aside is .Some(m) { std.sync.Shared.release(move m) }
++            if move files is .Some(f) { close_files(move f) }
+             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(snap_life, |word: std.sync.Atomic<u64>| {
+                 std.sync.Atomic.store(word, 0u64, .Release)
+             })
+@@ -665,7 +717,101 @@
+     db_probe_into_indexed(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.blob_slots, key, snap_seq, mut db.cache, use_cache, mut db.verified, mut db.scratch, mut db.blob_scratch, mut out)?
+ }
+ 
++/// What the tables in memory say about a key: that it is in `out`, that it is gone, or nothing.
++priv fn KvDb.in_memory(mut db: KvDb, key: [u8], seq: u64, mut out: std.bytes.Bytes) -> Option<bool> needs { std.sys.Fs } fails { Error } {
++    let hash: u64 = key_hash(key)
++    let key_be: u64 = key_prefix_be(key)
++    let kind: u64 = mem_get_packed_into(db.mem, key, hash, key_be, seq, mut out)? & 255u64
++    if kind == HIT_MISSING && db.aside is .Some(m) {
++        match std.sync.Shared.with(m, { t => try mem_get_packed_into(t, key, hash, key_be, seq, mut out) }) {
++            .Ok(packed) => kind = packed & 255u64
++            .Err(error) => fail error
++        }
++    }
++    if kind == HIT_MISSING { return .None }
++    if kind == HIT_DELETED { out.clear(); return .Some(false) }
++    if kind == HIT_BLOB { return .Some(resolve_blob_from_out(db.blobs.view_linear(), db.blob_slots, mut db.blob_scratch, mut out)?) }
++    .Some(true)
++}
++
++/// Whether the set of files for lookups is the one of the list of files
++fn KvDb.has_files(db: KvDb) -> bool { db.files is .Some(_) && db.files_version == db.manifest.version_id }
++
++/// Each lookup has a number, which says where it finds its buffers.
++@inline
++priv fn KvDb.next_turn(mut db: KvDb) -> u64 {
++    db.turn = (db.turn + 1u64) & 0xffff_ffffu64
++    db.turn
++}
++
++/// A lookup in memory and in the set of files. None if there is no such set, so that somebody has to look elsewhere.
++priv fn KvDb.look_here(mut db: KvDb, key: [u8], seq: u64, mut out: std.bytes.Bytes) -> Option<bool> needs { std.sys.Fs } fails { Error } {
++    let has_files: bool = db.has_files()
++    if !has_files && db.aside is .None { return .None }
++    if db.in_memory(key, seq, mut out)? is .Some(found) { return .Some(found) }
++    if !has_files { return .None }
++    let turn: u64 = db.next_turn()
++    let .Some(f) = db.files else { return .None }
++    match std.sync.Shared.with(f, { x => try x.get_once(key, seq, turn, mut out) }) {
++        .Ok(found) => .Some(found)
++        .Err(error) => fail error
++    }
++}
++
++/// Looks for a key, without the files if they can be searched later. [[Look.finish]] gives the answer.
++pub fn KvDb.look(mut db: KvDb, key: [u8], mut out: std.bytes.Bytes) -> Look needs { std.sys.Fs } fails { Error } {
++    db.look_seq(key, db.manifest.next_seq - 1u64, mut out)?
++}
++
++/// The same in what a snapshot sees. It has to be kept until the lookup is finished.
++pub fn KvDb.look_at(mut db: KvDb, key: [u8], snap: Snapshot, mut out: std.bytes.Bytes) -> Look needs { std.sys.Fs } fails { Error } {
++    db.look_seq(key, snapshot_seq_for(db.snap_token, snap)?, mut out)?
++}
++
++priv fn KvDb.look_seq(mut db: KvDb, key: [u8], seq: u64, mut out: std.bytes.Bytes) -> Look needs { std.sys.Fs } fails { Error } {
++    if !db.has_files() { return Look { files: .None, seq, turn: 0u64, is_here: db_get_at_seq_into(mut db, key, seq, mut out)? } }
++    if db.in_memory(key, seq, mut out)? is .Some(found) { return Look { files: .None, seq, turn: 0u64, is_here: found } }
++    let turn: u64 = db.next_turn()
++    let .Some(f) = db.files else { fail Error.Usage }
++    Look { files: Option.Some { value: std.sync.Shared.share(f) }, seq, turn, is_here: false }
++}
++
++/// The rows of a range, `from` included and `to` not, for [[Rows.each]]. What is in memory gets copied, but not more than some thousand
++/// rows: if there are more, the range ends earlier. None if the database has no set of files for lookups.
++pub fn KvDb.rows(mut db: KvDb, from: [u8], to: [u8]) -> Option<Rows> fails { Error } {
++    if !db.has_files() { return Option<Rows>.None }
++    let end: std.bytes.Bytes = std.bytes.Bytes.with_capacity(to.len)
++    end.push_bytes(to)
++    let mem: MemTable = MemTable.new()
++    let is_cut: bool = copy_rows(db.mem, from, MOST_ROWS_COPIED, mut mem, mut end)?
++    if db.aside is .Some(m) {
++        match std.sync.Shared.with(m, { t => try copy_rows(t, from, MOST_ROWS_COPIED, mut mem, mut end) }) {
++            .Ok(cut) => is_cut = is_cut || cut
++            .Err(error) => fail error
++        }
++    }
++    let turn: u64 = db.next_turn()
++    let .Some(f) = db.files else { return Option<Rows>.None }
++    Option.Some { value: Rows {
++        files: std.sync.Shared.share(f), mem, seq: db.manifest.next_seq - 1u64, turn, from: owned_vec(from),
++        to: owned_vec(end.view_of()), is_cut,
++    } }
++}
++
++/// For the scans, which know only one table in memory: both in one, from `lo` on and before `hi`. None if there is only one.
++priv fn KvDb.both_tables(db: KvDb, lo: [u8], hi: [u8], has_hi: bool) -> Option<MemTable> fails { Error } {
++    let .Some(m) = db.aside else { return .None }
++    let all: MemTable = MemTable.new()
++    let end: std.bytes.Bytes = std.bytes.Bytes.new()
++    if has_hi { end.push_bytes(hi) }
++    let none: u64 = 0xffff_ffff_ffff_ffffu64
++    let _ = copy_rows_to(db.mem, lo, has_hi, none, mut all, mut end)?
++    if std.sync.Shared.with(m, { t => try copy_rows_to(t, lo, has_hi, none, mut all, mut end) }) is .Err(error) { fail error }
++    .Some(all)
++}
++
+ priv fn db_get_at_seq_into(mut db: KvDb, key: [u8], snap_seq: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
++    if db.look_here(key, snap_seq, mut out)? is .Some(found) { return found }
+     if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
+         return db_probe_fast_into(
+             db.mem, db.manifest, db.tables.view_linear(), db.lvl_slots.view_of(), db.lvl_off, db.lvl_max,
+@@ -699,7 +845,9 @@
+ 
+ priv fn db_get_at_seq(mut db: KvDb, key: [u8], snap_seq: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+     let out = std.bytes.Bytes.new()
+-    let found = if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
++    let found = if db.look_here(key, snap_seq, mut out)? is .Some(is_here) {
++        is_here
++    } else if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
+         db_probe_fast_into(
+             db.mem, db.manifest, db.tables.view_linear(), db.lvl_slots.view_of(), db.lvl_off, db.lvl_max,
+             db.blobs.view_linear(), db.blob_slots, key, snap_seq, mut db.cache, false, mut db.verified, mut db.scratch, mut db.blob_scratch, mut out,
+@@ -769,7 +917,10 @@
+ /// rejects the write cleanly, with nothing appended: a write reported as failed
+ /// never comes back, and one that is in the log is never reported as failed.
+ priv fn KvDb.flush_if_full(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
+-    if !db.mem.is_empty() && db.mem.byte_size() >= db.opts.memtable_bytes { db.flush()? }
++    if db.mem.is_empty() || db.mem.byte_size() < db.opts.memtable_bytes { return }
++    // Somebody works on the files beside the database. Then the table grows until they are done. Whoever writes has to wait before.
++    if db.is_flushing || db.is_merging || db.is_staged { return }
++    db.flush()?
+ }
+ 
+ pub fn KvDb.write_batch(mut db: KvDb, batch: WriteBatch) needs { std.sys.Fs } fails { Error } {
+@@ -855,6 +1006,7 @@
+ /// `old_wal_id` and `db.mem` intact, and post-commit `auto_compact` errors never poison `db.wal`
+ /// or report a committed flush as failed.
+ pub fn KvDb.flush(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
++    db.settle()?
+     let _ = db.flush_inner(0u8, true, false)?
+ }
+ 
+@@ -920,6 +1072,7 @@
+     db.tables.push_linear(move ot)
+     db.index_last_table()
+     db.manifest = next_st
++    db.sure_seq = db.manifest.flushed_seq
+     db.refresh_level_index()
+     db.mem.clear()
+     if run_auto && db.opts.auto_compact {
+@@ -946,6 +1099,7 @@
+         }
+     }
+     if ran {
++        db.sure_seq = db.manifest.next_seq - 1u64
+         db.current_ambiguous = false
+         db.reindex_tables()
+     }
+@@ -964,7 +1118,7 @@
+             fail e
+         }
+     }
+-    if db.manifest.version_id != prev_ver { db.current_ambiguous = false }
++    if db.manifest.version_id != prev_ver { db.current_ambiguous = false; db.sure_seq = db.manifest.next_seq - 1u64 }
+     db.reindex_tables()
+ }
+ 
+@@ -981,7 +1135,7 @@
+             fail e
+         }
+     }
+-    if db.manifest.version_id != prev_ver { db.current_ambiguous = false }
++    if db.manifest.version_id != prev_ver { db.current_ambiguous = false; db.sure_seq = db.manifest.next_seq - 1u64 }
+     db.reindex_tables()
+     db.reindex_blobs()
+     reclaimed
+@@ -989,6 +1143,7 @@
+ 
+ pub fn KvDb.compact_step(mut db: KvDb) -> bool needs { std.sys.Fs } fails { Error } {
+     if db.wal.is_poisoned() { fail Error.Poisoned }
++    db.settle()?
+     db_run_compact_step(mut db, oldest_snap_seq(db))?
+ }
+ 
+@@ -999,6 +1154,7 @@
+ pub fn KvDb.compact_to_level(mut db: KvDb, target_level: u8) needs { std.sys.Fs } fails { Error } {
+     if db.wal.is_poisoned() { fail Error.Poisoned }
+     if target_level.to_u64() >= NUM_LEVELS { fail Error.InvalidOption }
++    db.settle()?
+     let direct: bool = !db.mem.is_empty() && db.manifest.total_sst_count() == 0u64
+         && target_level >= 1u8 && target_level < 3u8
+     let landed: u8 = if direct { db.flush_inner(target_level, false, false)? } else { let _ = db.flush_inner(0u8, false, false)?; 0u8 }
+@@ -1010,6 +1166,7 @@
+ 
+ pub fn KvDb.blob_gc(mut db: KvDb, min_dead_pct: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+     if db.wal.is_poisoned() { fail Error.Poisoned }
++    db.settle()?
+     db_run_blob_gc(mut db, min_dead_pct)?
+ }
+ 
+@@ -1022,50 +1179,83 @@
+ 
+ /// Merged live range scan in half-open `[from, to)` (`.None` is unbounded).
+ pub fn KvDb.scan(db: KvDb, from: Option<[u8]>, to: Option<[u8]>) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
++    let lo: [u8] = match from { .Some(v) => v, .None => b"" }
++    let hi: [u8] = match to { .Some(v) => v, .None => b"" }
++    if db.both_tables(lo, hi, to is .Some(_))? is .Some(mem) { return db.scan_with(mem, from, to)? }
++    db.scan_with(db.mem, from, to)?
++}
++
++priv fn KvDb.scan_with(db: KvDb, mem: MemTable, from: Option<[u8]>, to: Option<[u8]>) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
+     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
+     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
+-    merge_scan_vec(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, db.manifest.next_seq - 1u64)?
++    merge_scan_vec(mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, db.manifest.next_seq - 1u64)?
+ }
+ 
+ /// Merged live range scan in half-open `[from, to)` at `snap` (`.None` is unbounded). A snapshot
+ /// from another handle fails with `Error.Usage` without consuming it.
+ pub fn KvDb.scan_at(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
++    let lo: [u8] = match from { .Some(v) => v, .None => b"" }
++    let hi: [u8] = match to { .Some(v) => v, .None => b"" }
++    if db.both_tables(lo, hi, to is .Some(_))? is .Some(mem) { return db.scan_at_with(mem, from, to, snap)? }
++    db.scan_at_with(db.mem, from, to, snap)?
++}
++
++priv fn KvDb.scan_at_with(db: KvDb, mem: MemTable, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+     let snap_seq: u64 = snapshot_seq_for(db.snap_token, snap)?
+     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
+     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
+     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
+-    merge_scan_vec(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, snap_seq)?
++    merge_scan_vec(mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, snap_seq)?
+ }
+ 
+ pub fn KvDb.scan_prefix(db: KvDb, prefix: [u8]) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+-    merge_prefix_vec(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), prefix, db.manifest.next_seq - 1u64)?
++    let upper: std.bytes.Bytes = if db.aside is .Some(_) { prefix_upper(prefix) } else { std.bytes.Bytes.new() }
++    if db.both_tables(prefix, upper.view_of(), upper.len() > 0u64)? is .Some(mem) { return db.scan_prefix_with(mem, prefix)? }
++    db.scan_prefix_with(db.mem, prefix)?
+ }
+ 
++priv fn KvDb.scan_prefix_with(db: KvDb, mem: MemTable, prefix: [u8]) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
++    merge_prefix_vec(mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), prefix, db.manifest.next_seq - 1u64)?
++}
++
+ /// Streams every live entry starting with `prefix` into `each` as borrowed `(key, value)` views:
+ /// no `Vec<Entry>` and no per-row allocation. Returns `ScanStats` (`rows` and total `key + value` `bytes`).
+ pub fn KvDb.scan_prefix_each(db: KvDb, prefix: [u8], each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
++    let upper: std.bytes.Bytes = if db.aside is .Some(_) { prefix_upper(prefix) } else { std.bytes.Bytes.new() }
++    if db.both_tables(prefix, upper.view_of(), upper.len() > 0u64)? is .Some(mem) { return db.scan_prefix_each_with(mem, prefix, each)? }
++    db.scan_prefix_each_with(db.mem, prefix, each)?
++}
++
++priv fn KvDb.scan_prefix_each_with(db: KvDb, mem: MemTable, prefix: [u8], each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+     if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
+         let bytes: u64 = 0u64
+-        let rows: u64 = merge_prefix_each_fast(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), prefix, db.manifest.next_seq - 1u64, mut bytes, each)?
++        let rows: u64 = merge_prefix_each_fast(mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), prefix, db.manifest.next_seq - 1u64, mut bytes, each)?
+         return ScanStats { rows, bytes }
+     }
+-    let (rows, bytes) = merge_prefix_each_slots(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), prefix, db.manifest.next_seq - 1u64, each)?
++    let (rows, bytes) = merge_prefix_each_slots(mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), prefix, db.manifest.next_seq - 1u64, each)?
+     ScanStats { rows, bytes }
+ }
+ 
+ /// Streams every live entry in half-open `[from, to)` (`.None` is unbounded) into `each` as borrowed `(key, value)` views.
+ /// Returns `ScanStats` (`rows` and total `key + value` `bytes`).
+ pub fn KvDb.scan_each(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
++    let lo: [u8] = match from { .Some(v) => v, .None => b"" }
++    let hi: [u8] = match to { .Some(v) => v, .None => b"" }
++    if db.both_tables(lo, hi, to is .Some(_))? is .Some(mem) { return db.scan_each_with(mem, from, to, each)? }
++    db.scan_each_with(db.mem, from, to, each)?
++}
++
++priv fn KvDb.scan_each_with(db: KvDb, mem: MemTable, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
+     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
+     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
+     if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
+         let bytes: u64 = 0u64
+-        let rows: u64 = merge_scan_each_fast(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), lo, hi, bounds, db.manifest.next_seq - 1u64, mut bytes, each)?
++        let rows: u64 = merge_scan_each_fast(mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), lo, hi, bounds, db.manifest.next_seq - 1u64, mut bytes, each)?
+         return ScanStats { rows, bytes }
+     }
+-    let (rows, bytes) = merge_scan_each_slots(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), lo, hi, bounds, db.manifest.next_seq - 1u64, each)?
++    let (rows, bytes) = merge_scan_each_slots(mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), lo, hi, bounds, db.manifest.next_seq - 1u64, each)?
+     ScanStats { rows, bytes }
+ }
+ 
+@@ -1075,7 +1265,13 @@
+ /// defers subsequent SST cursor advances, blocks, and blobs. Returns `ScanStats` counting every row
+ /// passed to `each`, including the final row where `each` returned `false`.
+ pub fn KvDb.scan_prefix_each_while(db: KvDb, prefix: [u8], each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+-    let (rows, bytes) = merge_prefix_while(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), prefix, db.manifest.next_seq - 1u64, each)?
++    let upper: std.bytes.Bytes = if db.aside is .Some(_) { prefix_upper(prefix) } else { std.bytes.Bytes.new() }
++    if db.both_tables(prefix, upper.view_of(), upper.len() > 0u64)? is .Some(mem) { return db.scan_prefix_each_while_with(mem, prefix, each)? }
++    db.scan_prefix_each_while_with(db.mem, prefix, each)?
++}
++
++priv fn KvDb.scan_prefix_each_while_with(db: KvDb, mem: MemTable, prefix: [u8], each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
++    let (rows, bytes) = merge_prefix_while(mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), prefix, db.manifest.next_seq - 1u64, each)?
+     ScanStats { rows, bytes }
+ }
+ 
+@@ -1085,16 +1281,28 @@
+ /// returns `false` defers subsequent SST cursor advances, blocks, and blobs. Returns `ScanStats`
+ /// counting every row passed to `each`, including the final row where `each` returned `false`.
+ pub fn KvDb.scan_each_while(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
++    let lo: [u8] = match from { .Some(v) => v, .None => b"" }
++    let hi: [u8] = match to { .Some(v) => v, .None => b"" }
++    if db.both_tables(lo, hi, to is .Some(_))? is .Some(mem) { return db.scan_each_while_with(mem, from, to, each)? }
++    db.scan_each_while_with(db.mem, from, to, each)?
++}
++
++priv fn KvDb.scan_each_while_with(db: KvDb, mem: MemTable, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
+     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
+     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
+-    let (rows, bytes) = merge_scan_while(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, db.manifest.next_seq - 1u64, each)?
++    let (rows, bytes) = merge_scan_while(mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, db.manifest.next_seq - 1u64, each)?
+     ScanStats { rows, bytes }
+ }
+ 
+ /// Streaming full sequential scan returning `ScanStats` (live key count and total `key + value` bytes).
+ pub fn KvDb.scan_stats(db: KvDb) -> ScanStats needs { std.sys.Fs } fails { Error } {
+-    let (rows, bytes) = merge_scan_each_slots(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), b"", b"", ScanBounds.All, db.manifest.next_seq - 1u64, |_k: [u8], _v: [u8]| { () })?
++    if db.both_tables(b"", b"", false)? is .Some(mem) { return db.scan_stats_with(mem)? }
++    db.scan_stats_with(db.mem)?
++}
++
++priv fn KvDb.scan_stats_with(db: KvDb, mem: MemTable) -> ScanStats needs { std.sys.Fs } fails { Error } {
++    let (rows, bytes) = merge_scan_each_slots(mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), b"", b"", ScanBounds.All, db.manifest.next_seq - 1u64, |_k: [u8], _v: [u8]| { () })?
+     ScanStats { rows, bytes }
+ }
+ 
+@@ -1102,7 +1310,7 @@
+ pub fn KvDb.is_poisoned(db: KvDb) -> bool { db.wal.is_poisoned() }
+ priv fn kv_mark_poisoned(mut db: KvDb) { WalWriter.mark_poisoned(mut db.wal) }
+ pub fn kv.internal.poison(mut db: KvDb) { kv_mark_poisoned(mut db) }
+-pub fn KvDb.active_wal_path(db: KvDb) -> str { wal_file_path(db.dir, db.manifest.wal_id) }
++pub fn KvDb.active_wal_path(db: KvDb) -> str { wal_file_path(db.dir, db.wal.id()) }
+ pub fn KvDb.active_manifest_path(db: KvDb) -> str { manifest_file_path(db.dir, db.manifest.version_id) }
+ 
+ /// Full integrity check: verifies 32-byte `BLAKE3` seals on every SSTable and blob file.
+@@ -1122,12 +1330,16 @@
+         lc[l] = db.manifest.levels[l].len().to_u32()
+         for i: u64 in 0u64..db.manifest.levels[l].len() { lb[l] = sat_add_u64(lb[l], db.manifest.levels[l][i].file_size) }
+     }
++    let (aside_bytes, aside_entries) = match db.aside {
++        .Some(m) => std.sync.Shared.with(m) { t => (t.byte_size(), t.entry_count()) }
++        .None => (0u64, 0u64)
++    }
+     let bb: u64 = 0u64
+     for i: u64 in 0u64..db.manifest.blobs.len() { bb = sat_add_u64(bb, db.manifest.blobs[i].file_size) }
+     Stats {
+-        mem_bytes: db.mem.byte_size(), mem_entries: db.mem.entry_count(),
++        mem_bytes: db.mem.byte_size() + aside_bytes, mem_entries: db.mem.entry_count() + aside_entries,
+         next_seq: db.manifest.next_seq, flushed_seq: db.manifest.flushed_seq,
+-        wal_id: db.manifest.wal_id, level_counts: lc, level_bytes: lb,
++        wal_id: db.wal.id(), level_counts: lc, level_bytes: lb,
+         blob_files: db.manifest.blobs.len().to_u32(), blob_bytes: bb,
+         active_snapshots: db.snaps.len(), poisoned: db.wal.is_poisoned(),
+         wal_torn_bytes: db.wal_torn_bytes,
+--- a/look.blood
++++ b/look.blood
+@@ -0,0 +1,506 @@
++/// Lookups that need the database only for a moment.
++///
++/// [[KvDb.look]] answers a key that is in memory. For any other key it gives a share of all files as they are at this moment, and
++/// [[Look.finish]] searches these without the database, for as many tasks at once as like to. [[KvDb.rows]] and [[Rows.each]] do the
++/// same for a range. A file that a share names stays open until the share is gone, also if a merge has removed it meanwhile.
++///
++/// Of each file the filter and the index are mapped, and a value takes one read from the open file. Only a database whose files are
++/// mapped has such a set. For others, `look` does all of the work at once.
++namespace kv
++
++/// Where a file's keys begin and end. The keys themselves are in [[Files.keys]].
++@derive(Copy)
++struct FileRow { priv min_be: u64, priv max_be: u64, priv slot: u32, priv at: u32, priv min_len: u32, priv max_len: u32 }
++
++/// A file as lookups need it. What tasks can share is outside of the lock: the open file, and the index in memory. The map isn't, and a
++/// lookup holds it for the filter and the index, but not while it reads from the disk.
++struct LookTable {
++    priv id: u32,
++    priv map: std.sync.Mutex<TableBacking>,
++    priv fd: Option<std.os.Fd>,
++    priv meta: TableMeta,
++    priv prefixes: Vec<u64>,
++    priv prefix: std.bytes.Bytes,
++}
++
++/// A file of large values. Who reads one holds the lock, since such values are rare.
++struct LookBlob { priv id: u32, priv file: std.sync.Mutex<TableBacking> }
++
++/// All files of one list of files. Nothing in it changes.
++struct Files {
++    priv version: u32,
++    priv tables: Vec<std.sync.Shared<LookTable>>,
++    priv table_slots: std.Map<u32, u64>,
++    /// Level by level, as the list has them. Level `l` ends before `ends[l]`.
++    priv rows: Vec<FileRow>,
++    priv ends: [u64; 5],
++    priv keys: std.bytes.Bytes,
++    priv blobs: Vec<std.sync.Shared<LookBlob>>,
++    priv blob_slots: std.Map<u32, u64>,
++    /// Buffers of lookups that are over, for the next ones. Nobody waits for one: if a place is taken, there are new buffers.
++    priv spare: Vec<std.sync.Mutex<Option<LookBuffers>>>,
++}
++
++/// How many places there are for buffers that nobody uses now
++priv const SPARE_PLACES: u64 = 32u64
++/// How many rows in memory a range takes with it at most
++priv const MOST_ROWS_COPIED: u64 = 4096u64
++
++/// What one lookup writes into
++struct LookBuffers {
++    priv block: std.bytes.Bytes,
++    priv blob: std.bytes.Bytes,
++    priv unpack: std.compress.zstd.DecompressScratch,
++    priv unpacked: Vec<u8>,
++}
++
++fn LookBuffers.new() -> LookBuffers {
++    LookBuffers {
++        block: std.bytes.Bytes.new(), blob: std.bytes.Bytes.new(), unpack: std.compress.zstd.DecompressScratch.new(), unpacked: Vec.new<u8>(),
++    }
++}
++
++/// A lookup that has begun
++pub linear struct Look { priv files: Option<std.sync.Shared<Files>>, priv seq: u64, priv turn: u64, priv is_here: bool }
++
++/// The file `t`, which is open, with this map
++fn LookTable.new(move t: OpenTable, meta: TableMeta, move map: TableBacking) -> LookTable needs { std.sys.Fs } {
++    let OpenTable { id, backing, idx_prefixes: _p, idx_pfx: _x, .. } = move t
++    let TableBacking { map: none, fd, .. } = move backing
++    let _ = (try none.close()).ok()
++    let (prefix, prefixes) = build_index_from_slice(map.map.view_of(), meta)
++    LookTable { id, map: std.sync.Mutex.new(move map), fd: move fd, meta, prefixes, prefix }
++}
++
++priv fn LookTable.close(move t: LookTable) needs { std.sys.Fs } {
++    let LookTable { map, fd, .. } = move t
++    let _ = (try backing_close(std.sync.Mutex.into_inner(move map))).ok()
++    kv_fd_close_quiet(move fd)
++}
++
++priv fn LookBlob.close(move b: LookBlob) needs { std.sys.Fs } {
++    let LookBlob { file, .. } = move b
++    let _ = (try backing_close(std.sync.Mutex.into_inner(move file))).ok()
++}
++
++/// Where the first block is that may have the key, and whether a block begins with the key. None if the file doesn't have it.
++@overflow(wrap)
++priv fn LookTable.find(t: LookTable, s: [u8], key: [u8], hash: u64) -> Option<(u64, bool, u64, u64)> fails { Error } {
++    let bc: u64 = t.meta.block_count.to_u64()
++    if s.len != t.meta.file_len { fail Error.Corrupt }
++    if !bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, hash)? { return .None }
++    let idx: [u64] = t.prefixes.view_of()
++    let (p, p_eq) = find_lower_table_slice(s, t.meta, t.prefix.view_of(), idx, bc, key, key_prefix_be(key))?
++    if p == 0u32 && !p_eq { return .None }
++    // The newest versions may be at the end of the block before the first one that begins with this key.
++    let bi: u64 = if p_eq && (p == 0u32 || !t.meta.has_split_key) { p.to_u64() } else { (p - 1u32).to_u64() }
++    let (off, len) = idx_block_span(s, t.meta, idx, bc, bi)?
++    .Some((bi, p_eq, off, len))
++}
++
++/// The place of the block after `bi`, if that one begins with the key too
++priv fn LookTable.find_next(t: LookTable, b: TableBacking, bi: u64, key: [u8], mut scratch: std.bytes.Bytes) -> Option<(u64, u64)>
++    needs { std.sys.Fs } fails { Error } {
++    if !has_next_split(b, t.meta, bi.to_u32(), key, key_prefix_be(key), mut scratch)? { return .None }
++    .Some(idx_block_span(b.map.view_of(), t.meta, t.prefixes.view_of(), t.meta.block_count.to_u64(), bi + 1u64)?)
++}
++
++/// A lookup, which takes one read from the file. Only if versions of a key go over the end of a block, it may take more.
++priv fn LookTable.get(t: LookTable, key: [u8], hash: u64, seq: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
++    needs { std.sys.Fs } fails { Error } {
++    if t.meta.block_count == 0u32 { return HIT_MISSING }
++    let found: std.Result<Option<(u64, bool, u64, u64)>, Error> = std.sync.Mutex.with(t.map) { mut m => try t.find(m.map.view_of(), key, hash) }
++    let place: Option<(u64, bool, u64, u64)> = match found { .Ok(value) => value, .Err(error) => fail error }
++    let .Some((bi, begins, off, len)) = place else { return HIT_MISSING }
++    let .Some(fd) = t.fd else { fail Error.Io }
++    loop {
++        fd_read_exact(fd, t.meta.file_len, off, len, mut b.block)?
++        let (plen, tag) = block_check_frame(b.block.view_range(0u64, len), t.meta.checksum)?
++        let n: u64 = block_decode_tag_bufs(mut b.block, plen, tag, mut b.unpack, mut b.unpacked)?
++        let hit: u64 = block_get_packed_into(b.block.view_range(0u64, n), key, seq, mut out)?
++        if hit != HIT_MISSING || !begins || !t.meta.has_split_key { return hit }
++        let next: std.Result<Option<(u64, u64)>, Error> = std.sync.Mutex.with(t.map) { mut m => try t.find_next(m, bi, key, mut b.block) }
++        match next {
++            .Ok(.Some((o, l))) => { bi += 1u64; off = o; len = l }
++            .Ok(.None) => return HIT_MISSING
++            .Err(error) => fail error
++        }
++    }
++}
++
++priv fn close_table_share(move t: std.sync.Shared<LookTable>) needs { std.sys.Fs } {
++    std.sync.Shared.release_with(move t) { move it => LookTable.close(move it) }
++}
++
++priv fn close_blob_share(move b: std.sync.Shared<LookBlob>) needs { std.sys.Fs } {
++    std.sync.Shared.release_with(move b) { move it => LookBlob.close(move it) }
++}
++
++priv fn close_look_tables(move tables: Vec<LookTable>) needs { std.sys.Fs } { for t in move tables { LookTable.close(move t) } }
++
++priv fn close_look_blobs(move blobs: Vec<LookBlob>) needs { std.sys.Fs } { for b in move blobs { LookBlob.close(move b) } }
++
++/// Puts `next` in the place of a share that is there, if one is.
++priv fn swap_files(mut place: Option<std.sync.Shared<Files>>, move next: Option<std.sync.Shared<Files>>) needs { std.sys.Fs } {
++    if move std.mem.replace(mut place, move next) is .Some(f) { close_files(move f) }
++}
++
++/// Gives a share back. The last one closes the files that no other set names.
++priv fn close_files(move f: std.sync.Shared<Files>) needs { std.sys.Fs } {
++    std.sync.Shared.release_with(move f) { move it => Files.close(move it) }
++}
++
++fn Files.close(move f: Files) needs { std.sys.Fs } {
++    let Files { tables, blobs, spare, .. } = move f
++    for s in move spare { let _ = std.sync.Mutex.into_inner(move s) }
++    for t in move tables { close_table_share(move t) }
++    for b in move blobs { close_blob_share(move b) }
++}
++
++/// The set for the list `st`: files of the set before it, and new ones. New ones that the list doesn't name are closed. If the list names
++/// one that neither has, there is no set.
++fn Files.next(before: Option<std.sync.Shared<Files>>, st: ManifestState, move tables: Vec<LookTable>, move blobs: Vec<LookBlob>) -> Files
++    needs { std.sys.Fs } fails { Error } {
++    let out: Files = Files {
++        version: st.version_id, tables: Vec.new_linear<std.sync.Shared<LookTable>>(), table_slots: std.Map.new<u32, u64>(),
++        rows: Vec.new<FileRow>(), ends: [0u64; 5], keys: std.bytes.Bytes.new(),
++        blobs: Vec.new_linear<std.sync.Shared<LookBlob>>(), blob_slots: std.Map.new<u32, u64>(),
++        spare: Vec.new_linear<std.sync.Mutex<Option<LookBuffers>>>(),
++    }
++    for _i: u64 in 0u64..SPARE_PLACES { out.spare.push_linear(std.sync.Mutex.new(Option<LookBuffers>.None)) }
++    for t in move tables {
++        out.table_slots.insert(t.id, out.tables.len_linear())
++        out.tables.push_linear(std.sync.Shared.new(move t))
++    }
++    for b in move blobs {
++        out.blob_slots.insert(b.id, out.blobs.len_linear())
++        out.blobs.push_linear(std.sync.Shared.new(move b))
++    }
++    if before is .Some(old) { std.sync.Shared.with(old) { o => out.take_from(o, st) } }
++    let is_whole: bool = out.set_rows(st)
++    if !is_whole { Files.close(move out); fail Error.Corrupt }
++    out
++}
++
++/// Takes a share of each file that the list names and that isn't here yet.
++priv fn Files.take_from(mut f: Files, old: Files, st: ManifestState) {
++    for l: u64 in 0u64..NUM_LEVELS {
++        for i: u64 in 0u64..st.levels[l].len() {
++            let id: u32 = st.levels[l][i].id
++            if f.table_slots.contains(id) { continue }
++            let .Some(slot) = old.table_slots.get_cloned(id) else { continue }
++            f.table_slots.insert(id, f.tables.len_linear())
++            f.tables.push_linear(std.sync.Shared.share(old.tables[slot]))
++        }
++    }
++    for i: u64 in 0u64..st.blobs.len() {
++        let id: u32 = st.blobs[i].id
++        if f.blob_slots.contains(id) { continue }
++        let .Some(slot) = old.blob_slots.get_cloned(id) else { continue }
++        f.blob_slots.insert(id, f.blobs.len_linear())
++        f.blobs.push_linear(std.sync.Shared.share(old.blobs[slot]))
++    }
++}
++
++/// Lays out the levels. False if a file is missing.
++priv fn Files.set_rows(mut f: Files, st: ManifestState) -> bool {
++    for l: u64 in 0u64..NUM_LEVELS {
++        for i: u64 in 0u64..st.levels[l].len() {
++            let .Some(slot) = f.table_slots.get_cloned(st.levels[l][i].id) else { return false }
++            let lo: [u8] = st.levels[l][i].min_key.view_of()
++            let hi: [u8] = st.levels[l][i].max_key.view_of()
++            f.rows.push(FileRow {
++                min_be: key_prefix_be(lo), max_be: key_prefix_be(hi), slot: slot.to_u32(), at: f.keys.len().to_u32(),
++                min_len: lo.len.to_u32(), max_len: hi.len.to_u32(),
++            })
++            f.keys.push_bytes(lo)
++            f.keys.push_bytes(hi)
++        }
++        f.ends[l] = f.rows.len()
++    }
++    for i: u64 in 0u64..st.blobs.len() { if !f.blob_slots.contains(st.blobs[i].id) { return false } }
++    true
++}
++
++@inline
++fn Files.begins_after(f: Files, r: FileRow, key: [u8], key_be: u64) -> bool {
++    if r.min_be != key_be { return r.min_be > key_be }
++    let at: u64 = r.at.to_u64()
++    std.bytes.cmp(f.keys.view_range(at, at + r.min_len.to_u64()), key) is std.Ordering.Greater
++}
++
++@inline
++fn Files.ends_before(f: Files, r: FileRow, key: [u8], key_be: u64) -> bool {
++    if r.max_be != key_be { return r.max_be < key_be }
++    let at: u64 = r.at.to_u64() + r.min_len.to_u64()
++    std.bytes.cmp(f.keys.view_range(at, at + r.max_len.to_u64()), key) is std.Ordering.Less
++}
++
++/// Looks into the file of one row, and says as a packed hit what is there.
++priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: u64, seq: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
++    needs { std.sys.Fs } fails { Error } {
++    let hit: std.Result<u64, Error> = std.sync.Shared.with(f.tables[r.slot.to_u64()]) { t =>
++        try t.get(key, hash, seq, mut b, mut out)
++    }
++    match hit {
++        .Ok(value) => value
++        .Err(error) => fail error
++    }
++}
++
++/// Turns a hit into an answer: the value is in `out`, or there is none.
++priv fn Files.settle(f: Files, kind: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
++    if kind == HIT_PUT { return true }
++    if kind == HIT_DELETED { out.clear(); return false }
++    let ptr: BlobPtr = BlobPtr.decode(out.view_of())?
++    f.read_blob(ptr, mut b.blob, mut out)?
++    true
++}
++
++priv fn Files.read_blob(f: Files, ptr: BlobPtr, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
++    let .Some(slot) = f.blob_slots.get_cloned(ptr.file_id) else { out.clear(); fail Error.Corrupt }
++    let read: std.Result<(), Error> = std.sync.Shared.with(f.blobs[slot]) { t =>
++        std.sync.Mutex.with(t.file) { mut file => try blob_read_into(file, ptr, mut scratch, mut out) }
++    }
++    if read is .Err(error) { out.clear(); fail error }
++}
++
++/// The newest value of a key that isn't newer than `seq`. It comes into `out`. False if there is none.
++fn Files.get(f: Files, key: [u8], seq: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
++    let hash: u64 = key_hash(key)
++    let key_be: u64 = key_prefix_be(key)
++    // In level 0 each file may have any key, and the last one is the newest.
++    let i: u64 = f.ends[0u64]
++    while i > 0u64 {
++        i -= 1u64
++        let r: FileRow = f.rows[i]
++        if f.begins_after(r, key, key_be) || f.ends_before(r, key, key_be) { continue }
++        let kind: u64 = f.probe(r, key, hash, seq, mut b, mut out)? & 255u64
++        if kind != HIT_MISSING { return f.settle(kind, mut b, mut out)? }
++    }
++    for l: u64 in 1u64..NUM_LEVELS {
++        // The first file that doesn't end before the key
++        let (lo, hi) = (f.ends[l - 1u64], f.ends[l])
++        while lo < hi {
++            let mid: u64 = lo + (hi - lo) / 2u64
++            if f.ends_before(f.rows[mid], key, key_be) { lo = mid + 1u64 } else { hi = mid }
++        }
++        if lo == f.ends[l] || f.begins_after(f.rows[lo], key, key_be) { continue }
++        let kind: u64 = f.probe(f.rows[lo], key, hash, seq, mut b, mut out)? & 255u64
++        if kind != HIT_MISSING { return f.settle(kind, mut b, mut out)? }
++    }
++    out.clear()
++    false
++}
++
++/// Buffers that somebody used before, or new ones
++fn Files.take_buffers(f: Files, turn: u64) -> LookBuffers {
++    let old: Option<Option<LookBuffers>> = std.sync.Mutex.try_with(f.spare[turn % SPARE_PLACES]) { mut place =>
++        std.mem.replace(mut place, Option<LookBuffers>.None)
++    }
++    if old is .Some(it) && it is .Some(b) { return b }
++    LookBuffers.new()
++}
++
++fn Files.give_buffers(f: Files, turn: u64, move b: LookBuffers) {
++    let _ = std.sync.Mutex.try_with(f.spare[turn % SPARE_PLACES]) { mut place => place = Option.Some { value: b } }
++}
++
++/// [[Files.get]] with buffers of the set
++fn Files.get_once(f: Files, key: [u8], seq: u64, turn: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
++    let b: LookBuffers = f.take_buffers(turn)
++    let found: std.Result<bool, Error> = try f.get(key, seq, mut b, mut out)
++    f.give_buffers(turn, move b)
++    match found {
++        .Ok(value) => value
++        .Err(error) => { out.clear(); fail error }
++    }
++}
++
++/// Searches the files, if the key wasn't in memory. True if there is a value, which is in `out` then.
++pub fn Look.finish(move l: Look, key: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
++    let Look { files, seq, turn, is_here } = move l
++    match move files {
++        .None => is_here
++        .Some(f) => {
++            let found: std.Result<bool, Error> = std.sync.Shared.with(f) { x => try x.get_once(key, seq, turn, mut out) }
++            close_files(move f)
++            match found {
++                .Ok(value) => value
++                .Err(error) => { out.clear(); fail error }
++            }
++        }
++    }
++}
++
++// ---- ranges
++
++/// The rows of a range at one moment. See [[KvDb.rows]].
++pub linear struct Rows {
++    priv files: std.sync.Shared<Files>,
++    /// The rows in memory
++    priv mem: MemTable,
++    priv seq: u64,
++    priv turn: u64,
++    priv from: Vec<u8>,
++    priv to: Vec<u8>,
++    /// Whether the range ends before the end that was asked for
++    priv is_cut: bool,
++}
++
++/// Copies the rows from `from` on and before `end`, all versions of each key. After `most` rows `end` becomes the next key, and the
++/// answer is true.
++priv fn copy_rows(t: MemTable, from: [u8], most: u64, mut into: MemTable, mut end: std.bytes.Bytes) -> bool fails { Error } {
++    copy_rows_to(t, from, true, most, mut into, mut end)?
++}
++
++priv fn copy_rows_to(t: MemTable, from: [u8], has_end: bool, most: u64, mut into: MemTable, mut end: std.bytes.Bytes) -> bool fails { Error } {
++    if t.is_empty() { return false }
++    let it: MemIter = MemIter.new()
++    it.seek(t, from)?
++    let count: u64 = 0u64
++    let last: std.bytes.Bytes = std.bytes.Bytes.new()
++    while it.valid() {
++        let key: [u8] = t.iter_key(it)
++        if has_end && !(std.bytes.cmp(key, end.view_of()) is std.Ordering.Less) { return false }
++        if count >= most && !std.bytes.eq(key, last.view_of()) {
++            assign_bytes(mut end, key)
++            return true
++        }
++        into.put(key, it.seq(), it.kind(), t.iter_val(it))
++        assign_bytes(mut last, key)
++        count += 1u64
++        it.next(t)?
++    }
++    false
++}
++
++/// Where a scan is in one file of level 0, or in the files of one of the other levels, one after the other
++priv struct RowCursor { priv it: TableIter, priv row: u64, priv end: u64 }
++
++/// Goes to the first row from `from` on, in this file or in the next ones of the level.
++priv fn Files.start(f: Files, mut c: RowCursor, from: [u8], to: [u8]) needs { std.sys.Fs } fails { Error } {
++    let to_be: u64 = key_prefix_be(to)
++    c.it.valid = false
++    while c.row < c.end {
++        let r: FileRow = f.rows[c.row]
++        if !f.begins_before(r, to, to_be) { return }
++        let sought: std.Result<(), Error> = std.sync.Shared.with(f.tables[r.slot.to_u64()]) { t =>
++            std.sync.Mutex.with(t.map) { mut m => try table_iter_seek_parts(mut c.it, m, t.meta, from) }
++        }
++        if sought is .Err(error) { fail error }
++        if c.it.valid() { return }
++        c.row += 1u64
++    }
++}
++
++priv fn Files.next_row(f: Files, mut c: RowCursor, from: [u8], to: [u8]) needs { std.sys.Fs } fails { Error } {
++    let slot: u64 = f.rows[c.row].slot.to_u64()
++    let gone: std.Result<(), Error> = std.sync.Shared.with(f.tables[slot]) { t =>
++        std.sync.Mutex.with(t.map) { mut m => try table_iter_next_parts(mut c.it, m, t.meta) }
++    }
++    if gone is .Err(error) { fail error }
++    if c.it.valid() { return }
++    c.row += 1u64
++    f.start(mut c, from, to)?
++}
++
++@inline
++priv fn Files.begins_before(f: Files, r: FileRow, key: [u8], key_be: u64) -> bool {
++    if r.min_be != key_be { return r.min_be < key_be }
++    let at: u64 = r.at.to_u64()
++    std.bytes.cmp(f.keys.view_range(at, at + r.min_len.to_u64()), key) is std.Ordering.Less
++}
++
++/// Gives `each` the rows from `from` on and before `to`, in order, until it doesn't want any more. Then the answer is where to go on.
++fn Files.scan(f: Files, mem: MemTable, from: [u8], to: [u8], seq: u64, mut b: LookBuffers, each: |[u8], [u8]| -> bool) -> Option<Vec<u8>>
++    needs { std.sys.Fs } fails { Error } {
++    let cursors: Vec<RowCursor> = Vec.new<RowCursor>()
++    let from_be: u64 = key_prefix_be(from)
++    for l: u64 in 0u64..NUM_LEVELS {
++        let (first, end) = (if l == 0u64 { 0u64 } else { f.ends[l - 1u64] }, f.ends[l])
++        if l == 0u64 {
++            for i: u64 in first..end {
++                if !f.ends_before(f.rows[i], from, from_be) { cursors.push(RowCursor { it: TableIter.new_raw(), row: i, end: i + 1u64 }) }
++            }
++            continue
++        }
++        let (lo, hi) = (first, end)
++        while lo < hi {
++            let mid: u64 = lo + (hi - lo) / 2u64
++            if f.ends_before(f.rows[mid], from, from_be) { lo = mid + 1u64 } else { hi = mid }
++        }
++        if lo < end { cursors.push(RowCursor { it: TableIter.new_raw(), row: lo, end }) }
++    }
++    for i: u64 in 0u64..cursors.len() { f.start(mut cursors[i], from, to)? }
++    let mem_it: MemIter = MemIter.new()
++    if !mem.is_empty() { mem_it.seek(mem, from)? }
++    let last: std.bytes.Bytes = std.bytes.Bytes.new()
++    let has_last: bool = false
++    let count: u64 = cursors.len()
++    loop {
++        // The smallest key, and of its versions the newest
++        let best: u64 = count
++        for i: u64 in 0u64..count {
++            if !cursors[i].it.valid() { continue }
++            if best == count || is_before(cursors[i].it.key_view(), cursors[i].it.seq(), cursors[best].it.key_view(), cursors[best].it.seq()) { best = i }
++        }
++        let is_mem: bool = mem_it.valid()
++            && (best == count || is_before(mem.iter_key(mem_it), mem_it.seq(), cursors[best].it.key_view(), cursors[best].it.seq()))
++        if !is_mem && best == count { return .None }
++        let row_seq: u64 = if is_mem { mem_it.seq() } else { cursors[best].it.seq() }
++        let kind: ValueKind = if is_mem { mem_it.kind() } else { cursors[best].it.kind() }
++        let is_new: bool = {
++            let key: [u8] = if is_mem { mem.iter_key(mem_it) } else { cursors[best].it.key_view() }
++            if !(std.bytes.cmp(key, to) is std.Ordering.Less) { return .None }
++            let is_new: bool = row_seq <= seq && !(has_last && std.bytes.eq(last.view_of(), key))
++            if is_new { assign_bytes(mut last, key) }
++            is_new
++        }
++        if is_new {
++            has_last = true
++            let wants_more: bool = match kind {
++                .Delete => true
++                .Put => each(last.view_of(), if is_mem { mem.iter_val(mem_it) } else { cursors[best].it.val_view() })
++                .BlobRef => {
++                    let ptr: BlobPtr = BlobPtr.decode(if is_mem { mem.iter_val(mem_it) } else { cursors[best].it.val_view() })?
++                    f.read_blob(ptr, mut b.block, mut b.blob)?
++                    each(last.view_of(), b.blob.view_of())
++                }
++            }
++            if !wants_more {
++                last.push_byte(0u8)
++                return .Some(owned_vec(last.view_of()))
++            }
++        }
++        if is_mem { mem_it.next(mem)? } else { f.next_row(mut cursors[best], from, to)? }
++    }
++}
++
++/// Whether one version of a key comes before another one: by the key, and the newest first
++@inline
++priv fn is_before(a: [u8], a_seq: u64, b: [u8], b_seq: u64) -> bool {
++    match std.bytes.cmp(a, b) { .Less => true, .Greater => false, .Equal => a_seq > b_seq }
++}
++
++/// Gives `each` the rows in order, until it doesn't want any more. The answer is the key to go on with, or none after the last row.
++pub fn Rows.each(move r: Rows, each: |[u8], [u8]| -> bool) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
++    let Rows { files, mem, seq, turn, from, to, is_cut } = move r
++    let over: std.Result<Option<Vec<u8>>, Error> = std.sync.Shared.with(files) { f =>
++        let b: LookBuffers = f.take_buffers(turn)
++        let over: std.Result<Option<Vec<u8>>, Error> = try f.scan(mem, from.view_of(), to.view_of(), seq, mut b, each)
++        f.give_buffers(turn, move b)
++        over
++    }
++    close_files(move files)
++    match over {
++        .Ok(next) => if next is .None && is_cut { .Some(to) } else { next }
++        .Err(error) => fail error
++    }
++}
++
++/// Throws the rows away.
++pub fn Rows.leave(move r: Rows) needs { std.sys.Fs } {
++    let Rows { files, .. } = move r
++    close_files(move files)
++}
+--- a/manifest.blood
++++ b/manifest.blood
+@@ -453,7 +453,10 @@
+ /// superseded manifests stay best-effort.
+ /// A directory listing that cannot be read fails `Io` instead of passing as "nothing to sweep":
+ /// an unreadable directory is a fault to report, never a reason to skip the sweep silently.
+-priv fn manifest_sweep_orphans(dir: str, st: ManifestState) needs { std.sys.Fs } fails { Error } {
++priv fn manifest_sweep_orphans(dir: str, st: ManifestState) needs { std.sys.Fs } fails { Error } { manifest_sweep_but(dir, st, 0u32)? }
++
++/// The same, but the log `kept` stays too.
++priv fn manifest_sweep_but(dir: str, st: ManifestState, kept: u32) needs { std.sys.Fs } fails { Error } {
+     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Error.Io }
+     let sst_set: std.Set<u32> = std.Set.new<u32>()
+     let blob_set: std.Set<u32> = std.Set.new<u32>()
+@@ -485,7 +488,7 @@
+                         fs_remove_quiet(full)
+                     }
+                 }
+-                ArtifactName.Wal { id } => if id != st.wal_id { fs_remove_quiet(full) },
++                ArtifactName.Wal { id } => if id != st.wal_id && id != kept { fs_remove_quiet(full) },
+                 ArtifactName.Sst { id } => {
+                     let orphan: bool = if !sst_set.is_empty() { !sst_set.contains(id) } else { !st.has_sst(id) }
+                     if orphan { fs_remove_quiet(full) }
+@@ -519,8 +522,7 @@
+         if st.wal_id == 0u32 {
+             bootstrap_verify_no_data(dir)?
+         } else {
+-            let wp: str = wal_file_path(dir, st.wal_id)
+-            let _ = wal_stream_verify_for(wp, st)?
++            verify_logs(dir, st)?
+         }
+         std.Result<(), Error>.Ok { value: () }
+     } catch { e => std.Result<(), Error>.Err { error: e } }
+--- a/sst.blood
++++ b/sst.blood
+@@ -429,34 +429,6 @@
+     block_get_packed_into(s[off..off + payload_len], key, snap_seq, mut out)?
+ }
+ 
+-/// Whether the index and the filter of a table are mapped, and its blocks come from the open file.
+-@inline(always)
+-priv fn table_reads_blocks(t: OpenTable) -> bool {
+-    (t.backing.kind is TableBackingKind.Mapped) && !t.meta.has_split_key && (t.backing.fd is .Some(_))
+-}
+-
+-/// A lookup with one read from the file, whose place the index in memory gives.
+-@overflow(wrap)
+-priv fn table_get_packed(
+-    t: OpenTable, key: [u8], key_hash: u64, snap_seq: u64, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+-    mut dscratch: std.compress.zstd.DecompressScratch, mut decoded: Vec<u8>,
+-) -> u64 needs { std.sys.Fs } fails { Error } {
+-    let bc: u64 = t.meta.block_count.to_u64()
+-    if bc == 0u64 { return HIT_MISSING }
+-    let s: [u8] = t.backing.map.view_of()
+-    if s.len != t.meta.file_len { fail Error.Corrupt }
+-    if !bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, key_hash)? { return HIT_MISSING }
+-    let idx: [u64] = t.idx_prefixes.view_of()
+-    let (p, p_eq) = find_lower_table_slice(s, t.meta, t.idx_pfx.view_of(), idx, bc, key, key_prefix_be(key))?
+-    if p == 0u32 && !p_eq { return HIT_MISSING }
+-    let bi: u64 = if p_eq { p.to_u64() } else { (p - 1u32).to_u64() }
+-    let (off, flen) = idx_block_span(s, t.meta, idx, bc, bi)?
+-    backing_pread(t.backing, off, flen, mut scratch)?
+-    let (plen, tag) = block_check_frame(scratch.view_range(0u64, flen), t.meta.checksum)?
+-    let n: u64 = block_decode_tag_bufs(mut scratch, plen, tag, mut dscratch, mut decoded)?
+-    block_get_packed_into(scratch.view_range(0u64, n), key, snap_seq, mut out)?
+-}
+-
+ @overflow(wrap)
+ priv fn sst_get_into_table(
+     t: OpenTable, mut bits: Vec<u64>, key: [u8], key_hash: u64, target_be: u64, snap_seq: u64,
+--- a/wal.blood
++++ b/wal.blood
+@@ -82,6 +82,8 @@
+     /// the tail was truncated but its confirming `Stable` sync has not yet succeeded. Cleared only
+     /// by a successful `Stable` sync in [[WalWriter.flush_pending_and_sync]].
+     priv untruncated_tail: bool,
++    /// True while bytes are in the file that no sync has covered at all, not even an `Ordered` one.
++    priv is_loose: bool,
+ }
+ 
+ pub fn WriteBatch.new() -> WriteBatch {
+@@ -227,13 +229,19 @@
+ }
+ 
+ /// Encodes the 32-byte checksummed segment header written when initializing every active `wal-<id>.log`.
+-priv fn wal_encode_seg_header(wal_id: u32, start_seq: u64) -> Vec<u8> {
++priv fn wal_encode_seg_header(wal_id: u32, start_seq: u64) -> Vec<u8> { wal_encode_header(wal_id, 0u32, start_seq) }
++
++/// The header of a log that goes on where the log `before` ends. That one still grows while this is written, so its last sequence isn't
++/// known yet, and there is a zero in its place. The first frame has to follow on it.
++priv fn wal_encode_next_header(wal_id: u32, before: u32) -> Vec<u8> { wal_encode_header(wal_id, before, 0u64) }
++
++priv fn wal_encode_header(wal_id: u32, before: u32, start_seq: u64) -> Vec<u8> {
+     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SEG_HEADER_LEN)
+     out.push_u32_le(WAL_MAGIC_U32)
+     out.push_u16_le(WAL_VERSION)
+     out.push_u16_le(WAL_SEG_KIND)
+     out.push_u32_le(wal_id)
+-    out.push_u32_le(0u32)
++    out.push_u32_le(before)
+     out.push_u64_le(start_seq)
+     let crc: u64 = xxh64(out.view_range(0u64, 24u64))
+     out.push_u64_le(crc)
+@@ -243,16 +251,21 @@
+ /// Verifies the 32-byte segment header at the start of an active `wal-<id>.log`, rejecting 0-byte,
+ /// truncated, foreign, or swapped/stale WAL files with `Error.Corrupt`.
+ priv fn wal_verify_seg_header(bytes: [u8], expected_wal_id: u32, expected_start_seq: u64) fails { Error } {
+-    if bytes.len < WAL_SEG_HEADER_LEN { fail Error.Corrupt }
+-    if !wal_header_at(bytes, 0u64) || std.bytes.load_u16_le(bytes, 6u64) != WAL_SEG_KIND { fail Error.Corrupt }
+-    if xxh64(bytes[0u64..24u64]) != std.bytes.load_u64_le(bytes, 24u64) { fail Error.Corrupt }
+-    let got_id: u32 = std.bytes.load_u32_le(bytes, 8u64)
+-    let reserved: u32 = std.bytes.load_u32_le(bytes, 12u64)
++    let .Some((before, start_seq)) = wal_read_header(bytes, expected_wal_id) else { fail Error.Corrupt }
++    if before != 0u32 { return }
++    if start_seq != expected_start_seq || start_seq == 0u64 || start_seq > MAX_SEQ + 1u64 { fail Error.Corrupt }
++}
++
++/// The log before this one, if it goes on where another ends, and the sequence it starts with otherwise. None if this isn't the whole
++/// header of the log `id`.
++priv fn wal_read_header(bytes: [u8], id: u32) -> Option<(u32, u64)> {
++    if bytes.len < WAL_SEG_HEADER_LEN { return .None }
++    if !wal_header_at(bytes, 0u64) || std.bytes.load_u16_le(bytes, 6u64) != WAL_SEG_KIND { return .None }
++    if xxh64(bytes[0u64..24u64]) != std.bytes.load_u64_le(bytes, 24u64) || std.bytes.load_u32_le(bytes, 8u64) != id { return .None }
++    let before: u32 = std.bytes.load_u32_le(bytes, 12u64)
+     let start_seq: u64 = std.bytes.load_u64_le(bytes, 16u64)
+-    if got_id != expected_wal_id || reserved != 0u32 || start_seq != expected_start_seq
+-        || start_seq == 0u64 || start_seq > MAX_SEQ + 1u64 {
+-        fail Error.Corrupt
+-    }
++    if before != 0u32 && (before >= id || start_seq != 0u64) { return .None }
++    .Some((before, start_seq))
+ }
+ 
+ @inline
+@@ -431,6 +444,7 @@
+         pending_buf: std.bytes.Bytes.new(),
+         unsynced_ack: false,
+         untruncated_tail: false,
++        is_loose: initial_len > WAL_SEG_HEADER_LEN,
+     }
+ }
+ 
+@@ -462,6 +476,12 @@
+ priv fn wal_is_durability_uncertain(w: WalWriter) -> bool { w.durability_uncertain }
+ pub fn WalWriter.mark_poisoned(mut w: WalWriter) { w.poisoned = true }
+ 
++/// Somebody else's sync of this file has failed. Nothing goes into it anymore, and no later sync counts.
++fn WalWriter.distrust(mut w: WalWriter) { w.poisoned = true; w.durability_uncertain = true }
++
++/// Whether something was written that no sync has covered
++fn WalWriter.is_ahead(w: WalWriter) -> bool { w.is_loose || w.untruncated_tail || w.pending_buf.len() > 0u64 }
++
+ /// Appends one already-validated WAL frame, marking the writer `poisoned` on any I/O failure.
+ priv fn wal_append_body_unchecked(mut w: WalWriter, body: [u8], op_count: u32, base_seq: u64, dur: Durability) needs { std.sys.Fs } fails { Error } {
+     if w.poisoned { fail Error.Poisoned }
+@@ -562,6 +582,7 @@
+             w.written_bytes = w.written_bytes + n
+             w.pending_buf.clear()
+             w.unsynced_stable = true
++            w.is_loose = true
+         }
+         .Err(error) => { let _ = w.truncate_and_poison(); fail error }
+     }
+@@ -605,6 +626,7 @@
+     match res {
+         .Ok(_) => {
+             w.written_bytes = w.written_bytes + wrote
++            w.is_loose = dur is Durability.Async
+             match dur {
+                 Durability.Async | Durability.Ordered => { w.unsynced_stable = true; w.unsynced_ack = true }
+                 Durability.Stable => {
+@@ -646,7 +668,7 @@
+     let old: Option<std.os.Fd> = move w.fd
+     kv_fd_close_quiet(move old)
+     match next {
+-        WalWriter { fd, wal_id, checksum, poisoned, unsynced_stable, written_bytes, synced_bytes, durability_uncertain, frame_buf, mark_buf, pending_buf, unsynced_ack, untruncated_tail } => {
++        WalWriter { fd, wal_id, checksum, poisoned, unsynced_stable, written_bytes, synced_bytes, durability_uncertain, frame_buf, mark_buf, pending_buf, unsynced_ack, untruncated_tail, is_loose } => {
+             w.fd = fd
+             w.wal_id = wal_id
+             w.checksum = checksum
+@@ -657,6 +679,7 @@
+             w.durability_uncertain = durability_uncertain
+             w.unsynced_ack = unsynced_ack
+             w.untruncated_tail = untruncated_tail
++            w.is_loose = is_loose
+             retain_wal_scratch(mut w.frame_buf, move frame_buf)
+             retain_wal_scratch(mut w.mark_buf, move mark_buf)
+             if pending_buf.len() == 0u64 {
+@@ -697,6 +720,7 @@
+             w.unsynced_stable = false
+             w.unsynced_ack = false
+             w.untruncated_tail = false
++            w.is_loose = false
+         }
+         .Err(error) => {
+             if error is Error.Poisoned {

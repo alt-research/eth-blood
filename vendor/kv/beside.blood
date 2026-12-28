@@ -601,28 +601,62 @@ priv fn find_next_log(dir: str, st: ManifestState) -> Option<u32> needs { std.sy
     }
     if found is .Some(_) {
         // Nothing went into the newer log before all of the older one was on the disk.
-        let scan: WalScan = wal_stream_verify_for(wal_file_path(dir, st.wal_id), st)?
+        let scan: WalScan = wal_stream_verify_for(wal_file_path(dir, st.wal_id), as_older_log(st))?
         if scan.had_torn_tail || scan.frame_count == 0u64 { fail Error.Corrupt }
     }
     found
 }
 
-/// Replays the log `id`, which goes on where the one before it has just ended.
-priv fn replay_next_log(dir: str, id: u32, mut st: ManifestState) -> WalReplay needs { std.sys.Fs } fails { Error } {
+/// What the older of two logs has to be like: where it begins, but not how far it goes. The list may have been written when the newer one
+/// had entries already, and then these two together have to reach as far as it says.
+priv fn as_older_log(st: ManifestState) -> ManifestState {
+    let s: ManifestState = ManifestState.empty()
+    s.version_id = st.version_id
+    s.wal_id = st.wal_id
+    s.flushed_seq = st.flushed_seq
+    s.next_seq = st.flushed_seq + 1u64
+    s
+}
+
+/// Replays both logs, the older one into the table that a flush was writing. Gives that with its last entry, and the newer one's replay.
+priv fn replay_both_logs(dir: str, id: u32, mut st: ManifestState) -> (MemTable, u64, WalReplay) needs { std.sys.Fs } fails { Error } {
+    let least: u64 = st.next_seq
+    let first: ManifestState = as_older_log(st)
+    let older: WalReplay = replay_active_wal(dir, mut first)?
+    st.next_seq = first.next_seq
+    let newer: WalReplay = replay_next_log(dir, id, least, mut st)?
+    (older.mem, first.next_seq - 1u64, newer)
+}
+
+/// Replays the log `id`, which goes on where the one before it has just ended, and has to reach the sequence before `least`.
+priv fn replay_next_log(dir: str, id: u32, least: u64, mut st: ManifestState) -> WalReplay needs { std.sys.Fs } fails { Error } {
     let next: ManifestState = ManifestState.empty()
     next.version_id = st.version_id
     next.wal_id = id
     next.flushed_seq = st.next_seq - 1u64
-    next.next_seq = st.next_seq
+    next.next_seq = std.num.max(least, st.next_seq)
     let replay: WalReplay = replay_active_wal(dir, mut next)?
     st.next_seq = next.next_seq
     if st.next_file_id <= id { st.next_file_id = id + 1u32 }
     replay
 }
 
+/// Whether the log of this list, or both of them, reach as far as it says, without changing anything. Fails with `Error.Corrupt` if not.
+priv fn verify_logs(dir: str, st: ManifestState) needs { std.sys.Fs } fails { Error } {
+    let .Some(id) = find_next_log(dir, st)? else {
+        let _ = wal_stream_verify_for(wal_file_path(dir, st.wal_id), st)?
+        return
+    }
+    let second: ManifestState = as_older_log(st)
+    second.wal_id = id
+    second.flushed_seq = wal_stream_verify_for(wal_file_path(dir, st.wal_id), as_older_log(st))?.last_seq
+    second.next_seq = std.num.max(st.next_seq, second.flushed_seq + 1u64)
+    let _ = wal_stream_verify_for(wal_file_path(dir, id), second)?
+}
+
 /// The newest log that has entries, or else the one that the list of files names, and the sequence that its first entry has to have.
 /// Fails with `Error.Corrupt` if an older one of two isn't whole.
 pub fn kv.internal.newest_log(dir: str, st: ManifestState) -> (u32, u64) needs { std.sys.Fs } fails { Error } {
     let .Some(id) = find_next_log(dir, st)? else { return (st.wal_id, st.flushed_seq + 1u64) }
-    (id, wal_stream_verify_for(wal_file_path(dir, st.wal_id), st)?.last_seq + 1u64)
+    (id, wal_stream_verify_for(wal_file_path(dir, st.wal_id), as_older_log(st))?.last_seq + 1u64)
 }
