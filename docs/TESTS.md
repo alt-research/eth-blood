@@ -325,7 +325,7 @@ Can the tool fail? Nine clients with one fault each, with 200 or 300 cuts:
 | No folder is ever synced | 73 with `names`, 0 without |
 | Up to 40 blocks wait for their sync, or any number | 0, but tests of `pkg/store` fail |
 | New files don't sync their folder, but the next list of files does | 0 |
-| A sector that is missing in a batch of zeros isn't noticed | 0 |
+| A sector that is missing in a batch of zeros isn't noticed | 0, but a test of `pkg/store` fails |
 
 The right client had 400 cuts with `names`, and none was wrong. That came later than the 1,200 above.
 
