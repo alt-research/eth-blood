@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""A small private network of real consensus clients, each with ethblood or another execution client behind it.
+
+    tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM]
+    tools/network.py start FOLDER [NUMBER...]        # all of a node, or of all nodes
+    tools/network.py stop | kill | go FOLDER NUMBER PART      # PART is el, cl or vc
+    tools/network.py wipe FOLDER NUMBER PART          # stops it and deletes its data
+    tools/network.py status FOLDER
+    tools/network.py remove FOLDER
+
+A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96. The network begins 45 s after `make`, with
+Osaka and Fulu from its first block, two changes of the number of blobs in epochs 1 and 3, and no later fork. The genesis and the keys
+come from ethpandaops' tools, and the settings of the clients from their ethereum-package.
+
+It needs Docker. Every container and the network have names that begin with "ebl-", and ports are open on 127.0.0.1 only. The parts of a
+node share the network of a small container (`box`), since ethblood listens on 127.0.0.1 only. So each part can be stopped by itself.
+Node N has JSON-RPC on port 2N545, the Engine API on 2N551 and the API of its consensus client on 2N052.
+"""
+import argparse
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+IMAGES = {
+    "genesis": "ethpandaops/ethereum-genesis-generator:6.2.15",
+    "keys": "ethpandaops/eth2-val-tools:latest",
+    "box": "python:3.14-alpine",
+    "ethblood": "ubuntu:24.04",
+    "geth": "ethereum/client-go:v1.17.12",
+    "lighthouse": "sigp/lighthouse:v9.0.0",
+    "teku": "consensys/teku:26.12.1",
+}
+MNEMONIC = "sleep moment list remain like wall lake industry canvas wonder ecology elite duck salad naive syrup frame brass utility club odor country obey pudding"
+NETWORK = "ebl-net"
+# Accounts with money: those of the private keys 1 to 40
+RICH = 40
+
+# Lets the machine reach what listens on 127.0.0.1 in the box
+RELAY = """
+import asyncio
+async def pipe(r, w):
+    try:
+        while data := await r.read(65536):
+            w.write(data)
+            await w.drain()
+    except OSError:
+        pass
+    finally:
+        w.close()
+def to(port):
+    async def serve(r, w):
+        try:
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+        except OSError:
+            return w.close()
+        await asyncio.gather(pipe(r, w2), pipe(r2, w))
+    return serve
+async def main():
+    for port in (8545, 8551):
+        await asyncio.start_server(to(port), "0.0.0.0", port + 10000)
+    await asyncio.Event().wait()
+asyncio.run(main())
+"""
+
+
+def run(*args, quiet=False, check=True):
+    done = subprocess.run(args, capture_output=True, text=True)
+    if check and done.returncode:
+        sys.exit("%s\n%s%s" % (" ".join(args)[:300], done.stdout[-2000:], done.stderr[-2000:]))
+    return done.stdout.strip()
+
+
+def docker(*args, **more):
+    return run("docker", *args, **more)
+
+
+def me():
+    return "%d:%d" % (os.getuid(), os.getgid())
+
+
+def fetch(url, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as answer:
+        return json.load(answer)
+
+
+def rich_addresses():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from drive import keccak, times
+
+    return ["0x" + keccak(b"".join(x.to_bytes(32, "big") for x in times(k)))[12:].hex() for k in range(1, RICH + 1)]
+
+
+def make(folder, nodes, slot_ms, program):
+    os.makedirs(folder + "/config")
+    os.makedirs(folder + "/genesis")
+    parts = [dict(zip(("el", "cl", "validators"), n.split("/"))) for n in nodes]
+    count = sum(int(p["validators"]) for p in parts)
+    begin = int(time.time()) + 45
+    values = {
+        "CHAIN_ID": 3151908,
+        "EL_AND_CL_MNEMONIC": MNEMONIC,
+        "SLOT_DURATION_MS": slot_ms,
+        "NUMBER_OF_VALIDATORS": count,
+        "GENESIS_TIMESTAMP": begin,
+        "GENESIS_DELAY": 0,
+        "GENESIS_GASLIMIT": 60_000_000,
+        # So that withdrawals happen: what is above 32 ETH goes out
+        "WITHDRAWAL_TYPE": "0x01",
+        "WITHDRAWAL_ADDRESS": "0x8943545177806ED17B9F23F0a21ee5948eCaa776",
+        "BPO_1_EPOCH": 1,
+        "BPO_1_BASE_FEE_UPDATE_FRACTION": 8346193,
+        "BPO_2_EPOCH": 3,
+        "BPO_2_BASE_FEE_UPDATE_FRACTION": 11684671,
+        "EL_PREMINE_ADDRS": json.dumps({a: {"balance": "1000000ETH"} for a in rich_addresses()}),
+    }
+    with open(folder + "/config/values.env", "w") as f:
+        f.writelines("export %s='%s'\n" % it for it in values.items())
+    mount = lambda a, b: "%s/%s:%s" % (folder, a, b)
+    docker("run", "--rm", "--name", "ebl-genesis", "--network", "none", "--user", me(), "-e", "HOME=/tmp", "-v", mount("genesis", "/data"),
+           "-v", mount("config/values.env", "/config/values.env:ro"), IMAGES["genesis"], "all")
+    first = 0
+    for i, p in enumerate(parts, 1):
+        for part in ("el", "cl", "vc"):
+            os.makedirs("%s/%d/%s" % (folder, i, part))
+        p["validators"] = int(p["validators"])
+        if p["validators"]:
+            docker("run", "--rm", "--name", "ebl-keys", "--network", "none", "--user", me(), "-v", mount(str(i), "/out"), "--entrypoint",
+                   "/app/eth2-val-tools", IMAGES["keys"], "keystores", "--insecure", "--prysm-pass", "x", "--out-loc", "/out/keys",
+                   "--source-mnemonic", MNEMONIC, "--source-min", str(first), "--source-max", str(first + p["validators"]))
+        first += p["validators"]
+    with open(folder + "/jwt.hex", "w") as f:
+        f.write("0x" + secrets.token_hex(32))
+    shutil.copy(program, folder + "/ethblood")
+    with open(folder + "/net.json", "w") as f:
+        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms}, f)
+    docker("network", "create", NETWORK)
+    print("begins in %d s" % (begin - time.time()))
+
+
+class Network:
+    def __init__(self, folder):
+        self.folder = os.path.abspath(folder)
+        self.__dict__.update(json.load(open(folder + "/net.json")))
+
+    def ip(self, i):
+        return docker("inspect", "-f", '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % NETWORK, "ebl-%d-box" % i)
+
+    def box(self, i):
+        if docker("ps", "-aq", "-f", "name=^ebl-%d-box$" % i):
+            return
+        ports = [(20000 + 1000 * i + 545, 18545), (20000 + 1000 * i + 551, 18551), (20000 + 1000 * i + 52, 5052)]
+        docker("run", "-d", "--name", "ebl-%d-box" % i, "--network", NETWORK, "--cpus", "0.5", "--memory", "256m", "--user", me(),
+               *[x for out, own in ports for x in ("-p", "127.0.0.1:%d:%d" % (out, own))], IMAGES["box"], "python3", "-c", RELAY)
+
+    def enrs(self, i):
+        """The addresses of the other consensus clients that run already"""
+        out = []
+        for k in range(1, len(self.nodes) + 1):
+            if k != i:
+                try:
+                    out.append(fetch("http://127.0.0.1:%d/eth/v1/node/identity" % (20000 + 1000 * k + 52))["data"]["enr"])
+                except OSError:
+                    pass
+        return out
+
+    def command(self, i, part):
+        node, fee = self.nodes[i - 1], "0x" + "%040x" % (0xEB00 + i)
+        kind = node["el"] if part == "el" else node["cl"]
+        if kind == "ethblood":
+            return kind, ["/net/ethblood", "--genesis", "/net/genesis/metadata/genesis.json", "--folder", "/own/data", "--jwt-secret", "/net/jwt.hex"]
+        if kind == "geth":
+            return kind, [
+                "--override.genesis=/net/genesis/metadata/genesis.json", "--datadir=/own/data", "--syncmode=full", "--gcmode=archive", "--http",
+                "--http.api=engine,net,eth,web3,debug,txpool", "--authrpc.jwtsecret=/net/jwt.hex", "--nodiscover", "--maxpeers=0", "--bootnodes=",
+                "--miner.gasprice=1", "--rpc.allow-unprotected-txs", "--nat=none",
+            ]
+        if kind == "lighthouse" and part == "cl":
+            ip, enrs = self.ip(i), self.enrs(i)
+            return kind, [
+                "lighthouse", "beacon_node", "--debug-level=info", "--datadir=/own/data", "--testnet-dir=/net/genesis/metadata",
+                "--listen-address=0.0.0.0", "--port=9000", "--quic-port=9001", "--http", "--http-address=0.0.0.0", "--http-port=5052",
+                "--disable-packet-filter", "--disable-enr-auto-update", "--enr-address=" + ip, "--enr-tcp-port=9000", "--enr-udp-port=9000",
+                "--enr-quic-port=9001", "--enable-private-discovery", "--execution-endpoints=http://127.0.0.1:8551", "--jwt-secrets=/net/jwt.hex",
+                "--suggested-fee-recipient=" + fee, "--supernode", "--allow-insecure-genesis-sync", "--ignore-ws-check",
+                # Without this, Lighthouse gives no block up to the finalized one to its execution client, which should get those by itself.
+                *(["--disable-optimistic-finalized-sync"] if node["el"] == "ethblood" else []),
+            ] + (["--boot-nodes=" + ",".join(enrs)] if enrs else [])
+        if kind == "lighthouse":
+            return kind, [
+                "lighthouse", "vc", "--debug-level=info", "--testnet-dir=/net/genesis/metadata", "--validators-dir=/keys/keys",
+                "--secrets-dir=/keys/secrets", "--init-slashing-protection", "--beacon-nodes=http://127.0.0.1:5052", "--suggested-fee-recipient=" + fee,
+            ]
+        if kind == "teku" and part == "cl":
+            ip, enrs = self.ip(i), self.enrs(i)
+            keys = ["--validator-keys=/keys/teku-keys:/keys/teku-secrets", "--validators-proposer-default-fee-recipient=" + fee, "--validators-keystore-locking-enabled=false"]
+            return kind, [
+                "--network=/net/genesis/metadata/config.yaml", "--genesis-state=/net/genesis/metadata/genesis.ssz", "--data-path=/own/data",
+                "--data-storage-mode=PRUNE", "--p2p-enabled=true", "--p2p-peer-lower-bound=1", "--p2p-advertised-ip=" + ip,
+                "--p2p-discovery-site-local-addresses-enabled=true", "--p2p-port=9000", "--p2p-quic-port=9001", "--rest-api-enabled=true",
+                "--rest-api-interface=0.0.0.0", "--rest-api-port=5052", "--rest-api-host-allowlist=*", "--ee-jwt-secret-file=/net/jwt.hex",
+                "--ee-endpoint=http://127.0.0.1:8551", "--logging=INFO", "--log-destination=CONSOLE", "--p2p-subscribe-all-custody-subnets-enabled=true",
+                "--ignore-weak-subjectivity-period-enabled=true",
+            ] + (keys if node["validators"] else []) + (["--p2p-discovery-bootnodes=" + ",".join(enrs)] if enrs else [])
+        return kind, None
+
+    def start(self, i, part):
+        name = "ebl-%d-%s" % (i, part)
+        if part == "vc" and not self.nodes[i - 1]["validators"]:
+            return
+        if docker("ps", "-aq", "-f", "name=^%s$" % name):
+            docker("start", name)
+            return
+        kind, command = self.command(i, part)
+        if command is None:
+            return
+        limits = {"el": ("2", "6g"), "cl": ("2", "4g"), "vc": ("0.5", "1g")}[part]
+        docker("run", "-d", "--name", name, "--network", "container:ebl-%d-box" % i, "--user", me(), "--cpus", limits[0], "--memory", limits[1],
+               "-e", "HOME=/own", "-e", "JAVA_OPTS=-Xmx2g", "-v", self.folder + ":/net:ro", "-v", "%s/%d/%s:/own" % (self.folder, i, part),
+               "-v", "%s/%d/keys:/keys" % (self.folder, i), "--log-opt", "max-size=50m", IMAGES[kind], *command)
+
+    def status(self):
+        slot = (time.time() - self.begin) * 1000 / self.slot_ms
+        print("slot %.1f, epoch %.2f" % (slot, slot / 32))
+        for i, node in enumerate(self.nodes, 1):
+            up = docker("ps", "--format", "{{.Names}}", "-f", "name=^ebl-%d-" % i).split()
+            line = "%d %s/%s: %s" % (i, node["el"], node["cl"], " ".join(sorted(x[6:] for x in up)))
+            base = 20000 + 1000 * i
+            try:
+                ask = json.dumps([{"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [w, False]} for w in ("latest", "safe", "finalized")])
+                q = urllib.request.Request("http://127.0.0.1:%d" % (base + 545), ask.encode(), {"Content-Type": "application/json"})
+                got = [(b.get("result") or {}).get("number", "0x0") for b in fetch(q)]
+                line += " | blocks: head %d, safe %d, finalized %d" % tuple(int(x, 16) for x in got)
+            except OSError as why:
+                line += " | no JSON-RPC (%s)" % why
+            try:
+                it = fetch("http://127.0.0.1:%d/eth/v1/node/syncing" % (base + 52))["data"]
+                peers = fetch("http://127.0.0.1:%d/eth/v1/node/peer_count" % (base + 52))["data"]["connected"]
+                line += " | consensus: slot %s, behind %s, optimistic %s, el_offline %s, peers %s" % (
+                    it["head_slot"], it["sync_distance"], it.get("is_optimistic"), it.get("el_offline"), peers)
+            except OSError as why:
+                line += " | no consensus client (%s)" % why
+            print(line)
+
+    def remove(self):
+        names = [x for x in docker("ps", "-a", "--format", "{{.Names}}", "-f", "name=^ebl-").split() if x.startswith("ebl-")]
+        if names:
+            docker("rm", "-f", *names)
+        docker("network", "rm", NETWORK, check=False)
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("what", choices=["make", "start", "stop", "kill", "go", "wipe", "status", "remove"])
+    p.add_argument("folder")
+    p.add_argument("rest", nargs="*")
+    p.add_argument("--slot-ms", type=int, default=3000)
+    p.add_argument("--ethblood", default="ethblood")
+    a = p.parse_args()
+    folder = os.path.abspath(a.folder)
+    if a.what == "make":
+        return make(folder, a.rest, a.slot_ms, a.ethblood)
+    net = Network(folder)
+    if a.what == "start":
+        for i in [int(x) for x in a.rest] or range(1, len(net.nodes) + 1):
+            net.box(i)
+            for part in ("el", "cl", "vc"):
+                net.start(i, part)
+                # The next node wants to know the address of this one's consensus client.
+                for _ in range(60 if part == "cl" and i < len(net.nodes) else 0):
+                    try:
+                        fetch("http://127.0.0.1:%d/eth/v1/node/identity" % (20000 + 1000 * i + 52))
+                        break
+                    except OSError:
+                        time.sleep(0.5)
+    elif a.what in ("stop", "kill", "go", "wipe"):
+        i, part = int(a.rest[0]), a.rest[1]
+        name = "ebl-%d-%s" % (i, part)
+        if a.what == "go":
+            net.start(i, part)
+        else:
+            docker("kill" if a.what == "kill" else "stop", name)
+        if a.what == "wipe":
+            docker("rm", name)
+            shutil.rmtree("%s/%d/%s" % (net.folder, i, part))
+            os.makedirs("%s/%d/%s" % (net.folder, i, part))
+    elif a.what == "status":
+        net.status()
+    else:
+        net.remove()
+
+
+if __name__ == "__main__":
+    main()
