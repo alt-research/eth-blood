@@ -4,16 +4,17 @@
     tools/curve-inputs.py CONTRACT COUNT SEED [KZG_CASES] > inputs
     contracts answer CONTRACT inputs > answers
 
-CONTRACT is 8 (pairing on bn254), 10 (KZG point evaluation), or 11 to 17 (BLS12-381). Each line is an input in hex. The same
-arguments always give the same lines. `contracts` is `apps/contracts`, built. Another implementation has to give the same
-answers for the same lines.
+CONTRACT is 6, 7 or 8 (sums, multiples and the pairing on bn254), 10 (KZG point evaluation), 11 to 17 (BLS12-381) or 256
+(signatures on P-256). Each line is an input in hex. The same arguments always give the same lines. `contracts` is
+`apps/contracts`, built. Another implementation has to give the same answers for the same lines, and so has the EVM's own
+plain code for 6, 7 and 256, which answers with `contracts plain`.
 
 KZG_CASES is for contract 10: the folder of the consensus specs' tests for `verify_kzg_proof`, whose inputs are used.
 
 The points are random multiples of the generators, which are easy to make without any library: sums, equal and opposite
-points, pairings with the product 1, the point at infinity, and now and then a point outside the group. About a third of the
-inputs is then damaged: a bit is turned, a number is put in that is too large or close to a limit, two numbers trade places,
-or the end is missing.
+points, pairings with the product 1, the point at infinity, and now and then a point outside the group. Most signatures are
+right, some with a sum at infinity or an x above the order. About a third of the inputs is then damaged: a bit is turned, a
+number is put in that is too large or close to a limit, two numbers trade places, or the end is missing.
 """
 import glob
 import hashlib
@@ -29,8 +30,18 @@ random.seed(int(sys.argv[3]) * 100 + contract)
 if contract == 10 and len(sys.argv) < 5:
     sys.exit("contract 10 needs the folder with the cases of verify_kzg_proof")
 
-# Both primes leave 3 if divided by 4, so a root is a power. A number of the field Fp2 is a pair: the real part first.
-if contract == 8:
+# All primes leave 3 if divided by 4, so a root is a power. A number of the field Fp2 is a pair: the real part first. The
+# curves are y^2 = x^3 + A*x + B1 and, over Fp2, y^2 = x^3 + B2.
+A = 0
+if contract == 256:
+    p = 2**256 - 2**224 + 2**192 + 2**96 - 1
+    r = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+    A, B1, width = -3, 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b, 32
+    G1 = (
+        (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296, 0),
+        (0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5, 0),
+    )
+elif contract < 10:
     p = 21888242871839275222246405745257275088696311157297823662689037894645226208583
     r = 21888242871839275222246405745257275088548364400416034343698204186575808495617
     B1, width = 3, 32
@@ -86,7 +97,7 @@ def add(P, Q):
         if P[1] != Q[1] or P[1] == (0, 0):
             return None
         square = times2(P[0], P[0])
-        slope = times2((3 * square[0], 3 * square[1]), inverse2((2 * P[1][0], 2 * P[1][1])))
+        slope = times2((3 * square[0] + A, 3 * square[1]), inverse2((2 * P[1][0], 2 * P[1][1])))
     else:
         slope = times2(minus2(Q[1], P[1]), inverse2(minus2(Q[0], P[0])))
     x = minus2(minus2(times2(slope, slope), P[0]), Q[0])
@@ -136,7 +147,7 @@ def on_curve(is_second):
         if is_second:
             y = root2(plus2(times2(x, times2(x, x)), B2))
         else:
-            y = root((x[0] ** 3 + B1) % p)
+            y = root((x[0] ** 3 + A * x[0] + B1) % p)
             y = None if y is None else (y, 0)
         if y is not None:
             return x, y
@@ -169,8 +180,9 @@ def second(P):
     return "".join(map(number, order))
 
 
-IN_1, IN_2 = multiples(G1, 300), multiples(G2, 150)
-OUT_1, OUT_2 = [on_curve(False) for _ in range(12)], [on_curve(True) for _ in range(12)]
+has_second = 8 <= contract < 256
+IN_1, IN_2 = multiples(G1, 300 if has_second else 3000), multiples(G2, 150) if has_second else []
+OUT_1, OUT_2 = [on_curve(False) for _ in range(12)], [on_curve(True) for _ in range(12)] if has_second else []
 LIMITS = [0, 1, 2, p - 1, p, p + 1, r - 1, r, r + 1, 2 * r, 2 * p, 3 * p]
 LIMITS += [2**255, 2**256 - 1, 2**381, 2**384 - 1, 2**384, 2**512 - 1]
 
@@ -178,6 +190,59 @@ LIMITS += [2**255, 2**256 - 1, 2**381, 2**384 - 1, 2**384, 2**512 - 1]
 def factor():
     limits = [0, 1, 2, r - 1, r, r + 1, 2 * r, 2**256 - 1, 2**255, random.getrandbits(64), random.getrandbits(128)]
     return random.choice([random.getrandbits(256), random.randrange(r), random.choice(limits)])
+
+
+# What LAMBDA times a point of bn254 is takes one product, so a fast multiplication takes factors apart as a + b*LAMBDA.
+LAMBDA, SHORT = 0xb3c4d79d41a917585bfc41088d8daaa78b17ea66b99c90dd, 0x89d3256894d213e3
+LONG = r // LAMBDA
+
+
+def point_and_factor():
+    k = factor()
+    if random.random() < 0.3:
+        parts = [0, 1, SHORT, LONG, SHORT * LONG, 2**127, 2**128, random.getrandbits(8), random.getrandbits(127)]
+        k = random.choice(parts) + random.choice(parts) * LAMBDA + random.choice([0, 0, 1, -1])
+        k = (random.choice([k, -k]) + random.choice([0, r, 2 * r])) % 2**256
+    return first(random.choice(IN_1)[1] if random.random() < 0.9 else random.choice(OUT_1)) + "%064x" % k
+
+
+def above_the_order():
+    """A point whose x isn't below the order"""
+    while True:
+        x = random.choice([r + random.randrange(1, 1000), p - random.randrange(1, 1000), random.randrange(r + 1, p)])
+        y = root((x**3 + A * x + B1) % p)
+        if y is not None:
+            return (x, 0), (random.choice([y, p - y]), 0)
+
+
+def signature():
+    """Hash, the signature's two numbers and the key. The point u*G + v*Q has to have the first number as its x."""
+    d, Q = random.choice(IN_1[:-1])
+    which = random.random()
+    limits = [1, 2, 3, 127, 128, r - 1, r - 2, d, r - d, random.getrandbits(64) + 1, random.randrange(1, r)]
+    u, v = random.choice(limits + [0]) % r, random.choice(limits) % r or 1
+    if which < 0.6:
+        k, R = random.choice(IN_1[:-1])
+        one = R[0][0] % r
+        # u*G + v*Q is k*G.
+        u = random.randrange(r)
+        v = (k - u) * pow(d, -1, r) % r or 1
+    elif which < 0.75:
+        R = multiple((u + v * d) % r, G1)
+        one = R[0][0] % r if R else random.randrange(1, r)
+    elif which < 0.85:
+        one, u = random.choice([random.randrange(1, r), Q[0][0] % r, 1, r - 1]), -v * d % r
+    elif which < 0.95:
+        R = above_the_order()
+        Q = multiple(pow(v, -1, r), add(R, multiple(-u % r, G1))) or G1
+        one = random.choice([R[0][0] - r, R[0][0] - r, R[0][0]])
+    else:
+        one, Q = random.randrange(1, r), random.choice(OUT_1)
+    two = one * pow(v, -1, r) % r
+    digest = u * two % r
+    if digest + r < 2**256 and random.random() < 0.5:
+        digest += r
+    return "%064x" % digest + "%064x" % one + "%064x" % two + first(Q)
 
 
 def pairing():
@@ -243,7 +308,7 @@ def evaluation(cases):
 def damaged(text):
     if not text:
         return random.choice(["", "00", "0" * 64])
-    which, size = random.random(), 64 if contract in (8, 10) else 128
+    which, size = random.random(), 128 if 10 < contract < 256 else 64
     if which < 0.45:
         data, bit = bytearray.fromhex(text), random.randrange(len(text) * 4)
         data[bit // 8] ^= 1 << (bit % 8)
@@ -266,12 +331,13 @@ def damaged(text):
 
 cases = kzg_cases(sys.argv[4]) if contract == 10 else []
 makers = {
+    6: lambda: sum_of_two(IN_1, OUT_1, first), 7: point_and_factor, 256: signature,
     8: pairing, 10: lambda: evaluation(cases), 11: lambda: sum_of_two(IN_1, OUT_1, first),
     12: lambda: sum_of_many(IN_1, OUT_1, first), 13: lambda: sum_of_two(IN_2, OUT_2, second),
     14: lambda: sum_of_many(IN_2, OUT_2, second), 15: pairing, 16: lambda: field_elements(1), 17: lambda: field_elements(2),
 }
 if contract not in makers:
-    sys.exit("CONTRACT is 8, 10, or 11 to 17")
+    sys.exit("CONTRACT is 6, 7, 8, 10, 11 to 17, or 256")
 for _ in range(count):
     line = makers[contract]()
     print(damaged(line) if random.random() < 0.35 else line)

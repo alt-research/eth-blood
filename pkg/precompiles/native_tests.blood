@@ -58,3 +58,68 @@ test "without the libraries nobody knows" {
         assert !other.run_builtin(10, proof(), 49_999).is_ok && other.missing == 0
     }
 }
+
+/// A number that looks random, the same for the same `i`
+priv fn byte(i: u64) -> u8 {
+    let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    ((x ^ x >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 40 & 255).to_u8()
+}
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    try { let _ = out.push_hex_decoded(text)? } catch { std.Malformed { .. } => assert false }
+    out
+}
+
+test "sums, multiples and signatures give the same as the EVM's own code" {
+    let one = "0000000000000000000000000000000000000000000000000000000000000001"
+    let two = "0000000000000000000000000000000000000000000000000000000000000002"
+    let prime = "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+    let order = "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    // RFC 6979, A.2.5, "sample"
+    let signature = hex(
+        "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bfefd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda860fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+    )
+    let inputs: Vec<(u64, Vec<u8>)> = [(6, []), (7, []), (0x100, []), (0x100, signature.clone()), (0x100, signature[0..159].to_vec())]
+    let wrong = signature.clone()
+    wrong[5] ^= 1
+    inputs.push((0x100, move wrong))
+    signature.push(0)
+    inputs.push((0x100, move signature))
+    for text in [
+        "$one$two$one$two", "$one$two$zero$zero", "$one$two$order$one", "$one$two$one$one", "$prime$two$one$two", "$zero$prime$zero$zero",
+        "$zero$zero$zero$zero", "$one$two$prime$one",
+    ] {
+        let input = hex(text)
+        for size in [128u64, 96, 90, 64, 63, 32] { for number in [6u64, 7] { inputs.push((number, input[0..size].to_vec())) } }
+        input.push(7)
+        for number in [6u64, 7] { inputs.push((number, input.clone())) }
+    }
+    for i in 0..20 {
+        let input = hex("$one$two")
+        for j in 0..32 { input.push(byte(32 * i + j)) }
+        inputs.push((7, move input))
+    }
+    let count: [u64; 2] = [0; 2]
+    for it in inputs {
+        let (number, input) = it
+        let cost: u64 = match number {
+            6 => 150
+            7 => 6000
+            _ => 6900
+        }
+        for gas in [cost - 1, cost, cost + 9] {
+            let m = evm.Machine.new()
+            let own = provide { evm.NoCurves } { m.run_builtin(number, input, gas) }
+            let fast = provide { bls12.Blst, kzg.Ckzg, Native() } { m.run_builtin(number, input, gas) }
+            assert fast.is_ok == own.is_ok && fast.gas == own.gas && fast.output == own.output && m.missing == 0
+            assert fast.gas == (if fast.is_ok { gas - cost } else { 0 }) && (fast.is_ok || fast.output.is_empty())
+            if gas >= cost { count[(if fast.is_ok { 1 } else { 0 })] += 1 } else { assert !fast.is_ok }
+        }
+        // And that it is the fast way which is asked
+        provide { bls12.Blst, kzg.Ckzg, Native() } { assert evm.Curves.run(number, input) is .Output { .. } | .Refused }
+        provide { evm.NoCurves } { assert evm.Curves.run(number, input) is .Unknown }
+    }
+    assert count[0] > 20 && count[1] > 50
+}
