@@ -95,6 +95,8 @@ The most work that an input can make:
 
 A block of 60 million gas with nothing but the slowest sums takes 1.1 s, and the calls themselves cost gas as well.
 
+In whole blocks it shows where there are many such calls. Block 26687122 has 578 multiples, and its import took 312 ms before and 191 ms after, the best of three rounds in turns with 8 cores. The mean of all 147 blocks was 131 and 129 ms, which says nothing, as other programs ran on that machine and the same program differed by a third from round to round.
+
 ### The others
 
 One thread of a Xeon at 2.2 GHz, both programs with link-time optimization (`--lto full` here), overflow checks and the same processor settings, in turns, the best of three rounds. eth-rattle, our other client, has code of its own for all of these, and here `cargo` built it.
