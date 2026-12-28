@@ -129,6 +129,7 @@ Without `--lto full` the bn254 pairing takes 1.6 to 1.9 times as long.
 
 - `blood test` checks laws: that pairings are bilinear and not always 1, the order of the groups, sums of 1 to 140 points against additions one by one, and each kind of bad input at each place.
 - 42 faults were put into the code on purpose, one at a time: 19 into `pkg/bn254/pairing.blood` and 23 into `pkg/bls12/contracts.blood`. The tests of the packages notice 38. The other four can't change an answer. In `pkg/bls12`, a pair whose first point is at infinity gives 1 even if it isn't left out. At the end of the bn254 loop, each of the three comparisons can go, as the others are enough.
+- Another 106 faults went into `pkg/bn254`, `pkg/p256`, `pkg/inverse` and the EVM's hook. The tests of the packages noticed 92, and a comparison with 6,000 stored answers two more. Three of the other 12 are settled: a bound in the sum of points has a test now, and two faults can't change an answer. **Nine are open.** They take out checks of the input or of the result in `pkg/p256/verify.blood`, one at a time, and neither its tests nor that comparison noticed. The checks are there, but a change that breaks one of them might go unseen.
 - `contracts check NUMBER FILE...` runs official vector files with exact gas.
 - `ethtest` runs the official tests of states and blocks.
 - `contracts plain NUMBER FILE...` answers with the EVM's own code for 6, 7 and 0x100. It has nothing in common with the fast code but the rules: one general field, doubling and adding.
