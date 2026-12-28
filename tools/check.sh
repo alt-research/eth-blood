@@ -11,12 +11,14 @@
 #   - all of them through the client's import, with the database's files in memory,
 #   - a part of them with these files on the disk,
 #   - those of Osaka with choices of the head and with payloads through the Engine API, and the change to Amsterdam,
-#   - and those of Amsterdam in parts, without running any transaction,
+#   - those of Amsterdam in parts, without running any transaction,
+#   - chains with branches, given to the program in a random order, with kills and changed files on the way,
 #
-# and a part of the mainnet blocks. Which part it is depends on the commit, so that over time all have their turn. PART=K/N
-# chooses another one, THREADS says how many run at once (16), and OUT where programs and results go (out/check).
+# and a part of the mainnet blocks. Which part it is depends on the commit, so that over time all have their turn, and so
+# does the order of the chains. PART=K/N chooses another part and SEED=N another order, THREADS says how many run at once
+# (16), and OUT where programs and results go (out/check). With RATTLE=PROGRAM, eth-rattle's client, there are new chains too.
 set -eu
-[ $# -ge 1 ] || { sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 2; }
 fixtures=$1
 mainnet=${2:-}
 cd "$(dirname "$0")/.."
@@ -60,10 +62,10 @@ for form in state_tests blockchain_tests blockchain_tests_engine blockchain_test
     done
 done
 [ -n "$folders" ] || { echo "no tests in $fixtures" >&2; exit 2; }
-if [ -z "${PART:-}" ]; then
-    commit=$(git rev-parse HEAD 2> /dev/null || cat .commit 2> /dev/null || date +%j)
-    PART=$(printf '%s' "$commit" | cksum | awk '{ print $1 % 48 + 1 }')/48
-fi
+commit=$(git rev-parse HEAD 2> /dev/null || cat .commit 2> /dev/null || date +%j)
+some=$(printf '%s' "$commit" | cksum | cut -d ' ' -f 1)
+PART=${PART:-$((some % 48 + 1))/48}
+SEED=${SEED:-$((some % 100000))}
 
 step evm "$out/ethtest" --through evm --threads "$threads" $folders
 step client "$out/ethtest" --through client --threads "$threads" $folders
@@ -72,7 +74,11 @@ step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for
 step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka"
 step engine-amsterdam "$out/enginetest" "$fixtures/blockchain_tests_engine/for_bpo2toamsterdamattime15k"
 step amsterdam "$out/ethtest" --through parts --threads "$threads" "$fixtures/blockchain_tests_engine/for_amsterdam"
+chains() { python3 -I tools/random-chains.py "$@" --damage 10 --at-once "$(((threads + 3) / 4))" --folder "$out/chains"; }
+rm -rf "$out/chains"
+step chains chains play "$out/ethblood" "$SEED" tools/chains/*.json.xz
+[ -z "${RATTLE:-}" ] || step new-chains chains run "$out/ethblood" "$RATTLE" "$SEED" 4 --beside "$RATTLE"
 [ -z "$mainnet" ] || step mainnet "$out/ethtest" --part "$PART" --threads "$threads" "$mainnet"
 wait $checking || failed="$failed check"
 [ -z "$failed" ] || { echo "wrong:$failed"; exit 1; }
-note "all is right, with the part $PART for the disk"
+note "all is right, with the part $PART for the disk and the order $SEED of the chains"
