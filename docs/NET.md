@@ -165,12 +165,14 @@ All numbers are in [`limits.blood`](../pkg/net/limits.blood), each with its reas
 | Connections with one network (256 addresses, or a /32 of IPv6) | 10 |
 | Calls from one address, or from a /64 of IPv6 | One in 30 seconds |
 | Before both have said that they are on the same chain | 2 KiB for a message |
-| A message that comes unasked | 1 MiB, also after it is unpacked. 10 MiB while a question waits for its answer |
+| A message that comes unasked | 1 MiB, also after it is unpacked |
 | Unasked bytes from one node | 16 MiB at once, and 2 MiB a second after that. Then nobody reads from it for a while |
-| Questions of one node | One after the other, and 16 that wait. Then nobody reads from it |
+| A question | 128 KiB. The longest one that others send asks for 1,024 nodes of tries, in about 72 KB |
+| Questions of one node | One after the other, and 16 that wait, or 256 KiB. Then nobody reads from it |
 | An answer | 2 MiB, then it ends. Never above 10 MiB |
 | Bytes that a node doesn't take | No new answer above 1 MiB, and the end after 20 seconds |
 | Transactions that this node wants | 16,384, and 4,096 of one node |
+| Transactions of one node that the pool looks at | 4 groups, or 1 MiB. Then nobody reads from it |
 | Hashes of transactions that a node announces | 4,096 in one message. Each counts as 128 unasked bytes more, so about 12,500 a second |
 | Transactions in a body | The gas of its block, which the header says, divided by 12,000. That is the least that any transaction adds, from Amsterdam on; before, it was more. They are counted before anything else is done with them |
 | The shortest withdrawal in a body | 25 bytes |

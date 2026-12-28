@@ -284,6 +284,67 @@ test "silence, and a connection that takes nothing" {
     }
 }
 
+/// A question for bodies that can't be read, of so many bytes. All but the first ones are zeros, so it takes few bytes on the wire.
+priv fn long_question(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    out[0] = 0xf9
+    out
+}
+
+/// A transaction with so many zeros, one after the other a new one
+priv fn hollow_transaction(number: u64, size: u64) -> Vec<u8> {
+    let items: Vec<u8> = []
+    wire.push_number(mut items, number)
+    let zeros: Vec<u8> = Vec.filled(size, 0u8)
+    wire.push_string(mut items, zeros)
+    let out: Vec<u8> = [2]
+    out.append_copy(wire.as_list(items))
+    out
+}
+
+/// Zeros take a twentieth of their size on the wire. Without these limits, 16 questions of 50,000 bytes each would keep 16 MiB here, and
+/// ten times as much while this node waits for an answer. So would transactions.
+test "a few bytes don't fill the memory" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(35, 40, 3)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let numbers: [u64; 5] = [16 + wire.GET_HEADERS, 16 + wire.GET_BODIES, 16 + wire.GET_POOLED, 16 + wire.GET_RECEIPTS, 0]
+            for number in numbers {
+                let (n, p) = ready_node(2)?
+                let snap = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
+                let id = if number > 0 { number } else { snap.at + wire.GET_NODES }
+                // An answer that this node waits for may be longer, but no question.
+                assert n.ask(1, Question.Codes([[7; 32]])) is .Some(_)
+                p.link.send(id, long_question(MOST_QUESTION + 1))?
+                n.feed(1, p.link.going)
+                assert ending(mut n) == "too long a message" && n.jobs.is_empty()
+            }
+
+            let (n, p) = ready_node(2)?
+            for _ in 0..20 { p.link.send(16 + wire.GET_BODIES, long_question(MOST_QUESTION))? }
+            assert p.link.going.len() < 0x4_0000
+            n.feed(1, p.link.going)
+            assert ending(mut n) == "still there" && !n.wants_bytes(1)
+            assert n.jobs.len() == 1 && n.peers[0].queued_size() == MOST_QUEUED_SIZE
+
+            let (n, p) = ready_node(2)?
+            assert n.ask(1, Question.Codes([[7; 32]])) is .Some(_)
+            p.link.send(16 + wire.TRANSACTIONS, wire.encode_transactions([hollow_transaction(1, MOST_ALONE)]))?
+            n.feed(1, p.link.going)
+            assert ending(mut n) == "too long a message" && n.jobs.is_empty()
+
+            let (n, p) = ready_node(2)?
+            for number in 0..4 { p.link.send(16 + wire.TRANSACTIONS, wire.encode_transactions([hollow_transaction(number, 600_000)]))? }
+            n.feed(1, p.link.going)
+            p.link.going = []
+            assert ending(mut n) == "still there" && !n.wants_bytes(1) && n.jobs.len() == 2
+            p.wait(mut n, 2000)?
+            assert n.wants_bytes(1) && n.jobs.is_empty() && n.peers[0].offered_size == 0 && n.peers[0].judged == 4
+        }
+    }
+}
+
 test "a flood waits, and nothing of it is lost" {
     provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
         let state = std.sync.Shared.new_mutex<Memory>(some_chain(34, 40, 3)?)
