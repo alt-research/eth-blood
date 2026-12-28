@@ -1,0 +1,163 @@
+/// What this node knows about one other node on a connection
+namespace net
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// The handshake
+    Shaking,
+    /// This node has said Hello, the other one hasn't.
+    Greeting,
+    /// Both speak a version of `eth`. Now each says which chain it is on.
+    Checking,
+    Ready,
+    /// The last message is on its way, and whatever comes is thrown away.
+    Leaving,
+}
+
+/// 32 bytes as the key of a map. The map mixes in a secret, so nobody can choose hashes that end up in one place.
+@derive(Copy, Eq)
+priv struct Id { bytes: [u8; 32] }
+
+impl std.SipHash for Id {
+    fn sip_hash(x: Id, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+/// Hashes that a node knows. It forgets the older half when it has too many.
+struct Memo { new: std.SecureMap<Id, bool>, old: std.SecureMap<Id, bool>, key: std.crypto.SipKey }
+
+fn Memo.new(key: std.crypto.SipKey) -> Memo {
+    Memo { new: std.SecureMap.with_key(key), old: std.SecureMap.with_key(key), key }
+}
+
+fn Memo.has(m: Memo, hash: [u8; 32]) -> bool {
+    m.new.contains(Id { bytes: hash }) || m.old.contains(Id { bytes: hash })
+}
+
+fn Memo.add(mut m: Memo, hash: [u8; 32]) {
+    if m.has(hash) { return }
+    if m.new.len() >= MOST_REMEMBERED / 2 {
+        m.old = std.mem.replace(mut m.new, std.SecureMap.with_key(m.key))
+    }
+    m.new.insert(Id { bytes: hash }, true)
+}
+
+/// Who wants to know an answer
+@derive(Copy, Eq, Show)
+priv enum Purpose { Outside, Pool, Walk }
+
+/// A question that waits for its answer
+priv struct Asked { id: u64, question: Question, purpose: Purpose, until: u64 }
+
+/// A question of the other node
+priv struct Queued { lane: wire.Lane, id: u64, body: Vec<u8> }
+
+struct Peer {
+    conn: u64
+    at: std.sys.SocketAddr
+    link: wire.Link
+    is_called: bool
+    /// The user has named this node.
+    is_named: bool
+    stage: Stage
+    public: Option<[u8; 64]>
+    client: str
+    lanes: Vec<wire.Lane>
+    range: wire.Range
+
+    /// When things have last happened
+    begun: u64
+    heard: u64
+    pinged: u64
+    moved: u64
+    left: u64
+    /// How much of `link.going` is out
+    sent: u64
+    is_over: bool
+
+    /// What it may still send unasked, and when that was counted
+    budget: u64
+    counted: u64
+    paused_until: u64
+    queue: Vec<Queued>
+    is_serving: bool
+
+    asked: Vec<Asked>
+    /// Questions that took too long, and when. Their answers may still come.
+    late: Vec<(u64, u64)>
+    trouble: u64
+
+    known: Memo
+    to_tell: Vec<wire.Announced>
+    /// Transactions that this node wants from there, in the order in which it heard of them. Those before `taken` are done.
+    wants: Vec<[u8; 32]>
+    taken: u64
+    /// Groups of transactions that the pool looks at now
+    offered: u64
+    judged: u64
+    refused: u64
+    wrong: u64
+    bad: u64
+}
+
+/// A peer's lane for a protocol
+fn Peer.lane(p: Peer, protocol: wire.Protocol) -> Option<wire.Lane> {
+    for it in p.lanes { if it.protocol == protocol { return .Some(it) } }
+    .None
+}
+
+fn Peer.unsent(p: Peer) -> u64 { p.link.going.len() - p.sent }
+
+fn Peer.is_ready(p: Peer) -> bool { p.stage == .Ready }
+
+/// Whether this node has to stop reading from there for now
+fn Peer.is_paused(p: Peer, now: u64) -> bool {
+    p.stage == .Ready
+        && (p.queue.len() >= MOST_QUEUED || p.offered >= MOST_OFFERED || p.budget == 0 || p.paused_until > now)
+}
+
+/// Counts what came unasked. Below zero counts as zero, so one long message is always possible.
+fn Peer.charge(mut p: Peer, size: u64) {
+    let cost = size + MESSAGE_COST
+    p.budget = if cost > p.budget { 0 } else { p.budget - cost }
+}
+
+fn Peer.refill(mut p: Peer, now: u64) {
+    p.budget = std.num.min(MOST_UNASKED, p.budget + (now - p.counted) * UNASKED_RATE)
+    p.counted = now
+}
+
+/// Sends a message of a protocol. Nothing goes to a node that is leaving.
+fn Peer.send(mut p: Peer, lane: wire.Lane, id: u64, body: [u8], now: u64) {
+    p.push(lane.at + id, body, now)
+}
+
+fn Peer.push(mut p: Peer, id: u64, body: [u8], now: u64) {
+    if p.stage == .Leaving || !p.link.is_open() { return }
+    if p.unsent() == 0 {
+        p.link.going.clear()
+        p.sent = 0
+        p.moved = now
+    }
+    // Only a message that is far too long fails, and none here is.
+    try { p.link.send(id, body)? } catch { wire.Bad { .. } => p.is_over = true }
+}
+
+/// The start of the end: says why, if the other node can understand that already.
+fn Peer.leave(mut p: Peer, why: wire.Reason, now: u64) {
+    if p.stage == .Leaving { return }
+    p.push(wire.DISCONNECT, why.encode(), now)
+    p.is_over = p.is_over || !p.link.is_open()
+    p.stage = .Leaving
+    p.left = now
+    p.queue.clear()
+}
+
+/// A name for people to read: at most 64 letters that every terminal shows as they are
+priv fn clean_name(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in bytes {
+        if out.len() == 64 { break }
+        out.push(if b > 0x20 && b < 0x7f { b } else { '?' })
+    }
+    std.bytes.to_str(out) ?? "?"
+}

@@ -1,0 +1,521 @@
+/// A node as a machine: it gets bytes, finished work and the time, and says what to send, what to do and whom to call. It
+/// has no sockets, no clock and no tasks, so the same input always gives the same output.
+///
+/// Functions with neither `pub` nor `priv` are for the other files of this package. Blood has no word for that.
+namespace net
+
+pub struct Settings {
+    pub reach: Reach
+    /// What other nodes see as this program's name
+    pub name: str
+    /// Where other nodes can call, or 0
+    pub port: u16
+    pub most_peers: u64
+    pub most_called: u64
+}
+
+pub fn Settings.new(reach: Reach) -> Settings {
+    Settings { reach, name: "eth-blood", port: 0, most_peers: MOST_PEERS, most_called: MOST_CALLED }
+}
+
+/// What the user of a node may want to know
+pub enum News {
+    Connected { conn: u64, public: [u8; 64], client: str, version: u64 },
+    /// `is_theirs` says that the other node ended it.
+    Gone { conn: u64, why: wire.Reason, note: str, is_theirs: bool },
+    /// The answer to a question from `Node.ask`
+    Answer { conn: u64, id: u64, reply: Reply },
+    Unanswered { conn: u64, id: u64 },
+    /// Everything up to this block is in the chain.
+    Fetched([u8; 32]),
+    NotFetched { hash: [u8; 32], why: Fault },
+}
+
+pub struct Node {
+    priv own: keys.Key
+    pub settings: Settings
+    priv now: u64
+    priv map_key: std.crypto.SipKey
+    priv dice: u64
+    priv last_id: u64
+    priv peers: Vec<Peer>
+    /// Work to do, in this order as far as possible. Each has to come back with `finish`.
+    pub jobs: Vec<Job>
+    pub news: Vec<News>
+    /// When an address last called
+    priv callers: std.SecureMap<Vec<u8>, u64>
+    priv contacts: Vec<Contact>
+    priv wants: std.SecureMap<Id, Want>
+    priv walk: Walk
+    /// The blocks that other nodes think are here
+    priv told: Option<wire.Range>
+}
+
+/// A node with this key. Without a curve that keeps secrets, it talks only to nodes on the same machine.
+pub fn Node.new(move own: keys.Key, move settings: Settings, now: u64) -> Option<Node>
+    needs { keys.Curve, std.sys.Random }
+{
+    let .Some(seed) = keys.draw() else { return .None }
+    if !keys.Curve.is_safe() { settings.reach = .Machine }
+    let secret: [u8; 16] = [0; 16]
+    let dice: u64 = 0
+    for i in 0..16 { secret[i] = seed[i] }
+    for i in 16..24 { dice = dice << 8 | seed[i].to_u64() }
+    let map_key = std.crypto.SipKey.from_bytes(secret)
+    .Some(Node {
+        own: move own, settings: move settings, now, map_key, dice: dice | 1, last_id: 0, peers: [], jobs: [], news: [],
+        callers: std.SecureMap.with_key(map_key), contacts: [], wants: std.SecureMap.with_key(map_key), walk: Walk.new(now),
+        told: .None,
+    })
+}
+
+pub fn Node.public(n: Node) -> [u8; 64] { n.own.public }
+
+/// A number below `most` that others can't easily guess. Nothing secret depends on it.
+fn Node.roll(mut n: Node, most: u64) -> u64 requires most > 0 {
+    n.dice = n.dice ^ n.dice << 13
+    n.dice = n.dice ^ n.dice >> 7
+    n.dice = n.dice ^ n.dice << 17
+    n.dice % most
+}
+
+fn Node.find(n: Node, conn: u64) -> Option<u64> { n.peers.find_index { it => it.conn == conn } }
+
+/// The connections that are ready, and what each node there calls itself
+pub fn Node.ready(n: Node) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for it in n.peers { if it.is_ready() { out.push((it.conn, it.client.clone())) } }
+    out
+}
+
+/// The blocks that the node on this connection says it has
+pub fn Node.range_of(n: Node, conn: u64) -> Option<wire.Range> {
+    let .Some(i) = n.find(conn) else { return .None }
+    if n.peers[i].is_ready() { .Some(n.peers[i].range) } else { .None }
+}
+
+/// Starts with a connection to or from an address. `call` is what `calls` wanted, if this node opened it. False if there
+/// is no room for it, and then it has to be closed.
+pub fn Node.open(mut n: Node, conn: u64, at: std.sys.SocketAddr, call: Option<Call>) -> bool
+    needs { keys.Curve, std.sys.Random }
+{
+    let (ip, is_named) = (at.ip(), call is .Some(it) && it.is_named)
+    if !n.settings.reach.allows(ip, is_named) || n.peers.len() >= n.settings.most_peers + MOST_STARTING { return false }
+    if is_public(ip) && !is_named {
+        let (group, beside) = (group_of(ip), 0u64)
+        for it in n.peers { if group_of(it.at.ip()) == group { beside += 1 } }
+        if beside >= MOST_BESIDE { return false }
+    }
+    if call == .None {
+        let starting: u64 = 0
+        for it in n.peers { if !it.is_called && !it.is_ready() { starting += 1 } }
+        if starting >= MOST_STARTING || is_public(ip) && n.has_just_called(ip) { return false }
+    }
+    let link: Option<wire.Link> = try {
+        if call is .Some(it) { .Some(wire.Link.dial(n.own, it.public)?) } else { .Some(wire.Link.accept()?) }
+    } catch { wire.Bad { .. } => .None }
+    let .Some(open) = move link else { return false }
+    n.peers.push(Peer {
+        conn, at, link: move open, is_called: call.is_some(), is_named, stage: .Shaking, public: .None, client: "",
+        lanes: [], range: wire.Range { earliest: 0, latest: 0, hash: [0; 32] }, begun: n.now, heard: n.now, pinged: n.now,
+        moved: n.now, left: 0, sent: 0, is_over: false, budget: MOST_UNASKED, counted: n.now, paused_until: 0, queue: [],
+        is_serving: false, asked: [], late: [], trouble: 0, known: Memo.new(n.map_key), to_tell: [], wants: [], taken: 0,
+        offered: 0, judged: 0, refused: 0, wrong: 0, bad: 0,
+    })
+    true
+}
+
+/// Whether an address has called a moment ago. It counts this time too.
+priv fn Node.has_just_called(mut n: Node, ip: std.sys.IpAddr) -> bool {
+    let name = wire.address_bytes(ip)
+    let last = n.callers.get_cloned(name)
+    if last is .Some(time) { if time + CALL_AGAIN > n.now { return true } }
+    if n.callers.len() >= MOST_CALLERS {
+        let limit = n.now
+        n.callers.retain { _, time => time + CALL_AGAIN > limit }
+        // They are all from the last moments, so this is an attack, and new ones have to wait.
+        if n.callers.len() >= MOST_CALLERS { return true }
+    }
+    n.callers.insert(move name, n.now)
+    false
+}
+
+/// What waits to be sent on a connection
+pub fn Node.unsent(n: Node, conn: u64) -> [u8] from { n } {
+    let .Some(i) = n.find(conn) else { return [] }
+    n.peers[i].link.going[n.peers[i].sent..]
+}
+
+/// Says that so many bytes of that are out.
+pub fn Node.sent(mut n: Node, conn: u64, count: u64) {
+    let .Some(i) = n.find(conn) else { return }
+    if count == 0 { return }
+    n.peers[i].sent = std.num.min(n.peers[i].sent + count, n.peers[i].link.going.len())
+    n.peers[i].moved = n.now
+    if n.peers[i].unsent() == 0 {
+        n.peers[i].link.going = []
+        n.peers[i].sent = 0
+    }
+    n.serve_next(i)
+}
+
+/// Whether to read from a connection now
+pub fn Node.wants_bytes(n: Node, conn: u64) -> bool {
+    let .Some(i) = n.find(conn) else { return false }
+    !n.peers[i].is_paused(n.now)
+}
+
+/// Whether to close a connection. Then `lost` has to follow.
+pub fn Node.is_over(n: Node, conn: u64) -> bool {
+    let .Some(i) = n.find(conn) else { return true }
+    n.peers[i].is_over
+}
+
+/// Takes bytes from a connection.
+pub fn Node.feed(mut n: Node, conn: u64, bytes: [u8]) needs { Chain, keys.Curve, std.sys.Random } {
+    let .Some(i) = n.find(conn) else { return }
+    if n.peers[i].stage == .Leaving { return }
+    n.peers[i].link.feed(bytes)
+    n.pump(i)
+}
+
+/// Says that a connection is closed.
+pub fn Node.lost(mut n: Node, conn: u64) {
+    let .Some(i) = n.find(conn) else { return }
+    n.end(i, .Other, "the connection is closed", true)
+    let _ = take_at(mut n.peers, i)
+}
+
+priv fn take_at<T>(mut from: Vec<T>, i: u64) -> Option<T> {
+    try { .Some(from.remove(i)?) } catch { std.NotFound {} => .None }
+}
+
+/// Ends a connection from this side, or notes that the other side has.
+fn Node.end(mut n: Node, i: u64, why: wire.Reason, note: str, is_theirs: bool) {
+    if n.peers[i].stage == .Leaving { return }
+    if is_theirs {
+        n.peers[i].stage = .Leaving
+        n.peers[i].left = n.now
+        n.peers[i].is_over = true
+        n.peers[i].queue.clear()
+    } else {
+        n.peers[i].leave(why, n.now)
+    }
+    n.news.push(News.Gone { conn: n.peers[i].conn, why, note: note.clone(), is_theirs })
+    if n.peers[i].public is .Some(public) {
+        // Those that can't be of use for a while
+        let is_hopeless = why == .Breach || why == .Useless || why == .Network || why == .Own || why == .Version
+        n.rest_contact(public, if is_hopeless { LONGEST_REST } else { 0 })
+    }
+    // Others may know what this one didn't say.
+    let conn = n.peers[i].conn
+    for it in std.mem.take(mut n.peers[i].asked) { n.give_up(conn, it) }
+    let from = n.peers[i].taken
+    let wants = std.mem.take(mut n.peers[i].wants)
+    for hash in wants[from..] { n.pass_on(conn, hash) }
+}
+
+/// Handles everything that has come, as long as the other node may go on.
+priv fn Node.pump(mut n: Node, i: u64) needs { Chain, keys.Curve, std.sys.Random } {
+    while n.peers[i].stage != .Leaving && !n.peers[i].is_paused(n.now) {
+        if n.peers[i].is_ready() {
+            let is_waiting = !n.peers[i].asked.is_empty() || !n.peers[i].late.is_empty()
+            n.peers[i].link.most = if is_waiting { MOST_TAKEN } else { MOST_ALONE }
+        }
+        try {
+            let .Some(event) = n.peers[i].link.next(n.own)? else { return }
+            n.peers[i].heard = n.now
+            n.handle(i, move event)?
+        } catch { wire.Bad { why } => n.end(i, .Breach, why, false) }
+    }
+}
+
+priv fn Node.handle(mut n: Node, i: u64, move event: wire.Event) needs { Chain } fails { wire.Bad } {
+    match move event {
+        .Ready => n.greet(i),
+        .Message { id, body } => {
+            if id < wire.FIRST { return n.take_basic(i, id, body)? }
+            let lane = Option<wire.Lane>.None
+            for it in n.peers[i].lanes { if id >= it.at && id < it.at + it.count { lane = .Some(it) } }
+            let .Some(l) = lane else { fail wire.Bad { why: "a message that nobody has agreed on" } }
+            if l.protocol == .Eth && id == l.at + wire.STATUS { return n.take_status(i, l, body)? }
+            if !n.peers[i].is_ready() { fail wire.Bad { why: "a message before the status" } }
+            n.take(i, l, id - l.at, move body)?
+        },
+    }
+}
+
+/// Says Hello, as soon as the handshake is done.
+priv fn Node.greet(mut n: Node, i: u64) {
+    n.peers[i].public = n.peers[i].link.other
+    n.peers[i].stage = .Greeting
+    let capabilities: Vec<wire.Capability> = []
+    for it in wire.OFFERS {
+        let name = std.slice.to_vec(std.bytes.of_str(it.protocol.name()))
+        capabilities.push(wire.Capability { name: move name, version: it.version })
+    }
+    let hello = wire.Hello {
+        version: 5, client: std.slice.to_vec(std.bytes.of_str(n.settings.name)), capabilities: move capabilities,
+        port: n.settings.port.to_u64(), public: n.own.public,
+    }
+    n.peers[i].push(wire.HELLO, hello.encode(), n.now)
+}
+
+/// The messages that belong to no protocol
+priv fn Node.take_basic(mut n: Node, i: u64, id: u64, body: Vec<u8>) needs { Chain } fails { wire.Bad } {
+    if id == wire.DISCONNECT {
+        n.end(i, wire.Reason.decode(body), "the other node leaves", true)
+        return
+    }
+    if n.peers[i].stage == .Greeting {
+        if id != wire.HELLO { fail wire.Bad { why: "a message before Hello" } }
+        return n.take_hello(i, wire.Hello.decode(body)?)
+    }
+    n.peers[i].charge(body.len())
+    if id == wire.PING {
+        // Whoever takes nothing gets no more.
+        if n.peers[i].unsent() < MUCH_UNSENT { n.peers[i].push(wire.PONG, [0xc0], n.now) }
+    } else if id != wire.PONG {
+        fail wire.Bad { why: "a basic message that doesn't exist, or a second Hello" }
+    }
+}
+
+priv fn Node.take_hello(mut n: Node, i: u64, hello: wire.Hello) needs { Chain } {
+    let public = n.peers[i].public
+    n.peers[i].client = clean_name(hello.client)
+    if public != .Some(hello.public) { return n.end(i, .Unexpected, "another key in Hello", false) }
+    if hello.public == n.own.public { return n.end(i, .Own, "this node itself", false) }
+    // Packing starts after Hello, with version 5.
+    if hello.version < 5 { return n.end(i, .Version, "an old version", false) }
+    n.peers[i].link.is_packed = true
+    let lanes = wire.shared_lanes(wire.OFFERS, hello.capabilities)
+    let .Some(lane) = lanes.find_index { it => it.protocol == .Eth } else {
+        return n.end(i, .Useless, "no version of eth that both speak", false)
+    }
+    let count: u64 = 0
+    let double: Option<u64> = .None
+    for k in 0..n.peers.len() {
+        if k == i || n.peers[k].stage == .Leaving { continue }
+        count += 1
+        if n.peers[k].public == public { double = .Some(k) }
+    }
+    if double is .Some(k) {
+        // Two nodes may have called each other at the same time. Then both keep the call of the one with the lower key.
+        let is_kept = is_lower(n.own.public, hello.public)
+        if n.peers[k].is_ready() || n.peers[k].is_called == n.peers[i].is_called || n.peers[k].is_called == is_kept {
+            return n.end(i, .Already, "a second connection", false)
+        }
+        n.end(k, .Already, "a second connection", false)
+    } else if count >= n.settings.most_peers && !n.peers[i].is_named {
+        return n.end(i, .TooMany, "no room", false)
+    }
+    let version = lanes[lane].version
+    let at = lanes[lane]
+    n.peers[i].lanes = move lanes
+    n.peers[i].stage = .Checking
+    n.peers[i].send(at, wire.STATUS, Chain.status().encode(version), n.now)
+}
+
+priv fn Node.take_status(mut n: Node, i: u64, lane: wire.Lane, body: Vec<u8>) needs { Chain } fails { wire.Bad } {
+    if n.peers[i].stage != .Checking { fail wire.Bad { why: "a second status" } }
+    let (theirs, own) = (wire.Status.decode(body, lane.version)?, Chain.status())
+    if theirs.network != own.network || theirs.first_block != own.first_block {
+        return n.end(i, .Useless, "another network", false)
+    }
+    if !Chain.accepts(theirs.fork) { return n.end(i, .Useless, "other forks", false) }
+    n.peers[i].range = theirs.range
+    n.peers[i].stage = .Ready
+    n.peers[i].counted = n.now
+    n.peers[i].to_tell = Chain.pending(wire.MOST_ANNOUNCED)
+    if n.told == .None { n.told = .Some(own.range) }
+    let .Some(public) = n.peers[i].public else { return }
+    n.keep_contact(public)
+    n.news.push(News.Connected {
+        conn: n.peers[i].conn, public, client: n.peers[i].client.clone(), version: lane.version,
+    })
+}
+
+/// The messages of the protocols, once both sides are ready
+priv fn Node.take(mut n: Node, i: u64, lane: wire.Lane, id: u64, move body: Vec<u8>) needs { Chain } fails { wire.Bad } {
+    if is_answer(lane, id) { return n.take_answer(i, lane, id, move body)? }
+    n.peers[i].charge(body.len())
+    if is_question(lane, id) {
+        n.peers[i].queue.push(Queued { lane, id, body: move body })
+        n.serve_next(i)
+    } else if lane.protocol == .Eth && id == wire.TRANSACTIONS {
+        n.take_transactions(i, body)?
+    } else if lane.protocol == .Eth && id == wire.ANNOUNCED {
+        n.take_announced(i, body)?
+    } else if lane.protocol == .Eth && id == wire.RANGE {
+        n.peers[i].range = wire.Range.decode(body)?
+    } else {
+        fail wire.Bad { why: "a message that this version doesn't have" }
+    }
+}
+
+priv fn is_answer(lane: wire.Lane, id: u64) -> bool {
+    match lane.protocol {
+        .Eth => id == wire.HEADERS || id == wire.BODIES || id == wire.POOLED || id == wire.RECEIPTS,
+        .Snap => id < 8 && id % 2 == 1,
+    }
+}
+
+/// Makes the answer to the next question, one at a time, and only if the other node takes what it gets.
+priv fn Node.serve_next(mut n: Node, i: u64) {
+    if !n.peers[i].is_ready() || n.peers[i].is_serving || n.peers[i].unsent() >= MUCH_UNSENT { return }
+    let .Some(next) = move take_at(mut n.peers[i].queue, 0) else { return }
+    n.peers[i].is_serving = true
+    let Queued { lane, id, body } = next
+    n.jobs.push(Job { conn: n.peers[i].conn, work: Work.Serve { lane, id, body: move body } })
+}
+
+/// Asks a node something, if it is ready and speaks the protocol. The answer comes as news with this number.
+pub fn Node.ask(mut n: Node, conn: u64, move question: Question) -> Option<u64> {
+    let .Some(i) = n.find(conn) else { return .None }
+    n.ask_peer(i, move question, .Outside)
+}
+
+fn Node.can_ask(n: Node, i: u64) -> bool {
+    n.peers[i].is_ready() && n.peers[i].asked.len() < MOST_ASKED && !n.peers[i].is_paused(n.now)
+}
+
+fn Node.ask_peer(mut n: Node, i: u64, move question: Question, purpose: Purpose) -> Option<u64> {
+    if !n.can_ask(i) { return .None }
+    let .Some(lane) = n.peers[i].lane(question.protocol()) else { return .None }
+    n.last_id += 1
+    let id = n.last_id
+    n.peers[i].send(lane, message_of(question), encode_question(question, id, lane.version), n.now)
+    n.peers[i].asked.push(Asked { id, question: move question, purpose, until: n.now + ANSWER_TIME })
+    .Some(id)
+}
+
+priv fn Node.take_answer(mut n: Node, i: u64, lane: wire.Lane, id: u64, move body: Vec<u8>) fails { wire.Bad } {
+    let number = wire.number_of(body)?
+    let found = n.peers[i].asked.find_index { it =>
+        it.id == number && it.question.protocol() == lane.protocol && message_of(it.question) + 1 == id
+    }
+    if found is .Some(k) {
+        let .Some(asked) = move take_at(mut n.peers[i].asked, k) else { return }
+        n.jobs.push(Job { conn: n.peers[i].conn, work: Work.Check { asked: move asked, version: lane.version, body: move body } })
+        return
+    }
+    let late = n.peers[i].late.find_index { it => it.0 == number }
+    let .Some(k) = late else { fail wire.Bad { why: "an answer to nothing" } }
+    let _ = take_at(mut n.peers[i].late, k)
+}
+
+/// A question that this node won't get an answer to from there
+priv fn Node.give_up(mut n: Node, conn: u64, asked: Asked) {
+    match asked.purpose {
+        .Outside => n.news.push(News.Unanswered { conn, id: asked.id }),
+        .Pool => { if asked.question is .Pooled(hashes) { for hash in hashes { n.pass_on(conn, hash) } } },
+        .Walk => n.walk_failed(conn, asked.question),
+    }
+}
+
+/// Takes work that is done.
+pub fn Node.finish(mut n: Node, move done: Done) needs { Chain, keys.Curve, std.sys.Random } {
+    let Done { conn, result } = done
+    match move result {
+        .Served { lane, message } => {
+            if n.find(conn) is .Some(i) {
+                n.peers[i].is_serving = false
+                n.peers[i].send(lane, message.id, message.body, n.now)
+                n.serve_next(i)
+            }
+        },
+        .Checked { asked, reply } => {
+            if n.find(conn) is .Some(i) { n.peers[i].trouble = 0 }
+            let Asked { id, question, purpose, until: _ } = asked
+            match purpose {
+                .Outside => n.news.push(News.Answer { conn, id, reply: move reply }),
+                .Pool => n.take_pooled(conn, question, move reply),
+                .Walk => n.walk_answered(conn, question, move reply),
+            }
+        },
+        .Offered { heard, verdicts } => n.take_verdicts(conn, heard, verdicts),
+        .Added { count, last } => n.walk_added(count, last),
+        .Broken { why, asked } => {
+            if n.find(conn) is .Some(i) { n.end(i, .Breach, why, false) }
+            if asked is .Some(it) { n.give_up(conn, it) }
+        },
+    }
+    if n.find(conn) is .Some(i) { n.pump(i) }
+    n.plan()
+}
+
+/// Asks what this node wants to know next.
+priv fn Node.plan(mut n: Node) needs { Chain } {
+    for i in 0..n.peers.len() { n.ask_pooled(i) }
+    n.go_on()
+}
+
+/// Moves the time on. This has to happen a few times a second. The time never goes back.
+pub fn Node.tick(mut n: Node, now: u64) needs { Chain, keys.Curve, std.sys.Random } {
+    n.now = std.num.max(now, n.now)
+    let range = Chain.status().range
+    let is_news = n.told is .Some(told) && (range.latest >= told.latest + TOLD_EVERY || range.latest < told.latest)
+    if is_news { n.told = .Some(range) }
+    for i in 0..n.peers.len() {
+        n.watch(i)
+        if !n.peers[i].is_ready() { continue }
+        if is_news && n.peers[i].unsent() < MUCH_UNSENT {
+            let .Some(lane) = n.peers[i].lane(.Eth) else { continue }
+            n.peers[i].send(lane, wire.RANGE, range.encode(), n.now)
+        }
+        n.tell_next(i)
+        n.peers[i].refill(n.now)
+        n.pump(i)
+    }
+    n.plan()
+}
+
+/// Whether the other node keeps to the times
+priv fn Node.watch(mut n: Node, i: u64) {
+    let now = n.now
+    if n.peers[i].unsent() > 0 && n.peers[i].moved + SEND_TIME < now {
+        n.end(i, .Timeout, "it takes nothing", false)
+        n.peers[i].is_over = true
+        return
+    }
+    if n.peers[i].stage == .Leaving {
+        if n.peers[i].left + LEAVE_TIME < now { n.peers[i].is_over = true }
+        return
+    }
+    if !n.peers[i].is_ready() {
+        if n.peers[i].begun + START_TIME < now { n.end(i, .Timeout, "too slow at the start", false) }
+        return
+    }
+    if n.peers[i].is_paused(now) {
+        // This node doesn't listen, so nobody else is to blame for silence.
+        n.peers[i].heard = now
+        for k in 0..n.peers[i].asked.len() {
+            n.peers[i].asked[k].until = std.num.max(n.peers[i].asked[k].until, now + ANSWER_TIME / 2)
+        }
+        return
+    }
+    if n.peers[i].heard + PATIENCE < now { return n.end(i, .Timeout, "silence", false) }
+    if n.peers[i].heard + PING_TIME < now && n.peers[i].pinged + PING_TIME < now {
+        n.peers[i].pinged = now
+        n.peers[i].push(wire.PING, [0xc0], now)
+    }
+    let conn = n.peers[i].conn
+    let k: u64 = 0
+    while k < n.peers[i].asked.len() {
+        if n.peers[i].asked[k].until >= now {
+            k += 1
+            continue
+        }
+        let .Some(asked) = move take_at(mut n.peers[i].asked, k) else { break }
+        n.peers[i].late.push((asked.id, now))
+        n.peers[i].trouble += 1
+        n.give_up(conn, asked)
+    }
+    n.peers[i].late.retain { it => it.1 + LATE_TIME >= now }
+    if n.peers[i].trouble >= MOST_TROUBLE { n.end(i, .Useless, "too many questions without an answer", false) }
+}
+
+/// Ends all connections, as when the program stops.
+pub fn Node.leave(mut n: Node) {
+    for i in 0..n.peers.len() { n.end(i, .Leaving, "this node stops", false) }
+}

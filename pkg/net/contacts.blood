@@ -1,0 +1,80 @@
+/// Nodes that this one could call
+namespace net
+
+/// A node to call now
+@derive(Copy, Eq)
+pub struct Call { pub at: std.sys.SocketAddr, pub public: [u8; 64], pub is_named: bool }
+
+priv struct Contact {
+    public: [u8; 64]
+    at: std.sys.SocketAddr
+    is_named: bool
+    /// When to call it next
+    next: u64
+    /// Calls since it was last ready
+    failures: u64
+}
+
+/// Remembers a node. `is_named` is for those that the user has named: they come first, and are never forgotten.
+pub fn Node.add_contact(mut n: Node, public: [u8; 64], at: std.sys.SocketAddr, is_named: bool) {
+    if public == n.own.public || at.port() == 0 || !n.settings.reach.allows(at.ip(), is_named) { return }
+    if n.contacts.find_index({ it => it.public == public }) is .Some(i) {
+        if is_named || !n.contacts[i].is_named {
+            // A new address is a new chance.
+            if n.contacts[i].at != at { n.contacts[i].failures = 0 }
+            n.contacts[i].at = at
+            n.contacts[i].is_named = is_named
+        }
+        return
+    }
+    if n.contacts.len() >= MOST_CONTACTS {
+        let worst: Option<u64> = .None
+        for i in 0..n.contacts.len() {
+            if n.contacts[i].is_named || n.contacts[i].failures == 0 { continue }
+            if worst is .Some(w) { if n.contacts[w].failures >= n.contacts[i].failures { continue } }
+            worst = .Some(i)
+        }
+        let .Some(w) = worst else { return }
+        let _ = take_at(mut n.contacts, w)
+    }
+    n.contacts.push(Contact { public, at, is_named, next: 0, failures: 0 })
+}
+
+/// Whom to call now. Each has to be followed by `open`, and by `lost` if nothing comes of it.
+pub fn Node.calls(mut n: Node) -> Vec<Call> {
+    let out: Vec<Call> = []
+    let count = n.contacts.len()
+    if count == 0 { return out }
+    let called: u64 = 0
+    for it in n.peers { if it.is_called { called += 1 } }
+    let start = n.roll(count)
+    for want_named in [true, false] {
+        for k in 0..count {
+            let i = (start + k) % count
+            let (public, at, is_named) = (n.contacts[i].public, n.contacts[i].at, n.contacts[i].is_named)
+            if is_named != want_named || n.contacts[i].next > n.now || out.len() >= CALLED_AT_ONCE { continue }
+            let is_full = called + out.len() >= n.settings.most_called || n.peers.len() + out.len() >= n.settings.most_peers
+            if is_full && !is_named { continue }
+            if n.peers.any({ it => it.public == .Some(public) || it.link.other == .Some(public) }) { continue }
+            out.push(Call { at, public, is_named })
+            let rest = std.num.min(CALL_AGAIN << std.num.min(n.contacts[i].failures, 10), LONGEST_REST)
+            let more = n.roll(rest / 4)
+            n.contacts[i].failures += 1
+            n.contacts[i].next = n.now + rest + more
+        }
+    }
+    out
+}
+
+/// A node that is ready was worth its call.
+fn Node.keep_contact(mut n: Node, public: [u8; 64]) {
+    let .Some(i) = n.contacts.find_index({ it => it.public == public }) else { return }
+    n.contacts[i].failures = 0
+    n.contacts[i].next = n.now + CALL_AGAIN
+}
+
+/// Lets a node alone for a while.
+fn Node.rest_contact(mut n: Node, public: [u8; 64], time: u64) {
+    let .Some(i) = n.contacts.find_index({ it => it.public == public }) else { return }
+    n.contacts[i].next = std.num.max(n.contacts[i].next, n.now + time)
+}

@@ -1,0 +1,175 @@
+/// What this node asks, and what counts as an answer
+namespace net
+
+pub enum Question {
+    Headers(wire.GetHeaders),
+    Bodies(Vec<[u8; 32]>),
+    /// `first` is how many of the first block's receipts are here already.
+    Receipts { hashes: Vec<[u8; 32]>, first: u64 },
+    Pooled(Vec<[u8; 32]>),
+    Accounts { root: [u8; 32], from: [u8; 32], to: [u8; 32], size: u64 },
+    /// `roots` are those of the slots of each account.
+    Slots { root: [u8; 32], accounts: Vec<[u8; 32]>, roots: Vec<[u8; 32]>, from: [u8; 32], to: [u8; 32], size: u64 },
+    Codes(Vec<[u8; 32]>),
+    /// `hashes` are those of all nodes at the ends of the ways.
+    Nodes { root: [u8; 32], paths: Vec<Vec<Vec<u8>>>, hashes: Vec<[u8; 32]> },
+}
+
+/// An answer. What it says next to each kind has been checked, and nothing else.
+pub enum Reply {
+    /// Each follows from the one before, and the first is the one that was asked for. Only so if none were to be left out.
+    Headers(Vec<Vec<u8>>),
+    /// Nothing. `roots` has what the header of each has to say.
+    Bodies { bodies: Vec<Vec<u8>>, roots: Vec<Roots> },
+    /// Nothing. Compare with `are_receipts_of`.
+    Receipts { lists: Vec<Vec<u8>>, is_cut: bool },
+    /// All were asked for, and are in the same order.
+    Pooled { all: Vec<Vec<u8>>, heard: Vec<wire.Announced> },
+    /// They are all accounts from the first key to the last one here, as the trie with the root has them.
+    Accounts { leaves: Vec<wire.Leaf>, has_more: bool },
+    /// They are all slots of each account. Of the last one there may be more.
+    Slots { accounts: Vec<Vec<wire.Leaf>>, has_more: bool },
+    /// Each has its hash. Those that are missing are `.None`.
+    Codes(Vec<Option<Vec<u8>>>),
+    Nodes(Vec<Option<Vec<u8>>>),
+    /// The other node doesn't have the state.
+    NoState,
+}
+
+pub fn Question.protocol(q: Question) -> wire.Protocol {
+    match q {
+        .Headers(_) => .Eth, .Bodies(_) => .Eth, .Receipts { .. } => .Eth, .Pooled(_) => .Eth, .Accounts { .. } => .Snap,
+        .Slots { .. } => .Snap, .Codes(_) => .Snap, .Nodes { .. } => .Snap,
+    }
+}
+
+/// The number of the message with the question. That of the answer is the next one.
+priv fn message_of(q: Question) -> u64 {
+    match q {
+        .Headers(_) => wire.GET_HEADERS, .Bodies(_) => wire.GET_BODIES, .Receipts { .. } => wire.GET_RECEIPTS,
+        .Pooled(_) => wire.GET_POOLED, .Accounts { .. } => wire.GET_ACCOUNTS, .Slots { .. } => wire.GET_SLOTS,
+        .Codes(_) => wire.GET_CODES, .Nodes { .. } => wire.GET_NODES,
+    }
+}
+
+priv fn encode_question(q: Question, id: u64, version: u64) -> Vec<u8> {
+    match q {
+        .Headers(g) => {
+            wire.GetHeaders { id, start: g.start, limit: g.limit, skip: g.skip, is_reverse: g.is_reverse }.encode()
+        },
+        .Bodies(hashes) => wire.GetByHash { id, first: 0, hashes: hashes.clone() }.encode(false),
+        .Receipts { hashes, first } => wire.GetByHash { id, first, hashes: hashes.clone() }.encode(version >= 70),
+        .Pooled(hashes) => wire.GetByHash { id, first: 0, hashes: hashes.clone() }.encode(false),
+        .Accounts { root, from, to, size } => wire.GetAccounts { id, root, from, to, size }.encode(),
+        .Slots { root, accounts, from, to, size, .. } => {
+            wire.GetSlots { id, root, accounts: accounts.clone(), from, to, size }.encode()
+        },
+        .Codes(hashes) => wire.GetCodes { id, hashes: hashes.clone(), size: MOST_ANSWER }.encode(),
+        .Nodes { root, paths, .. } => wire.GetNodes { id, root, paths: paths.clone(), size: MOST_ANSWER }.encode(),
+    }
+}
+
+/// Reads and checks an answer to a question.
+priv fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.Bad } {
+    match q {
+        .Headers(g) => {
+            let answer = wire.Answer.decode(body, false, g.limit)?
+            check_headers(g, answer.items)?
+            Reply.Headers(answer.items)
+        },
+        .Bodies(hashes) => {
+            let bodies = wire.Answer.decode(body, false, hashes.len())?.items
+            let roots: Vec<Roots> = []
+            for it in bodies { roots.push(roots_of_body(it)?) }
+            Reply.Bodies { bodies: move bodies, roots: move roots }
+        },
+        .Receipts { hashes, .. } => {
+            let answer = wire.Answer.decode(body, version >= 70, hashes.len())?
+            Reply.Receipts { lists: answer.items, is_cut: answer.is_cut }
+        },
+        .Pooled(hashes) => {
+            let answer = wire.Answer.decode(body, false, hashes.len())?
+            let all: Vec<Vec<u8>> = []
+            let heard: Vec<wire.Announced> = []
+            let at: u64 = 0
+            for item in answer.items {
+                let transaction = wire.transaction_of(item)?
+                let .Some(it) = announce(transaction) else { fail wire.Bad { why: "not a transaction" } }
+                while at < hashes.len() && hashes[at] != it.hash { at += 1 }
+                if at == hashes.len() { fail wire.Bad { why: "a transaction that nobody asked for" } }
+                at += 1
+                all.push(move transaction)
+                heard.push(it)
+            }
+            Reply.Pooled { all: move all, heard: move heard }
+        },
+        .Accounts { root, from, .. } => {
+            let answer = wire.Accounts.decode(body)?
+            if answer.leaves.is_empty() && answer.proof.is_empty() { return .NoState }
+            let leaves: Vec<wire.Leaf> = []
+            for it in answer.leaves { leaves.push(wire.Leaf { key: it.key, value: lengthen(it.value)? }) }
+            let has_more = verify_range(root, from, leaves, answer.proof)?
+            Reply.Accounts { leaves: move leaves, has_more }
+        },
+        .Slots { accounts, roots, from, .. } => {
+            let answer = wire.Slots.decode(body)?
+            let count = answer.accounts.len()
+            if count == 0 && answer.proof.is_empty() { return .NoState }
+            if count == 0 || count > accounts.len() || count > roots.len() {
+                fail wire.Bad { why: "a wrong number of accounts" }
+            }
+            for i in 0..count - 1 { let _ = verify_range(roots[i], [0; 32], answer.accounts[i], [])? }
+            let first: [u8; 32] = if count == 1 { from } else { [0; 32] }
+            let has_more = verify_range(roots[count - 1], first, answer.accounts[count - 1], answer.proof)?
+            Reply.Slots { accounts: answer.accounts, has_more }
+        },
+        .Codes(hashes) => {
+            Reply.Codes(sort_parts(wire.Parts.decode(body, hashes.len(), wire.MOST_CODE)?.parts, hashes)?)
+        },
+        .Nodes { hashes, .. } => {
+            Reply.Nodes(sort_parts(wire.Parts.decode(body, hashes.len(), wire.MOST_NODE)?.parts, hashes)?)
+        },
+    }
+}
+
+/// Puts each part to its hash. They have to come in the order of the hashes, and an empty one is one that is missing.
+priv fn sort_parts(parts: Vec<Vec<u8>>, hashes: Vec<[u8; 32]>) -> Vec<Option<Vec<u8>>> fails { wire.Bad } {
+    let out: Vec<Option<Vec<u8>>> = []
+    for part in parts {
+        if part.is_empty() {
+            if out.len() < hashes.len() { out.push(.None) }
+            continue
+        }
+        let hash = std.crypto.keccak256(part)
+        while out.len() < hashes.len() && hashes[out.len()] != hash { out.push(.None) }
+        if out.len() == hashes.len() { fail wire.Bad { why: "something that nobody asked for" } }
+        out.push(.Some(part.clone()))
+    }
+    while out.len() < hashes.len() { out.push(.None) }
+    out
+}
+
+priv fn check_headers(g: wire.GetHeaders, headers: Vec<Vec<u8>>) fails { wire.Bad } {
+    let before: Option<Facts> = .None
+    for header in headers {
+        let facts = read_facts(header)?
+        let is_right = match before {
+            .None => match g.start {
+                .Number(n) => facts.number == n,
+                .Hash(hash) => facts.hash == hash,
+            },
+            .Some(last) => {
+                if g.skip != 0 {
+                    // Only the numbers say anything here.
+                    if g.is_reverse { facts.number < last.number } else { facts.number > last.number }
+                } else if g.is_reverse {
+                    facts.hash == last.parent && facts.number + 1 == last.number
+                } else {
+                    facts.parent == last.hash && facts.number == last.number + 1
+                }
+            },
+        }
+        if !is_right { fail wire.Bad { why: "a header that nobody asked for" } }
+        before = .Some(facts)
+    }
+}

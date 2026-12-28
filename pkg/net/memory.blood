@@ -9,13 +9,16 @@ pub struct MemorySlots { pub account: [u8; 32], pub leaves: Vec<wire.Leaf> }
 /// A state in the order of its keys. Each account has to name the root of its slots.
 pub struct MemoryState { pub root: [u8; 32], pub accounts: Vec<wire.Leaf>, pub slots: Vec<MemorySlots>, pub codes: Vec<Vec<u8>> }
 
+/// A transaction, with what other nodes hear about it
+pub struct Pooled { pub it: wire.Announced, pub bytes: Vec<u8> }
+
 pub struct Memory {
     pub network: u64
     pub forks: wire.Forks
     /// By number, from the first block on
     pub blocks: Vec<MemoryBlock>
     pub states: Vec<MemoryState>
-    pub pool: Vec<Vec<u8>>
+    pub pool: Vec<Pooled>
     /// Transactions with this byte at the end can't be right, for tests.
     pub bad_ending: Option<u8>
 }
@@ -32,7 +35,7 @@ pub fn Memory.new(network: u64, move first: MemoryBlock) -> Memory {
     }
 }
 
-priv fn Memory.find(m: Memory, hash: [u8; 32]) -> Option<u64> { m.blocks.find_index { it => it.facts.hash == hash } }
+fn Memory.find(m: Memory, hash: [u8; 32]) -> Option<u64> { m.blocks.find_index { it => it.facts.hash == hash } }
 
 priv fn Memory.leaves(m: Memory, root: [u8; 32], account: Option<[u8; 32]>) -> Option<Vec<wire.Leaf>> {
     let .Some(i) = m.states.find_index { it => it.root == root } else { return .None }
@@ -97,29 +100,40 @@ pub layer Chain.Memory(move state: std.sync.Shared<std.sync.Mutex<Memory>>): Cha
                 let it = MemoryBlock.new(header, body, [])?
                 if m.find(it.facts.hash) is .Some(_) { return .Fine }
                 if m.blocks[m.blocks.len() - 1].facts.hash != it.facts.parent { return .NotChecked }
-                if !is_body_of(it.facts, it.body) { return .Bad }
+                if !it.facts.has_body(roots_of_body(it.body)?) { return .Bad }
                 m.blocks.push(move it)
                 Added.Fine
             } catch { wire.Bad { .. } => Added.Bad }
         }
     }
 
+    fn has(hash: [u8; 32]) -> bool { state.with_mutex { m => m.find(hash).is_some() } }
+
+    fn pending(most: u64) -> Vec<wire.Announced> {
+        state.with_mutex { m =>
+            let out: Vec<wire.Announced> = []
+            for one in m.pool { if out.len() < most { out.push(one.it) } }
+            out
+        }
+    }
+
     fn lacks(it: wire.Announced) -> bool {
-        state.with_mutex { m => !m.pool.any({ one => is_named(one, it.hash) }) }
+        state.with_mutex { m => !m.pool.any({ one => one.it.hash == it.hash }) }
     }
 
     fn pooled(hash: [u8; 32]) -> Option<Vec<u8>> {
         state.with_mutex { m =>
-            let .Some(i) = m.pool.find_index { one => is_named(one, hash) } else { return .None }
-            .Some(m.pool[i].clone())
+            let .Some(i) = m.pool.find_index { one => one.it.hash == hash } else { return .None }
+            .Some(m.pool[i].bytes.clone())
         }
     }
 
     fn offer(transaction: Vec<u8>) -> Offered {
         state.with_mutex { m =>
             if m.bad_ending is .Some(end) { if transaction[transaction.len() - 1] == end { return .Bad } }
-            if m.pool.contains(transaction) { return .Known }
-            m.pool.push(transaction.clone())
+            let .Some(it) = announce(transaction) else { return .Bad }
+            if m.pool.any({ one => one.it.hash == it.hash }) { return .Known }
+            m.pool.push(Pooled { it, bytes: transaction.clone() })
             Offered.New
         }
     }
@@ -167,6 +181,11 @@ pub layer Chain.Memory(move state: std.sync.Shared<std.sync.Mutex<Memory>>): Cha
     }
 }
 
-priv fn is_named(transaction: [u8], hash: [u8; 32]) -> bool {
-    try { wire.hash_of(transaction)? == hash } catch { wire.Bad { .. } => false }
+/// What to tell other nodes about a transaction
+pub fn announce(transaction: [u8]) -> Option<wire.Announced> {
+    if transaction.is_empty() { return .None }
+    let kind = if transaction[0] < 0xc0 { transaction[0] } else { 0 }
+    try {
+        .Some(wire.Announced { kind, size: transaction.len(), hash: wire.hash_of(transaction)? })
+    } catch { wire.Bad { .. } => .None }
 }

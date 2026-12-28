@@ -1,0 +1,187 @@
+/// How transactions get from node to node: by their hashes first. Each one is asked of one node at a time.
+namespace net
+
+/// What a node has said about a transaction
+@derive(Copy)
+priv struct Source { conn: u64, kind: u8, size: u64 }
+
+/// A transaction that this node wants. It is in the list of the first source, or asked from there.
+priv struct Want { sources: Vec<Source> }
+
+/// Transactions that came unasked
+fn Node.take_transactions(mut n: Node, i: u64, body: Vec<u8>) needs { Chain } fails { wire.Bad } {
+    let all: Vec<Vec<u8>> = []
+    let heard: Vec<wire.Announced> = []
+    for transaction in wire.decode_transactions(body)? {
+        let .Some(it) = announce(transaction) else { fail wire.Bad { why: "not a transaction" } }
+        if it.kind == 3 { fail wire.Bad { why: "blobs that nobody asked for" } }
+        n.peers[i].known.add(it.hash)
+        if !Chain.lacks(it) { continue }
+        all.push(transaction.clone())
+        heard.push(it)
+    }
+    n.offer(i, move all, move heard)
+}
+
+/// Gives transactions of a node to the pool.
+fn Node.offer(mut n: Node, i: u64, move all: Vec<Vec<u8>>, move heard: Vec<wire.Announced>) {
+    if all.is_empty() { return }
+    n.peers[i].offered += 1
+    n.jobs.push(Job { conn: n.peers[i].conn, work: Work.Offer { all: move all, heard: move heard } })
+}
+
+fn Node.take_announced(mut n: Node, i: u64, body: Vec<u8>) needs { Chain } fails { wire.Bad } {
+    let conn = n.peers[i].conn
+    for it in wire.decode_announced(body)? {
+        n.peers[i].known.add(it.hash)
+        let source = Source { conn, kind: it.kind, size: it.size }
+        let id = Id { bytes: it.hash }
+        if n.wants.contains(id) {
+            n.change_want(id) { mut want: Want =>
+                let is_new = !want.sources.any { one => one.conn == conn }
+                if is_new && want.sources.len() < MOST_SOURCES { want.sources.push(source) }
+            }
+            continue
+        }
+        let waiting = n.peers[i].wants.len() - n.peers[i].taken
+        if n.wants.len() >= MOST_WANTED || waiting >= MOST_WANTED_OF_ONE || !Chain.lacks(it) { continue }
+        n.wants.insert(id, Want { sources: [source] })
+        n.peers[i].wants.push(it.hash)
+    }
+    n.ask_pooled(i)
+}
+
+priv fn Node.change_want(mut n: Node, id: Id, change: (mut Want) -> ()) {
+    let .Some(at) = n.wants.keys_view().find_index { it => it == id } else { return }
+    n.wants.with_value_mut(at, change)
+}
+
+/// Asks a node for the next transactions that this one wants from there.
+fn Node.ask_pooled(mut n: Node, i: u64) {
+    if n.peers[i].taken == n.peers[i].wants.len() || !n.can_ask(i) { return }
+    if n.peers[i].asked.any({ it => it.purpose == .Pool }) || n.peers[i].offered >= MOST_OFFERED { return }
+    let (hashes, size): (Vec<[u8; 32]>, u64) = ([], 0)
+    while n.peers[i].taken < n.peers[i].wants.len() && hashes.len() < ASKED_AT_ONCE && size < ASKED_SIZE {
+        let hash = n.peers[i].wants[n.peers[i].taken]
+        n.peers[i].taken += 1
+        let .Some(want) = n.wants.get_view(Id { bytes: hash }) else { continue }
+        if want.sources[0].conn != n.peers[i].conn { continue }
+        // One that would make the answer too long waits, unless it is alone.
+        size += want.sources[0].size
+        hashes.push(hash)
+    }
+    if n.peers[i].taken == n.peers[i].wants.len() {
+        n.peers[i].wants = []
+        n.peers[i].taken = 0
+    }
+    if hashes.is_empty() { return }
+    let _ = n.ask_peer(i, Question.Pooled(move hashes), .Pool)
+}
+
+/// The first source of a transaction doesn't have it, so the next one is asked.
+fn Node.pass_on(mut n: Node, conn: u64, hash: [u8; 32]) {
+    let id = Id { bytes: hash }
+    let .Some(want) = move n.wants.remove(id) else { return }
+    if want.sources[0].conn != conn {
+        n.wants.insert(id, move want)
+        return
+    }
+    let left: Vec<Source> = []
+    for k in 1..want.sources.len() {
+        let source = want.sources[k]
+        if left.is_empty() {
+            // The first one that is still there
+            let .Some(i) = n.find(source.conn) else { continue }
+            if !n.peers[i].is_ready() { continue }
+            n.peers[i].wants.push(hash)
+        }
+        left.push(source)
+    }
+    if !left.is_empty() { n.wants.insert(id, Want { sources: move left }) }
+}
+
+/// Transactions that this node has asked for
+fn Node.take_pooled(mut n: Node, conn: u64, question: Question, move reply: Reply) {
+    let .Pooled(hashes) = question else { return }
+    let .Pooled { all, heard } = move reply else { return }
+    let at: u64 = 0
+    let (wrong, is_lie) = (0u64, false)
+    for hash in hashes {
+        if at == heard.len() || heard[at].hash != hash {
+            n.pass_on(conn, hash)
+            continue
+        }
+        if n.wants.get_view(Id { bytes: hash }) is .Some(want) {
+            let said = want.sources[0]
+            if said.conn == conn {
+                if said.kind != heard[at].kind { is_lie = true }
+                let (a, b) = (said.size, heard[at].size)
+                if a > b + WRONG_SIZE || b > a + WRONG_SIZE { wrong += 1 }
+            }
+        }
+        at += 1
+    }
+    let .Some(i) = n.find(conn) else {
+        // It is gone, but they are here.
+        n.jobs.push(Job { conn, work: Work.Offer { all: move all, heard: move heard } })
+        return
+    }
+    if heard.is_empty() { n.peers[i].trouble += 1 }
+    n.peers[i].wrong += wrong
+    n.offer(i, move all, move heard)
+    if is_lie || n.peers[i].wrong > MOST_WRONG { n.end(i, .Breach, "transactions that aren't what it said", false) }
+}
+
+/// What the pool says about transactions
+fn Node.take_verdicts(mut n: Node, conn: u64, heard: Vec<wire.Announced>, verdicts: Vec<Offered>) {
+    let (refused, bad) = (0u64, 0u64)
+    let new: Vec<wire.Announced> = []
+    for k in 0..heard.len() {
+        let _ = n.wants.remove(Id { bytes: heard[k].hash })
+        match verdicts[k] {
+            .New => new.push(heard[k]),
+            .Known => {},
+            .Refused => refused += 1,
+            .Bad => bad += 1,
+        }
+    }
+    n.tell(new)
+    let .Some(i) = n.find(conn) else { return }
+    n.peers[i].offered -= 1
+    n.peers[i].bad += bad
+    n.peers[i].judged += heard.len()
+    n.peers[i].refused += refused + bad
+    if n.peers[i].bad >= MOST_BAD { return n.end(i, .Breach, "transactions that can't be right", false) }
+    if n.peers[i].judged >= JUDGED_AT_ONCE {
+        if n.peers[i].refused * 4 > n.peers[i].judged { n.peers[i].paused_until = n.now + PAUSE }
+        n.peers[i].judged = 0
+        n.peers[i].refused = 0
+    }
+}
+
+/// Tells other nodes about new transactions in the pool, unless they know them.
+pub fn Node.tell(mut n: Node, all: [wire.Announced]) {
+    for i in 0..n.peers.len() {
+        if !n.peers[i].is_ready() { continue }
+        for it in all {
+            if n.peers[i].to_tell.len() < MOST_TO_TELL && !n.peers[i].known.has(it.hash) { n.peers[i].to_tell.push(it) }
+        }
+    }
+}
+
+fn Node.tell_next(mut n: Node, i: u64) {
+    if n.peers[i].to_tell.is_empty() || n.peers[i].unsent() >= MUCH_UNSENT { return }
+    let .Some(lane) = n.peers[i].lane(.Eth) else { return }
+    let now: Vec<wire.Announced> = []
+    let count: u64 = 0
+    for it in n.peers[i].to_tell {
+        if now.len() == wire.MOST_ANNOUNCED { break }
+        count += 1
+        // It may have said it itself in the meantime.
+        if !n.peers[i].known.has(it.hash) { now.push(it) }
+    }
+    n.peers[i].to_tell = std.slice.to_vec(n.peers[i].to_tell[count..])
+    if now.is_empty() { return }
+    for it in now { n.peers[i].known.add(it.hash) }
+    n.peers[i].send(lane, wire.ANNOUNCED, wire.encode_announced(now), n.now)
+}

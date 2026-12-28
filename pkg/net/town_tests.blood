@@ -1,0 +1,150 @@
+/// Chains and nodes for the other tests
+namespace net
+
+/// A list with random bytes, which counts as an old transaction
+priv fn some_bytes(mut seed: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count { out.push((next(mut seed) & 0xff).to_u8()) }
+    out
+}
+
+/// Something with the form of a transaction. `kind` is 0 to 4, and one with blobs has them beside it.
+priv fn some_transaction(mut seed: u64, kind: u64) -> Vec<u8> {
+    let items: Vec<u8> = []
+    let count = 1 + next(mut seed) % 300
+    wire.push_number(mut items, next(mut seed))
+    wire.push_string(mut items, some_bytes(mut seed, count))
+    let list = wire.as_list(items)
+    if kind == 0 { return list }
+    let out: Vec<u8> = [kind.to_u8()]
+    if kind == 3 {
+        // The transaction, a version, and then blobs, commitments and proofs
+        let whole = list.clone()
+        wire.push_number(mut whole, 1)
+        for size in [131_072u64, 48, 48] {
+            let inner: Vec<u8> = []
+            wire.push_string(mut inner, some_bytes(mut seed, size))
+            wire.push_list(mut whole, inner)
+        }
+        out.append_copy(wire.as_list(whole))
+        return out
+    }
+    out.append_copy(list)
+    out
+}
+
+priv fn some_receipt(mut seed: u64, kind: u64) -> Vec<u8> {
+    let items: Vec<u8> = []
+    wire.push_number(mut items, kind)
+    wire.push_number(mut items, 1)
+    wire.push_number(mut items, 21_000 + next(mut seed) % 1000)
+    let logs: Vec<u8> = []
+    for _ in 0..next(mut seed) % 3 {
+        let log: Vec<u8> = []
+        wire.push_string(mut log, some_bytes(mut seed, 20))
+        wire.push_hashes(mut log, [std.crypto.keccak256(some_bytes(mut seed, 4))])
+        wire.push_string(mut log, some_bytes(mut seed, 40))
+        wire.push_list(mut logs, log)
+    }
+    wire.push_list(mut items, logs)
+    wire.as_list(items)
+}
+
+priv struct Parts { body: Vec<u8>, receipts: Vec<Vec<u8>>, roots: Roots, receipts_root: [u8; 32] }
+
+priv fn some_parts(mut seed: u64, most: u64) -> Parts fails { wire.Bad } {
+    let (inner, receipts, full): (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [], [])
+    for _ in 0..(if most == 0 { 0 } else { next(mut seed) % (most + 1) }) {
+        let kind = [0u64, 1, 2, 4][next(mut seed) % 4]
+        wire.push_transaction(mut inner, some_transaction(mut seed, kind))
+        let receipt = some_receipt(mut seed, kind)
+        full.push(full_receipt(receipt)?)
+        receipts.push(move receipt)
+    }
+    let items: Vec<u8> = []
+    wire.push_list(mut items, inner)
+    items.push(0xc0)
+    items.push(0xc0)
+    let body = wire.as_list(items)
+    Parts { roots: roots_of_body(body)?, body: move body, receipts: move receipts, receipts_root: ordered_root(full) }
+}
+
+priv fn some_header(parent: [u8; 32], number: u64, state: [u8; 32], p: Parts) -> Vec<u8> {
+    let h: Vec<u8> = []
+    wire.push_string(mut h, parent)
+    wire.push_string(mut h, p.roots.ommers)
+    wire.push_string(mut h, [1; 20])
+    wire.push_string(mut h, state)
+    wire.push_string(mut h, p.roots.transactions)
+    wire.push_string(mut h, p.receipts_root)
+    let bloom: [u8; 256] = [0; 256]
+    wire.push_string(mut h, bloom)
+    for n in [0u64, number, 45_000_000, 21_000, 1_700_000_000 + 12 * number] { wire.push_number(mut h, n) }
+    wire.push_string(mut h, std.bytes.of_str("net"))
+    wire.push_string(mut h, [2; 32])
+    wire.push_string(mut h, [0; 8])
+    wire.push_number(mut h, 7)
+    wire.push_string(mut h, p.roots.withdrawals ?? [0; 32])
+    wire.push_number(mut h, 0)
+    wire.push_number(mut h, 0)
+    wire.push_string(mut h, [3; 32])
+    wire.push_string(mut h, [4; 32])
+    wire.as_list(h)
+}
+
+/// A chain with so many blocks after the first one. The same seed always gives the same chain.
+priv fn some_chain(seed: u64, count: u64, most: u64) -> Memory fails { wire.Bad } {
+    let s = seed
+    let first = some_parts(mut s, 0)?
+    let block = MemoryBlock.new(some_header([0; 32], 0, [9; 32], first), first.body, [])?
+    let m = Memory.new(1337, move block)
+    for number in 1..count + 1 {
+        let p = some_parts(mut s, most)?
+        let parent = m.blocks[number - 1].facts.hash
+        let header = some_header(parent, number, [9; 32], p)
+        m.blocks.push(MemoryBlock.new(header, p.body, p.receipts)?)
+    }
+    m
+}
+
+/// The first blocks of a chain
+priv fn first_part(m: Memory, count: u64) -> Memory fails { wire.Bad } {
+    let out = Memory.new(m.network, MemoryBlock.new(m.blocks[0].header, m.blocks[0].body, [])?)
+    for i in 1..count + 1 { out.blocks.push(MemoryBlock.new(m.blocks[i].header, m.blocks[i].body, m.blocks[i].receipts)?) }
+    out
+}
+
+priv const HOME: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 30_303 }
+
+priv fn some_node(secret: u8, now: u64) -> Node needs { keys.Curve, std.sys.Random } fails { std.NotFound } {
+    let key = keys.Key.new([secret; 32]).get()?
+    let settings = Settings.new(.Machine)
+    settings.name = "test/$secret"
+    Node.new(move key, move settings, now).get()?
+}
+
+/// Does all work that a node has.
+priv fn work(mut n: Node) -> u64 needs { Chain, keys.Curve, std.sys.Random } {
+    let count: u64 = 0
+    while !n.jobs.is_empty() {
+        let .Some(job) = move take_at(mut n.jobs, 0) else { break }
+        let done = move job.run()
+        n.finish(move done)
+        count += 1
+    }
+    count
+}
+
+/// Carries some of what waits on a connection from one node to the other, in parts of random sizes.
+priv fn carry(mut from: Node, mut to: Node, conn: u64, mut seed: u64) -> u64 needs { Chain, keys.Curve, std.sys.Random } {
+    let bytes = std.slice.to_vec(from.unsent(conn))
+    if bytes.is_empty() || !to.wants_bytes(conn) { return 0 }
+    let count = bytes.len()
+    if next(mut seed) % 3 > 0 { count = 1 + next(mut seed) % count }
+    from.sent(conn, count)
+    to.feed(conn, bytes[..count])
+    count
+}
+
+/// What a node has said since the last time
+priv fn heard(mut n: Node) -> Vec<News> { std.mem.take(mut n.news) }

@@ -1,0 +1,260 @@
+/// Fetches a block and everything between it and the chain: headers from the wanted block back, and then bodies from the
+/// oldest block on. So nobody can make this node store headers that don't lead to a block that its user wants.
+namespace net
+
+/// Why a block can't be had
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// No node has it.
+    Missing,
+    /// There are too many blocks between it and the chain.
+    TooFar,
+    /// It has another first block.
+    OtherChain,
+    /// It, or one before it, breaks a rule.
+    Bad,
+    /// Nobody could find out whether it, or one before it, breaks a rule.
+    NotChecked,
+}
+
+priv struct Step { facts: Facts, header: Vec<u8>, body: Vec<u8>, is_asked: bool }
+
+priv struct Walk {
+    target: Option<[u8; 32]>
+    /// What to fetch after that
+    next: Option<[u8; 32]>
+    /// From the wanted block back, and in the order of the chain once it is reached
+    steps: Vec<Step>
+    is_linked: bool
+    /// The first step that isn't in the chain yet
+    at: u64
+    is_asked: bool
+    is_adding: bool
+    /// Bytes of bodies here
+    held: u64
+    /// Nodes that didn't have something, and until when not to ask them
+    lacking: Vec<(u64, u64)>
+    /// When something has last come
+    moved: u64
+}
+
+fn Walk.new(now: u64) -> Walk {
+    Walk {
+        target: .None, next: .None, steps: [], is_linked: false, at: 0, is_asked: false, is_adding: false, held: 0,
+        lacking: [], moved: now,
+    }
+}
+
+/// Fetches a block and all before it that are missing, after what is being fetched now. News say what came of it.
+pub fn Node.want_block(mut n: Node, hash: [u8; 32]) needs { Chain } {
+    if Chain.has(hash) {
+        n.news.push(News.Fetched(hash))
+        return
+    }
+    if n.walk.target == .Some(hash) { return }
+    n.walk.next = .Some(hash)
+    n.go_on()
+}
+
+/// The block that is being fetched, how many blocks are known to be missing, and how many of them are in
+pub fn Node.fetching(n: Node) -> Option<([u8; 32], u64, u64)> {
+    let .Some(hash) = n.walk.target else { return .None }
+    .Some((hash, n.walk.steps.len(), n.walk.at))
+}
+
+priv fn Node.stop_walk(mut n: Node, move news: News) {
+    let next = n.walk.next
+    // Work on blocks may still be going on, and its result means nothing then.
+    let is_adding = n.walk.is_adding
+    n.walk = Walk.new(n.now)
+    n.walk.next = next
+    n.walk.is_adding = is_adding
+    n.news.push(move news)
+}
+
+/// A node that can answer something about blocks
+priv fn Node.find_helper(mut n: Node) -> Option<u64> {
+    let count = n.peers.len()
+    if count == 0 { return .None }
+    let now = n.now
+    n.walk.lacking.retain { it => it.1 > now }
+    let start = n.roll(count)
+    for k in 0..count {
+        let i = (start + k) % count
+        let conn = n.peers[i].conn
+        if !n.can_ask(i) || n.peers[i].asked.any({ it => it.purpose == .Walk }) { continue }
+        if n.walk.lacking.any({ it => it.0 == conn }) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Asks for the next part, and gives finished parts to the chain.
+fn Node.go_on(mut n: Node) needs { Chain } {
+    if n.walk.target is .Some(target) {
+        let wait = if n.walk.next.is_some() { GIVE_WAY } else { GIVE_UP }
+        if n.walk.moved + wait < n.now && !n.walk.is_adding {
+            n.stop_walk(News.NotFetched { hash: target, why: .Missing })
+        }
+    }
+    if n.walk.target == .None {
+        if n.walk.is_adding { return }
+        let .Some(hash) = n.walk.next else { return }
+        n.walk = Walk.new(n.now)
+        if Chain.has(hash) {
+            n.news.push(News.Fetched(hash))
+            return
+        }
+        n.walk.target = .Some(hash)
+    }
+    let .Some(target) = n.walk.target else { return }
+    if n.walk.is_linked {
+        n.ask_bodies()
+        n.add_next()
+        return
+    }
+    if n.walk.is_asked { return }
+    let count = n.walk.steps.len()
+    let from = if count == 0 { target } else { n.walk.steps[count - 1].facts.parent }
+    let .Some(i) = n.find_helper() else { return }
+    let question = Question.Headers(wire.GetHeaders {
+        id: 0, start: wire.Start.Hash(from), limit: HEADERS_AT_ONCE, skip: 0, is_reverse: true,
+    })
+    n.walk.is_asked = n.ask_peer(i, move question, .Walk).is_some()
+}
+
+priv fn Node.ask_bodies(mut n: Node) {
+    let most = std.num.min(n.walk.steps.len(), n.walk.at + MOST_AHEAD)
+    let k = n.walk.at
+    while n.walk.held < MOST_HELD {
+        while k < most && (n.walk.steps[k].is_asked || !n.walk.steps[k].body.is_empty()) { k += 1 }
+        if k >= most { return }
+        let .Some(i) = n.find_helper() else { return }
+        let hashes: Vec<[u8; 32]> = []
+        let from = k
+        while k < most && k < from + BODIES_AT_ONCE && !n.walk.steps[k].is_asked && n.walk.steps[k].body.is_empty() {
+            hashes.push(n.walk.steps[k].facts.hash)
+            k += 1
+        }
+        if n.ask_peer(i, Question.Bodies(move hashes), .Walk) == .None { return }
+        for j in from..k { n.walk.steps[j].is_asked = true }
+    }
+}
+
+/// Lets the chain run the next blocks, if their bodies are here.
+priv fn Node.add_next(mut n: Node) {
+    if n.walk.is_adding { return }
+    let blocks: Vec<Vec<u8>> = []
+    let k = n.walk.at
+    while k < n.walk.steps.len() && blocks.len() < ADDED_AT_ONCE && !n.walk.steps[k].body.is_empty() {
+        let block = try {
+            join_block(n.walk.steps[k].header, n.walk.steps[k].body)?
+        } catch { wire.Bad { .. } => break }
+        blocks.push(move block)
+        k += 1
+    }
+    if blocks.is_empty() { return }
+    n.walk.is_adding = true
+    n.jobs.push(Job { conn: 0, work: Work.Add(move blocks) })
+}
+
+fn Node.walk_added(mut n: Node, count: u64, last: Added) needs { Chain } {
+    n.walk.is_adding = false
+    let .Some(target) = n.walk.target else { return n.go_on() }
+    if !n.walk.is_linked { return n.go_on() }
+    for _ in 0..count {
+        let k = n.walk.at
+        n.walk.held -= n.walk.steps[k].body.len()
+        n.walk.steps[k].body = []
+        n.walk.steps[k].header = []
+        n.walk.at += 1
+    }
+    n.walk.moved = n.now
+    if last != .Fine {
+        let why = if last == .Bad { Fault.Bad } else { Fault.NotChecked }
+        n.stop_walk(News.NotFetched { hash: target, why })
+    } else if n.walk.at == n.walk.steps.len() {
+        n.stop_walk(News.Fetched(target))
+    }
+}
+
+/// An answer about headers or bodies, which has been checked against the question
+fn Node.walk_answered(mut n: Node, conn: u64, question: Question, move reply: Reply) needs { Chain } {
+    match move reply {
+        .Headers(headers) => n.take_headers(conn, question, headers),
+        .Bodies { bodies, roots } => n.take_bodies(conn, question, bodies, roots),
+        _ => {},
+    }
+}
+
+priv fn Node.take_headers(mut n: Node, conn: u64, question: Question, headers: Vec<Vec<u8>>) needs { Chain } {
+    let .Some(target) = n.walk.target else { return }
+    let .Headers(g) = question else { return }
+    let count = n.walk.steps.len()
+    let from = if count == 0 { target } else { n.walk.steps[count - 1].facts.parent }
+    // It may be an answer for a block that nobody wants any more.
+    if n.walk.is_linked || g.start != wire.Start.Hash(from) { return }
+    n.walk.is_asked = false
+    if headers.is_empty() {
+        n.walk.lacking.push((conn, n.now + LACKS_TIME))
+        return
+    }
+    n.walk.moved = n.now
+    for header in headers {
+        let facts = try { read_facts(header)? } catch { wire.Bad { .. } => return }
+        if facts.number == 0 { return n.stop_walk(News.NotFetched { hash: target, why: .OtherChain }) }
+        if n.walk.steps.len() >= MOST_STEPS { return n.stop_walk(News.NotFetched { hash: target, why: .TooFar }) }
+        n.walk.steps.push(Step { facts, header: header.clone(), body: [], is_asked: false })
+        if !Chain.has(facts.parent) { continue }
+        n.walk.is_linked = true
+        let forward: Vec<Step> = []
+        while !n.walk.steps.is_empty() {
+            let last = n.walk.steps.len() - 1
+            if move take_at(mut n.walk.steps, last) is .Some(step) { forward.push(move step) }
+        }
+        n.walk.steps = move forward
+        return
+    }
+}
+
+priv fn Node.take_bodies(mut n: Node, conn: u64, question: Question, bodies: Vec<Vec<u8>>, roots: Vec<Roots>) {
+    let .Bodies(hashes) = question else { return }
+    let given: u64 = 0
+    for hash in hashes {
+        let .Some(k) = n.find_step(hash) else { continue }
+        n.walk.steps[k].is_asked = false
+        if given == bodies.len() || !n.walk.steps[k].facts.has_body(roots[given]) { continue }
+        n.walk.held += bodies[given].len()
+        n.walk.steps[k].body = bodies[given].clone()
+        n.walk.moved = n.now
+        given += 1
+    }
+    if bodies.is_empty() { n.walk.lacking.push((conn, n.now + LACKS_TIME)) }
+    // What is left belongs to none of the blocks, if they are still wanted.
+    if given < bodies.len() && n.find_step(hashes[0]).is_some() {
+        if n.find(conn) is .Some(i) { n.end(i, .Breach, "a body that nobody asked for", false) }
+    }
+}
+
+/// Where a block is among the steps that aren't in the chain
+priv fn Node.find_step(n: Node, hash: [u8; 32]) -> Option<u64> {
+    if !n.walk.is_linked { return .None }
+    for k in n.walk.at..std.num.min(n.walk.steps.len(), n.walk.at + MOST_AHEAD) {
+        if n.walk.steps[k].facts.hash == hash { return .Some(k) }
+    }
+    .None
+}
+
+/// A question that a node didn't answer
+fn Node.walk_failed(mut n: Node, conn: u64, question: Question) {
+    n.walk.lacking.push((conn, n.now + LACKS_TIME))
+    match question {
+        .Headers(g) => {
+            let count = n.walk.steps.len()
+            let from = if count == 0 { n.walk.target ?? [0; 32] } else { n.walk.steps[count - 1].facts.parent }
+            if g.start == wire.Start.Hash(from) { n.walk.is_asked = false }
+        },
+        .Bodies(hashes) => { for hash in hashes { if n.find_step(hash) is .Some(k) { n.walk.steps[k].is_asked = false } } },
+        _ => {},
+    }
+}
