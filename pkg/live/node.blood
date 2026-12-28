@@ -29,7 +29,8 @@ pub linear struct Node {
     priv heads: rpc.Heads
     /// The last blocks that were invalid
     priv bad: Vec<Bad>
-    priv pool: Pool
+    /// The head, the last blocks and the pool, which others read without the node
+    priv front: std.sync.Shared<std.sync.Mutex<Front>>
     priv machine: evm.Machine
     priv past: Past
     /// A write has failed, so nobody knows what is on the disk. The database has to be opened again.
@@ -101,11 +102,12 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
             kept
         } catch { it => { x.close_quiet(); s.close_quiet(); fail it } }
         let rules = rules_of(options.network)
+        let front = std.sync.Shared.new_mutex(Front.new(options.network, heads))
         let secret = options.secret
         Node {
             store: move s, index: move x, chain: chain.Chain.new(move rules, secret), options: move options,
             heads,
-            bad: [], pool: Pool.new(), machine: evm.Machine.new(), past: no_past(), is_broken: false,
+            bad: [], front: move front, machine: evm.Machine.new(), past: no_past(), is_broken: false,
             unchecked: "", burnt: 0,
         }
     } catch {
@@ -121,7 +123,8 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
 }
 
 pub fn Node.close(move n: Node) needs { std.sys.Fs } {
-    let Node { store, index, .. } = move n
+    let Node { store, index, front, .. } = move n
+    std.sync.Shared.release_mutex(move front)
     index.close_quiet()
     store.close_quiet()
 }
@@ -281,7 +284,8 @@ fn Node.rest(mut n: Node) needs { std.sys.Fs } fails { rpc.Unavailable } { n.sto
 /// The nonces of all accounts that have transactions waiting, in the state that is in the store
 fn Node.nonces_in_state(mut n: Node) -> std.Map<uint.U256, u64> needs { std.sys.Fs } fails { rpc.Unavailable } {
     let all: std.Map<uint.U256, u64> = std.Map.new()
-    for address in n.pool.senders() {
+    let senders = std.sync.Shared.with_mutex(n.front) { mut f => f.pool.senders() }
+    for address in senders {
         let _ = all.put(address, if n.own_account(address)? is .Some(it) { it.nonce } else { 0 })
     }
     all
@@ -295,10 +299,14 @@ fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, BlobCheck }
     let lost = n.index.go_to(mut n.store, heads) ?? fail n.failed("the index of transactions can't be written")
     if !is_new { return }
     let nonces = n.nonces_in_state()?
-    n.pool.forget_old(nonces)
+    std.sync.Shared.with_mutex(n.front) { mut f => f.pool.forget_old(nonces) }
     // What was in a block that doesn't count anymore waits for the next one.
     for raw in lost {
-        if raw[0] == 3 { let _ = n.pool.take_back(evm.keccak(raw)); continue }
+        if raw[0] == 3 {
+            let hash = evm.keccak(raw)
+            let _ = std.sync.Shared.with_mutex(n.front) { mut f => f.pool.take_back(hash) }
+            continue
+        }
         try { let _ = n.send(raw)? } catch { rpc.Refused { .. } => {}, it => fail it }
     }
 }
