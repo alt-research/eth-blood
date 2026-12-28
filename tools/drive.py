@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import random
+import shutil
 import signal
 import socket
 import subprocess
@@ -551,6 +552,26 @@ def restart(client):
         marks = [client.public("eth_getBlockByNumber", tag, False)["hash"] for tag in ("safe", "finalized")]
         check("its safe and its finalized block", marks == [before, first], marks)
         check("the block that wasn't chosen is still known", client.public("eth_getBlockByHash", aside, False) is not None)
+
+    # As after a loss of power that has cost the state its last blocks, but not the index beside it
+    state = client.folder + "/data/state"
+    client.kill()
+    shutil.copytree(state, client.folder + "/older")
+    client.start()
+    last = head
+    for i in range(3):
+        head = client.build(head, at + 12 * (i + 1))["executionPayload"]["blockHash"]
+        client.choose(head, safe=last, finalized=before)
+    client.kill()
+    shutil.rmtree(state)
+    shutil.move(client.folder + "/older", state)
+    client.start()
+    marks = [client.public("eth_getBlockByNumber", tag, False)["hash"] for tag in ("safe", "finalized")]
+    check("the safe and the finalized block after a loss of three blocks", marks == [last, before], marks)
+    head = client.public("eth_getBlockByNumber", "latest", False)["hash"]
+    later = client.make(head, at + 60)["executionPayload"]
+    receipts = all(client.public("eth_getTransactionReceipt", h)["status"] == "0x1" for h in sent)
+    check("the client goes on after that", receipts and client.public("eth_blockNumber") == later["blockNumber"])
 
 
 PARTS = {f.__name__: f for f in (blocks, blobs, abuse, fuzz, busy, restart)}
