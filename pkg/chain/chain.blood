@@ -41,25 +41,37 @@ pub enum NotChecked {
     /// A fork before Osaka, or after the last one that the network is known to have
     Fork
     Parent
-    /// The witness lacks some accounts, slots or codes, which the EVM took for empty. If nothing has read them, that is
-    /// fine, but the EVM looks for more than it reads and doesn't say which is which. `agrees` says whether everything
-    /// else came out as the header has it.
-    Assumed { many: u64, agrees: bool }
+    /// Whoever has the state hasn't given what the block reads.
+    State { want: evm.Want }
 }
 
 pub struct Chain {
     pub network: Network
     priv machine: evm.Machine
-    /// What `state.Part` needs
+    /// For the keys of maps, which nobody else may know
     priv secret: [u8; 32]
     /// The hashes of up to 256 blocks up to the one whose state is in the store, the last block's first
     priv hashes: Vec<uint.U256>
-    /// How many runs of transactions the last block took, with those that had to be done again
-    pub runs: u64 = 0
+    /// How often the last block had to wait for something from the state
+    pub waits: u64 = 0
 }
 
 pub fn Chain.new(move network: Network, secret: [u8; 32]) -> Chain {
     Chain { network: move network, machine: evm.Machine.new(), secret, hashes: [] }
+}
+
+/// A world that asks for all that it reads
+fn Chain.new_world(mut c: Chain) -> evm.World {
+    c.machine.waits = [0; 256]
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = c.secret[i] }
+    evm.World.new(std.crypto.SipKey.from_bytes(key))
+}
+
+priv fn waits_of(m: evm.Machine) -> u64 {
+    let sum: u64 = 0
+    for i in 0..256 { sum += m.waits[i] }
+    sum
 }
 
 /// The hashes that a block after this one can ask for
@@ -75,8 +87,8 @@ pub fn Chain.load_hashes(mut c: Chain, mut s: store.Store) needs { std.sys.Fs } 
     c.hashes = move hashes
 }
 
-/// Puts the state of a network's first block into a new store. The accounts and slots come through `state.Part`: start a
-/// world on an empty one, fill it, answer that nothing was there, and take the changes.
+/// Puts the state of a network's first block into a new store. `state.first_changes` makes the changes out of a whole
+/// world.
 pub fn begin(mut s: store.Store, move changes: state.Changes, header: Vec<u8>)
     needs { std.sys.Fs } fails { kv.Error, store.Broken, store.OtherRoot, evm.NotRlp } {
     let at: u64 = 0
@@ -169,10 +181,16 @@ pub fn Chain.put_ready(mut c: Chain, mut s: store.Store, move ready: Ready) -> e
     c.load_hashes(mut s)?
 
     let rules = evm.Chain { chain_id: c.network.chain_id, schedule, hashes: c.hashes.clone() }
-    let steps = state.Steps.new(state.Part.new(c.secret), wants_of(block)) { mut p, want => answer(mut p, mut s, want)? }?
-    let out = run_block(mut c.machine, mut steps, rules, block, raw) { mut p, want => answer(mut p, mut s, want)? }?
-    c.runs = steps.runs
-    let changes = try { steps.changes()? } catch { state.NotLoaded { } => fail store.Broken { what: .Changes } }
+    let w = c.new_world()
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let out = try {
+        run_block(mut c.machine, mut codes, mut w, rules, block, raw) { mut v, mut own, want => s.give(mut v, mut own, want)? }?
+    } catch {
+        evm.NotGiven { want } => fail NotChecked.State { want }
+        e => fail e
+    }
+    c.waits = waits_of(c.machine)
+    let changes = state.changes_of(w, codes)
     let next = store.Next {
         hash: header.hash, number: header.number, root: header.state_root,
         header: std.mem.take(mut raw.header), block: move bytes, receipts: encode_receipts(out.receipts),

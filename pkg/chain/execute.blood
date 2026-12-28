@@ -4,6 +4,10 @@ namespace chain
 
 const SYSTEM: uint.U256 = uint.U256.from_limbs([0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff, 0xffff_ffff, 0])
 const SYSTEM_GAS: u64 = 30_000_000
+const BEACON_ROOTS: uint.U256 = uint.U256.from_limbs([0xb8bb_8522_d0be_ac02, 0xd732_807e_f131_9fb7, 0x000f_3df6, 0])
+const HISTORY: uint.U256 = uint.U256.from_limbs([0x335b_1753_2000_2935, 0x27f1_c53a_10cb_7a02, 0x0000_f908, 0])
+const WITHDRAWAL_QUEUE: uint.U256 = uint.U256.from_limbs([0xd835_79a6_4c00_7002, 0xef48_0eb5_5e80_d19a, 0x0961, 0])
+const CONSOLIDATION_QUEUE: uint.U256 = uint.U256.from_limbs([0x8b00_f3a5_9000_7251, 0xc7ce_4886_42fb_579f, 0xbbdd, 0])
 const BLOB_GAS: u64 = 0x2_0000
 const GWEI: u64 = 1_000_000_000
 
@@ -29,13 +33,16 @@ pub struct Run {
 /// The protocol's own call of a contract. It costs nobody anything.
 priv fn call_system(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, mut env: evm.Env, to: uint.U256, move input: Vec<u8>,
-) -> evm.Ending needs { evm.Curves } {
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> evm.Ending needs { evm.Curves } fails { E, evm.NotGiven, NotChecked } {
+    m.missing = 0
     env.origin = SYSTEM
     env.gas_price = env.base_fee
     env.blobs = []
     let ending = m.execute(mut codes, env, mut w, evm.Message {
         caller: SYSTEM, to: .Some(to), value: uint.U256.ZERO, input: move input, gas: SYSTEM_GAS,
-    })
+    }, read)?
+    no_unknown(m)?
     w.settle()
     w.next_transaction()
     ending
@@ -44,16 +51,17 @@ priv fn call_system(
 /// Starts a block with this header, of which only what is known before the block runs counts.
 pub fn Run.begin(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, header: evm.Header,
-) -> Run needs { evm.Curves } fails { evm.BadBlock } {
-    let .Some(price) = evm.blob_price(rules.schedule, header.excess_blob_gas) else { fail evm.BadBlock.ExcessBlobGas }
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Run needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
+    let .Some(price) = evm.blob_price(rules.schedule, header.excess_blob_gas) else { fail Invalid { why: .ExcessBlobGas } }
     let env = evm.Env {
         chain_id: rules.chain_id, coinbase: header.coinbase, gas_limit: header.gas_limit, number: header.number,
         timestamp: header.timestamp, random: header.random, base_fee: header.base_fee, blob_base_fee: price,
         blob_limit: rules.schedule.most, block_hashes: rules.hashes.clone(), blobs: [],
     }
     // Two contracts learn of the blocks before (EIP-4788, EIP-2935).
-    let _ = call_system(mut m, mut codes, mut w, mut env, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()))
-    let _ = call_system(mut m, mut codes, mut w, mut env, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()))
+    let _ = call_system(mut m, mut codes, mut w, mut env, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()), read)?
+    let _ = call_system(mut m, mut codes, mut w, mut env, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()), read)?
     Run { env: move env, used: evm.Used { }, receipts: [], logs: [] }
 }
 
@@ -63,18 +71,28 @@ priv fn kind_of(raw: [u8]) -> u8 { if raw[0] >= 0xc0 { 0 } else { raw[0] } }
 /// What a transaction came to, before the block has it
 pub struct Done { pub receipt: evm.Receipt, priv logs: Vec<evm.Log> }
 
-/// Runs a transaction of the block. If it is refused, nothing has changed. The block has it only after `Run.take`.
+/// Runs a transaction of the block. If it is refused, nothing has changed. Otherwise either `Run.take` puts it into the
+/// block, or `leave` undoes it.
 pub fn Run.try_one(
     mut r: Run, mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, tx: evm.Transaction,
-) -> Done needs { evm.Curves } fails { evm.Refusal } {
-    let receipt = m.transact(mut codes, mut r.env, r.used, mut w, tx)?
-    let logs = w.take_logs()
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Result<Done, evm.Refusal> needs { evm.Curves } fails { E, evm.NotGiven } {
+    m.missing = 0
+    match m.try_transact(mut codes, mut r.env, r.used, mut w, tx, read)? {
+        .Ok(receipt) => .Ok(Done { receipt: move receipt, logs: w.take_logs() })
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Undoes a transaction that has run and that the block doesn't get.
+pub fn leave(mut w: evm.World) {
+    w.undo_transaction()
     w.next_transaction()
-    Done { receipt: move receipt, logs: move logs }
 }
 
 /// Puts a transaction that has run into the block.
-pub fn Run.take(mut r: Run, tx: evm.Transaction, kind: u8, move done: Done) {
+pub fn Run.take(mut r: Run, mut w: evm.World, tx: evm.Transaction, kind: u8, move done: Done) {
+    w.next_transaction()
     let Done { receipt, logs } = move done
     r.used.gas += receipt.gas_used
     if tx.blobs is .Some(blobs) { r.used.blob_gas += BLOB_GAS * blobs.hashes.len() }
@@ -92,26 +110,29 @@ pub fn Run.take(mut r: Run, tx: evm.Transaction, kind: u8, move done: Done) {
 /// What a contract asks of the beacon chain. The block isn't valid if the contract isn't there or fails.
 priv fn ask_queue(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, mut env: evm.Env, queue: uint.U256,
-) -> Vec<u8> needs { evm.Curves } fails { evm.BadBlock } {
-    let at = w.find(queue)
-    if w.accounts[at].code == 0 { fail evm.BadBlock.SystemCall }
-    let ending = call_system(mut m, mut codes, mut w, mut env, queue, [])
-    if !ending.is_ok { fail evm.BadBlock.SystemCall }
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Vec<u8> needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
+    let at = w.get(mut codes, queue, read)?
+    if w.accounts[at].code == 0 { fail Invalid { why: .SystemCall } }
+    let ending = call_system(mut m, mut codes, mut w, mut env, queue, [], read)?
+    if !ending.is_ok { fail Invalid { why: .SystemCall } }
     std.mem.take(mut ending.output)
 }
 
 /// Does what comes after the last transaction.
 pub fn Run.end(
     mut r: Run, mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, withdrawals: Vec<evm.Withdrawal>,
-) -> Outcome needs { evm.Curves } fails { evm.BadBlock } {
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
     for it in withdrawals {
-        let at = w.find(it.address)
+        let at = w.get(mut codes, it.address, read)?
         w.add_balance(at, uint.U256.from_u64(it.amount).wrapping_mul(uint.U256.from_u64(GWEI)))
     }
     w.settle()
-    let requests: Vec<Vec<u8>> = [evm.deposits_in(r.logs)?]
-    requests.push(ask_queue(mut m, mut codes, mut w, mut r.env, WITHDRAWAL_QUEUE)?)
-    requests.push(ask_queue(mut m, mut codes, mut w, mut r.env, CONSOLIDATION_QUEUE)?)
+    let deposits = try { evm.deposits_in(r.logs)? } catch { why => fail Invalid { why } }
+    let requests: Vec<Vec<u8>> = [move deposits]
+    requests.push(ask_queue(mut m, mut codes, mut w, mut r.env, WITHDRAWAL_QUEUE, read)?)
+    requests.push(ask_queue(mut m, mut codes, mut w, mut r.env, CONSOLIDATION_QUEUE, read)?)
     Outcome {
         gas_used: r.used.gas, blob_gas_used: r.used.blob_gas, receipts: r.receipts.clone(), bloom: evm.bloom_of(r.logs),
         requests: move requests,
@@ -135,61 +156,28 @@ priv fn split(bytes: [u8]) -> Raw fails { evm.NotRlp } {
     raw
 }
 
-/// Takes what a step came to, or says that the block isn't valid.
-priv fn sure<T>(move done: Result<T, evm.BadBlock>) -> T fails { Invalid } {
-    match move done { .Ok(it) => it, .Err(why) => fail Invalid { why } }
-}
-
-priv fn taken(move done: Result<Done, evm.Refusal>) -> Done fails { Invalid } {
-    match move done { .Ok(it) => it, .Err(why) => fail Invalid { why: .Transaction { why } } }
-}
-
 /// Fails if something has called a precompiled contract that the EVM lacks.
 priv fn no_unknown(m: evm.Machine) fails { NotChecked } {
     if m.missing != 0 { fail NotChecked.Contracts { missing: m.missing } }
 }
 
-/// Runs one transaction, as often as it takes until everything that it reads is there.
-priv fn run_one(
-    mut m: evm.Machine, mut steps: state.Steps, mut run: Run, tx: evm.Transaction,
-    look: |mut state.Part, state.Want| -> bool fails E,
-) -> Done needs { evm.Curves } fails { E, Invalid, NotChecked } {
-    let done = steps.step(look) { mut w, mut codes =>
-        m.missing = 0
-        let done: Result<Done, evm.Refusal> = try { .Ok(run.try_one(mut m, mut codes, mut w, tx)?) } catch { why => .Err(why) }
-        done
-    }?
-    no_unknown(m)?
-    taken(move done)?
-}
-
 /// Runs a whole block, whose header has been compared with its parent's, and compares everything with the header but the
 /// root of the state.
 priv fn run_block(
-    mut m: evm.Machine, mut steps: state.Steps, rules: evm.Chain, block: evm.Block, raw: Raw,
-    look: |mut state.Part, state.Want| -> bool fails E,
-) -> Outcome needs { evm.Curves } fails { E, Invalid, NotChecked } {
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, block: evm.Block, raw: Raw,
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
     let header: view evm.Header = block.header
-    let begun = steps.step(look) { mut w, mut codes =>
-        m.missing = 0
-        let run: Result<Run, evm.BadBlock> = try { .Ok(Run.begin(mut m, mut codes, mut w, rules, header)?) } catch { why => .Err(why) }
-        run
-    }?
-    no_unknown(m)?
-    let run = sure(move begun)?
+    let run = Run.begin(mut m, mut codes, mut w, rules, header, read)?
     for i in 0..block.transactions.len() {
-        let done = run_one(mut m, mut steps, mut run, block.transactions[i], look)?
-        run.take(block.transactions[i], kind_of(raw.transactions[i]), move done)
+        let done = run.try_one(mut m, mut codes, mut w, block.transactions[i], read)?
+        no_unknown(m)?
+        match move done {
+            .Ok(it) => run.take(mut w, block.transactions[i], kind_of(raw.transactions[i]), move it)
+            .Err(why) => fail Invalid { why: .Transaction { why } }
+        }
     }
-    let ended = steps.step(look) { mut w, mut codes =>
-        m.missing = 0
-        let out: Result<Outcome, evm.BadBlock> = try {
-            .Ok(run.end(mut m, mut codes, mut w, block.withdrawals)?)
-        } catch { why => .Err(why) }
-        out
-    }?
-    no_unknown(m)?
-    let out = sure(move ended)?
+    let out = run.end(mut m, mut codes, mut w, block.withdrawals, read)?
     if header.gas_used != out.gas_used { fail Invalid { why: .GasUsed } }
     if header.blob_gas_used != out.blob_gas_used { fail Invalid { why: .BlobGasUsed } }
     if header.transactions_root != evm.ordered_root(raw.transactions) { fail Invalid { why: .TransactionsRoot } }

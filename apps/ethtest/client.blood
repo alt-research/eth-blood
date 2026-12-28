@@ -97,7 +97,7 @@ priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>) -> Impo
         chain.NotChecked.Fork => .Fault("it says that it doesn't know the fork")
         // Not imported, which is right only if the test wants that.
         chain.NotChecked.Parent => .Refused(refused_parent())
-        chain.NotChecked.Assumed { .. } => .Fault("it says that a witness lacks something")
+        chain.NotChecked.State { want } => .Fault("it says that nobody gave it $want")
         store.Broken { what } => .Fault("the database is broken: $what")
         store.OtherRoot { root } => .Fault("the database comes to the root ${hex(root)}")
         why => .Fault("the database fails: $why")
@@ -144,12 +144,11 @@ priv fn begin_store(dir: str, codes: Vec<evm.Code>, w: evm.World, header: Vec<u8
     let _ = try std.sys.Fs.remove_tree(dir)
     with_store(dir) { mut s =>
         try {
-            chain.begin(mut s, state.first_changes(w, codes)?, header.clone())?
+            chain.begin(mut s, state.first_changes(w, codes), header.clone())?
             .None
         } catch {
             store.OtherRoot { root } => .Some("the first state gets the root ${hex(root)} in the database")
             store.Broken { what } => .Some("the first state breaks the database: $what")
-            state.NotLoaded { } => .Some("the first state isn't whole")
             evm.NotRlp { } => .Some("the first header can't be read")
             why => .Some("the first state doesn't get into the database: $why")
         }
@@ -192,20 +191,18 @@ fn transact_stored(
     }
     let next = bare_header(first_hash, 1, wanted)
     let next_hash = evm.keccak(next)
-    let wants: Vec<state.Want> = []
-    chain.wants_of_all(mut wants)
-    chain.wants_of_transaction(mut wants, tx)
     let fault = with_store(dir) { mut s =>
         if look(mut s, first_hash, root) is .Some(what) { return .Some(what) }
         let m = evm.Machine.new()
-        let part = state.Part.new([7; 32])
+        let world = evm.World.new(std.crypto.SipKey.from_bytes([7; 16]))
+        let own: Vec<evm.Code> = [evm.Code.empty()]
         try {
-            let (out, after) = chain.run_on(mut part, mut s, wants) { mut world, mut own => transact(mut m, mut own, env, mut world, tx) }?
+            let out = transact(mut m, mut own, env, mut world, tx) { mut v, mut all, want => s.give(mut v, mut all, want)? }?
             ran = move out
             // Until it is written, the root is that of the state before.
             ran.root = root
             if ran.missing != 0 { return .None }
-            s.put(part.changes(after)?, store.Next { hash: next_hash, number: 1, root: wanted, header: next.clone(), block: [], receipts: [] })?
+            s.put(state.changes_of(world, own), store.Next { hash: next_hash, number: 1, root: wanted, header: next.clone(), block: [], receipts: [] })?
             ran.root = wanted
             .None
         } catch {
@@ -214,7 +211,7 @@ fn transact_stored(
                 look(mut s, first_hash, root)
             }
             store.Broken { what } => .Some("the database is broken: $what")
-            state.NotLoaded { } => .Some("a part of the state was read that isn't loaded")
+            evm.NotGiven { want } => .Some("nobody gave $want")
             why => .Some("the database fails: $why")
         }
     }
@@ -229,7 +226,7 @@ fn transact_stored(
 /// the way back and forward again. Gives what is wrong.
 priv fn check_last(dir: str, first: (uint.U256, uint.U256), last: (uint.U256, uint.U256), post: Option<std.json.Cursor>) -> Option<str>
     needs { std.sys.Fs } fails { std.json.Bad, BadTest } {
-    let wanted = evm.World.new(std.crypto.SipKey.from_bytes([0; 16]))
+    let wanted = evm.World.whole(std.crypto.SipKey.from_bytes([0; 16]))
     let codes: Vec<evm.Code> = [evm.Code.empty()]
     if post is .Some(it) { wanted = load_world(it, mut codes)? }
     with_store(dir) { mut s =>

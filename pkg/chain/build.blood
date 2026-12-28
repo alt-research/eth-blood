@@ -93,6 +93,31 @@ priv fn next_gas_limit(parent: u64, goal: u64) -> u64 {
     if goal > parent { std.num.min(goal, parent + room - 1) } else { std.num.max(goal, parent - room + 1) }
 }
 
+/// Runs a block with as many of these transactions as may go into it and have room. `taken` gets their places.
+priv fn fill_block(
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, header: evm.Header,
+    withdrawals: Vec<evm.Withdrawal>, transactions: Vec<Vec<u8>>, known: Vec<Option<evm.Transaction>>, room: u64,
+    mut taken: Vec<u64>, read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Invalid, NotChecked } {
+    let run = Run.begin(mut m, mut codes, mut w, rules, header, read)?
+    let bytes: u64 = 0
+    for i in 0..known.len() {
+        let size = size_in_block(transactions[i])
+        if bytes + size > room { continue }
+        let .Some(tx) = known[i] else { continue }
+        let .Ok(done) = run.try_one(mut m, mut codes, mut w, tx, read)? else { continue }
+        // Nobody could check a block with a transaction that calls a contract that the EVM lacks.
+        if m.missing != 0 {
+            leave(mut w)
+            continue
+        }
+        run.take(mut w, tx, kind_of(transactions[i]), move done)
+        taken.push(i)
+        bytes += size
+    }
+    run.end(mut m, mut codes, mut w, withdrawals, read)?
+}
+
 /// Makes a block that comes after `parent`, with as many of these transactions as can go into it, in their order. It
 /// isn't put onto the store, but the store has the state after `parent` then.
 pub fn Chain.build(
@@ -117,57 +142,25 @@ pub fn Chain.build(
         beacon_root: attributes.beacon_root, requests_hash: uint.U256.ZERO, hash: uint.U256.ZERO,
     }
 
-    let wants: Vec<state.Want> = []
-    wants_of_header(mut wants, header)
-    for it in attributes.withdrawals { wants.push(account(it.address)) }
     let read: Vec<Option<evm.Transaction>> = []
     for raw in transactions {
         let tx: Option<evm.Transaction> = try { .Some(evm.read_transaction(raw)?) } catch { _ => .None }
-        if tx is .Some(it) { wants_of_transaction(mut wants, it) }
         read.push(move tx)
     }
 
-    // Transactions that call a contract that the EVM lacks. Each costs another run.
     let room = room_for_transactions(header, attributes.withdrawals)
-    let steps = state.Steps.new(state.Part.new(c.secret), wants) { mut p, want => answer(mut p, mut s, want)? }?
-    let begun = steps.step({ mut p, want => answer(mut p, mut s, want)? }) { mut w, mut codes =>
-        c.machine.missing = 0
-        let run: Result<Run, evm.BadBlock> = try {
-            .Ok(Run.begin(mut c.machine, mut codes, mut w, rules, header)?)
-        } catch { why => .Err(why) }
-        run
-    }?
-    no_unknown(c.machine)?
-    let run = sure(move begun)?
+    let w = c.new_world()
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
     let taken: Vec<u64> = []
-    let bytes: u64 = 0
-    for i in 0..read.len() {
-        let size = size_in_block(transactions[i])
-        if bytes + size > room { continue }
-        let .Some(tx) = read[i] else { continue }
-        let done = steps.step({ mut p, want => answer(mut p, mut s, want)? }) { mut w, mut codes =>
-            c.machine.missing = 0
-            let done: Option<Done> = try { .Some(run.try_one(mut c.machine, mut codes, mut w, tx)?) } catch { _ => .None }
-            done
+    let out = try {
+        fill_block(mut c.machine, mut codes, mut w, rules, header, attributes.withdrawals, transactions, read, room, mut taken) {
+            mut v, mut own, want => s.give(mut v, mut own, want)?
         }?
-        // Nobody could check a block with a transaction that calls a contract that the EVM lacks.
-        if c.machine.missing != 0 { steps.undo(); continue }
-        if move done is .Some(it) {
-            run.take(tx, kind_of(transactions[i]), move it)
-            taken.push(i)
-            bytes += size
-        }
+    } catch {
+        evm.NotGiven { want } => fail NotChecked.State { want }
+        e => fail e
     }
-    let ended = steps.step({ mut p, want => answer(mut p, mut s, want)? }) { mut w, mut codes =>
-        c.machine.missing = 0
-        let out: Result<Outcome, evm.BadBlock> = try {
-            .Ok(run.end(mut c.machine, mut codes, mut w, attributes.withdrawals)?)
-        } catch { why => .Err(why) }
-        out
-    }?
-    no_unknown(c.machine)?
-    let out = sure(move ended)?
-    let changes = try { steps.changes()? } catch { state.NotLoaded { } => fail store.Broken { what: .Changes } }
+    let changes = state.changes_of(w, codes)
 
     let sent: Vec<Vec<u8>> = []
     let items: Vec<u8> = []

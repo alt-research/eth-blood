@@ -36,14 +36,16 @@ priv fn header(parent: uint.U256, root: uint.U256, number: u64) -> Vec<u8> {
 priv struct Model { world: evm.World, codes: Vec<evm.Code>, roots: Vec<uint.U256> }
 
 priv fn new_model() -> Model {
-    Model { world: evm.World.new(std.crypto.SipKey.from_bytes([9; 16])), codes: [evm.Code.empty()], roots: [] }
+    Model { world: evm.World.whole(std.crypto.SipKey.from_bytes([9; 16])), codes: [evm.Code.empty()], roots: [] }
 }
 
-/// What a block of the test does to a world. The same seed does the same in the model and in the part from the store.
-priv fn do_block(mut w: evm.World, mut codes: Vec<evm.Code>, first: u64) {
+/// What a block of the test does to a world. The same seed does the same in the model and on the store.
+priv fn do_block(
+    mut w: evm.World, mut codes: Vec<evm.Code>, first: u64, read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) fails { E, evm.NotGiven } {
     let seed = first
     for _ in 0..2 + next(mut seed) % 5 {
-        let at = w.find(small(1000 + next(mut seed) % 12))
+        let at = w.get(mut codes, small(1000 + next(mut seed) % 12), read)?
         // An account that is gone has no slots, so this comes to those that nobody has given a nonce.
         let kind = next(mut seed) % 8
         if kind == 0 && w.accounts[at].nonce == 0 {
@@ -58,39 +60,27 @@ priv fn do_block(mut w: evm.World, mut codes: Vec<evm.Code>, first: u64) {
             codes.push(evm.Code.new([0x60, (next(mut seed) % 200).to_u8(), 0x00]))
         }
         for _ in 0..next(mut seed) % 6 {
-            let slot = w.find_slot(at, small(next(mut seed) % 20))
+            let slot = w.get_slot(mut codes, at, small(next(mut seed) % 20), read)?
             let value = if next(mut seed) % 3 == 0 { uint.U256.ZERO } else { small(next(mut seed)) }
             w.set_slot(slot, value)
         }
     }
 }
 
-/// Runs a block of the test on the store as a client would: again and again, until nothing is left to load
-priv fn changes_of_block(mut s: Store, seed: u64) -> state.Changes needs { std.sys.Fs } fails { kv.Error, Broken, state.NotLoaded } {
-    let part = state.Part.new([3; 32])
-    loop {
-        let w = part.start()
-        do_block(mut w, mut part.codes, seed)
-        let is_wrong = false
-        for want in part.unloaded(w) {
-            if want.slot is .Some(key) {
-                if part.give_slot(want.address, key, s.slot(want.address, key)?) { is_wrong = true }
-            } else {
-                let record = s.account(want.address)?
-                let code: Option<Vec<u8>> = if record is .Some(r) { .Some(s.code(r.code)?) } else { .None }
-                if part.give_account(want.address, record, move code) { is_wrong = true }
-            }
-        }
-        if !is_wrong { return part.changes(w)? }
-    }
+/// Runs a block of the test on the store as a client would: what it reads is loaded when it is asked for.
+priv fn changes_of_block(mut s: Store, seed: u64) -> state.Changes needs { std.sys.Fs } fails { kv.Error, Broken, evm.NotGiven } {
+    let w = evm.World.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    do_block(mut w, mut codes, seed) { mut v, mut own, want => s.give(mut v, mut own, want)? }?
+    state.changes_of(w, codes)
 }
 
 priv fn hash_of(number: u64) -> uint.U256 { small(0x1_0000 + number) }
 
 /// Puts block `number` on the store, and does the same in the model.
 priv fn step(mut s: Store, mut model: Model, number: u64, seed: u64)
-    needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, state.NotLoaded } {
-    do_block(mut model.world, mut model.codes, seed)
+    needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, evm.NotGiven } {
+    do_block(mut model.world, mut model.codes, seed, evm.nobody)?
     let root = evm.state_root(model.codes, model.world)
     if model.roots.len() == number { model.roots.push(root) }
     let own = header(if number == 0 { uint.U256.ZERO } else { hash_of(number - 1) }, root, number)

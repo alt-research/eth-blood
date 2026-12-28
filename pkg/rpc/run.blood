@@ -80,11 +80,14 @@ priv fn too_low(env: evm.Env, fee: uint.U256) -> Refused {
 }
 
 /// Lets the signers' accounts run the codes that they name.
-priv fn delegate(mut codes: Vec<evm.Code>, env: evm.Env, mut w: evm.World, list: Vec<evm.Authorization>) {
+priv fn delegate(
+    mut codes: Vec<evm.Code>, env: evm.Env, mut w: evm.World, list: Vec<evm.Authorization>,
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) fails { E, evm.NotGiven } {
     for it in list {
         if !it.chain_id.is_zero() && it.chain_id != uint.U256.from_u64(env.chain_id) || it.nonce == std.u64.MAX { continue }
         let .Some(signer) = it.signer else { continue }
-        let at = w.find(signer)
+        let at = w.get_with_code(mut codes, signer, read)?
         w.warm_up(at)
         let code = w.accounts[at].code
         if code != 0 && codes[code].delegate() is .None || w.accounts[at].nonce != it.nonce { continue }
@@ -100,10 +103,12 @@ priv fn delegate(mut codes: Vec<evm.Code>, env: evm.Env, mut w: evm.World, list:
 }
 
 /// Runs a message with this much gas. It costs what a transaction costs, but needs no signature, no right nonce and, if it
-/// names no price, no ether for its gas. `w` has to be thrown away afterwards.
+/// names no price, no ether for its gas. `read` gives what isn't in `w` yet. Afterwards `w.undo_transaction()` and
+/// `w.next_transaction()` make the world ready for another message on the same state.
 pub fn run_call(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut env: evm.Env, mut w: evm.World, c: Call, gas: u64,
-) -> Outcome needs { evm.Curves } fails { Refused } {
+    read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
+) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, Refused } {
     let price = price_of(env, c)?
     if price.is_zero() { env.base_fee = uint.U256.ZERO }
     let blobs: Vec<uint.U256> = []
@@ -135,7 +140,7 @@ pub fn run_call(
     let least = if base < floor { floor } else { base }
     if gas < least { fail Refused { why: "intrinsic gas too low: have $gas, want $least" } }
 
-    let sender = w.find(c.from)
+    let sender = w.get(mut codes, c.from, read)?
     let have = w.accounts[sender].balance
     let cost = price.saturating_mul(uint.U256.from_u64(gas))
     let want = cost.saturating_add(c.value)
@@ -151,27 +156,27 @@ pub fn run_call(
     env.gas_price = price
     env.blobs = move blobs
     w.warm_up(sender)
-    let coinbase = w.find(env.coinbase)
+    let coinbase = w.place(env.coinbase)
     w.warm_up(coinbase)
     for i in 1..18 {
-        let at = w.find(uint.U256.from_u64(i))
+        let at = w.place(uint.U256.from_u64(i))
         w.warm_up(at)
     }
-    let last = w.find(uint.U256.from_u64(0x100))
+    let last = w.place(uint.U256.from_u64(0x100))
     w.warm_up(last)
     for access in c.access_list {
-        let at = w.find(access.address)
+        let at = w.place(access.address)
         w.warm_up(at)
         for key in access.keys {
-            let slot = w.find_slot(at, key)
+            let slot = w.place_slot(at, key)
             w.warm_slot(slot)
         }
     }
-    if c.authorizations is .Some(list) { delegate(mut codes, env, mut w, list) }
+    if c.authorizations is .Some(list) { delegate(mut codes, env, mut w, list, read)? }
 
     let ending = m.execute(mut codes, env, mut w, evm.Message {
         caller: c.from, to: c.to, value: c.value, input: c.input.clone(), gas: gas - base,
-    })
+    }, read)?
     let before = gas - ending.gas
     let refund = if w.refund > 0 { w.refund.to_u64() } else { 0 }
     let back = if refund < before / 5 { refund } else { before / 5 }
@@ -190,7 +195,7 @@ priv fn payable(balance: uint.U256, value: uint.U256, price: uint.U256) -> Optio
     .Some(evm.div(balance.wrapping_sub(value), price).to_u64_saturating())
 }
 
-/// The least gas with which a message succeeds, up to 1.5 %. `try_with` runs it once, on a fresh world.
+/// The least gas with which a message succeeds, up to 1.5 %. `try_with` runs it once, on the same state each time.
 pub fn estimate_gas(
     env: evm.Env, c: Call, balance: uint.U256, try_with: |u64| -> Result<Outcome, Refused> fails E,
 ) -> Estimate fails { E, Refused } {

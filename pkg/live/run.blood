@@ -22,18 +22,28 @@ fn Node.look_back(mut n: Node, at: uint.U256)
     n.past = move past
 }
 
-/// Looks one thing up in the state of `look_back`, and gives it to the part.
-fn Node.answer(mut n: Node, mut part: state.Part, want: state.Want) -> bool needs { std.sys.Fs } fails { rpc.Unavailable } {
-    let account = state.account_key(want.address)
-    if want.slot is .Some(key) {
-        let old: Option<uint.U256> = if n.past.slots.get_view(account) is .Some(own) { own.lookup(state.slot_key(key)) } else { .None }
-        let value = if old is .Some(it) { it } else { n.own_slot(want.address, key)? }
-        return part.give_slot(want.address, key, value)
+/// Gives a world what it wants to have from the state of `look_back`.
+fn Node.give(mut n: Node, mut w: evm.World, mut codes: Vec<evm.Code>, want: evm.Want)
+    needs { std.sys.Fs } fails { rpc.Unavailable } {
+    match want {
+        .Account { address } => {
+            let record: Option<evm.Record> = if n.record_then(address)? is .Some(it) { .Some(it.for_evm()) } else { .None }
+            w.give_account(mut codes, address, record)
+        }
+        .Slot { address, key } => {
+            let own = n.past.slots.get_view(state.account_key(address))
+            let old: Option<uint.U256> = if own is .Some(it) { it.lookup(state.slot_key(key)) } else { .None }
+            let value = if old is .Some(it) { it } else { n.own_slot(address, key)? }
+            let at = w.find(address)
+            if at != evm.NOT_HERE { w.give_slot(at, key, value) }
+        }
+        .Code { address, hash } => w.give_code(mut codes, address, evm.Code.new(n.code_of(hash)?))
     }
-    let old = n.past.accounts.lookup(account)
-    let record = if old is .Some(it) { it } else { n.own_account(want.address)? }
-    let code: Option<Vec<u8>> = if record is .Some(it) { .Some(n.code_of(it.code)?) } else { .None }
-    part.give_account(want.address, record, move code)
+}
+
+/// An account in the state of `look_back`
+fn Node.record_then(mut n: Node, address: uint.U256) -> Option<state.Record> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    if n.past.accounts.lookup(state.account_key(address)) is .Some(it) { it } else { n.own_account(address)? }
 }
 
 /// The hashes of up to 256 blocks before this one, the last one's first
@@ -47,30 +57,36 @@ fn Node.hashes_before(mut n: Node, number: u64) -> Vec<uint.U256> needs { std.sy
     all
 }
 
-/// Runs a message once, with this much gas. Again if it has read something that wasn't loaded.
+/// A state on which messages run, with what was read of it
+struct Ground { world: evm.World, codes: Vec<evm.Code> }
+
+fn Node.new_ground(n: Node) -> Ground {
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = n.options.secret[i] }
+    Ground { world: evm.World.new(std.crypto.SipKey.from_bytes(key)), codes: [evm.Code.empty()] }
+}
+
+/// Runs a message once, with this much gas. Afterwards the ground is as before, but knows more.
 fn Node.run_once(
-    mut n: Node, mut part: state.Part, env: evm.Env, c: rpc.Call, gas: u64,
+    mut n: Node, mut g: Ground, env: evm.Env, c: rpc.Call, gas: u64,
 ) -> Result<rpc.Outcome, rpc.Refused> needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable } {
-    for _ in 0..MOST_RUNS {
-        let w = part.start()
-        n.machine.missing = 0
-        let own = env.clone()
-        let out: Result<rpc.Outcome, rpc.Refused> = try {
-            .Ok(rpc.run_call(mut n.machine, mut part.codes, mut own, mut w, c, gas)?)
-        } catch { rpc.Refused { why, .. } => .Err(rpc.Refused { why: why.clone() }) }
-        if out is .Ok(it) { n.burnt += it.gas_used }
-        let is_wrong = false
-        for want in part.unloaded(w) { if n.answer(mut part, want)? { is_wrong = true } }
-        if is_wrong {
-            if n.burnt > MOST_BURNT { break }
-            continue
-        }
-        if n.machine.missing != 0 {
-            fail cannot("not checked: this calls precompiled contracts that this client lacks: ${names_of(n.machine.missing)}")
-        }
-        return out
+    // `give` needs the node too, so the EVM leaves it as long as the message runs.
+    let m = std.mem.replace(mut n.machine, evm.Machine.new())
+    m.missing = 0
+    let own = env.clone()
+    let out: Result<rpc.Outcome, rpc.Refused> = try {
+        .Ok(rpc.run_call(mut m, mut g.codes, mut own, mut g.world, c, gas) { mut w, mut codes, want => n.give(mut w, mut codes, want)? }?)
+    } catch {
+        rpc.Refused { why, .. } => .Err(rpc.Refused { why: why.clone() })
+        evm.NotGiven { .. } => fail n.failed("a part of the state is missing")
+        it => fail it
     }
-    fail cannot("this reads the state in too many steps for this client")
+    g.world.undo_transaction()
+    g.world.next_transaction()
+    let missing = m.missing
+    n.machine = move m
+    if missing != 0 { fail cannot("not checked: this calls precompiled contracts that this client lacks: ${names_of(missing)}") }
+    out
 }
 
 fn Node.env_at(mut n: Node, at: uint.U256) -> evm.Env needs { std.sys.Fs } fails { rpc.Unavailable } {
@@ -84,25 +100,20 @@ fn Node.env_at(mut n: Node, at: uint.U256) -> evm.Env needs { std.sys.Fs } fails
 
 fn Node.call(mut n: Node, at: uint.U256, c: rpc.Call) -> Result<rpc.Outcome, rpc.Refused>
     needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable } {
-    n.burnt = 0
     n.look_back(at)?
     let env = n.env_at(at)?
     let gas = c.gas ?? rpc.CALL_GAS
-    let part = state.Part.new(n.options.secret)
-    n.run_once(mut part, env, c, if gas > rpc.CALL_GAS { rpc.CALL_GAS } else { gas })?
+    let ground = n.new_ground()
+    n.run_once(mut ground, env, c, if gas > rpc.CALL_GAS { rpc.CALL_GAS } else { gas })?
 }
 
 fn Node.estimate(mut n: Node, at: uint.U256, c: rpc.Call) -> Result<rpc.Estimate, rpc.Refused>
     needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable } {
-    n.burnt = 0
     n.look_back(at)?
     let env = n.env_at(at)?
-    let part = state.Part.new(n.options.secret)
-    let _ = n.answer(mut part, state.Want { address: c.from, slot: .None })?
-    let old = n.past.accounts.lookup(state.account_key(c.from))
-    let record = if old is .Some(it) { it } else { n.own_account(c.from)? }
-    let balance = if record is .Some(it) { it.balance } else { uint.U256.ZERO }
-    try { .Ok(rpc.estimate_gas(env, c, balance) { gas => n.run_once(mut part, env, c, gas)? }?) } catch {
+    let ground = n.new_ground()
+    let balance = if n.record_then(c.from)? is .Some(it) { it.balance } else { uint.U256.ZERO }
+    try { .Ok(rpc.estimate_gas(env, c, balance) { gas => n.run_once(mut ground, env, c, gas)? }?) } catch {
         rpc.Refused { why, .. } => .Err(rpc.Refused { why: why.clone() })
         it => fail it
     }
@@ -130,6 +141,7 @@ fn Node.build(mut n: Node, parent: uint.U256, a: rpc.Attributes) -> rpc.Built
         chain.Invalid { why } => fail cannot("no block can be built: $why")
         chain.NotChecked.Parent => fail cannot("the parent isn't here")
         chain.NotChecked.Fork => fail cannot("this client can't build blocks of that fork")
+        chain.NotChecked.State { .. } => fail n.failed("a part of the state is missing")
         chain.NotChecked.Contracts { missing } => {
             fail cannot("not checked: the block would call contracts that this client lacks: ${names_of(missing)}")
         }

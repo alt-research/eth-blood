@@ -68,37 +68,36 @@ priv fn value_of(mut t: mpt.Trie, w: Witness, key: uint.U256) -> Option<Vec<u8>>
 priv struct Alone {
     accounts: mpt.Trie
     slots: std.SecureMap<Hash, mpt.Trie>
-    /// How many things the witness lacked
-    assumed: u64
 }
 
-/// Looks one thing up and gives it to the part. What the witness lacks is taken for empty, and counted.
-priv fn look(mut a: Alone, w: Witness, mut part: state.Part, want: state.Want) -> bool fails { mpt.BadNode, evm.NotRlp } {
-    let key = state.account_key(want.address)
-    let found: Option<Vec<u8>> = try { value_of(mut a.accounts, w, key)? } catch {
-        NotInWitness { .. } => { a.assumed += 1; .None }
-        _ => ?
-    }
-    let record: Option<state.Record> = if found is .Some(it) { .Some(state.read_record(it)?) } else { .None }
-    if want.slot is .None {
-        let code: Option<Vec<u8>> = .None
-        if record is .Some(r) && r.code != state.NO_CODE {
-            code = try { .Some(w.find(r.code)?.to_vec()) } catch { NotInWitness { .. } => { a.assumed += 1; .None } }
+priv fn Alone.record(mut a: Alone, w: Witness, address: uint.U256) -> Option<state.Record>
+    fails { NotInWitness, mpt.BadNode, evm.NotRlp } {
+    let .Some(found) = value_of(mut a.accounts, w, state.account_key(address))? else { return .None }
+    .Some(state.read_record(found)?)
+}
+
+/// Gives a world what it wants to have, if the witness has it.
+priv fn Alone.give(mut a: Alone, w: Witness, mut world: evm.World, mut codes: Vec<evm.Code>, want: evm.Want)
+    fails { NotInWitness, mpt.BadNode, evm.NotRlp } {
+    match want {
+        .Account { address } => {
+            let record: Option<evm.Record> = if a.record(w, address)? is .Some(r) { .Some(r.for_evm()) } else { .None }
+            world.give_account(mut codes, address, record)
         }
-        return part.give_account(want.address, record, move code)
-    }
-    let .Some(slot) = want.slot else { return false }
-    let value = uint.U256.ZERO
-    if record is .Some(r) && r.root != mpt.EMPTY_ROOT {
-        let trie = a.slots.remove(Hash { word: key }) ?? mpt.Trie.new(r.root)
-        let own: Option<Vec<u8>> = try { value_of(mut trie, w, state.slot_key(slot))? } catch {
-            NotInWitness { .. } => { a.assumed += 1; .None }
-            _ => ?
+        .Slot { address, key } => {
+            let value = uint.U256.ZERO
+            if a.record(w, address)? is .Some(r) && r.root != mpt.EMPTY_ROOT {
+                let own = Hash { word: state.account_key(address) }
+                let trie = a.slots.remove(own) ?? mpt.Trie.new(r.root)
+                let found = value_of(mut trie, w, state.slot_key(key))?
+                a.slots.insert(own, move trie)
+                if found is .Some(it) { value = state.read_value(it)? }
+            }
+            let at = world.find(address)
+            if at != evm.NOT_HERE { world.give_slot(at, key, value) }
         }
-        if own is .Some(it) { value = state.read_value(it)? }
-        a.slots.insert(Hash { word: key }, move trie)
+        .Code { address, hash } => world.give_code(mut codes, address, evm.Code.new(w.find(hash)?.to_vec()))
     }
-    part.give_slot(want.address, slot, value)
 }
 
 /// Checks a block. `parent` is the header before it, and `hashes` has those of up to 256 blocks before it, the parent's
@@ -107,39 +106,40 @@ pub fn Chain.check_alone(
     mut c: Chain, bytes: [u8], parent: evm.Header, hashes: Vec<uint.U256>, w: Witness,
 ) -> evm.Header
     needs { evm.Curves } fails { Invalid, NotChecked, NotInWitness, evm.TooLong, evm.NotRlp, evm.BadSignature } {
-    let block = evm.read_block(bytes)?
+    c.check_ready(read(std.slice.to_vec(bytes))?, parent, hashes, w)?
+}
+
+/// The same with a block that was read before
+pub fn Chain.check_ready(
+    mut c: Chain, move ready: Ready, parent: evm.Header, hashes: Vec<uint.U256>, w: Witness,
+) -> evm.Header needs { evm.Curves } fails { Invalid, NotChecked, NotInWitness, evm.NotRlp } {
+    let Ready { block, raw, .. } = move ready
     let header: view evm.Header = block.header
     let .Some(schedule) = c.network.schedule_at(header.timestamp) else { fail NotChecked.Fork }
     if evm.header_problem(schedule, parent, header) is .Some(why) { fail Invalid { why } }
     let rules = evm.Chain { chain_id: c.network.chain_id, schedule, hashes: hashes.clone() }
-    let raw = split(bytes)?
     let half: [u8; 16] = [0; 16]
     for i in 0..16 { half[i] = c.secret[16 + i] }
     let a = Alone {
-        accounts: mpt.Trie.new(parent.state_root),
-        slots: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(half)), assumed: 0,
+        accounts: mpt.Trie.new(parent.state_root), slots: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(half)),
     }
+    let world = c.new_world()
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
     try {
-        let steps = state.Steps.new(state.Part.new(c.secret), wants_of(block)) { mut p, want =>
-            look(mut a, w, mut p, want)?
+        let _ = run_block(mut c.machine, mut codes, mut world, rules, block, raw) { mut v, mut own, want =>
+            a.give(w, mut v, mut own, want)?
         }?
-        let _ = run_block(mut c.machine, mut steps, rules, block, raw) { mut p, want => look(mut a, w, mut p, want)? }?
-        c.runs = steps.runs
-        let changes = steps.changes()?
+        c.waits = waits_of(c.machine)
+        let changes = state.changes_of(world, codes)
         let nodes: Vec<state.NodeChanges> = []
         let root = changes.apply(mut a.accounts, mut nodes) { _, m => w.find(m.hash)?.to_vec() }?
         if root != header.state_root { fail Invalid { why: .StateRoot } }
     } catch {
-        Invalid { why } => {
-            if a.assumed > 0 { fail NotChecked.Assumed { many: a.assumed, agrees: false } }
-            fail Invalid { why }
-        }
         // A node with the right hash that isn't one: the parent's root was never that of a state.
         mpt.BadNode { } => fail Invalid { why: .StateRoot }
         state.Unfit { } => fail Invalid { why: .StateRoot }
-        state.NotLoaded { } => fail NotChecked.Parent
-        _ => ?
+        evm.NotGiven { want } => fail NotChecked.State { want }
+        e => fail e
     }
-    if a.assumed > 0 { fail NotChecked.Assumed { many: a.assumed, agrees: true } }
     block.header.clone()
 }
