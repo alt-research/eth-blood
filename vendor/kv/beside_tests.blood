@@ -445,6 +445,62 @@ test "no file is left across a range that was cleared" {
     }
 }
 
+/// What a lookup finds, or that it refuses
+priv fn bt_look(mut db: KvDb, key: [u8]) -> std.Result<Option<Vec<u8>>, Error> needs { std.sys.Fs } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let begun: std.Result<bool, Error> = try {
+        let l: Look = db.look(key, mut out)?
+        l.finish(key, mut out)?
+    }
+    match begun {
+        .Ok(true) => std.Result.Ok { value: Option.Some { value: owned_vec(out.view_of()) } }
+        .Ok(false) => std.Result.Ok { value: Option<Vec<u8>>.None }
+        .Err(error) => std.Result.Err { error }
+    }
+}
+
+// A lookup leaves out the second of two checksums, so the first one has to be enough.
+test "a lookup refuses a packed block with any of its bytes changed" {
+    provide { std.sys.MemFs } {
+        let cfg: Config = Config { auto_compact: false, verify_on_open: VerifyMode.Fast }
+        let count: u64 = 400u64
+        let db: KvDb = KvDb.open_mapped("/flip", cfg)?
+        let made: std.Result<(str, u64), Error> = try {
+            let f: FileMaker = FileMaker.new(db.new_place()?)?
+            let added: std.Result<(), Error> = try { for i: u64 in 0u64..count { f.add(et_key("v_", i), et_val(i % 7u64, 60u64))? } }
+            if added is .Err(error) { f.leave(); fail error }
+            let file: Option<NewFile> = f.finish()?
+            let files: Vec<NewFile> = Vec.new_linear<NewFile>()
+            if move file is .Some(n) { files.push_linear(move n) }
+            let (c, _r) = db.begin_add(move files).run()
+            bt_change(mut db, move c)?
+            let meta: SstFileMeta = dup_sst_meta(db.manifest.levels[NUM_LEVELS - 1u64][0u64])
+            // The rows take 30 kB, so the first block is packed, and it is longer than this.
+            (sst_file_path("/flip", meta.id), std.num.min(200u64, meta.file_size / 4u64))
+        }
+        db.close()?
+        let (path, size) = made.value()?
+        let good: Vec<u8> = std.sys.Fs.read(path)?
+        let refused: u64 = 0u64
+        for at: u64 in 0u64..size + 1u64 {
+            // The last one is as it was.
+            std.sys.Fs.write(path, if at < size { et_flip_byte(good.view_of(), at) } else { good })?
+            let db2: KvDb = KvDb.open_mapped("/flip", cfg)?
+            let is_wrong: bool = false
+            for i: u64 in [0u64, 11u64, count - 1u64] {
+                match bt_look(mut db2, et_key("v_", i)) {
+                    .Ok(.Some(value)) => is_wrong = is_wrong || value != et_val(i % 7u64, 60u64)
+                    .Ok(.None) => is_wrong = true
+                    .Err(_) => if at < size && i == 0u64 { refused += 1u64 } else if at == size { is_wrong = true }
+                }
+            }
+            db2.close()?
+            assert !is_wrong
+        }
+        assert refused == size
+    }
+}
+
 test "the power goes at any step of a flush and of a merge" {
     let proof: verify.Proof<()> = verify.check(name: "kv_beside_cuts", seed: 0xa54f_f53a_5f1d_36f1u64, trials: 1500u64, shrink_replays: 200u64) { mut t => bt_cut(mut t) }
     proof.assert_ok()

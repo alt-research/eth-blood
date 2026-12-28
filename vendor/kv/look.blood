@@ -37,11 +37,15 @@ struct Files {
     priv keys: std.bytes.Bytes,
     priv blobs: Vec<std.sync.Shared<LookBlob>>,
     priv blob_slots: std.Map<u32, u64>,
-    /// Buffers of lookups that are over, for the next ones. Nobody waits for one: if a place is taken, there are new buffers.
-    priv spare: Vec<std.sync.Mutex<Option<LookBuffers>>>,
+    /// Buffers for lookups. The next set of files goes on with the same ones.
+    priv spare: std.sync.Shared<Spare>,
 }
 
-/// How many places there are for buffers that nobody uses now
+/// Buffers that lookups use where they are, since they are too large to be moved about. Nobody waits for one that is in use: a lookup
+/// looks for another, and makes its own if there is none.
+struct Spare { priv places: Vec<std.sync.Mutex<LookBuffers>> }
+
+/// How many buffers there are
 priv const SPARE_PLACES: u64 = 32u64
 /// How many of them a reader looks at first
 priv const FIRST_PLACES: u64 = 2u64
@@ -62,15 +66,53 @@ fn LookBuffers.new() -> LookBuffers {
     }
 }
 
+fn Spare.new() -> Spare {
+    let out: Spare = Spare { places: Vec.new_linear<std.sync.Mutex<LookBuffers>>() }
+    for _i: u64 in 0u64..SPARE_PLACES { out.places.push_linear(std.sync.Mutex.new(LookBuffers.new())) }
+    out
+}
+
+priv fn close_spare(move s: std.sync.Shared<Spare>) {
+    std.sync.Shared.release_with(move s) { move it =>
+        let Spare { places } = move it
+        for p in move places { let _ = std.sync.Mutex.into_inner(move p) }
+    }
+}
+
+/// Unpacks the block that was read, `len` bytes of it after its checksum has been compared. The bytes are in `unpacked` then. A frame of
+/// zstd ends with one more checksum, of what comes out. For the disk's sake that is one too many, and the hash of 16 KB takes about as
+/// long as everything else that a lookup does beside unpacking. So lookups leave it out, and merges, which read each block in the end,
+/// go on looking at both.
+@overflow(wrap)
+priv fn LookBuffers.unpack_block(mut b: LookBuffers, len: u64) fails { Error } {
+    let n: u64 = len
+    if n > ZSTD_FLAGS_AT + 4u64 {
+        let flags: u8 = b.block.view_of()[ZSTD_FLAGS_AT]
+        if flags & ZSTD_HAS_CHECKSUM != 0u8 {
+            b.block.set(ZSTD_FLAGS_AT, flags & ~ZSTD_HAS_CHECKSUM)
+            n -= 4u64
+        }
+    }
+    b.unpacked.clear()
+    let _: u64 = try {
+        std.compress.zstd.decompress_with_scratch_into(b.block.view_range(0u64, n), MAX_DECOMPRESS_BYTES, mut b.unpack, mut b.unpacked)?
+    } catch { _ => fail Error.Corrupt }
+}
+
+/// Where a frame of zstd has its flags (RFC 8878), and the one that says that four bytes of checksum come at its end
+priv const ZSTD_FLAGS_AT: u64 = 4u64
+priv const ZSTD_HAS_CHECKSUM: u8 = 4u8
+
 /// A lookup that has begun
 pub linear struct Look { priv files: Option<std.sync.Shared<Files>>, priv seq: u64, priv turn: u64, priv is_here: bool }
 
-/// The file `t`, which is open, with this map
-fn LookTable.new(move t: OpenTable, meta: TableMeta, move map: TableBacking) -> LookTable needs { std.sys.Fs } {
+/// The file `t`, which is open, with this map. `bytes` are the same ones in a map that somebody has read already, so that this one here
+/// doesn't have to be read for the index in memory.
+fn LookTable.new(move t: OpenTable, meta: TableMeta, bytes: [u8], move map: TableBacking) -> LookTable needs { std.sys.Fs } {
     let OpenTable { id, backing, idx_prefixes: _p, idx_pfx: _x, .. } = move t
     let TableBacking { map: none, fd, .. } = move backing
     let _ = (try none.close()).ok()
-    let (prefix, prefixes) = build_index_from_slice(map.map.view_of(), meta)
+    let (prefix, prefixes) = build_index_from_slice(bytes, meta)
     LookTable { id, map: std.sync.Mutex.new(move map), fd: move fd, meta, prefixes, prefix }
 }
 
@@ -118,8 +160,13 @@ priv fn LookTable.get(t: LookTable, key: [u8], hash: u64, seq: u64, mut b: LookB
     loop {
         fd_read_exact(fd, t.meta.file_len, off, len, mut b.block)?
         let (plen, tag) = block_check_frame(b.block.view_range(0u64, len), t.meta.checksum)?
-        let n: u64 = block_decode_tag_bufs(mut b.block, plen, tag, mut b.unpack, mut b.unpacked)?
-        let hit: u64 = block_get_packed_into(b.block.view_range(0u64, n), key, seq, mut out)?
+        let hit: u64 = if tag == COMP_TAG_ZSTD {
+            b.unpack_block(plen)?
+            block_get_packed_into(b.unpacked.view_of(), key, seq, mut out)?
+        } else {
+            let n: u64 = block_decode_tag_bufs(mut b.block, plen, tag, mut b.unpack, mut b.unpacked)?
+            block_get_packed_into(b.block.view_range(0u64, n), key, seq, mut out)?
+        }
         if hit != HIT_MISSING || !begins || !t.meta.has_split_key { return hit }
         let next: std.Result<Option<(u64, u64)>, Error> = std.sync.Mutex.with(t.map) { mut m => try t.find_next(m, bi, key, mut b.block) }
         match next {
@@ -154,7 +201,7 @@ priv fn close_files(move f: std.sync.Shared<Files>) needs { std.sys.Fs } {
 
 fn Files.close(move f: Files) needs { std.sys.Fs } {
     let Files { tables, blobs, spare, .. } = move f
-    for s in move spare { let _ = std.sync.Mutex.into_inner(move s) }
+    close_spare(move spare)
     for t in move tables { close_table_share(move t) }
     for b in move blobs { close_blob_share(move b) }
 }
@@ -163,16 +210,15 @@ fn Files.close(move f: Files) needs { std.sys.Fs } {
 /// one that neither has, there is no set.
 fn Files.next(before: Option<std.sync.Shared<Files>>, st: ManifestState, move tables: Vec<LookTable>, move blobs: Vec<LookBlob>) -> Files
     needs { std.sys.Fs } fails { Error } {
+    let spare: std.sync.Shared<Spare> = match before {
+        .Some(old) => std.sync.Shared.with(old) { o => std.sync.Shared.share(o.spare) }
+        .None => std.sync.Shared.new(Spare.new())
+    }
     let out: Files = Files {
         version: st.version_id, tables: Vec.new_linear<std.sync.Shared<LookTable>>(), table_slots: std.Map.new<u32, u64>(),
         rows: Vec.new<FileRow>(), ends: [0u64; 5], keys: std.bytes.Bytes.new(),
         blobs: Vec.new_linear<std.sync.Shared<LookBlob>>(), blob_slots: std.Map.new<u32, u64>(),
-        spare: Vec.new_linear<std.sync.Mutex<Option<LookBuffers>>>(),
-    }
-    // The first places have some from the start. If one is empty, somebody is using them.
-    for i: u64 in 0u64..SPARE_PLACES {
-        let b: Option<LookBuffers> = if i < FIRST_PLACES { Option.Some { value: LookBuffers.new() } } else { .None }
-        out.spare.push_linear(std.sync.Mutex.new(b))
+        spare,
     }
     for t in move tables {
         out.table_slots.insert(t.id, out.tables.len_linear())
@@ -299,32 +345,24 @@ fn Files.get(f: Files, key: [u8], seq: u64, mut b: LookBuffers, mut out: std.byt
     false
 }
 
-/// Buffers that somebody used before, or new ones, and the place where they belong. The first places come first, so that a reader that is
-/// alone always has the same ones, which are still in the processor's cache. The many others spread out by their turn.
-fn Files.take_buffers(f: Files, turn: u64) -> (LookBuffers, u64) {
-    for i: u64 in 0u64..FIRST_PLACES + 1u64 {
-        let at: u64 = if i < FIRST_PLACES { i } else { turn % SPARE_PLACES }
-        let old: Option<Option<LookBuffers>> = std.sync.Mutex.try_with(f.spare[at]) { mut place =>
-            std.mem.replace(mut place, Option<LookBuffers>.None)
-        }
-        if old is .Some(it) && it is .Some(b) { return (b, at) }
-    }
-    (LookBuffers.new(), turn % SPARE_PLACES)
-}
-
-fn Files.give_buffers(f: Files, at: u64, move b: LookBuffers) {
-    let _ = std.sync.Mutex.try_with(f.spare[at]) { mut place => place = Option.Some { value: b } }
-}
-
-/// [[Files.get]] with buffers of the set
+/// [[Files.get]] with buffers that are free, or else with new ones. The first places come first, so that a reader who is alone always has
+/// the same ones, which are still in the processor's cache. Many readers spread out by their turn.
 fn Files.get_once(f: Files, key: [u8], seq: u64, turn: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
-    let (b, at) = f.take_buffers(turn)
-    let found: std.Result<bool, Error> = try f.get(key, seq, mut b, mut out)
-    f.give_buffers(at, move b)
+    let found: std.Result<bool, Error> = std.sync.Shared.with(f.spare) { spare => try f.get_with(spare, key, seq, turn, mut out) }
     match found {
         .Ok(value) => value
         .Err(error) => { out.clear(); fail error }
     }
+}
+
+priv fn Files.get_with(f: Files, spare: Spare, key: [u8], seq: u64, turn: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    for i: u64 in 0u64..FIRST_PLACES + SPARE_PLACES {
+        let at: u64 = if i < FIRST_PLACES { i } else { (turn + i) % SPARE_PLACES }
+        let found: Option<bool> = std.sync.Mutex.try_with(spare.places[at]) { mut b => f.get(key, seq, mut b, mut out)? }
+        if found is .Some(value) { return value }
+    }
+    let b: LookBuffers = LookBuffers.new()
+    f.get(key, seq, mut b, mut out)?
 }
 
 /// Searches the files, if the key wasn't in memory. True if there is a value, which is in `out` then.
@@ -497,10 +535,9 @@ priv fn is_before(a: [u8], a_seq: u64, b: [u8], b_seq: u64) -> bool {
 pub fn Rows.each(move r: Rows, each: |[u8], [u8]| -> bool) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     let Rows { files, mem, seq, turn, from, to, is_cut } = move r
     let over: std.Result<Option<Vec<u8>>, Error> = std.sync.Shared.with(files) { f =>
-        let (b, at) = f.take_buffers(turn)
-        let over: std.Result<Option<Vec<u8>>, Error> = try f.scan(mem, from.view_of(), to.view_of(), seq, mut b, each)
-        f.give_buffers(at, move b)
-        over
+        // It takes too long to keep others from their buffers.
+        let b: LookBuffers = LookBuffers.new()
+        try f.scan(mem, from.view_of(), to.view_of(), seq, mut b, each)
     }
     close_files(move files)
     match over {

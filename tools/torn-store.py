@@ -343,10 +343,15 @@ def calls_in(path):
         if text.endswith("<unfinished ...>"):
             begun[pid] = text[: -len("<unfinished ...>")]
             yield now, "begin", pid, None
+            # Another thread may get the same number for a file before this line has its end.
+            if text.startswith("close("):
+                yield now, "close", pid, (begun[pid][6:].strip(), 0)
             continue
         rest = re.match(r"<\.\.\. \w+ resumed>(.*)", text)
         if rest:
             text = begun.pop(pid) + rest[1]
+            if text.startswith("close("):
+                continue
         else:
             yield now, "begin", pid, None
         call = re.match(r"(\w+)\((.*)\) += (-?\d+)", text)

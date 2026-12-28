@@ -1,0 +1,285 @@
+/// The other way into a store: whole files with rows in order, as a state that comes from other nodes, and ranges that go at once.
+///
+/// Each step has a run of rows for four tables. It writes them to files, puts these into the store all together, and now and then takes
+/// out an older run. Then comes a batch that changes some rows of the last runs and says that the step is done. So how many steps are
+/// done says what each row has to be. Meanwhile the housekeeping goes on, and somebody else writes batches of rows that have nothing to do with it.
+namespace crash
+
+priv const TABLES: [u8; 4] = [0x41, 0x53, 0x61, 0x73]
+/// Rows of the one who writes beside it
+priv const OTHER: u8 = 0x63
+priv const MOST_ROWS: u64 = 250
+
+priv fn dice(seed: u64, step: u64, table: u64, row: u64) -> u64 {
+    let at_random = seed * 1_000_003 + step * 40_009 + table * 7 + row * 1_000_000_007
+    next(mut at_random)
+}
+
+/// How many rows a run has in a table
+priv fn rows_of(seed: u64, run: u64, table: u64) -> u64 { 1 + dice(seed, run, table, 0) % MOST_ROWS }
+
+/// What a row's key says, twice in two of the tables. Those of a run are beside each other.
+priv fn place_of(run: u64, row: u64) -> uint.U256 { uint.U256 { limbs: [row, 0, 0, run] } }
+
+priv fn row_key(table: u8, run: u64, row: u64) -> Vec<u8> {
+    let key: Vec<u8> = [table]
+    let word = place_of(run, row)
+    key.push_bytes(word.to_be_bytes())
+    if table == 0x53 || table == 0x73 { key.push_bytes(word.to_be_bytes()) }
+    // A node of the last depth
+    if table < 0x60 { key.push(64) }
+    key
+}
+
+/// The value that a step gave to a row. The step is 1 more than its number, and 0 is the one that brought the run.
+priv fn row_value(run: u64, row: u64, step: u64) -> Vec<u8> {
+    let out: Vec<u8> = small(run * 1_000_003 + row * 101 + step).to_be_bytes()[16..].to_vec()
+    for i in 0..(run + row * 7 + step) % 90 { out.push((i * (row % 5 + 1) & 0xff).to_u8()) }
+    out
+}
+
+priv fn ranges_from(run: u64, is_last: bool) -> Vec<kv.KeyRange> {
+    let out: Vec<kv.KeyRange> = []
+    for table in TABLES {
+        let last: Vec<u8> = if is_last { Vec.filled(80, 0xffu8) } else { row_key(table, run + 1, 0) }
+        if is_last { last[0] = table } else { last.truncate(9); last.push(0) }
+        out.push(kv.KeyRange { first: row_key(table, run, 0), last })
+    }
+    out
+}
+
+/// Whether the step takes out the run of two steps before it
+priv fn does_clear(step: u64) -> bool { step % 5 == 4 }
+
+/// The rows that the batch of a step changes: the run, the table and the row, and whether the row goes
+priv fn changes_of(seed: u64, step: u64) -> Vec<(u64, u64, u64, bool)> {
+    let out: Vec<(u64, u64, u64, bool)> = []
+    for i in 0..dice(seed, step, 9, 0) % 60 {
+        let run = step - dice(seed, step, 10, i) % std.num.min(step + 1, 40)
+        let table = dice(seed, step, 11, i) % 4
+        out.push((run, table, dice(seed, step, 12, i) % rows_of(seed, run, table), dice(seed, step, 13, i) % 4 == 0))
+    }
+    out
+}
+
+/// One to three files with the rows of a run in one table
+priv fn make_files(states: std.sync.Shared<std.sync.Mutex<store.Database>>, seed: u64, run: u64, table: u64) -> Vec<kv.NewFile>
+    needs { std.sys.Fs } fails { kv.Error } {
+    let out = Vec.new_linear<kv.NewFile>()
+    let (count, parts) = (rows_of(seed, run, table), 1 + dice(seed, run, table, 1) % 3)
+    let row: u64 = 0
+    for part in 1..parts + 1 {
+        let made = try {
+            let f = store.new_file(states)?
+            while row < count * part / parts {
+                if (try f.add(row_key(TABLES[table], run, row), row_value(run, row, 0))) is .Err(e) { f.leave(); fail e }
+                row += 1
+            }
+            f.finish()?
+        } catch { e => { for it in move out { kv.NewFile.leave(move it) }; fail e } }
+        if move made is .Some(it) { out.push_linear(move it) }
+    }
+    out
+}
+
+/// What is there after the first steps, by run and table: 0 for a row that isn't there, and 1 more than the last step that gave it a
+/// value. Its own run counts as step 0.
+priv fn model_of(seed: u64, steps: u64) -> Vec<Vec<Vec<u64>>> {
+    let all: Vec<Vec<Vec<u64>>> = []
+    for step in 0..steps {
+        let run: Vec<Vec<u64>> = []
+        for t in 0..4 { run.push(Vec.filled(rows_of(seed, step, t), 1u64)) }
+        all.push(run)
+        if does_clear(step) { all[step - 2] = [[], [], [], []] }
+        for (r, t, row, is_gone) in changes_of(seed, step) {
+            if all[r][t].is_empty() { all[r][t] = Vec.filled(rows_of(seed, r, t), 0u64) }
+            all[r][t][row] = if is_gone { 0 } else { step + 2 }
+        }
+    }
+    all
+}
+
+fn fill(dir: str, seed: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { kv.Error, store.Broken, std.sys.IoError } {
+    let s = store.Store.open(dir, TIGHT)?
+    defer s.close_quiet()
+    s.begin_fill()?
+    let f = s.filler()
+    defer f.close_quiet()
+    let states = s.states()
+    defer store.let_go_of(move states)
+    let step = if f.note()? is .Some(bytes) { std.bytes.load_u64_be(bytes, 0) } else { 0 }
+    let .Some(others) = count_others(states)? else { fail kv.Error.Corrupt }
+    // Files that came in without their batch, or without the rest of what a step does
+    store.clear_ranges(states, ranges_from(step, true))?
+    let has_fault = std.sync.Atomic<bool>.new(false)
+    store.set_keeper(states, true)
+    let _ = all {
+        steps(f, states, seed, step, has_fault)?,
+        again_and_again(has_fault) { (try store.rest_tables(states, false)).is_ok() },
+        again_and_again(has_fault) { (try store.rest_merges(states)).is_ok() },
+        keep_writing(f, others, has_fault),
+    }
+}
+
+priv fn steps(f: store.Filler, states: std.sync.Shared<std.sync.Mutex<store.Database>>, seed: u64, first: u64, has_fault: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { kv.Error, std.sys.IoError } {
+    let step = first
+    while !has_fault.load(.Acquire) {
+        if !one_step(f, states, seed, step)? { fail kv.Error.Usage }
+        step += 1
+        std.sys.Stdio.write_out("$step\n")?
+    }
+    fail kv.Error.Io
+}
+
+priv fn keep_writing(f: store.Filler, first: u64, has_fault: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock } {
+    let n = first
+    again_and_again(has_fault) {
+        n += 3
+        (try write_others(f, n - 3)).is_ok()
+    }
+}
+
+priv fn again_and_again(has_fault: std.sync.Atomic<bool>, run: || -> bool) needs { std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        if !run() { has_fault.store(true, .Release); return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// False if the store doesn't want the files.
+priv fn one_step(f: store.Filler, states: std.sync.Shared<std.sync.Mutex<store.Database>>, seed: u64, step: u64) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error } {
+    let files = Vec.new_linear<kv.NewFile>()
+    let fault: Option<kv.Error> = .None
+    scope {
+        let a = fork { make_files(states, seed, step, 0)? }
+        let b = fork { make_files(states, seed, step, 1)? }
+        let c = fork { make_files(states, seed, step, 2)? }
+        let d = fork { make_files(states, seed, step, 3)? }
+        take(mut files, mut fault, std.tasks.Task.join(move a))
+        take(mut files, mut fault, std.tasks.Task.join(move b))
+        take(mut files, mut fault, std.tasks.Task.join(move c))
+        take(mut files, mut fault, std.tasks.Task.join(move d))
+    }
+    if fault is .Some(e) {
+        for it in move files { kv.NewFile.leave(move it) }
+        fail e
+    }
+    if !store.add_files(states, move files)? { return false }
+    if does_clear(step) { store.clear_ranges(states, ranges_from(step - 2, false))? }
+    let b = store.FillBatch.new()
+    for (run, t, row, is_gone) in changes_of(seed, step) {
+        let (word, value) = (place_of(run, row), row_value(run, row, step + 1))
+        let owner: Option<uint.U256> = if t % 2 == 1 { .Some(word) } else { .None }
+        if t < 2 {
+            let place = mpt.Place.new(word, 64)
+            if is_gone { b.no_node(owner, place) } else { b.node(owner, place, value) }
+        } else if is_gone { b.no_leaf(owner, word) } else { b.leaf(owner, word, value) }
+    }
+    b.note(small(step + 1).to_be_bytes()[24..])
+    f.write(b)?
+    true
+}
+
+priv fn take(mut files: Vec<kv.NewFile>, mut fault: Option<kv.Error>, move made: std.Result<Vec<kv.NewFile>, kv.Error>) {
+    match move made {
+        .Ok(more) => for it in move more { files.push_linear(move it) }
+        .Err(e) => fault = .Some(e)
+    }
+}
+
+priv fn other_value(n: u64) -> Vec<u8> { Vec.filled(20 + n % 300, (n * 7 & 0xff).to_u8()) }
+
+priv fn write_others(f: store.Filler, first: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let b = store.FillBatch.new()
+    for n in first..first + 3 { b.code(small(n), other_value(n)) }
+    f.write(b)?
+}
+
+/// How many of these rows there are, or none if one isn't as it was written
+priv fn count_others(states: std.sync.Shared<std.sync.Mutex<store.Database>>) -> Option<u64> needs { std.sys.Fs } fails { kv.Error } {
+    let n: u64 = 0
+    let is_right = true
+    let from: Vec<u8> = [OTHER]
+    while store.rows(states, from, [OTHER + 1], { key, value =>
+        is_right = is_right && std.slice.eq(key[1..], small(n).to_be_bytes()) && std.slice.eq(value, other_value(n))
+        n += 1
+        true
+    })? is .Some(next) { from = next }
+    if is_right && n % 3 == 0 { .Some(n) } else { .None }
+}
+
+/// The rows of a table that are there, one run after the other: how often a row isn't what the model says, by run
+priv fn wrong_rows(states: std.sync.Shared<std.sync.Mutex<store.Database>>, t: u64, model: Vec<Vec<Vec<u64>>>) -> Option<str>
+    needs { std.sys.Fs } fails { kv.Error } {
+    let (run, row): (u64, u64) = (0, 0)
+    let what = ""
+    let from: Vec<u8> = [TABLES[t]]
+    while store.rows(states, from, [TABLES[t] + 1], { key, value =>
+        // To the next row that has to be there
+        while run < model.len() {
+            while row < model[run][t].len() && model[run][t][row] == 0 { row += 1 }
+            if row < model[run][t].len() { break }
+            run += 1
+            row = 0
+        }
+        if run == model.len() { what = "table $t has a row after its last one" }
+        else if !std.slice.eq(key, row_key(TABLES[t], run, row)) { what = "row $row of run $run in table $t isn't there, or there is one before it" }
+        else if !std.slice.eq(value, row_value(run, row, model[run][t][row] - 1)) { what = "row $row of run $run in table $t is wrong" }
+        row += 1
+        what.is_empty()
+    })? is .Some(next) {
+        if !what.is_empty() { return .Some(what) }
+        from = next
+    }
+    if !what.is_empty() { return .Some(what) }
+    while run < model.len() {
+        while row < model[run][t].len() { if model[run][t][row] != 0 { return .Some("table $t ends before row $row of run $run") }; row += 1 }
+        run += 1
+        row = 0
+    }
+    .None
+}
+
+/// Whether all four tables are as this model says, or what isn't
+priv fn differs(states: std.sync.Shared<std.sync.Mutex<store.Database>>, model: Vec<Vec<Vec<u64>>>) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
+    for t in 0..4 { if wrong_rows(states, t, model)? is .Some(what) { return .Some(what) } }
+    .None
+}
+
+/// Gives what is wrong, or nothing if all is right.
+fn check_filled(dir: str, seed: u64, number: u64) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { kv.Error, store.Broken, std.sys.IoError } {
+    let s = store.Store.open(dir, TIGHT)?
+    defer s.close_quiet()
+    if !s.is_filling { return if number > 0 { .Some("no steps, though $number were done") } else { .None } }
+    let states = s.states()
+    defer store.let_go_of(move states)
+    let f = s.filler()
+    defer f.close_quiet()
+    let steps = if f.note()? is .Some(bytes) { std.bytes.load_u64_be(bytes, 0) } else { 0 }
+    if steps < number { return .Some("$steps steps, though $number were done") }
+    let .Some(others) = count_others(states)? else { return .Some("the rows that somebody else wrote are wrong") }
+    // Of the step under way there may be nothing, its files, or these and the range that it takes out. Never a part of one of them.
+    let model = model_of(seed, steps)
+    let first = differs(states, model)? ?? {
+        std.sys.Stdio.write_out("sound: $steps steps, $others other rows\n")?
+        return .None
+    }
+    let run: Vec<Vec<u64>> = []
+    for t in 0..4 { run.push(Vec.filled(rows_of(seed, steps, t), 1u64)) }
+    model.push(run)
+    let second = differs(states, model)? ?? {
+        std.sys.Stdio.write_out("sound: $steps steps and the next one's files, $others other rows\n")?
+        return .None
+    }
+    if does_clear(steps) {
+        model[steps - 2] = [[], [], [], []]
+        let _ = differs(states, model)? ?? {
+            std.sys.Stdio.write_out("sound: $steps steps, the next one's files and its range, $others other rows\n")?
+            return .None
+        }
+    }
+    .Some("after $steps steps: $first; with the next one's files: $second")
+}
