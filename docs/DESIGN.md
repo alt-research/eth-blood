@@ -47,7 +47,7 @@ machine.execute(mut codes, env, mut w, message) { mut w, mut codes, want => s.gi
 
 ## The EVM
 
-evm-blood is a private repository, and the machines that build this one have no keys for it. So `vendor/evm` is a copy of its folder `evm` at the commit in `vendor/evm.commit`, with the changes in `vendor/evm.patch`. `tools/evm.sh check CLONE` says whether that is so, and `tools/evm.sh update CLONE COMMIT` makes it anew. The patch adds the contracts of `pkg/precompiles` and lets `pkg/signer` find the signers. `vendor/evm-reads.patch` comes on top of it, with all of the next section and nothing else. `vendor/evm-ahead.patch` comes last, with what the EVM needs for transactions that run ahead: a file of its own, `apart.blood`, and a few lines that notice when something looks at a balance.
+evm-blood is a private repository, and the machines that build this one have no keys for it. So `vendor/evm` is a copy of its folder `evm` at the commit in `vendor/evm.commit`, with the changes in `vendor/evm.patch`. `tools/evm.sh check CLONE` says whether that is so, and `tools/evm.sh update CLONE COMMIT` makes it anew. The patch adds the contracts of `pkg/precompiles` and lets `pkg/signer` find the signers. `vendor/evm-reads.patch` comes on top of it, with all of the next section and nothing else. `vendor/evm-ahead.patch` has what the EVM needs for transactions that run ahead: a file of its own, `apart.blood`, and a few lines that notice when something looks at a balance. `vendor/evm-price.patch` comes last: the precompiled contracts for hashes take their gas before they do anything, since a call with 1 gas can hand over 2 MB that were paid for once.
 
 ## State that is asked for
 
