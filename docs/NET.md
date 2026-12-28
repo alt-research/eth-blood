@@ -141,7 +141,7 @@ Where a run begins, some nodes have leaves in the run before. They go into the b
 
 **Afterwards** the pivot is the oldest block here. Of the 256 blocks before it the headers are here, which the opcode `BLOCKHASH` needs, and more if the finalized block is older than those. Bodies and receipts of older blocks aren't fetched. Nobody can go back behind the pivot, and a choice of an older block as head changes nothing, as the Engine API allows.
 
-**`snap/2`** (EIP-8189), which comes with Amsterdam, gives the access lists of blocks instead of nodes of tries. Then the fourth phase would become the second: bring the leaves to one state with the access lists of the blocks in between, and only then make the tries. The other phases stay.
+**`snap/2`** (EIP-8189), which comes with Amsterdam, gives the access lists of blocks instead of nodes of tries. Then healing would change: these lists bring the leaves to one state, and the nodes on the changed ways are made again from what is below them. The other phases stay.
 
 #### How fast a large state comes
 
@@ -272,8 +272,13 @@ Afterwards the client has to call the newest ten blocks valid, give the same ans
 | Both | 5, 19 | 85, 192 s | 23, 147 |
 | Both, after discovery v5 and IPv6 had come | 0, 5 | 51, 78 s | 45, 101 |
 | Both, with the store's files in memory maps | 0, 6 | 44, 62 s | 85, 127 |
+| Geth, with the fill in one order and whole files | 0, 6 | 34, 38 s | 83, 94 |
+| eth-rattle, the same | 0 | 38 s | 94 |
+| Both, the same | 0, 5 | 19, 25 s | 48, 63 |
 
-These are clients that ran beside each other on a machine with other work, so the times only show the order of magnitude. A kill is a SIGKILL at a random moment, up to 22 seconds after the last start, and a new start at once. All 13 came to the right state, and none ever called a block invalid. The whole state was then read again in 92 to 134 seconds each.
+These are clients that ran beside each other on a machine with other work, so the times only show the order of magnitude. A kill is a SIGKILL at a random moment, up to 22 seconds after the last start, and a new start at once. All 18 came to the right state, and none ever called a block invalid. The whole state was then read again in 92 to 134 seconds each, and in the last five runs in 26 to 30.
+
+When the fill was new, this found the lists of slots that Geth cuts short: with Geth as the only node, three of three runs stood still, because this client took such a list for a lie.
 
 In memory, `pkg/snap` has the same with small states and hostile nodes: ranges that end too early, have a gap or a forged value, are for another root, or are empty although there is something, wrong codes and nodes, and nodes that are slow, silent, give crumbs or go away. Kills come at random moments in all phases. For the last look, single faults of ten kinds are put into a finished state, and it finds each. Deliberate faults in the code itself show whether the tests see them.
 
@@ -332,4 +337,4 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 
 The [specifications of devp2p](https://github.com/ethereum/devp2p), the EIPs named above, go-ethereum, and eth-rattle's own network code. No code was copied, except for the binding of libsecp256k1 and discovery v5, which are from our consensus client.
 
-For the sync by snapshots: go-ethereum has the pivot 64 blocks behind the head, the 16 shares of all accounts, pieces for large contracts, healing from the root down, and questions that fit how fast a node answers. Leaves first and the tries from them afterwards is how Reth and eth-rattle do it. Nethermind showed how to keep several nodes busy, and what to do with those that have nothing. That a node is there only if all below it is right, and the last look at everything, are from this client's own design.
+For the sync by snapshots: go-ethereum has the pivot 64 blocks behind the head, many ranges side by side, pieces for large contracts, nodes that are made from the leaves as they pass (its stack tries), healing from the root down, and questions that fit how fast a node answers. Reth collects rows and gives them to its database sorted. Nethermind showed how to keep several nodes busy, and what to do with those that have nothing. One strict order for all that comes, with one mark, that a node is there only if all below it is right, and the last look at everything are from this client's own design.
