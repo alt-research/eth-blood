@@ -331,6 +331,11 @@ def blocks(client):
     check("another branch, with the transactions of the first", ask("eth_blockNumber") == "0x1" and len(other["transactions"]) == 5, len(other["transactions"]))
     client.choose(two["blockHash"])
     check("back to the first branch", ask("eth_getTransactionReceipt", call)["blockHash"] == two["blockHash"])
+    client.choose(first)
+    check("before its block, a transaction waits again and has no receipt",
+          ask("eth_getTransactionReceipt", call) is None and ask("eth_getTransactionByHash", call)["blockHash"] is None)
+    client.choose(two["blockHash"])
+    check("and is in its block again", ask("eth_getTransactionReceipt", call)["blockHash"] == two["blockHash"])
 
 
 def blobs(client):
