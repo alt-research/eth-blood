@@ -1,0 +1,232 @@
+/// The messages of `eth` and `snap`: the vectors of EIP-2481, everything there and back, and broken ones
+namespace wire
+
+test "the messages of EIP-2481" {
+    for bytes in [joined(GET_HEADERS_66), joined(GET_HEADERS_66_B)] {
+        let g = GetHeaders.decode(bytes)?
+        assert g.id == 1111 && g.limit == 5 && g.skip == 5 && !g.is_reverse
+        assert g.encode() == bytes
+    }
+    assert GetHeaders.decode(joined(GET_HEADERS_66_B))?.start == Start.Number(9999)
+    for bytes in [joined(GET_BODIES_66), joined(GET_RECEIPTS_66), joined(GET_POOLED_66)] {
+        let g = GetByHash.decode(bytes, false)?
+        assert g.id == 1111 && g.hashes.len() == 2 && g.hashes[1][31] == 0xef
+        assert g.encode(false) == bytes
+    }
+    for bytes in [joined(HEADERS_66), joined(BODIES_66), joined(RECEIPTS_66), joined(POOLED_66)] {
+        let a = Answer.decode(bytes, false, 10)?
+        assert a.id == 1111 && !a.items.is_empty() && number_of(bytes)? == 1111
+        assert a.encode(false) == bytes
+    }
+    let pooled = Answer.decode(joined(POOLED_66), false, 2)?
+    assert std.enc.hex_32(hash_of(transaction_of(pooled.items[0])?)?) == "588df025c4c2d757d3e314bd3dfbfe352687324e6b8557ad1731585e96928aed"
+}
+
+/// Whether reading fails, which it has to do in the right way whatever the bytes are
+priv fn is_refused(kind: u64, body: [u8]) -> bool {
+    try {
+        match kind {
+            0 => { let _ = Status.decode(body, 70)? },
+            1 => { let _ = Range.decode(body)? },
+            2 => { let _ = GetHeaders.decode(body)? },
+            3 => { let _ = GetByHash.decode(body, true)? },
+            4 => { let _ = Answer.decode(body, true, 100)? },
+            5 => { let _ = decode_announced(body)? },
+            6 => { let _ = decode_transactions(body)? },
+            7 => { let _ = GetAccounts.decode(body)? },
+            8 => { let _ = GetSlots.decode(body)? },
+            9 => { let _ = GetCodes.decode(body)? },
+            10 => { let _ = GetNodes.decode(body)? },
+            11 => { let _ = Accounts.decode(body)? },
+            12 => { let _ = Slots.decode(body)? },
+            13 => { let _ = Parts.decode(body, 100, 1000)? },
+            _ => { let _ = Hello.decode(body)? },
+        }
+        false
+    } catch { Bad { .. } => true }
+}
+
+priv fn random_bytes(mut seed: u64, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..next(mut seed) % (most + 1) { out.push((next(mut seed) & 0xff).to_u8()) }
+    out
+}
+
+priv fn random_hash(mut seed: u64) -> [u8; 32] { std.crypto.keccak256(random_bytes(mut seed, 40)) }
+
+priv fn random_hashes(mut seed: u64) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for _ in 0..next(mut seed) % 5 { out.push(random_hash(mut seed)) }
+    out
+}
+
+/// Numbers of all lengths
+priv fn random_number(mut seed: u64) -> u64 { next(mut seed) >> next(mut seed) % 64 }
+
+priv fn random_strings(mut seed: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..next(mut seed) % 4 { out.push(random_bytes(mut seed, 100)) }
+    out
+}
+
+/// Leaves with rising keys
+priv fn random_leaves(mut seed: u64, are_accounts: bool) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    for i in 0..next(mut seed) % 4 {
+        let key = random_hash(mut seed)
+        key[0] = i.to_u8()
+        let value = random_bytes(mut seed, 40)
+        value.push(1)
+        out.push(Leaf { key, value: if are_accounts { as_list(value) } else { value } })
+    }
+    out
+}
+
+/// A message of each kind, as bytes
+priv fn random_message(kind: u64, mut seed: u64) -> Vec<u8> {
+    let id = random_number(mut seed)
+    let size = random_number(mut seed)
+    let latest = random_number(mut seed)
+    let range = Range { earliest: latest / 2, latest, hash: random_hash(mut seed) }
+    match kind {
+        0 => {
+            let fork = ForkId { hash: (next(mut seed) & 0xffff_ffff).to_u32(), next: random_number(mut seed) }
+            Status { network: id, first_block: random_hash(mut seed), fork, range }.encode(70)
+        },
+        1 => range.encode(),
+        2 => {
+            let start: Start = if size % 2 == 0 { .Number(size) } else { .Hash(random_hash(mut seed)) }
+            GetHeaders { id, start, limit: size, skip: latest, is_reverse: latest % 2 == 0 }.encode()
+        },
+        3 => GetByHash { id, first: size, hashes: random_hashes(mut seed) }.encode(true),
+        4 => Answer { id, is_cut: size % 2 == 0, items: [as_list([]), as_list(random_bytes(mut seed, 100))] }.encode(true),
+        5 => {
+            let all: Vec<Announced> = []
+            for hash in random_hashes(mut seed) { all.push(Announced { kind: (size % 5).to_u8(), size: latest, hash }) }
+            encode_announced(all)
+        },
+        6 => {
+            let list = as_list(random_bytes(mut seed, 100))
+            encode_transactions([list.clone(), join([2], list)])
+        },
+        7 => GetAccounts { id, root: random_hash(mut seed), from: [0; 32], to: [0xff; 32], size }.encode(),
+        8 => GetSlots {
+            id, root: random_hash(mut seed), accounts: random_hashes(mut seed), from: [0; 32], to: [0xff; 32], size,
+        }.encode(),
+        9 => GetCodes { id, hashes: random_hashes(mut seed), size }.encode(),
+        10 => GetNodes { id, root: random_hash(mut seed), paths: [[[0]], [[1, 2], [3]]], size }.encode(),
+        11 => Accounts { id, leaves: random_leaves(mut seed, true), proof: random_strings(mut seed) }.encode(),
+        12 => Slots {
+            id, accounts: [random_leaves(mut seed, false), [], random_leaves(mut seed, false)], proof: random_strings(mut seed),
+        }.encode(),
+        13 => Parts { id, parts: random_strings(mut seed) }.encode(),
+        _ => Hello {
+            version: 5, client: random_bytes(mut seed, 30), capabilities: [Capability { name: [101], version: size }], port: 0,
+            public: [7; 64],
+        }.encode(),
+    }
+}
+
+/// The same message, read and written again
+priv fn again(kind: u64, body: [u8]) -> Vec<u8> fails { Bad } {
+    match kind {
+        0 => Status.decode(body, 70)?.encode(70),
+        1 => Range.decode(body)?.encode(),
+        2 => GetHeaders.decode(body)?.encode(),
+        3 => GetByHash.decode(body, true)?.encode(true),
+        4 => Answer.decode(body, true, 100)?.encode(true),
+        5 => encode_announced(decode_announced(body)?),
+        6 => encode_transactions(decode_transactions(body)?),
+        7 => GetAccounts.decode(body)?.encode(),
+        8 => GetSlots.decode(body)?.encode(),
+        9 => GetCodes.decode(body)?.encode(),
+        10 => GetNodes.decode(body)?.encode(),
+        11 => Accounts.decode(body)?.encode(),
+        12 => Slots.decode(body)?.encode(),
+        13 => Parts.decode(body, 100, 1000)?.encode(),
+        _ => Hello.decode(body)?.encode(),
+    }
+}
+
+test "every message there and back" {
+    let seed: u64 = 3
+    for _ in 0..60 {
+        for kind in 0..15 {
+            let body = random_message(kind, mut seed)
+            assert again(kind, body)? == body
+        }
+    }
+}
+
+test "broken messages are refused or read as something else, and written the same again" {
+    let seed: u64 = 4
+    let refused: u64 = 0
+    for _ in 0..200 {
+        for kind in 0..15 {
+            let body = random_message(kind, mut seed)
+            match next(mut seed) % 3 {
+                0 => {
+                    let at = next(mut seed) % body.len()
+                    body[at] = (next(mut seed) & 0xff).to_u8()
+                },
+                1 => body.truncate(next(mut seed) % body.len()),
+                _ => {
+                    // The bytes of one message in the place of another
+                    body = random_message(next(mut seed) % 15, mut seed)
+                },
+            }
+            if is_refused(kind, body) {
+                refused += 1
+            } else if kind != 14 && kind != 0 && kind != 8 {
+                // These three allow more than one form.
+                assert again(kind, body)? == body
+            }
+        }
+    }
+    assert refused > 1000
+}
+
+test "more than a message may have" {
+    let hashes: Vec<[u8; 32]> = Vec.filled(MOST_WANTED + 1, [1; 32])
+    let g = GetByHash { id: 1, first: 0, hashes: move hashes }
+    assert is_refused(3, g.encode(true))
+    // A list of a million empty strings is a megabyte, and would be many of them in memory.
+    let empty: Vec<u8> = Vec.filled(1_000_000, 0x80)
+    let items: Vec<u8> = [1]
+    push_list(mut items, empty)
+    assert is_refused(13, as_list(items))
+    let lists: Vec<u8> = Vec.filled(1_000_000, 0xc0)
+    let items: Vec<u8> = [1]
+    push_list(mut items, lists)
+    items.push(0xc0)
+    assert is_refused(12, as_list(items))
+    // The lists of an announcement have to be equally long.
+    let items: Vec<u8> = []
+    push_string(mut items, [2, 2, 2])
+    push_list(mut items, [1, 1])
+    push_hashes(mut items, [[1; 32], [2; 32], [3; 32]])
+    assert is_refused(5, as_list(items))
+}
+
+test "transactions in the wrong form" {
+    let list = as_list([1, 2, 3])
+    let string: Vec<u8> = []
+    push_string(mut string, list)
+    // A list inside a string, an empty string, a kind above 127, a kind alone, and a kind before a string
+    for item in [string, [0x80], [0x82, 0x81, 0xc0], [2], [0x82, 2, 0x80]] {
+        assert (try { let _ = transaction_of(item)?; false } catch { Bad { .. } => true })
+    }
+    let typed = join([2], list)
+    let item: Vec<u8> = []
+    push_transaction(mut item, typed)
+    assert transaction_of(item)? == typed && transaction_of(list)? == list
+}
+
+test "a transaction with blobs has the hash of the one without" {
+    let inner = as_list([1, 2, 3])
+    let bare = join([3], inner)
+    let more = inner.clone()
+    more.append_copy([1, 0xc0, 0xc0, 0xc0])
+    assert hash_of(join([3], as_list(more)))? == std.crypto.keccak256(bare)
+    assert hash_of(bare)? == std.crypto.keccak256(bare)
+}

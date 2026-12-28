@@ -1,0 +1,240 @@
+/// One connection as bytes that come and bytes that go: the handshake of RLPx in the form of EIP-8, and then messages.
+/// Whoever owns a link moves the bytes, and counts the time.
+namespace wire
+
+/// The longest packet of the handshake
+pub const MOST_HANDSHAKE: u64 = 2048
+/// The longest message before both nodes have said that they are on the same chain
+pub const MOST_FIRST: u64 = 2048
+/// The longest message after that, unpacked. Longer ones than 16 MiB don't fit a frame.
+pub const MOST_MESSAGE: u64 = 0xff_f000
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// Waiting for the other node to say who it is
+    Auth,
+    /// Waiting for the answer to that
+    Ack,
+    Open,
+}
+
+pub struct Link {
+    priv stage: Stage
+    /// What has come and isn't used yet, from `used` on
+    priv coming: Vec<u8>
+    priv used: u64
+    /// What has to go out
+    pub going: Vec<u8>
+    /// The key for this connection only
+    priv once: keys.Key
+    priv nonce: [u8; 32]
+    /// The first packet, which the codes of the frames cover
+    priv first: Vec<u8>
+    /// The other node's public key, as soon as it is known
+    pub other: Option<[u8; 64]>
+    /// These have no keys before the handshake is done, and `stage` keeps everybody from them until then.
+    priv frames: Frames
+    /// The size of the frame whose head has come
+    priv size: Option<u64>
+    /// Whether messages are packed with snappy, as they are after Hello
+    pub is_packed: bool
+    /// The longest message that this node takes now
+    pub most: u64
+}
+
+pub enum Event {
+    /// The handshake is done, and `other` is who it says.
+    Ready,
+    Message { id: u64, body: Vec<u8> },
+}
+
+priv fn new_link(stage: Stage, other: Option<[u8; 64]>) -> Link needs { keys.Curve, std.sys.Random } fails { Bad } {
+    let .Some(once) = keys.Key.fresh() else { fail Bad { why: "no random numbers" } }
+    let .Some(nonce) = keys.draw() else { fail Bad { why: "no random numbers" } }
+    Link {
+        stage, coming: [], used: 0, going: [], once: move once, nonce, first: [], other, size: .None,
+        frames: Frames.new([0; 32], [0; 32], [], []), is_packed: false, most: MOST_FIRST,
+    }
+}
+
+/// A connection to the node with this public key
+pub fn Link.dial(own: keys.Key, other: [u8; 64]) -> Link needs { keys.Curve, std.sys.Random } fails { Bad } {
+    let l = new_link(.Ack, .Some(other))?
+    let .Some(shared) = own.share(other) else { fail Bad { why: "no public key" } }
+    let .Some(signature) = l.once.sign(xor(shared, l.nonce)) else { fail Bad { why: "no signature" } }
+    let items: Vec<u8> = []
+    push_string(mut items, signature)
+    push_string(mut items, own.public)
+    push_string(mut items, l.nonce)
+    push_number(mut items, 4)
+    l.first = seal_packet(items, other)?
+    l.going.push_bytes(l.first)
+    l
+}
+
+/// A connection that somebody else has opened
+pub fn Link.accept() -> Link needs { keys.Curve, std.sys.Random } fails { Bad } { new_link(.Auth, .None)? }
+
+pub fn Link.is_open(l: Link) -> bool { l.stage == .Open }
+
+/// How many bytes wait here to be read
+pub fn Link.waiting(l: Link) -> u64 { l.coming.len() - l.used }
+
+/// Takes bytes from the connection.
+pub fn Link.feed(mut l: Link, bytes: [u8]) {
+    if l.used == l.coming.len() {
+        l.coming.clear()
+        l.used = 0
+    } else if l.used > 0x10_000 && l.used > l.coming.len() / 2 {
+        l.coming = std.slice.to_vec(l.coming[l.used..])
+        l.used = 0
+    }
+    l.coming.push_bytes(bytes)
+}
+
+/// What the bytes so far say next, if they are enough
+pub fn Link.next(mut l: Link, own: keys.Key) -> Option<Event> needs { keys.Curve, std.sys.Random } fails { Bad } {
+    if l.stage != .Open {
+        let .Some(packet) = l.take_packet()? else { return .None }
+        if l.stage == .Auth { l.answer(own, packet)? } else { l.finish(own, packet)? }
+        l.stage = .Open
+        l.first = []
+        l.once.wipe()
+        return .Some(Event.Ready)
+    }
+    l.next_message()?
+}
+
+/// The next packet of the handshake, with its size in front
+priv fn Link.take_packet(mut l: Link) -> Option<Vec<u8>> fails { Bad } {
+    if l.waiting() < 2 { return .None }
+    let size = l.coming[l.used].to_u64() << 8 | l.coming[l.used + 1].to_u64()
+    if size > MOST_HANDSHAKE || size < keys.SEAL_SIZE { fail Bad { why: "a handshake of a wrong size" } }
+    if l.waiting() < 2 + size { return .None }
+    let packet = std.slice.to_vec(l.coming[l.used..l.used + 2 + size])
+    l.used += 2 + size
+    .Some(packet)
+}
+
+/// Seals a packet of the handshake. Random zeros at the end make its size say nothing.
+priv fn seal_packet(items: [u8], to: [u8; 64]) -> Vec<u8> needs { keys.Curve, std.sys.Random } fails { Bad } {
+    let .Some(random) = keys.draw() else { fail Bad { why: "no random numbers" } }
+    let plain = as_list(items)
+    for _ in 0..100 + random[0].to_u64() % 100 { plain.push(0) }
+    let size = plain.len() + keys.SEAL_SIZE
+    let packet: Vec<u8> = [(size >> 8).to_u8(), (size & 0xff).to_u8()]
+    let .Some(sealed) = keys.seal(plain, to, packet) else { fail Bad { why: "no public key" } }
+    packet.append_copy(sealed)
+    packet
+}
+
+priv fn open_packet(own: keys.Key, packet: [u8]) -> Vec<u8> needs { keys.Curve } fails { Bad } {
+    let .Some(plain) = own.open(packet[2..], packet[..2]) else { fail Bad { why: "a handshake for another key" } }
+    plain
+}
+
+/// Reads who the other node is, and answers.
+priv fn Link.answer(mut l: Link, own: keys.Key, packet: Vec<u8>) needs { keys.Curve, std.sys.Random } fails { Bad } {
+    let plain = open_packet(own, packet)?
+    let items = List.open_start(plain)?
+    let signature: [u8; 65] = [0; 65]
+    let signed = items.exactly(65)?
+    for i in 0..65 { signature[i] = signed[i] }
+    let other = keys.take_64(items.exactly(64)?)
+    let nonce = items.hash()?
+    let _ = items.number()?
+    let .Some(shared) = own.share(other) else { fail Bad { why: "no public key" } }
+    let .Some(once) = keys.Curve.recover(xor(shared, nonce), signature) else { fail Bad { why: "a wrong signature" } }
+    let answer: Vec<u8> = []
+    push_string(mut answer, l.once.public)
+    push_string(mut answer, l.nonce)
+    push_number(mut answer, 4)
+    let sealed = seal_packet(answer, other)?
+    l.going.push_bytes(sealed)
+    let nonces = join(l.nonce, nonce)
+    let (cipher, code) = secrets(l.once, once, nonces)?
+    l.other = .Some(other)
+    l.frames = Frames.new(cipher, code, join(xor(code, nonce), sealed), join(xor(code, l.nonce), packet))
+}
+
+/// Reads the answer.
+priv fn Link.finish(mut l: Link, own: keys.Key, packet: Vec<u8>) needs { keys.Curve } fails { Bad } {
+    let plain = open_packet(own, packet)?
+    let items = List.open_start(plain)?
+    let once = keys.take_64(items.exactly(64)?)
+    let nonce = items.hash()?
+    let _ = items.number()?
+    let nonces = join(nonce, l.nonce)
+    let (cipher, code) = secrets(l.once, once, nonces)?
+    l.frames = Frames.new(cipher, code, join(xor(code, nonce), l.first), join(xor(code, l.nonce), packet))
+}
+
+/// The keys for the cipher and for the codes, from the keys for this connection only. `nonces` has that of the node that was called first.
+priv fn secrets(own: keys.Key, other: [u8; 64], nonces: [u8]) -> ([u8; 32], [u8; 32]) needs { keys.Curve } fails { Bad } {
+    let .Some(agreed) = own.share(other) else { fail Bad { why: "no public key" } }
+    let shared = std.crypto.keccak256(join(agreed, std.crypto.keccak256(nonces)))
+    let cipher = std.crypto.keccak256(join(agreed, shared));
+    (cipher, std.crypto.keccak256(join(agreed, cipher)))
+}
+
+priv fn xor(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let out = a
+    for i in 0..32 { out[i] = a[i] ^ b[i] }
+    out
+}
+
+priv fn join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.slice.to_vec(a)
+    out.push_bytes(b)
+    out
+}
+
+/// The longest frame that can hold a message of `most` bytes. Snappy never adds more than this.
+priv fn most_packed(most: u64) -> u64 { std.num.min(32 + most + most / 6 + 9, 0xff_ffff) }
+
+priv fn Link.next_message(mut l: Link) -> Option<Event> fails { Bad } {
+    let size = match l.size {
+        .Some(size) => size,
+        .None => {
+            if l.coming.len() - l.used < HEAD_SIZE { return .None }
+            let size = l.frames.open_head(l.coming[l.used..l.used + HEAD_SIZE])?
+            l.used += HEAD_SIZE
+            if size == 0 || size > most_packed(l.most) { fail Bad { why: "a frame of a wrong size" } }
+            l.size = .Some(size)
+            size
+        },
+    }
+    if l.coming.len() - l.used < body_size(size) { return .None }
+    let content = l.frames.open_body(l.coming[l.used..l.used + body_size(size)], size)?
+    l.used += body_size(size)
+    l.size = .None
+    // The number of the message is RLP, and what follows is packed.
+    let at: u64 = 0
+    let item = item_at(content, mut at, content.len())?
+    if item.is_list || item.to - item.from > 2 { fail Bad { why: "a wrong number of a message" } }
+    let id: u64 = 0
+    for byte in content[item.from..item.to] { id = id << 8 | byte.to_u64() }
+    let packed = content[at..]
+    if !l.is_packed {
+        if packed.len() > l.most { fail Bad { why: "too long a message" } }
+        return .Some(Event.Message { id, body: std.slice.to_vec(packed) })
+    }
+    // The size is what the sender says, and is checked before anything of that size is made.
+    let whole = try { snappy.uncompressed_length(packed)? } catch { _ => fail Bad { why: "not snappy" } }
+    if whole > l.most { fail Bad { why: "too long a message" } }
+    let body = try { snappy.decompress(packed, whole)? } catch { _ => fail Bad { why: "not snappy" } }
+    .Some(Event.Message { id, body: move body })
+}
+
+/// Puts a message into a frame.
+pub fn Link.send(mut l: Link, id: u64, body: [u8]) fails { Bad } {
+    if l.stage != .Open { fail Bad { why: "no message can go before the handshake is done" } }
+    if body.len() > MOST_MESSAGE { fail Bad { why: "too long a message to send" } }
+    if !l.is_packed {
+        l.frames.push(id, body, mut l.going)
+        return
+    }
+    let packed = try { snappy.compress(body)? } catch { _ => fail Bad { why: "too long a message to send" } }
+    if packed.len() >= 0xff_fff0 { fail Bad { why: "too long a message to send" } }
+    l.frames.push(id, packed, mut l.going)
+}

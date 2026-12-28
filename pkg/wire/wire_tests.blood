@@ -1,0 +1,415 @@
+/// The vectors of EIP-8 and others, two links with each other, and what comes from nodes that don't keep to the rules
+namespace wire
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn joined(parts: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.append_copy(unhex(part)) }
+    out
+}
+
+priv fn key_of(text: str) -> keys.Key needs { keys.Curve } fails { std.NotFound } { keys.Key.new(keys.take_32(unhex(text))).get()? }
+
+/// A small generator of numbers (splitmix64), so that each seed gives the same test
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+priv const KEY_A: str = "49a7b37aa6f6645917e7b807e9d1c00d4fa71f18343b0d4122a4d2df64dd6fee"
+priv const KEY_B: str = "b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291"
+priv const ONCE_A: str = "869d6ecf5211f1cc60418a13b9d870b22959d0c16f02bec714c960dd2298a32d"
+priv const ONCE_B: str = "e238eb8e04fee6511ab04c6dd3c89ce097b11f25d584863ac2b6d5b35b1847e4"
+priv const NONCE_A: str = "7e968bba13b6c50e2c4cd7f241cc0d64d1ac25c7f5952df231ac6a2bda8ee5d6"
+priv const NONCE_B: str = "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+
+test "the handshake of EIP-8, as the node that is called" {
+    provide { testcurve.Slow, std.sys.Random.Fixed } {
+        let (a, b) = (key_of(KEY_A)?, key_of(KEY_B)?)
+        for packet in [joined(AUTH_2), joined(AUTH_3)] {
+            let l = Link.accept()?
+            l.once = key_of(ONCE_B)?
+            l.nonce = keys.take_32(unhex(NONCE_B))
+            l.feed(packet[..100])
+            assert l.next(b)? is .None
+            l.feed(packet[100..])
+            assert l.next(b)? is .Some(Event.Ready)
+            assert l.is_open()
+            assert l.other.get()? == a.public
+            l.frames.got.update("foo")
+            if packet.len() == joined(AUTH_2).len() {
+                let hash: [u8; 32] = [0; 32]
+                l.frames.got.finish_into(mut hash)
+                assert std.enc.hex_32(hash) == "0c7ec6340062cc46f5e9f1e3cf86f8c8c403c5a0964f5df0ebd34a75ddc86db5"
+            }
+        }
+    }
+}
+
+test "the handshake of EIP-8, as the node that calls" {
+    provide { testcurve.Slow, std.sys.Random.Fixed } {
+        let (a, b) = (key_of(KEY_A)?, key_of(KEY_B)?)
+        for packet in [joined(ACK_2), joined(ACK_3)] {
+            let l = Link.dial(a, b.public)?
+            l.once = key_of(ONCE_A)?
+            l.nonce = keys.take_32(unhex(NONCE_A))
+            l.first = joined(AUTH_2)
+            l.feed(packet)
+            assert l.next(a)? is .Some(Event.Ready)
+            l.frames.sent.update("foo")
+            let hash: [u8; 32] = [0; 32]
+            l.frames.sent.finish_into(mut hash)
+            assert std.enc.hex_32(hash) == "0c7ec6340062cc46f5e9f1e3cf86f8c8c403c5a0964f5df0ebd34a75ddc86db5"
+        }
+        let (cipher, code) = secrets(key_of(ONCE_A)?, key_of(ONCE_B)?.public, join(unhex(NONCE_B), unhex(NONCE_A)))?
+        assert std.enc.hex_32(cipher) == "80e8632c05fed6fc2a13b0f8d31a3cf645366239170ea067065aba8e28bac487"
+        assert std.enc.hex_32(code) == "2ea74ec5dae199227dff1af715362700e989d889d7a493cb0639691efb8e5f98"
+    }
+}
+
+/// The text of what went wrong, or nothing
+priv fn trouble(mut l: Link, own: keys.Key) -> str needs { keys.Curve, std.sys.Random } {
+    try {
+        let _ = l.next(own)?
+        ""
+    } catch { Bad { why } => why }
+}
+
+test "handshakes that are refused" {
+    provide { testcurve.Slow, std.sys.Random.Fixed } {
+        let (a, b) = (key_of(KEY_A)?, key_of(KEY_B)?)
+        let packet = joined(AUTH_2)
+        let l = Link.accept()?
+        // The old form has no size in front, so its key is taken for one, and more bytes have to come.
+        l.feed(joined(AUTH_OLD))
+        assert trouble(mut l, b) == ""
+        l.feed(joined(AUTH_OLD))
+        l.feed(joined(AUTH_OLD))
+        l.feed(joined(AUTH_OLD))
+        assert trouble(mut l, b) == "a handshake for another key"
+        for at in [0u64, 1, 2, 50, 66, 90, packet.len() - 1] {
+            let changed = packet.clone()
+            changed[at] = changed[at] ^ 0x10
+            // A node that says it will send more has to send it. After that the code is wrong.
+            for _ in 0..2048 { changed.push(0) }
+            let l = Link.accept()?
+            l.feed(changed)
+            assert trouble(mut l, b) != ""
+            assert !l.is_open()
+        }
+        let l = Link.accept()?
+        l.feed(packet)
+        assert trouble(mut l, a) == "a handshake for another key"
+        let l = Link.accept()?
+        assert (try { l.send(0, [])?; false } catch { Bad { .. } => true })
+        let l = Link.accept()?
+        l.feed([0xff, 0xff])
+        assert trouble(mut l, b) == "a handshake of a wrong size"
+    }
+}
+
+/// Two links that have shaken hands, the first as the one that called
+priv fn pair(a: keys.Key, b: keys.Key) -> (Link, Link) needs { keys.Curve, std.sys.Random } fails { Bad } {
+    let (one, two) = (Link.dial(a, b.public)?, Link.accept()?)
+    two.feed(one.going)
+    one.going.clear()
+    let _ = two.next(b)?
+    one.feed(two.going)
+    two.going.clear()
+    let _ = one.next(a)?;
+    (move one, move two)
+}
+
+test "two links exchange messages of many sizes, in pieces of any size" {
+    provide { testcurve.Slow, std.sys.Random.Fixed } {
+        let (a, b) = (key_of(KEY_A)?, key_of(KEY_B)?)
+        let (one, two) = pair(a, b)?
+        assert one.is_open() && two.is_open()
+        assert two.other.get()? == a.public
+        let seed: u64 = 1
+        for round in 0..40 {
+            if round == 8 {
+                one.is_packed = true
+                two.is_packed = true
+                two.most = 100_000
+            }
+            let body: Vec<u8> = []
+            let size = if round < 8 { next(mut seed) % 2048 } else { next(mut seed) % 100_000 }
+            for i in 0..size { body.push(if round % 3 == 0 { (next(mut seed) & 0xff).to_u8() } else { (i / 100 & 0xff).to_u8() }) }
+            one.send(round * 7, body)?
+            let going = one.going.clone()
+            one.going.clear()
+            let at: u64 = 0
+            let found = false
+            while at < going.len() {
+                let end = std.num.min(at + 1 + next(mut seed) % 20_000, going.len())
+                two.feed(going[at..end])
+                at = end
+                match two.next(b)? {
+                    .Some(Event.Message { id, body: got }) => {
+                        assert at == going.len() && id == round * 7 && got == body
+                        found = true
+                    },
+                    .Some(Event.Ready) => { assert false },
+                    .None => { assert at < going.len() },
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "a changed frame, a frame twice, and too long ones" {
+    provide { testcurve.Slow, std.sys.Random.Fixed } {
+        let (a, b) = (key_of(KEY_A)?, key_of(KEY_B)?)
+        for at in [0u64, 3, 15, 16, 31, 32, 40, 47, 48, 63] {
+            let (one, two) = pair(a, b)?
+            one.send(2, [1, 2, 3])?
+            assert one.going.len() == 64
+            one.going[at] = one.going[at] ^ 1
+            two.feed(one.going)
+            assert trouble(mut two, b).starts_with("a wrong code of a ")
+        }
+        let (one, two) = pair(a, b)?
+        one.send(2, [1, 2, 3])?
+        two.feed(one.going)
+        assert trouble(mut two, b) == ""
+        two.feed(one.going)
+        assert trouble(mut two, b) == "a wrong code of a head"
+        let zeros: Vec<u8> = Vec.filled(5000, 0)
+        // The head alone is enough to refuse a long frame.
+        let (one, two) = pair(a, b)?
+        one.send(2, zeros)?
+        two.feed(one.going[..32])
+        assert trouble(mut two, b) == "a frame of a wrong size"
+        // Packed, the same is short, but it says how long it will be.
+        let (one, two) = pair(a, b)?
+        one.is_packed = true
+        two.is_packed = true
+        one.send(2, zeros)?
+        assert one.going.len() < 1000
+        two.feed(one.going)
+        assert trouble(mut two, b) == "too long a message"
+        let (one, two) = pair(a, b)?
+        two.is_packed = true
+        one.send(2, [5, 0xff, 0xff, 0xff])?
+        two.feed(one.going)
+        assert trouble(mut two, b) == "not snappy"
+    }
+}
+
+test "Hello of EIP-8, and the same again" {
+    let h = Hello.decode(joined(HELLO_BYTES))?
+    assert h.version == 55 && h.port == 9999 && h.capabilities.len() == 2
+    assert h.client == std.bytes.of_str("kneth/v0.91/plan9")
+    assert h.capabilities[0].name == std.bytes.of_str("eth") && h.capabilities[0].version == 61
+    let again = Hello.decode(h.encode())?
+    assert again.encode() == h.encode() && again.public == h.public
+}
+
+test "shared protocols" {
+    let offers = [
+        Offer { protocol: .Eth, version: 69, count: 18 }, Offer { protocol: .Eth, version: 70, count: 18 },
+        Offer { protocol: .Snap, version: 1, count: 8 },
+    ]
+    let eth = std.bytes.of_str("eth")
+    let snap = std.bytes.of_str("snap")
+    let theirs: Vec<Capability> = [
+        Capability { name: snap.clone(), version: 1 }, Capability { name: eth.clone(), version: 68 },
+        Capability { name: eth.clone(), version: 70 }, Capability { name: eth.clone(), version: 69 },
+        Capability { name: std.bytes.of_str("les"), version: 4 },
+    ]
+    let lanes = shared_lanes(offers, theirs)
+    assert lanes.len() == 2
+    assert lanes[0].protocol == .Eth && lanes[0].version == 70 && lanes[0].at == 16
+    assert lanes[1].protocol == .Snap && lanes[1].at == 34
+    assert shared_lanes(offers, [Capability { name: move eth, version: 68 }]).is_empty()
+    let only = shared_lanes(offers, [Capability { name: move snap, version: 1 }])
+    assert only.len() == 1 && only[0].at == 16
+}
+
+test "reasons to disconnect" {
+    for n in 0..12 { assert Reason.decode(Reason.from_number(n).encode()) == Reason.from_number(n) }
+    assert Reason.decode([4]) == .TooMany
+    assert Reason.decode([]) == .Requested
+    assert Reason.decode([0xc0]) == .Requested
+    assert Reason.decode([0xc1, 0xc0]) == .Other
+    assert Reason.decode([0xc9, 1]) == .Other
+}
+
+test "the record of the devp2p repository" {
+    provide { testcurve.Slow } {
+        let text = "enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZuOh8R33Ls8RRcy5wBgmlkgnY0gmlwhH8AAAGJc2VjcDI1NmsxoQPKY0yuDUmstAHYpMa2_oxVtw0RW_QAdpzBQA8yWM0xOIN1ZHCCdl8"
+        let r = Record.parse(text)?
+        let key = key_of(KEY_B)?
+        assert r.number == 1 && r.public == key.public
+        assert std.enc.hex_32(id_of(r.public)) == "a448f24c6d18e575453db13171562b71999873db5b286df957af199ec94617f7"
+        let at = r.endpoint().get()?
+        assert at == Endpoint { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), udp: 30303, tcp: 0 }
+        assert r.text() == text
+        // Signatures have no random part, so signing the same again gives the same.
+        assert Record.sign(key, 1, at, .None).get()?.text() == text
+        let bytes = r.encode()
+        for at in 0..bytes.len() {
+            let changed = bytes.clone()
+            changed[at] = changed[at] ^ 1
+            assert (try { let _ = Record.decode(changed)?; false } catch { Bad { .. } => true })
+        }
+    }
+}
+
+test "a record with a fork identifier and IPv6" {
+    provide { testcurve.Slow } {
+        let key = key_of(KEY_A)?
+        let ip = std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST)
+        let fork = ForkId { hash: 0x0102_0304, next: 0 }
+        let r = Record.sign(key, 7, Endpoint { ip, udp: 1, tcp: 65535 }, .Some(fork)).get()?
+        let again = Record.decode(r.encode())?
+        assert again.endpoint().get()? == Endpoint { ip, udp: 1, tcp: 65535 }
+        assert again.fork().get()? == fork
+        assert again.text() == r.text()
+    }
+}
+
+test "fork identifiers of the public chains" {
+    let main = keys.take_32(unhex("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"))
+    let blocks: [u64; 15] = [
+        1_150_000, 1_920_000, 2_463_000, 2_675_000, 2_675_000, 4_370_000, 7_280_000, 7_280_000, 9_069_000, 9_200_000,
+        12_244_000, 12_965_000, 13_773_000, 15_050_000, 15_050_000,
+    ]
+    let times: [u64; 7] = [
+        1_681_338_455, 1_710_338_135, 1_746_612_311, 1_764_798_551, 1_765_290_071, 1_767_747_671, 0x6b58_b057,
+    ]
+    let forks = Forks.new(main, 1_438_269_973, blocks, times)
+    for it in MAINNET_IDS { assert forks.id(it.block, it.time) == it.id }
+    for it in NEW_CASES { assert forks.accepts(it.block, it.time, it.id) == it.is_fine }
+    let old = Forks.new(main, 1_438_269_973, blocks, [])
+    for it in OLD_CASES { assert old.accepts(it.block, it.time, it.id) == it.is_fine }
+    let sepolia = keys.take_32(unhex("25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9"))
+    let forks = Forks.new(sepolia, 1_633_267_481, [0, 1_735_371], [
+        1_677_557_088, 1_706_655_072, 1_741_159_776, 1_760_427_360, 1_761_017_184, 1_761_607_008, 1_791_294_816,
+    ])
+    for it in SEPOLIA_IDS { assert forks.id(it.block, it.time) == it.id }
+    let hoodi = keys.take_32(unhex("bbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b"))
+    let forks = Forks.new(hoodi, 1_742_212_800, [0], [
+        0, 0, 1_742_999_832, 1_761_677_592, 1_762_365_720, 1_762_955_544, 1_797_361_944,
+    ])
+    for it in HOODI_IDS { assert forks.id(it.block, it.time) == it.id }
+}
+
+test "forks at the time of the first block don't count" {
+    let zero: [u8; 32] = [0; 32]
+    let time: u64 = 1_690_475_657
+    let first = std.hash.crc32(zero)
+    for shanghai in [time - 1, time, time + 1] {
+        let id = Forks.new(zero, time, [], [shanghai, if shanghai == time + 1 { time + 2 } else { time + 1 }]).id(0, time)
+        assert id == ForkId { hash: first, next: time + 1 }
+    }
+}
+
+test "fork identifiers as bytes" {
+    let all = [ForkId { hash: 0, next: 0 }, ForkId { hash: 0xdead_beef, next: 0xbadd_cafe }, ForkId { hash: 0xffff_ffff, next: 0xffff_ffff_ffff_ffff }]
+    let wanted = ["c6840000000080", "ca84deadbeef84baddcafe", "ce84ffffffff88ffffffffffffffff"]
+    for i in 0..3 {
+        let out: Vec<u8> = []
+        all[i].push_to(mut out)
+        assert std.enc.hex_str(out) == wanted[i]
+        let list = as_list(out)
+        let l = List.open(list)?
+        assert ForkId.read(mut l)? == all[i]
+    }
+}
+
+test "the packets of EIP-8" {
+    provide { testcurve.Slow } {
+        let key = key_of(KEY_B)?
+        let local = std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+        let it = Received.decode(joined(PING_BYTES))?
+        let .Ping { to, from, until, .. } = it.packet else { assert false }
+        assert it.public == key.public && until == 1136239445
+        assert from == Endpoint { ip: local, udp: 3322, tcp: 5544 }
+        assert to == Endpoint { ip: std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST), udp: 2222, tcp: 3333 }
+        let it = Received.decode(joined(PING_555_BYTES))?
+        let .Ping { to, from, until, .. } = it.packet else { assert false }
+        assert it.public == key.public && until == 1136239445 && from.udp == 3322 && to.tcp == 33338
+        assert from.ip.text() == "2001:db8:3c4d:15::abcd:ef12"
+        let it = Received.decode(joined(PONG_BYTES))?
+        let .Pong { ping, until, .. } = it.packet else { assert false }
+        assert it.public == key.public && until == 1136239445
+        assert std.enc.hex_32(ping) == "fbc914b16819237dcd8801d7e53f69e9719adecb3cc0e790c57e91ca4461c954"
+        let it = Received.decode(joined(FIND_BYTES))?
+        let .FindNode { target, until } = it.packet else { assert false }
+        assert it.public == key.public && until == 1136239445 && target == key.public
+        let it = Received.decode(joined(NEIGHBORS_BYTES))?
+        let .Neighbors { nodes, until } = it.packet else { assert false }
+        assert it.public == key.public && until == 1136239445 && nodes.len() == 4
+        assert nodes[0].at.udp == 4444 && nodes[0].at.tcp == 4445 && nodes[0].at.ip.text() == "99.33.22.55"
+        assert nodes[2].at.ip.text() == "2001:db8:3c4d:15::abcd:ef12" && nodes[3].at.tcp == 1000
+    }
+}
+
+test "packets there and back, and broken ones" {
+    provide { testcurve.Slow } {
+        let key = key_of(KEY_A)?
+        let at = Endpoint { ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), udp: 1, tcp: 2 }
+        let nodes: Vec<Neighbor> = []
+        for _ in 0..MOST_NEIGHBORS { nodes.push(Neighbor { at, public: key.public }) }
+        let all: Vec<Packet> = [
+            Packet.Ping { to: at, from: at, until: 5, number: 6 }, Packet.Pong { to: at, ping: [7; 32], until: 5, number: 6 },
+            Packet.FindNode { target: key.public, until: 5 }, Packet.Neighbors { nodes: move nodes, until: 5 },
+            Packet.AskRecord { until: 5 }, Packet.GiveRecord { ask: [7; 32], record: [0xc0] },
+        ]
+        for it in all {
+            let bytes = it.sign(key).get()?
+            let got = Received.decode(bytes)?
+            assert got.public == key.public && got.hash == keys.take_32(bytes)
+            assert got.packet.kind() == it.kind() && content_of(got.packet) == content_of(it)
+            for size in [0u64, 50, 98, bytes.len() - 1] {
+                assert (try { let _ = Received.decode(bytes[..size])?; false } catch { Bad { .. } => true })
+            }
+            bytes[40] = bytes[40] ^ 1
+            assert (try { let _ = Received.decode(bytes)?; false } catch { Bad { .. } => true })
+        }
+    }
+}
+
+test "RLP of numbers and strings, there and back" {
+    let seed: u64 = 9
+    for round in 0..200 {
+        let n = next(mut seed) >> next(mut seed) % 64
+        let bytes: Vec<u8> = []
+        for _ in 0..next(mut seed) % 300 { bytes.push((next(mut seed) & 0xff).to_u8()) }
+        if round < 3 { bytes = Vec.filled(round, 5) }
+        let items: Vec<u8> = []
+        push_number(mut items, n)
+        push_string(mut items, bytes)
+        push_flag(mut items, round % 2 == 0)
+        push_hashes(mut items, [[1; 32], [2; 32]])
+        push_strings(mut items, [bytes.clone(), []])
+        let list = as_list(items)
+        let l = List.open(list)?
+        assert l.count(5)? == 5
+        assert l.number()? == n
+        assert std.slice.to_vec(l.string(300)?) == bytes
+        assert l.flag()? == (round % 2 == 0)
+        let hashes = l.hashes(2)?
+        assert hashes.len() == 2 && hashes[1] == [2; 32]
+        let strings = l.strings(2, 300)?
+        assert strings[0] == bytes && strings[1].is_empty()
+        l.close()?
+        // Reading never goes beyond the end, whatever the bytes are.
+        let at = next(mut seed) % list.len()
+        list[at] = (next(mut seed) & 0xff).to_u8()
+        let is_broken = try {
+            let l = List.open(list)?
+            while !l.is_done() { l.skip()? }
+            false
+        } catch { Bad { .. } => true }
+        assert is_broken || list[0] >= 0xc0
+    }
+}

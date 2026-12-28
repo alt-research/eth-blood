@@ -1,0 +1,203 @@
+/// Node records (EIP-778): what a node says about itself, signed with its key
+namespace wire
+
+pub const MOST_RECORD: u64 = 300
+
+/// A name and its value, which is RLP
+pub struct Entry { pub name: Vec<u8>, pub value: Vec<u8> }
+
+pub struct Record {
+    /// It grows with every change.
+    pub number: u64
+    /// Sorted by name
+    pub entries: Vec<Entry>
+    pub signature: [u8; 64]
+    /// The key that signed it
+    pub public: [u8; 64]
+}
+
+/// A node's number in discovery and in records: the hash of its key
+pub fn id_of(public: [u8; 64]) -> [u8; 32] { std.crypto.keccak256(public) }
+
+/// An address and the ports for discovery and for connections
+@derive(Copy, Eq, Show)
+pub struct Endpoint { pub ip: std.sys.IpAddr, pub udp: u16, pub tcp: u16 }
+
+priv fn content(number: u64, entries: Vec<Entry>) -> Vec<u8> {
+    let items: Vec<u8> = []
+    push_number(mut items, number)
+    for it in entries {
+        push_string(mut items, it.name)
+        items.append_copy(it.value)
+    }
+    items
+}
+
+pub fn Record.encode(r: Record) -> Vec<u8> {
+    let items: Vec<u8> = []
+    push_string(mut items, r.signature)
+    items.append_copy(content(r.number, r.entries))
+    as_list(items)
+}
+
+/// The record in text form, as people pass it on
+pub fn Record.text(r: Record) -> str {
+    let out = "enr:"
+    let bytes = r.encode()
+    std.enc.push_base64(mut out, bytes, bytes.len(), .UrlNoPad)
+    out
+}
+
+pub fn Record.get(r: Record, name: str) -> Option<Vec<u8>> {
+    let wanted = std.bytes.of_str(name)
+    for it in r.entries {
+        if it.name == wanted { return .Some(it.value.clone()) }
+    }
+    .None
+}
+
+/// The string under a name, if it isn't longer than `most`
+priv fn Record.string(r: Record, name: str, most: u64) -> Option<Vec<u8>> {
+    let .Some(value) = r.get(name) else { return .None }
+    // `value` is exactly one item, so this has one as well.
+    let list = as_list(value)
+    try {
+        let l = List.open(list)?
+        Option.Some(std.slice.to_vec(l.string(most)?))
+    } catch { Bad { .. } => .None }
+}
+
+priv fn Record.port(r: Record, name: str) -> u16 {
+    let bytes = r.string(name, 2) ?? []
+    let n: u64 = 0
+    for byte in bytes { n = n << 8 | byte.to_u64() }
+    n.to_u16()
+}
+
+/// Where the node can be reached, preferably by IPv4
+pub fn Record.endpoint(r: Record) -> Option<Endpoint> {
+    if r.string("ip", 4) is .Some(bytes) {
+        if address_of(bytes) is .Some(ip) { return .Some(Endpoint { ip, udp: r.port("udp"), tcp: r.port("tcp") }) }
+    }
+    if r.string("ip6", 16) is .Some(bytes) {
+        let .Some(ip) = address_of(bytes) else { return .None }
+        let (udp, tcp) = (r.port("udp6"), r.port("tcp6"))
+        return .Some(Endpoint {
+            ip, udp: if udp == 0 { r.port("udp") } else { udp }, tcp: if tcp == 0 { r.port("tcp") } else { tcp },
+        })
+    }
+    .None
+}
+
+/// An address of 4 or 16 bytes
+pub fn address_of(bytes: [u8]) -> Option<std.sys.IpAddr> {
+    if bytes.len() == 4 {
+        return .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([bytes[0], bytes[1], bytes[2], bytes[3]])))
+    }
+    if bytes.len() != 16 { return .None }
+    .Some(std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(first_16(bytes))))
+}
+
+pub fn address_bytes(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip {
+        .V4(v4) => std.slice.to_vec(v4.octets()),
+        .V6(v6) => std.slice.to_vec(v6.octets()),
+    }
+}
+
+/// The fork identifier that nodes of `eth` add: a list with a list
+pub fn Record.fork(r: Record) -> Option<ForkId> {
+    let .Some(value) = r.get("eth") else { return .None }
+    try {
+        let l = List.open(value)?
+        Option.Some(ForkId.read(mut l)?)
+    } catch { Bad { .. } => .None }
+}
+
+/// A record of this node
+pub fn Record.sign(key: keys.Key, number: u64, at: Endpoint, fork: Option<ForkId>) -> Option<Record> needs { keys.Curve } {
+    let entries: Vec<Entry> = []
+    if fork is .Some(id) {
+        let inner: Vec<u8> = []
+        id.push_to(mut inner)
+        entries.push(Entry { name: std.bytes.of_str("eth"), value: as_list(inner) })
+    }
+    entries.push(entry("id", std.bytes.of_str("v4")))
+    let is_long = at.ip is .V6(_)
+    let address = address_bytes(at.ip)
+    entries.push(entry(if is_long { "ip6" } else { "ip" }, address))
+    entries.push(entry("secp256k1", std.slice.to_vec(keys.shorten(key.public))))
+    if at.tcp != 0 { entries.push(port_entry(if is_long { "tcp6" } else { "tcp" }, at.tcp)) }
+    if at.udp != 0 { entries.push(port_entry(if is_long { "udp6" } else { "udp" }, at.udp)) }
+    let .Some(signature) = key.sign(std.crypto.keccak256(as_list(content(number, entries)))) else { return .None }
+    .Some(Record { number, entries: move entries, signature: keys.take_64(signature), public: key.public })
+}
+
+priv fn entry(name: str, bytes: Vec<u8>) -> Entry {
+    let value: Vec<u8> = []
+    push_string(mut value, bytes)
+    Entry { name: std.bytes.of_str(name), value: move value }
+}
+
+priv fn port_entry(name: str, port: u16) -> Entry {
+    let value: Vec<u8> = []
+    push_number(mut value, port.to_u64())
+    Entry { name: std.bytes.of_str(name), value: move value }
+}
+
+/// Reads a record and checks its signature. Other schemes than "v4" are refused.
+pub fn Record.decode(bytes: [u8]) -> Record needs { keys.Curve } fails { Bad } {
+    if bytes.len() > MOST_RECORD { fail Bad { why: "too long a record" } }
+    let l = List.open(bytes)?
+    let signature = keys.take_64(l.exactly(64)?)
+    let signed = as_list(l.rest())
+    let number = l.number()?
+    let entries: Vec<Entry> = []
+    while !l.is_done() {
+        let name = std.slice.to_vec(l.string(MOST_RECORD)?)
+        let value = std.slice.to_vec(l.raw()?)
+        let count = entries.len()
+        if count > 0 && !is_before(entries[count - 1].name, name) { fail Bad { why: "a record that isn't sorted" } }
+        entries.push(Entry { name: move name, value: move value })
+    }
+    let r = Record { number, entries: move entries, signature, public: [0; 64] }
+    if (r.string("id", 8) ?? []) != std.bytes.of_str("v4") { fail Bad { why: "a record of an unknown kind" } }
+    let .Some(public) = keys.expand(r.string("secp256k1", 33) ?? []) else { fail Bad { why: "a record without a key" } }
+    if !is_signed(std.crypto.keccak256(signed), signature, public) { fail Bad { why: "a wrong signature" } }
+    r.public = public
+    r
+}
+
+pub fn Record.parse(text: str) -> Record needs { keys.Curve } fails { Bad } {
+    if !text.starts_with("enr:") || text.len() > 4 + 2 * MOST_RECORD { fail Bad { why: "not a record" } }
+    let all = std.bytes.of_str(text)
+    let bytes = try { std.enc.base64_decode_vec(all[4..], .UrlNoPad)? } catch { _ => fail Bad { why: "not a record" } }
+    Record.decode(bytes)?
+}
+
+/// Whether a signature without its last byte is by this key. That byte says which of two keys it is, so both are tried.
+/// s has to be in the lower half.
+pub fn is_signed(hash: [u8; 32], signature: [u8; 64], public: [u8; 64]) -> bool needs { keys.Curve } {
+    if is_before(HALF_ORDER, signature[32..]) { return false }
+    let whole: [u8; 65] = [0; 65]
+    for i in 0..64 { whole[i] = signature[i] }
+    for last in 0..2 {
+        whole[64] = last.to_u8()
+        if keys.Curve.recover(hash, whole) is .Some(it) { if it == public { return true } }
+    }
+    false
+}
+
+/// Half of the order of the curve's group
+priv const HALF_ORDER: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+]
+
+/// Whether a comes before b in the order of bytes
+priv fn is_before(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}

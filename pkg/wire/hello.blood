@@ -1,0 +1,135 @@
+/// The first message on a connection, and which protocols two nodes then share
+namespace wire
+
+pub const HELLO: u64 = 0
+pub const DISCONNECT: u64 = 1
+pub const PING: u64 = 2
+pub const PONG: u64 = 3
+/// Where the messages of the first protocol start
+pub const FIRST: u64 = 16
+
+/// A protocol and one version of it
+pub struct Capability { pub name: Vec<u8>, pub version: u64 }
+
+pub struct Hello {
+    pub version: u64
+    /// What the other node calls itself, which may be anything
+    pub client: Vec<u8>
+    pub capabilities: Vec<Capability>
+    pub port: u64
+    pub public: [u8; 64]
+}
+
+/// More than anybody offers
+priv const MOST_CAPABILITIES: u64 = 64
+
+pub fn Hello.encode(h: Hello) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for it in h.capabilities {
+        let pair: Vec<u8> = []
+        push_string(mut pair, it.name)
+        push_number(mut pair, it.version)
+        push_list(mut all, pair)
+    }
+    let items: Vec<u8> = []
+    push_number(mut items, h.version)
+    push_string(mut items, h.client)
+    push_list(mut items, all)
+    push_number(mut items, h.port)
+    push_string(mut items, h.public)
+    as_list(items)
+}
+
+/// Items after the known ones are fine, by EIP-8.
+pub fn Hello.decode(bytes: [u8]) -> Hello fails { Bad } {
+    let l = List.open_start(bytes)?
+    let version = l.number()?
+    let client = std.slice.to_vec(l.string(1024)?)
+    let all = l.list()?
+    let _ = all.count(MOST_CAPABILITIES)?
+    let capabilities: Vec<Capability> = []
+    while !all.is_done() {
+        let pair = all.list()?
+        capabilities.push(Capability { name: std.slice.to_vec(pair.string(64)?), version: pair.number()? })
+    }
+    let port = l.number()?
+    let public = keys.take_64(l.exactly(64)?)
+    Hello { version, client: move client, capabilities: move capabilities, port, public }
+}
+
+/// The protocols that this node speaks, in the order of their names
+@derive(Copy, Eq, Show)
+pub enum Protocol { Eth, Snap }
+
+pub fn Protocol.name(p: Protocol) -> str {
+    match p { .Eth => "eth", .Snap => "snap" }
+}
+
+/// A version of a protocol that this node speaks, and how many kinds of messages it has
+@derive(Copy)
+pub struct Offer { pub protocol: Protocol, pub version: u64, pub count: u64 }
+
+/// A protocol that both nodes speak, and the number of its first message
+@derive(Copy)
+pub struct Lane { pub protocol: Protocol, pub version: u64, pub at: u64, pub count: u64 }
+
+/// The highest version of each protocol that both have. All nodes put them in the order of their names, one after the
+/// other, so both sides arrive at the same numbers. `offers` has to be in this order too.
+pub fn shared_lanes(offers: [Offer], theirs: Vec<Capability>) -> Vec<Lane> {
+    let out: Vec<Lane> = []
+    let at = FIRST
+    for offer in offers {
+        let name = std.bytes.of_str(offer.protocol.name())
+        let is_known = theirs.any { it => it.version == offer.version && it.name == name }
+        if !is_known { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].protocol == offer.protocol {
+            // The offers have rising versions, so this one is better.
+            at = out[last - 1].at
+            out.truncate(last - 1)
+        }
+        out.push(Lane { protocol: offer.protocol, version: offer.version, at, count: offer.count })
+        at += offer.count
+    }
+    out
+}
+
+/// Why a connection ends
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Requested, Network, Breach, Useless, TooMany, Already, Version, NoIdentity, Leaving, Unexpected,
+    /// The other node is this one.
+    Own,
+    Timeout, Other,
+}
+
+pub fn Reason.number(r: Reason) -> u64 {
+    match r {
+        .Requested => 0, .Network => 1, .Breach => 2, .Useless => 3, .TooMany => 4, .Already => 5, .Version => 6,
+        .NoIdentity => 7, .Leaving => 8, .Unexpected => 9, .Own => 10, .Timeout => 11, .Other => 16,
+    }
+}
+
+pub fn Reason.from_number(n: u64) -> Reason {
+    match n {
+        0 => .Requested, 1 => .Network, 2 => .Breach, 3 => .Useless, 4 => .TooMany, 5 => .Already, 6 => .Version,
+        7 => .NoIdentity, 8 => .Leaving, 9 => .Unexpected, 10 => .Own, 11 => .Timeout, _ => .Other,
+    }
+}
+
+pub fn Reason.encode(r: Reason) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_number(mut out, r.number())
+    as_list(out)
+}
+
+/// Some nodes send the number without a list, and some send nothing.
+pub fn Reason.decode(bytes: [u8]) -> Reason {
+    if bytes.is_empty() { return .Requested }
+    let whole = std.slice.to_vec(bytes)
+    if bytes[0] < 0xc0 { whole = as_list(bytes) }
+    try {
+        let l = List.open_start(whole)?
+        if l.is_done() { Reason.Requested } else { Reason.from_number(l.number()?) }
+    } catch { Bad { .. } => Reason.Other }
+}

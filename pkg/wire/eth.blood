@@ -1,0 +1,261 @@
+/// The messages of `eth` in versions 69 to 71. Headers, bodies, receipts and transactions stay RLP here: whoever asked
+/// knows best what to do with them.
+namespace wire
+
+pub const STATUS: u64 = 0
+pub const TRANSACTIONS: u64 = 2
+pub const GET_HEADERS: u64 = 3
+pub const HEADERS: u64 = 4
+pub const GET_BODIES: u64 = 5
+pub const BODIES: u64 = 6
+pub const ANNOUNCED: u64 = 8
+pub const GET_POOLED: u64 = 9
+pub const POOLED: u64 = 10
+pub const GET_RECEIPTS: u64 = 15
+pub const RECEIPTS: u64 = 16
+pub const RANGE: u64 = 17
+/// These two came with version 71.
+pub const GET_ACCESS_LISTS: u64 = 18
+pub const ACCESS_LISTS: u64 = 19
+
+/// More items than this in one message are too many, whatever it is.
+pub const MOST_LISTED: u64 = 65_536
+/// How many transactions one message may announce
+pub const MOST_ANNOUNCED: u64 = 4096
+/// How many things one message may ask for by their hashes
+pub const MOST_WANTED: u64 = 1024
+
+/// What this node can speak, in the order that `shared_lanes` wants
+pub const OFFERS: [Offer; 4] = [
+    Offer { protocol: .Eth, version: 69, count: 18 }, Offer { protocol: .Eth, version: 70, count: 18 },
+    Offer { protocol: .Eth, version: 71, count: 20 }, Offer { protocol: .Snap, version: 1, count: 8 },
+]
+
+/// The blocks that a node has, and the hash of the last one
+@derive(Copy, Eq, Show)
+pub struct Range { pub earliest: u64, pub latest: u64, pub hash: [u8; 32] }
+
+/// What both nodes say first: which chain they are on, and which part of it they have
+@derive(Copy, Eq, Show)
+pub struct Status { pub network: u64, pub first_block: [u8; 32], pub fork: ForkId, pub range: Range }
+
+priv fn Range.push_to(r: Range, mut items: Vec<u8>) {
+    push_number(mut items, r.earliest)
+    push_number(mut items, r.latest)
+    push_string(mut items, r.hash)
+}
+
+priv fn read_range(mut l: List) -> Range fails { Bad } {
+    let r = Range { earliest: l.number()?, latest: l.number()?, hash: l.hash()? }
+    if r.earliest > r.latest || r.hash == [0; 32] { fail Bad { why: "a range of blocks that can't be" } }
+    r
+}
+
+pub fn Range.encode(r: Range) -> Vec<u8> {
+    let items: Vec<u8> = []
+    r.push_to(mut items)
+    as_list(items)
+}
+
+pub fn Range.decode(body: [u8]) -> Range fails { Bad } {
+    let l = List.open(body)?
+    let r = read_range(mut l)?
+    l.close()?
+    r
+}
+
+pub fn Status.encode(s: Status, version: u64) -> Vec<u8> {
+    let items: Vec<u8> = []
+    push_number(mut items, version)
+    push_number(mut items, s.network)
+    push_string(mut items, s.first_block)
+    s.fork.push_to(mut items)
+    s.range.push_to(mut items)
+    as_list(items)
+}
+
+pub fn Status.decode(body: [u8], version: u64) -> Status fails { Bad } {
+    let l = List.open(body)?
+    if l.number()? != version { fail Bad { why: "a status of another version" } }
+    let (network, first_block) = (l.number()?, l.hash()?)
+    let fork = ForkId.read(mut l)?
+    let range = read_range(mut l)?
+    l.close()?
+    Status { network, first_block, fork, range }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Start { Number(u64), Hash([u8; 32]) }
+
+@derive(Copy, Eq, Show)
+pub struct GetHeaders { pub id: u64, pub start: Start, pub limit: u64, pub skip: u64, pub is_reverse: bool }
+
+pub fn GetHeaders.encode(g: GetHeaders) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    match g.start {
+        .Number(n) => push_number(mut inner, n),
+        .Hash(hash) => push_string(mut inner, hash),
+    }
+    push_number(mut inner, g.limit)
+    push_number(mut inner, g.skip)
+    push_flag(mut inner, g.is_reverse)
+    let items: Vec<u8> = []
+    push_number(mut items, g.id)
+    push_list(mut items, inner)
+    as_list(items)
+}
+
+pub fn GetHeaders.decode(body: [u8]) -> GetHeaders fails { Bad } {
+    let l = List.open(body)?
+    let id = l.number()?
+    let start: Start = .Number(0)
+    let inner = l.list()?
+    let probe = inner
+    if probe.string(32)?.len() == 32 { start = .Hash(inner.hash()?) } else { start = .Number(inner.number()?) }
+    let g = GetHeaders { id, start, limit: inner.number()?, skip: inner.number()?, is_reverse: inner.flag()? }
+    inner.close()?
+    l.close()?
+    g
+}
+
+/// A question for bodies, receipts, transactions or access lists by hashes
+pub struct GetByHash {
+    pub id: u64
+    /// For receipts from version 70 on: how many of the first block's the other node has already
+    pub first: u64
+    pub hashes: Vec<[u8; 32]>
+}
+
+/// `has_first` is for receipts from version 70 on.
+pub fn GetByHash.encode(g: GetByHash, has_first: bool) -> Vec<u8> {
+    let items: Vec<u8> = []
+    push_number(mut items, g.id)
+    if has_first { push_number(mut items, g.first) }
+    push_hashes(mut items, g.hashes)
+    as_list(items)
+}
+
+pub fn GetByHash.decode(body: [u8], has_first: bool) -> GetByHash fails { Bad } {
+    let l = List.open(body)?
+    let id = l.number()?
+    let first: u64 = if has_first { l.number()? } else { 0 }
+    let hashes = l.hashes(MOST_WANTED)?
+    l.close()?
+    GetByHash { id, first, hashes: move hashes }
+}
+
+/// An answer to any question: the number of the question and a list
+pub struct Answer {
+    pub id: u64
+    /// For receipts from version 70 on: whether the last list is only a part
+    pub is_cut: bool
+    /// Each with its head
+    pub items: Vec<Vec<u8>>
+}
+
+pub fn Answer.encode(a: Answer, has_cut: bool) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    for it in a.items { inner.push_bytes(it) }
+    let items: Vec<u8> = []
+    push_number(mut items, a.id)
+    if has_cut { push_flag(mut items, a.is_cut) }
+    push_list(mut items, inner)
+    as_list(items)
+}
+
+/// Reads an answer to a question for `most` things.
+pub fn Answer.decode(body: [u8], has_cut: bool, most: u64) -> Answer fails { Bad } {
+    let l = List.open(body)?
+    let id = l.number()?
+    let is_cut = has_cut && l.flag()?
+    let items = l.raws(most)?
+    l.close()?
+    Answer { id, is_cut, items: move items }
+}
+
+/// The number of the question that an answer belongs to
+pub fn number_of(body: [u8]) -> u64 fails { Bad } {
+    let l = List.open(body)?
+    l.number()?
+}
+
+/// What a node says about a transaction that it has
+@derive(Copy, Eq, Show)
+pub struct Announced { pub kind: u8, pub size: u64, pub hash: [u8; 32] }
+
+pub fn encode_announced(all: [Announced]) -> Vec<u8> {
+    let kinds: Vec<u8> = []
+    let sizes: Vec<u8> = []
+    let hashes: Vec<[u8; 32]> = []
+    for it in all {
+        kinds.push(it.kind)
+        push_number(mut sizes, it.size)
+        hashes.push(it.hash)
+    }
+    let items: Vec<u8> = []
+    push_string(mut items, kinds)
+    push_list(mut items, sizes)
+    push_hashes(mut items, hashes)
+    as_list(items)
+}
+
+pub fn decode_announced(body: [u8]) -> Vec<Announced> fails { Bad } {
+    let l = List.open(body)?
+    let kinds = std.slice.to_vec(l.string(MOST_ANNOUNCED)?)
+    let sizes: Vec<u64> = []
+    let inner = l.list()?
+    while !inner.is_done() {
+        if sizes.len() == kinds.len() { fail Bad { why: "lists of different lengths" } }
+        sizes.push(inner.number()?)
+    }
+    let hashes = l.hashes(MOST_ANNOUNCED)?
+    l.close()?
+    if sizes.len() != kinds.len() || hashes.len() != kinds.len() { fail Bad { why: "lists of different lengths" } }
+    let out: Vec<Announced> = []
+    for i in 0..kinds.len() { out.push(Announced { kind: kinds[i], size: sizes[i], hash: hashes[i] }) }
+    out
+}
+
+/// A transaction as it is hashed: a list, or a kind and then a list. In messages the second form is a string.
+pub fn transaction_of(item: [u8]) -> Vec<u8> fails { Bad } {
+    if item.is_empty() { fail Bad { why: "no transaction" } }
+    if item[0] >= 0xc0 { return std.slice.to_vec(item) }
+    let list = as_list(item)
+    let l = List.open(list)?
+    let inner = l.string(MOST_MESSAGE)?
+    // The kind is below 128, and a list inside a string would be a second form of the same transaction.
+    if inner.len() < 2 || inner[0] >= 0x80 || inner[1] < 0xc0 { fail Bad { why: "not a transaction" } }
+    std.slice.to_vec(inner)
+}
+
+/// A transaction as an item of a message
+pub fn push_transaction(mut out: Vec<u8>, transaction: [u8]) requires transaction.len() > 0 {
+    if transaction[0] >= 0xc0 { out.push_bytes(transaction) } else { push_string(mut out, transaction) }
+}
+
+/// The hash of a transaction. One with blobs may come with them (EIP-4844), and they don't count.
+pub fn hash_of(transaction: [u8]) -> [u8; 32] fails { Bad } {
+    if transaction.is_empty() { fail Bad { why: "no transaction" } }
+    if transaction[0] != 3 { return std.crypto.keccak256(transaction) }
+    let l = List.open(transaction[1..])?
+    if !l.is_list_next() { return std.crypto.keccak256(transaction) }
+    let inner = std.slice.to_vec(l.raw()?)
+    std.crypto.keccak256(join([3], inner))
+}
+
+/// The transactions of a message that gives them unasked
+pub fn decode_transactions(body: [u8]) -> Vec<Vec<u8>> fails { Bad } {
+    let l = List.open(body)?
+    let out: Vec<Vec<u8>> = []
+    while !l.is_done() {
+        if out.len() == MOST_ANNOUNCED { fail Bad { why: "too many items" } }
+        out.push(transaction_of(l.raw()?)?)
+    }
+    out
+}
+
+pub fn encode_transactions(all: Vec<Vec<u8>>) -> Vec<u8> {
+    let items: Vec<u8> = []
+    for it in all { push_transaction(mut items, it) }
+    as_list(items)
+}

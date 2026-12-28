@@ -1,0 +1,85 @@
+/// Fork identifiers (EIP-2124): in a few bytes, which rules a node has had so far and which come next
+namespace wire
+
+@derive(Copy, Eq, Show)
+pub struct ForkId {
+    /// The checksum of the first block's hash and of all forks so far
+    pub hash: u32
+    /// The block or the time of the next fork, or 0 if none is known
+    pub next: u64
+}
+
+pub fn ForkId.push_to(f: ForkId, mut out: Vec<u8>) {
+    let items: Vec<u8> = []
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut bytes, 0, f.hash.to_u64())
+    push_string(mut items, bytes[4..])
+    push_number(mut items, f.next)
+    push_list(mut out, items)
+}
+
+/// Items after the two are fine, as in EIP-2124.
+pub fn ForkId.read(mut l: List) -> ForkId fails { Bad } {
+    let inner = l.list()?
+    ForkId { hash: std.bytes.load_u32_be(inner.exactly(4)?, 0), next: inner.number()? }
+}
+
+/// All forks of a chain, those by block and then those by time
+pub struct Forks {
+    /// The checksum after each of them, from that of the first block alone on
+    priv hashes: Vec<u32>
+    priv points: Vec<u64>
+    /// How many are by block
+    priv by_block: u64
+}
+
+/// Larger numbers are times and no blocks: this is when the first block of mainnet was made.
+priv const FIRST_TIME: u64 = 1_438_269_973
+
+/// `blocks` and `times` have to rise. Forks at or before the first block don't count, and the same point counts once.
+pub fn Forks.new(first_block: [u8; 32], first_time: u64, blocks: [u64], times: [u64]) -> Forks {
+    let f = Forks { hashes: [std.hash.crc32(first_block)], points: [], by_block: 0 }
+    for block in blocks { if block > 0 { f.add(block) } }
+    f.by_block = f.points.len()
+    for time in times { if time > first_time { f.add(time) } }
+    f
+}
+
+priv fn Forks.add(mut f: Forks, point: u64) {
+    let count = f.points.len()
+    if count > 0 && f.points[count - 1] == point { return }
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut bytes, 0, point)
+    f.hashes.push(std.hash.crc32_from(f.hashes[count], bytes))
+    f.points.push(point)
+}
+
+/// How many forks a chain with this head has passed
+priv fn Forks.passed(f: Forks, block: u64, time: u64) -> u64 {
+    for i in 0..f.points.len() {
+        if f.points[i] > (if i < f.by_block { block } else { time }) { return i }
+    }
+    f.points.len()
+}
+
+pub fn Forks.id(f: Forks, block: u64, time: u64) -> ForkId {
+    let passed = f.passed(block, time)
+    ForkId { hash: f.hashes[passed], next: if passed < f.points.len() { f.points[passed] } else { 0 } }
+}
+
+/// Whether a node with this identifier can be on the same chain
+pub fn Forks.accepts(f: Forks, block: u64, time: u64, theirs: ForkId) -> bool {
+    let passed = f.passed(block, time)
+    for i in 0..f.hashes.len() {
+        if f.hashes[i] != theirs.hash { continue }
+        // The same rules so far, unless the other node expects a fork that this chain has passed without one
+        if i == passed {
+            return theirs.next == 0 || theirs.next > block && (theirs.next <= FIRST_TIME || theirs.next > time)
+        }
+        // The other node is behind. It has to know the fork that came next.
+        if i < passed { return f.points[i] == theirs.next }
+        // It is ahead, by forks that this node knows too.
+        return true
+    }
+    false
+}

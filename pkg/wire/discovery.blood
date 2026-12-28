@@ -1,0 +1,166 @@
+/// The packets of discovery v4, with node records (EIP-868)
+namespace wire
+
+/// The longest packet
+pub const MOST_PACKET: u64 = 1280
+/// Where the content starts, after a hash, a signature and the kind
+priv const CONTENT: u64 = 98
+/// How many nodes fit an answer
+pub const MOST_NEIGHBORS: u64 = 12
+
+/// A node that somebody else knows
+@derive(Copy)
+pub struct Neighbor { pub at: Endpoint, pub public: [u8; 64] }
+
+pub enum Packet {
+    /// `number` is that of the sender's record.
+    Ping { to: Endpoint, from: Endpoint, until: u64, number: u64 },
+    Pong { to: Endpoint, ping: [u8; 32], until: u64, number: u64 },
+    FindNode { target: [u8; 64], until: u64 },
+    Neighbors { nodes: Vec<Neighbor>, until: u64 },
+    AskRecord { until: u64 },
+    GiveRecord { ask: [u8; 32], record: Vec<u8> },
+}
+
+/// A packet that has come
+pub struct Received {
+    pub packet: Packet
+    /// The sender's key
+    pub public: [u8; 64]
+    /// The packet's hash, which answers name
+    pub hash: [u8; 32]
+}
+
+priv fn Endpoint.push_to(e: Endpoint, mut items: Vec<u8>) {
+    push_string(mut items, address_bytes(e.ip))
+    push_number(mut items, e.udp.to_u64())
+    push_number(mut items, e.tcp.to_u64())
+}
+
+/// An endpoint. Nodes that don't know their address send anything here, so an address of another length is taken as none.
+priv fn Endpoint.read(mut l: List) -> Endpoint fails { Bad } {
+    let ip = address_of(l.string(16)?) ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED)
+    let (udp, tcp) = (l.number()?, if l.is_done() { 0 } else { l.number()? })
+    if udp > 0xffff || tcp > 0xffff { fail Bad { why: "a port above 65535" } }
+    Endpoint { ip, udp: udp.to_u16(), tcp: tcp.to_u16() }
+}
+
+priv fn read_endpoint(mut l: List) -> Endpoint fails { Bad } {
+    let inner = l.list()?
+    Endpoint.read(mut inner)?
+}
+
+priv fn push_endpoint(mut out: Vec<u8>, e: Endpoint) {
+    let items: Vec<u8> = []
+    e.push_to(mut items)
+    push_list(mut out, items)
+}
+
+pub fn Packet.kind(p: Packet) -> u8 {
+    match p {
+        .Ping { .. } => 1, .Pong { .. } => 2, .FindNode { .. } => 3, .Neighbors { .. } => 4, .AskRecord { .. } => 5,
+        .GiveRecord { .. } => 6,
+    }
+}
+
+priv fn content_of(p: Packet) -> Vec<u8> {
+    let items: Vec<u8> = []
+    match p {
+        .Ping { to, from, until, number } => {
+            push_number(mut items, 4)
+            push_endpoint(mut items, from)
+            push_endpoint(mut items, to)
+            push_number(mut items, until)
+            push_number(mut items, number)
+        },
+        .Pong { to, ping, until, number } => {
+            push_endpoint(mut items, to)
+            push_string(mut items, ping)
+            push_number(mut items, until)
+            push_number(mut items, number)
+        },
+        .FindNode { target, until } => {
+            push_string(mut items, target)
+            push_number(mut items, until)
+        },
+        .Neighbors { nodes, until } => {
+            let all: Vec<u8> = []
+            for node in nodes {
+                let inner: Vec<u8> = []
+                node.at.push_to(mut inner)
+                push_string(mut inner, node.public)
+                push_list(mut all, inner)
+            }
+            push_list(mut items, all)
+            push_number(mut items, until)
+        },
+        .AskRecord { until } => push_number(mut items, until),
+        .GiveRecord { ask, record } => {
+            push_string(mut items, ask)
+            items.append_copy(record)
+        },
+    }
+    as_list(items)
+}
+
+/// The packet as bytes, signed. Its hash comes first.
+pub fn Packet.sign(p: Packet, key: keys.Key) -> Option<Vec<u8>> needs { keys.Curve } {
+    let body: Vec<u8> = [p.kind()]
+    body.append_copy(content_of(p))
+    let .Some(signature) = key.sign(std.crypto.keccak256(body)) else { return .None }
+    let rest = join(signature, body)
+    let out = join(std.crypto.keccak256(rest), rest)
+    if out.len() > MOST_PACKET { .None } else { .Some(out) }
+}
+
+/// Reads a packet, and finds out whose it is. More items than known, and bytes after them, are fine by EIP-8.
+pub fn Received.decode(bytes: [u8]) -> Received needs { keys.Curve } fails { Bad } {
+    if bytes.len() <= CONTENT || bytes.len() > MOST_PACKET { fail Bad { why: "a packet of a wrong size" } }
+    let hash = std.crypto.keccak256(bytes[32..])
+    if hash != keys.take_32(bytes) { fail Bad { why: "a packet with a wrong hash" } }
+    // Reading comes first, because the signature is the most work.
+    let packet = read_packet(bytes[CONTENT - 1], List.open_start(bytes[CONTENT..])?)?
+    let signature: [u8; 65] = [0; 65]
+    for i in 0..65 { signature[i] = bytes[32 + i] }
+    let .Some(public) = keys.Curve.recover(std.crypto.keccak256(bytes[CONTENT - 1..]), signature) else {
+        fail Bad { why: "a wrong signature" }
+    }
+    Received { packet: move packet, public, hash }
+}
+
+priv fn read_packet(kind: u8, content: List) -> Packet fails { Bad } {
+    let l = content
+    match kind {
+        1 => {
+            let _ = l.number()?
+            let from = read_endpoint(mut l)?
+            let to = read_endpoint(mut l)?
+            let until = l.number()?
+            Packet.Ping { to, from, until, number: number_after(mut l) }
+        },
+        2 => {
+            let to = read_endpoint(mut l)?
+            let ping = l.hash()?
+            let until = l.number()?
+            Packet.Pong { to, ping, until, number: number_after(mut l) }
+        },
+        3 => Packet.FindNode { target: keys.take_64(l.exactly(64)?), until: l.number()? },
+        4 => {
+            let all = l.list()?
+            let nodes: Vec<Neighbor> = []
+            while !all.is_done() {
+                if nodes.len() == 16 { fail Bad { why: "too many nodes" } }
+                let inner = all.list()?
+                let at = Endpoint.read(mut inner)?
+                nodes.push(Neighbor { at, public: keys.take_64(inner.exactly(64)?) })
+            }
+            Packet.Neighbors { nodes: move nodes, until: l.number()? }
+        },
+        5 => Packet.AskRecord { until: l.number()? },
+        6 => Packet.GiveRecord { ask: l.hash()?, record: std.slice.to_vec(l.raw()?) },
+        _ => fail Bad { why: "an unknown packet" },
+    }
+}
+
+/// The number of a record, which older nodes don't send. Anything else in its place isn't an error either.
+priv fn number_after(mut l: List) -> u64 { try { l.number()? } catch { Bad { .. } => 0 } }

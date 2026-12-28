@@ -1,0 +1,94 @@
+/// The frames of RLPx: AES-256 in counter mode, with a code after each head and each body that covers everything before
+namespace wire
+
+/// How long the head of a frame is, with its code
+pub const HEAD_SIZE: u64 = 32
+
+pub struct Frames {
+    priv seal: keys.Stream
+    priv open: keys.Stream
+    priv codes: keys.Aes
+    /// Everything sent and received so far, for the codes
+    priv sent: std.crypto.Keccak256
+    priv got: std.crypto.Keccak256
+}
+
+/// `sent` and `got` are what the first codes cover.
+pub fn Frames.new(cipher: [u8; 32], code: [u8; 32], sent: [u8], got: [u8]) -> Frames {
+    let f = Frames {
+        seal: keys.Stream.new(cipher, [0; 16]), open: keys.Stream.new(cipher, [0; 16]), codes: keys.Aes.new(code),
+        sent: std.crypto.Keccak256.new(), got: std.crypto.Keccak256.new(),
+    }
+    f.sent.update(sent)
+    f.got.update(got)
+    f
+}
+
+priv fn digest(state: std.crypto.Keccak256) -> [u8; 16] {
+    let all: [u8; 32] = [0; 32]
+    state.finish_into(mut all)
+    first_16(all)
+}
+
+priv fn first_16(bytes: [u8]) -> [u8; 16] requires bytes.len() >= 16 {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = bytes[i] }
+    out
+}
+
+/// Mixes 16 bytes into a state and answers the code that follows.
+priv fn mix(mut state: std.crypto.Keccak256, codes: keys.Aes, bytes: [u8; 16]) -> [u8; 16] {
+    let seed = codes.encrypt(digest(state))
+    for i in 0..16 { seed[i] = seed[i] ^ bytes[i] }
+    state.update(seed)
+    digest(state)
+}
+
+/// How many bytes a body takes, with zeros up to the next 16 and its code
+pub fn body_size(size: u64) -> u64 requires size < 0x100_0000 { (size + 15) / 16 * 16 + 16 }
+
+/// Adds a frame to `out` that has the number of a message and its content.
+pub fn Frames.push(mut f: Frames, id: u64, body: [u8], mut out: Vec<u8>) requires body.len() < 0xff_fff0 {
+    let number: Vec<u8> = []
+    push_number(mut number, id)
+    let size = number.len() + body.len()
+    let head: [u8; 16] = [0; 16]
+    head[0] = (size >> 16).to_u8()
+    head[1] = (size >> 8 & 0xff).to_u8()
+    head[2] = (size & 0xff).to_u8()
+    // A list of two zeros, which nobody reads any more
+    head[3] = 0xc2
+    head[4] = 0x80
+    head[5] = 0x80
+    f.seal.apply(mut head)
+    out.push_bytes(head)
+    out.push_bytes(mix(mut f.sent, f.codes, head))
+    let from = out.len()
+    out.push_bytes(number)
+    out.push_bytes(body)
+    while (out.len() - from) % 16 != 0 { out.push(0) }
+    f.seal.apply(mut out[from..])
+    f.sent.update(out[from..])
+    out.push_bytes(mix(mut f.sent, f.codes, digest(f.sent)))
+}
+
+/// How long the content of the frame is that starts with this head
+pub fn Frames.open_head(mut f: Frames, bytes: [u8]) -> u64 fails { Bad } requires bytes.len() == HEAD_SIZE {
+    let head = first_16(bytes)
+    if !std.crypto.ct_eq(mix(mut f.got, f.codes, head), bytes[16..]) { fail Bad { why: "a wrong code of a head" } }
+    f.open.apply(mut head)
+    head[0].to_u64() << 16 | head[1].to_u64() << 8 | head[2].to_u64()
+}
+
+/// The content of a frame, given all bytes after its head
+pub fn Frames.open_body(mut f: Frames, bytes: [u8], size: u64) -> Vec<u8> fails { Bad }
+    requires bytes.len() == body_size(size)
+{
+    let end = bytes.len() - 16
+    f.got.update(bytes[..end])
+    if !std.crypto.ct_eq(mix(mut f.got, f.codes, digest(f.got)), bytes[end..]) { fail Bad { why: "a wrong code of a body" } }
+    let out = std.slice.to_vec(bytes[..end])
+    f.open.apply(mut out)
+    out.truncate(size)
+    out
+}
