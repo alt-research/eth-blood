@@ -12,6 +12,8 @@ priv fn hungry_genesis() -> str {
         ("a2", "5a5f5260205ff3"),
         // Never ends.
         ("a3", "5b5f56"),
+        // The same, and with 1000 opcodes that cost one gas each on the way
+        ("a5", "${"5b".repeat(1000)}5f56"),
         // Calls nobody with 1 MiB, as often as its input says.
         ("a4", "5f355b5f5f621000005f5f60ee5ff150600190038060025700"),
     ] { all.push("\"${"0".repeat(38)}$address\":{\"balance\":\"0x0\",\"nonce\":\"0x1\",\"code\":\"0x$code\"},") }
@@ -71,6 +73,9 @@ priv fn check_hunger(head: uint.U256) needs { rpc.Runner } fails { rpc.Unavailab
     assert told_in_block(head, a_call_with(0xa4, 63), true) == "nothing"
     assert told_in_block(head, a_call_with(0xa4, 65), true) == "the transfers of a call take more memory than 64 MiB"
     assert told_in_block(head, a_call_with(0xa4, 65), false) == "nothing"
+    // 20 million opcodes that somebody watches, of the nearly 50 million that there are
+    assert told_in_block(head, a_call(0xa5), true) == "the trace takes too long: more than 20 million opcodes run in it"
+    assert told_in_block(head, a_call(0xa5), false) == "nothing"
     // Up to 50,000 opcodes run again to find out what was wrong.
     for (times, is_known) in [(7100u64, true), (7200, false)] {
         let out = rpc.Runner.run(rpc.Point { block: head }, a_call_with(0xa1, times), no_change(), rpc.Wish { }, rpc.PATIENT)?.outcome
@@ -101,6 +106,46 @@ test "256 invalid blocks are remembered" {
         let n = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?
         for i in 0..300u64 { n.remember_bad(uint.U256.from_u64(i), .None) }
         assert n.bad.len() == 256 && n.bad[0].hash == uint.U256.from_u64(44) && n.bad[255].hash == uint.U256.from_u64(299)
+        n.close()
+    }
+}
+
+/// A transaction with so many bytes of input. The number in the place of its signature says who has sent it.
+priv fn a_sent(sender: u64, size: u64) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for it in [1337u64, 0, 0, 1000, 21000 + 10 * size] { evm.push_number(mut list, uint.U256.from_u64(it)) }
+    evm.push_bytes(mut list, evm.address_bytes(uint.U256.from_u64(0xee)))
+    evm.push_number(mut list, uint.U256.ZERO)
+    let input: Vec<u8> = Vec.zeroed_u8(size)
+    evm.push_bytes(mut list, input)
+    list.push(0xc0)
+    for it in [0u64, sender, 1] { evm.push_number(mut list, uint.U256.from_u64(it)) }
+    let out: Vec<u8> = [2]
+    out.append_copy(evm.as_list(list))
+    out
+}
+
+test "a block that is made here has at most 8 MiB" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, evm.NoCurves } {
+        let (rich, sent): (str, Vec<Vec<u8>>) = ("", [])
+        for (size, count) in [(500_000u64, 20u64), (50_000, 10), (5000, 10), (500, 10), (50, 10)] {
+            for _ in 0..count {
+                let sender = 100_000 + sent.len()
+                rich.push("\"${std.enc.hex_str(evm.address_bytes(uint.U256.from_u64(sender)))}\":{\"balance\":\"0xde0b6b3a7640000\"},")
+                sent.push(a_sent(sender, size))
+            }
+        }
+        let text = stop_genesis().replace("\"alloc\":{", "\"alloc\":{$rich").replace("\"gasLimit\":\"0x3938700\"", "\"gasLimit\":\"0xbebc200\"")
+        let (network, first) = read_any_genesis(std.bytes.of_str(text), [7; 32])?
+        let n = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?
+        errdefer n.close()
+        let zero = uint.U256.ZERO
+        let built = n.chain.build_by(mut n.store, n.heads.head.hash, chain.Attributes {
+            timestamp: 13, random: zero, coinbase: zero, beacon_root: zero, withdrawals: [], gas_limit: 200_000_000, extra: [],
+        }, sent, { _signed, _is_odd, r, _s => .Some(r) })?
+        // The next smaller one always finds the rest of the room, until there is less than 200 bytes.
+        assert built.block.len() <= 8_388_608 && built.block.len() > 8_388_608 - 200
+        assert built.left_out.len() > 0 && built.left_out[0] == 16
         n.close()
     }
 }

@@ -1,0 +1,144 @@
+/// What strangers can make the table of discovery do and keep. The tests have plain numbers, not the names of the limits, so whoever changes
+/// one has to change its test too.
+namespace net
+
+/// A node with a made-up name. Nobody has to sign for it.
+priv fn made_up(i: u64) -> wire.Neighbor {
+    let public: [u8; 64] = [0x5a; 64]
+    std.bytes.store_u64_be_slice(mut public, 0, i)
+    wire.Neighbor { at: at_port(20_000 + i.to_u16()), public }
+}
+
+/// The table's entry for it, which has answered at this time or not at all
+priv fn known_one(it: wire.Neighbor, answered: Option<u64>) -> Known {
+    Known {
+        public: it.public, id: wire.id_of(it.public), at: it.at, answered, ping: .None, failures: 0, newest: 0, record: 0, ask: .None, asks: 0, searched: 0,
+        left: 0,
+    }
+}
+
+/// How many of these packets there are: pings, questions for a record, questions for nodes, and the nodes in answers
+priv fn count_packets(all: Vec<Datagram>) -> (u64, u64, u64, u64) needs { keys.Curve } fails { wire.Bad } {
+    let out = (0u64, 0u64, 0u64, 0u64)
+    for it in all {
+        match wire.Received.decode(it.bytes)?.packet {
+            .Ping { .. } => out.0 += 1,
+            .AskRecord { .. } => out.1 += 1,
+            .FindNode { .. } => out.2 += 1,
+            .Neighbors { nodes, .. } => out.3 += nodes.len(),
+            _ => {}
+        }
+    }
+    out
+}
+
+test "64 packets a second from one address are looked at, and 2000 from all" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(45, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let t = some_table(1, [])?
+            for second in 0..3u64 {
+                t.tick(1000 + 1000 * second, 1_800_000_000 + second, Chain.status().fork, 0)
+                for i in 1..41u8 {
+                    let from = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, i])), 5000)
+                    for _ in 0..70 { t.take([1, 2, 3], from) }
+                    assert t.count_all == std.num.min(64 * i.to_u64(), 2000)
+                }
+            }
+        }
+    }
+}
+
+test "of nodes that haven't answered, 500 are kept, half of them if they have only called, and 30 are asked at once" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(46, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let names: Vec<wire.Neighbor> = []
+            for i in 0..600u64 { names.push(made_up(i)) }
+            let t = some_table(1, move names)?
+            t.tick(1000, 1_800_000_000, Chain.status().fork, 0)
+            assert t.count() == 500 && count_packets(t.going)? == (30, 0, 0, 0)
+
+            t = some_table(1, [])?
+            t.tick(1000, 1_800_000_000, Chain.status().fork, 0)
+            for i in 0..249u64 { t.nodes.push(known_one(made_up(i), .None)) }
+            for (secret, count) in [(2u8, 250u64), (3, 250)] {
+                let ping = wire.Packet.Ping { to: at_port(2001), from: at_port(5000), until: 1_800_000_020, number: 0 }.sign(some_key(secret)?).get()?
+                t.take(ping, std.sys.SocketAddr.localhost(5000))
+                assert t.count() == count
+            }
+        }
+    }
+}
+
+test "a bucket and an answer have 16 nodes, and three are asked for more" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(47, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let t = some_table(1, [])?
+            // Half of all names differ from this node's in the first bit, and a quarter in the second one.
+            let (far, near): (Vec<wire.Neighbor>, Vec<wire.Neighbor>) = ([], [])
+            for i in 0..200u64 {
+                let it = made_up(i)
+                match shared_bits(wire.id_of(it.public), t.id) { 0 => far.push(it), 1 => near.push(it), _ => {} }
+            }
+            for i in 0..15 { t.nodes.push(known_one(far[i], .Some(1000))) }
+            t.first = [far[15]]
+            t.tick(1000, 1_800_000_000, Chain.status().fork, 0)
+            assert t.count() == 16
+            t.nodes[15].answered = .Some(1000)
+            t.first = [far[16], near[0]]
+            t.going = []
+            t.tick(2000, 1_800_000_001, Chain.status().fork, 0)
+            assert t.count() == 17 && t.nodes[16].public == near[0].public
+            // 16 have answered. Of those, three are asked for more.
+            assert count_packets(t.going)?.2 == 3
+
+            let other = some_key(2)?
+            let here = std.sys.SocketAddr.localhost(5000)
+            t.nodes.push(known_one(wire.Neighbor { at: at_port(5000), public: other.public }, .Some(1000)))
+            for it in near { t.nodes.push(known_one(it, .Some(1000))) }
+            let find = wire.Packet.FindNode { target: other.public, until: 1_800_100_000 }.sign(other).get()?
+            // Whoever has answered is there for 12 hours.
+            for (now, count) in [(2000u64, 16u64), (1000 + 43_199_999, 16), (1000 + 43_200_000, 0)] {
+                t.now = now
+                t.going = []
+                t.take(find, here)
+                assert count_packets(t.going)? == (0, 0, 0, count)
+            }
+        }
+    }
+}
+
+test "how often a record is asked for, how many are kept for others, and how many networks have a vote" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(48, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (t, other) = (some_table(1, [])?, some_key(2)?)
+            t.nodes.push(known_one(wire.Neighbor { at: at_port(5000), public: other.public }, .Some(1000)))
+            t.nodes[0].newest = 7
+            for i in 0..20u64 { t.tick(1000 + 2000 * i, 1_800_000_000 + 2 * i, Chain.status().fork, 0) }
+            assert count_packets(t.going)?.1 == 5
+            // Packets count for 20 s.
+            assert wire.Received.decode(t.going[0].bytes)?.packet is .AskRecord { until } && until == 1_800_000_020
+
+            let record = wire.Record.sign(other, 7, at_port(5000), .Some(Chain.status().fork)).get()?.encode()
+            let give = wire.Packet.GiveRecord { ask: [3; 32], record: move record }.sign(other).get()?
+            for i in 0..70u64 {
+                t.now += 1000
+                t.nodes[0].ask = .Some(Waiting { hash: [3; 32], since: t.now, ip: at_port(1).ip })
+                t.take(give, std.sys.SocketAddr.localhost(5000))
+                assert t.read.len() == std.num.min(i + 1, 64)
+            }
+
+            let here = wire.Endpoint { ip: std.sys.IpAddr.parse("0.0.0.0")?, udp: 30_303, tcp: 30_303 }
+            t = Table.new(some_key(1)?, [], here, .Public, 1000, 1_800_000_000).get()?
+            for i in 1..31 { t.vote(std.sys.IpAddr.parse("8.$i.8.8")?, wire.Endpoint { ip: std.sys.IpAddr.parse("9.9.9.$i")?, udp: 30_303, tcp: 0 }) }
+            assert t.votes.len() == 20
+        }
+    }
+}
