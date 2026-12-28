@@ -69,7 +69,7 @@ ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex \
 
 | Option | What it does | Without it |
 |---|---|---|
-| `--listen ADDRESS:PORT` | Where other nodes can call | 127.0.0.1, at any free port: nobody outside this machine |
+| `--listen ADDRESS:PORT` | Where other nodes can call. `[::]:30303` is for IPv4 and IPv6 | 127.0.0.1, at any free port: nobody outside this machine |
 | `--public ADDRESS` | The address that others hear, if it isn't the one of `--listen` | The one of `--listen` |
 | `--peers NODES` | Nodes to stay connected with | None |
 | `--bootnodes NODES` | Looks for nodes, beginning with these, which can be records as well. Discovery v5 can begin only with records | None |
@@ -77,7 +77,9 @@ ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex \
 | `--sync snap` or `--sync blocks` | How a new folder gets to the head: with the state from others, or by running all blocks from the first one on | `snap` if the network begins before Osaka, which this client can't run, and `blocks` otherwise |
 | `--admin on` | `admin_addPeer` names more nodes to stay connected with | It is refused, since everybody who reaches the port could let the client call any address |
 
-At 127.0.0.1 it talks only to nodes on the same machine, and at a private address, or 0.0.0.0 without `--public`, also to those in private networks. With a public address it calls private ones only if `--peers` names them.
+At 127.0.0.1 or ::1 it talks only to nodes on the same machine, and at a private address, or 0.0.0.0 or [::] without `--public`, also to those in private networks. With a public address it calls private ones only if `--peers` names them.
+
+Its record has one address: the one of `--public`, or else what others see. At `[::]` that can be one of IPv4 or of IPv6, whichever most of the others see.
 
 `node.key` in the folder is the node's key, which only its owner can read, and `nodes.txt` has up to 100 nodes that have answered. So a node is the same after a restart, and finds others without anybody's help. `admin_nodeInfo` gives its name, `admin_peers` the connected nodes, and `eth_syncing` and `net_peerCount` have real numbers.
 
@@ -161,7 +163,7 @@ All numbers are in [`limits.blood`](../pkg/net/limits.blood), each with its reas
 |---|---|
 | Connections | 50, of which this node opens at most 25, and 32 more that haven't said yet who they are, for at most 10 seconds |
 | Connections with one network (256 addresses, or a /32 of IPv6) | 10 |
-| Calls from one address | One in 30 seconds |
+| Calls from one address, or from a /64 of IPv6 | One in 30 seconds |
 | Before both have said that they are on the same chain | 2 KiB for a message |
 | A message that comes unasked | 1 MiB, also after it is unpacked. 10 MiB while a question waits for its answer |
 | Unasked bytes from one node | 16 MiB at once, and 2 MiB a second after that. Then nobody reads from it for a while |
@@ -171,7 +173,7 @@ All numbers are in [`limits.blood`](../pkg/net/limits.blood), each with its reas
 | Transactions that this node wants | 16,384, and 4,096 of one node |
 | Transactions that can't be right | The third one ends the connection. Whoever sends mostly refused ones has to pause |
 | Headers on the way to a wanted block | 100,000, and 64 MiB of bodies that wait |
-| Packets of discovery v4 | 64 a second from one address, 2,000 from all |
+| Packets of discovery v4 | 64 a second from one address or a /64 of IPv6, 2,000 from all |
 | Packets of discovery v5 | 100 at once from one address, and 50 a second after that |
 
 More rules that aren't numbers. Most are from faults that audits of eth-rattle have found:
@@ -201,7 +203,6 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 - **Blocks.** It checks that headers follow from each other, and that bodies and receipts belong to them. Everything else is for `Chain.add_block`, with "not checked" as one of its three answers.
 - **Transactions.** It checks their form, hash, kind and size. Signatures, fees, and whether blobs fit their proofs are for the pool behind `Chain.offer`.
 - **Nodes of tries** come by their hash only. Whether one belongs to a state is for whoever has asked.
-- **Addresses of callers** come from the operating system with a function that knows only IPv4. So a node listens only on IPv4, though it calls nodes with IPv6 too.
 
 ## What the client still needs
 
@@ -228,7 +229,7 @@ The rest are nodes with each other: in memory, on a simulated network that cuts,
 
 ### Clients with each other
 
-`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. With `--peer`, the program of `apps/peer`, other nodes lie: about headers or bodies, about having blocks, by silence, and with a whole chain whose hashes fit but which has an invalid block. It also sends transactions with and without blobs from one client to the other, and reads blocks from files with `--import`. With `--other`, eth-rattle's client, it does the same beside that one, in both directions. `--at-once N` runs so many of its parts at the same time, each with its own folder and ports.
+`tools/net_sync.py ETHBLOOD` starts real clients on 127.0.0.1. One builds 800 blocks, and new ones get only the newest head, as from a consensus client. They have to come out at the same state root: also if the head moves or changes to another branch meanwhile, if payloads come before their parents, and after three times SIGKILL. With `--peer`, the program of `apps/peer`, other nodes lie: about headers or bodies, about having blocks, by silence, and with a whole chain whose hashes fit but which has an invalid block. A client at `[::]` gives its blocks to one that calls 127.0.0.1 and to one that calls ::1. It also sends transactions with and without blobs from one client to the other, and reads blocks from files with `--import`. With `--other`, eth-rattle's client, it does the same beside that one, in both directions. `--at-once N` runs so many of its parts at the same time, each with its own folder and ports.
 
 ### A large state from Geth and eth-rattle
 
@@ -260,12 +261,14 @@ The two always agree on `eth/71`. So `eth/69` and `eth/70` are tested only betwe
 
 ### Finding each other
 
-`tools/discovery.sh` starts Geth 1.17.12 and this client in a container without a network. Each knows only the record of the first one, and in the end all have to be connected with all. With v4 alone, v5 alone and both, and with Geth as the first one, as others, or as both, that is 12 ways, all of which passed on 28 December 2026. It took 0.5 to 9.6 seconds after the last one had started.
+`tools/discovery.sh` starts Geth 1.17.12 and this client in a container without a network. Each knows only the record of the first one, and in the end all have to be connected with all. Discovery is v4 alone, v5 alone or both, the addresses are 127.0.0.1 or ::1, and Geth isn't there, is the first one, is all of the others, or is both. On 28 December 2026, 23 of these 24 ways passed, 0.5 to 9.6 seconds after the last client had started. The other one failed each time:
+
+- With v5 alone over IPv6, two Geths that know only this client don't hear of each other. A Geth has an address of IPv4 in its record in any case, and `vendor/discv5` compares only that one with the place a packet came from. So a node with both kinds of addresses that calls over IPv6 doesn't get into its table. A test of the package alone shows the same.
 
 What came of it:
 
 - Two nodes that call each other at the same moment could each end the connection that the other one kept, and then waited for 30 seconds. In random orders of what they say, that happens in 3 of 59 cases. Now one calls again within 5 seconds.
-- In a network of fewer than 16 nodes, `vendor/discv5` doesn't notice that a node has a new record: every answer puts off the next check, and with so few nodes there are answers all the time. `pkg/seek` asks each execution client every ten minutes, which brings the new record.
+- In a small network `vendor/discv5` doesn't notice that a node has a new record: every answer puts off the next check, and with few nodes there are answers all the time. With 2, 5 and 12 nodes in memory, nobody had the new record after almost six hours. With 24, all had it after 20 seconds. `pkg/seek` asks each execution client every ten minutes, which brings the new record.
 
 ### go-ethereum's own tests
 
@@ -295,7 +298,7 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 ### Not tested
 
 - Any public network, and any client but eth-rattle and Geth
-- IPv6 with real sockets, routers that change addresses, and slow or long connections
+- Routers that change addresses, and slow or long connections
 - Speed, and how it holds up for hours
 
 ## Where the ideas are from

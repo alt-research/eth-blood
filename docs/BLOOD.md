@@ -41,7 +41,7 @@ Version 0.0.25. Each of these is something that the compiler has said.
   ```
 - **`a && f(all[0] ?? [])` is refused** with "borrowed register defined by a non-borrowing op", if `all` is a `Vec<Option<Vec<u8>>>`. Without `a &&` it is fine. `all[0] is .Some(it) && f(it)` works.
 - **A layer can't change its own `let`.** State that changes goes into a `Shared<Mutex<..>>` or an atomic value that the layer gets.
-- **`std.sys.Net` doesn't say who has opened a connection.** `accept_nonblocking` gives only the descriptor. `std.os.peer_addr` knows it, but needs `std.os.Libc` from the program and has only IPv4. The simulated network has nothing for it. `net.Callers` stands between.
+- **`std.sys.Net` doesn't say who has opened a connection.** `accept_nonblocking` gives only the descriptor. `std.os.peer_addr` has only IPv4. `std.os.Libc.getpeername` with `std.os.sockaddr_decode` knows both kinds, but needs `std.os.Libc` from the program, and a package that provides that needs `ffi`. The simulated network has nothing for it. `net.Callers` stands between.
 - **No AES by itself.** The standard library has it only inside of AES-GCM, so `pkg/keys` has its own for counter mode.
 - **Without `--lto full`, small functions of another package aren't inlined**, also with `--opt 3`. Ten pairs of the bn254 pairing take 4.5 ms without it and 2.5 ms with it.
 - **There is no safe way to give C a list of pointers.** An `extern service` takes slices and structs. For a C function with `const T *const points[]` a few lines of C have to make the list, as in `pkg/bls12/sums.c`.
