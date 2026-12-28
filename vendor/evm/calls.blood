@@ -8,9 +8,19 @@ pub struct Ending {
     pub output: Vec<u8>
     /// The contract that it created, if it did
     pub created: uint.U256 = uint.U256.ZERO
+    pub state: StateGas = StateGas { }
+    /// Whether anything ran. Since Amsterdam a message pays for some things before that, and may lack the gas.
+    pub has_run: bool = true
+    /// Why the message has failed, if it has. Nobody works that out for the calls and creations inside it.
+    pub fault: Option<Fault> = .None
 }
 
 priv fn failed() -> Ending { Ending { is_ok: false, gas: 0, output: [] } }
+
+/// A frame that has failed, and gives back only the gas for new state that it was lent
+priv fn failed_with(state_gas: u64, fault: Fault) -> Ending {
+    Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(state_gas), fault: .Some(fault) }
+}
 
 /// Up to this size, copying an input is faster than lending the memory that it lies in.
 const SMALL: u64 = 1024
@@ -19,7 +29,8 @@ const SMALL: u64 = 1024
 pub struct Machine {
     frames: Vec<Frame>
     stacks: Vec<Stack>
-    /// The precompiled contracts that something called and that this EVM doesn't have yet, a bit for each number
+    /// The precompiled contracts that something called and that nobody could answer for, a bit for each number. Unless this
+    /// is 0, neither a result nor an error counts. Nothing here clears it.
     pub missing: u64 = 0
     /// How often each opcode had to wait for something that wasn't here
     pub waits: [u64; 256] = [0; 256]
@@ -58,129 +69,131 @@ pub struct Message {
     pub value: uint.U256
     pub input: Vec<u8>
     pub gas: u64
+    /// Gas that is only for new state, since Amsterdam
+    pub state_gas: u64 = 0
 }
 
 /// Runs a message to its end. What it did stays in the world, unless it failed. The caller has the ether that it sends,
-/// and a creation comes after the caller's nonce went up. What isn't in the world yet comes from `read`. If that fails,
-/// nobody knows what the message does, and `World.undo_transaction` undoes what it has done so far.
+/// and a creation comes after the caller's nonce went up.
+///
+/// What isn't in the world yet comes from `read`. If that fails, nobody knows what the message does, and
+/// `World.undo_transaction` undoes what it has done so far. The same goes for a run that `halt` ends.
 pub fn Machine.execute(
     mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, move message: Message,
-    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-) -> Ending needs { Curves } fails { E, NotGiven } {
-    // Some are left if the last message was broken off, and whoever has looked into the world may have left a want there.
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
+) -> Ending needs { Curves } fails { E, NotGiven, Halted } {
+    // Frames are left if a reader failed the last time, and a want if somebody has looked into the world.
     m.frames.clear()
     w.want_nothing()
-    // Who sends no ether is only named.
+    // Nothing is read of a caller who sends no ether.
     let is_named = message.value.is_zero() && message.to is .Some(_)
     let caller = if is_named { w.place(message.caller) } else { w.get(mut codes, message.caller, read)? }
+    let gas = message.gas
+    let state = StateGas.of(message.state_gas)
+    let is_new_rule = env.fork != .Osaka
     let first = if message.to is .Some(to) {
         let at = w.get_with_code(mut codes, to, read)?
-        w.warm_up(at)
+        w.touch(at)
+        if is_new_rule && !message.value.is_zero() && w.is_empty(at) && !state.pay(mut gas, NEW_ACCOUNT_STATE) {
+            return m.not_run(message, w.accounts[caller].nonce, .OutOfGas)
+        }
         let code = w.accounts[at].code
         let builtin: u64 = if is_builtin(to) { to.limbs[0] } else { 0 }
         if codes[code].delegate() is .Some(delegate) {
-            let other = if is_builtin(delegate) { w.place(delegate) } else { w.get_with_code(mut codes, delegate, read)? }
-            w.warm_up(other)
+            let other = w.place(delegate)
+            let cost = if w.is_used(other) { WARM } else { env.fork.cold_account() }
+            if is_new_rule && !pay(mut gas, cost) { return m.not_run(message, w.accounts[caller].nonce, .OutOfGas) }
+            if !is_builtin(delegate) { w.get_with_code(mut codes, delegate, read)? }
+            w.touch(other)
             code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
             builtin = 0
         }
         Ask {
-            op: 0xf1, gas: message.gas, to: at, code, builtin, value: message.value, in_size: message.input.len(),
-            input: std.mem.take(mut message.input), ..Ask.none()
+            op: 0xf1, gas, to: at, code, builtin, value: message.value, in_size: message.input.len(),
+            input: std.mem.take(mut message.input), state_gas: state.left, ..Ask.none()
         }
     } else {
-        Ask { op: 0xf0, gas: message.gas, value: message.value, input: std.mem.take(mut message.input), ..Ask.none() }
+        let to = w.get(mut codes, created_address(message.caller, w.accounts[caller].nonce - 1), read)?
+        w.touch(to)
+        if is_new_rule && !w.is_free(to) { return m.not_run(message, w.accounts[caller].nonce, .Taken) }
+        if is_new_rule && w.is_empty(to) && !state.pay(mut gas, NEW_ACCOUNT_STATE) { return m.not_run(message, w.accounts[caller].nonce, .OutOfGas) }
+        Ask {
+            op: 0xf0, gas, to, value: message.value, input: std.mem.take(mut message.input), state_gas: state.left, ..Ask.none()
+        }
     }
-    if m.trace is .Some(_) { return m.watch(mut codes, env, mut w, caller, message.caller, move first, read)? }
-    let begun = if first.op == 0xf0 {
-        let address = created_address(message.caller, w.accounts[caller].nonce - 1)
-        let _ = w.get(mut codes, address, read)?
-        m.create(mut codes, mut w, caller, message.caller, address, move first)
+    if m.trace is .Some(_) { return m.watch(mut codes, env, mut w, caller, message, move first, state, read, halt)? }
+    let ended = if first.op == 0xf0 {
+        m.create(mut codes, env.fork, mut w, caller, message.caller, move first)
     } else {
         m.call(env, mut w, caller, message.caller, message.caller, message.value, false, false, move first)
     }
-    if move begun is .Some(ending) { return ending }
-    // What the machine goes on with: `Lacks` lets the top frame run, `Waits` starts what it asks for, and `Failed` ends it.
-    let next = Exit.Lacks
+    if ended is .Some(ending) {
+        // Nothing but a precompiled contract ends well at once, and that needs no new state itself.
+        return Ending { state: if ending.is_ok { state } else { StateGas.of(message.state_gas) }, ..ending.clone() }
+    }
+    // What was paid before the frame started belongs to it, and comes back if it fails.
+    m.frames[0].state = state
+    if w.must_end(halt) { fail Halted { } }
     loop {
-        if m.go_on(mut codes, env, mut w, mut next) is .Some(ending) { return ending }
-        if next == .Lacks && !m.can_pay(codes, mut w) {
-            let depth = m.frames.len() - 1
-            m.frames[depth].gas = 0
-            next = .Failed
-            continue
-        }
+        if m.go_on(mut codes, env, mut w, halt) is .Some(ending) { return ending }
+        // Before each read, and also where `go_on` gave up because of the same question
+        if w.must_end(halt) { fail Halted { } }
+        m.count_wait(codes)
         w.fetch(mut codes, read)?
     }
 }
 
-/// Runs the frames until the message has come to its end, or until something is wanted that isn't here. Then `next` says
-/// what to go on with. This knows nothing of who reads, so messages for which all is here don't pay for that.
-priv fn Machine.go_on(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut next: Exit) -> Option<Ending>
-    needs { Curves } {
-    let exit = next
-    next = .Lacks
+/// Counts that the top frame has to wait.
+fn Machine.count_wait(mut m: Machine, codes: Vec<Code>) {
+    let depth = m.frames.len() - 1
+    m.waits[codes[m.frames[depth].code].bytes[m.frames[depth].pc].to_u64()] += 1
+}
+
+/// A message that couldn't pay for what comes before its first frame. That takes the gas, but not the gas for new state.
+priv fn not_run(message: Message, fault: Fault) -> Ending {
+    Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(message.state_gas), has_run: false, fault: .Some(fault) }
+}
+
+/// Runs the frames to the end of the message, or gives nothing if something is wanted that isn't here, or if the run has to
+/// end. This knows nothing of who reads, so messages for which all is here don't pay for that.
+priv fn Machine.go_on(
+    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, halt: Option<view Halt>,
+) -> Option<Ending> needs { Curves } {
     loop {
         let depth = m.frames.len() - 1
-        if exit == .Lacks {
-            exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w)
-            if exit == .Lacks { return .None }
-        }
+        let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w, halt)
+        // Before a call or a creation starts, and before the caller goes on
+        if exit == .Lacks || w.must_end(halt) { return .None }
         let ended: Option<Ending> = if exit == .Waits {
-            let ended = m.start(mut codes, env, mut w, mut next)
-            if next == .Waits { return .None }
-            ended
+            m.start(mut codes, env, mut w)
         } else {
             let frame = m.frames.pop() ?? unreachable_frame()
             if frame.is_lent { m.frames[depth - 1].memory = std.mem.take(mut frame.input) }
-            let ending = Ending { is_ok: exit == .Done, gas: frame.gas, output: std.mem.take(mut frame.output) }
-            .Some(finish(mut codes, mut w, frame, move ending))
+            let ending = Ending {
+                is_ok: exit == .Done, gas: frame.gas, output: std.mem.take(mut frame.output), state: frame.state,
+            }
+            if exit != .Done {
+                // What went into new state comes back, but a frame that broke a rule loses that too, and all of its gas.
+                let back = ending.state.fail()
+                if exit == .Reverted {
+                    ending.gas += back
+                    ending.fault = .Some(.Reverted)
+                } else {
+                    ending.gas = 0
+                    if depth == 0 { ending.fault = .Some(why(codes, env.fork, w, frame, m.stacks[0])) }
+                }
+            }
+            .Some(finish(mut codes, env.fork, mut w, frame, move ending, halt))
         }
         if move ended is .Some(ending) {
-            if m.frames.is_empty() { return .Some(move ending) }
+            if m.frames.is_empty() {
+                // What was to be undone may still be there.
+                if w.must_end(halt) { return .None }
+                return .Some(move ending)
+            }
             m.resume(move ending)
         }
-        exit = .Lacks
     }
-}
-
-/// Takes back what an opcode did before it came to something that isn't here, so that the same opcode can run again.
-@cold
-fn Frame.go_back(mut f: Frame, op: u8, pc: u64, sp: u64, gas: u64) {
-    f.pc = pc
-    // What it took off the stack
-    f.sp = sp + if op == 0x3c { 4 } else if op == 0x55 { 2 } else { 0 }
-    // A call has paid for its memory by now, and has written down itself what is left.
-    if op < 0xf0 || op == 0xff { f.gas = gas }
-}
-
-/// Whether the top frame has the gas for an opcode that wants to read something. If not, the opcode fails, and what it
-/// wants may be missing for good: a witness has only what was read.
-fn Machine.can_pay(mut m: Machine, codes: Vec<Code>, mut w: World) -> bool {
-    let depth = m.frames.len() - 1
-    let op = codes[m.frames[depth].code].bytes[m.frames[depth].pc]
-    m.waits[op.to_u64()] += 1
-    let .Some(want) = w.wanted else { return false }
-    // A call has looked at its gas itself, and SSTORE reads before it pays.
-    if op == 0x55 || op >= 0xf0 && op != 0xff { return true }
-    let least = w.least_cost(want)
-    // For SELFDESTRUCT a warm account costs nothing more. One can be warm that nobody has read, by an access list.
-    if op == 0xff && least == WARM { least = 0 }
-    if m.frames[depth].gas >= least.saturating_add(m.other_cost(op)) { return true }
-    w.wanted = .None
-    false
-}
-
-/// What an opcode costs at least besides the account that it uses: SELFDESTRUCT itself, or the memory and the copy of
-/// EXTCODECOPY. The frame has gone back, so what it takes off the stack is still there.
-priv fn Machine.other_cost(m: Machine, op: u8) -> u64 {
-    if op == 0xff { return 5000 }
-    if op != 0x3c { return 0 }
-    let depth = m.frames.len() - 1
-    let sp = m.frames[depth].sp
-    let to = m.stacks[depth].w[sp - 2].to_u64_saturating()
-    let many = m.stacks[depth].w[sp - 4].to_u64_saturating()
-    cost_to_reach(m.frames[depth].memory.len(), to, many).saturating_add(if many > MEMORY_LIMIT { std.u64.MAX } else { 3 * words(many) })
 }
 
 /// A frame that nothing runs. The list of frames is never empty where this is named.
@@ -192,9 +205,7 @@ priv fn unreachable_frame() -> Frame {
 }
 
 /// Starts what the top frame asks for. If that ends at once, says how.
-fn Machine.start(
-    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut next: Exit,
-) -> Option<Ending> needs { Curves } {
+fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -> Option<Ending> needs { Curves } {
     let depth = m.frames.len() - 1
     let me = m.frames[depth].me
     let address = m.frames[depth].address
@@ -203,28 +214,27 @@ fn Machine.start(
     m.frames[depth].ask.op = ask.op
     m.frames[depth].ask.out_at = ask.out_at
     m.frames[depth].ask.out_size = ask.out_size
-    let is_poor = !w.can_spend(me, ask.value)
+    m.frames[depth].ask.is_new = ask.is_new
     if ask.op == 0xf0 || ask.op == 0xf5 {
-        let nonce = w.accounts[me].nonce
-        if is_poor || nonce == std.u64.MAX || m.frames.len() > DEPTH_LIMIT {
-            return .Some(Ending { is_ok: false, gas: 0, output: [] })
-        }
-        let new = if ask.op == 0xf5 { salted_address(address, ask.salt, ask.input) } else { created_address(address, nonce) }
-        if w.find(new) == NOT_HERE {
-            // It starts again when the account is here.
-            m.waits[ask.op.to_u64()] += 1
-            m.frames[depth].ask = move ask
-            next = .Waits
-            return .None
+        if ask.to == NOT_HERE || m.frames.len() > DEPTH_LIMIT {
+            let fault: Fault = if m.frames.len() > DEPTH_LIMIT {
+                .Depth
+            } else if is_below(w.accounts[me].balance, ask.value) {
+                .TooPoor
+            } else {
+                .NonceIsMax
+            }
+            return .Some(failed_with(ask.state_gas, fault))
         }
         let all = m.frames[depth].gas
         ask.gas = all - all / 64
         m.frames[depth].gas = all / 64
-        w.set_nonce(me, nonce + 1)
-        return m.create(mut codes, mut w, me, address, new, move ask)
+        w.set_nonce(me, w.accounts[me].nonce + 1)
+        return m.create(mut codes, env.fork, mut w, me, address, move ask)
     }
-    if is_poor || m.frames.len() > DEPTH_LIMIT {
-        return .Some(Ending { is_ok: false, gas: ask.gas, output: [] })
+    if !w.can_spend(me, ask.value) || m.frames.len() > DEPTH_LIMIT {
+        let fault: Fault = if m.frames.len() > DEPTH_LIMIT { .Depth } else { .TooPoor }
+        return .Some(Ending { gas: ask.gas, ..failed_with(ask.state_gas, fault) })
     }
     // A call pays for its input only once, when the memory grows to hold it. So a caller may pass on the same large input over
     // and over for little gas, and copying it each time would take far too long. While a frame waits, its memory can't change.
@@ -253,22 +263,23 @@ fn Machine.call(
     mut m: Machine, env: Env, mut w: World, from: u64, from_address: uint.U256, caller: uint.U256, value: uint.U256,
     is_static: bool, is_lent: bool, move ask: Ask,
 ) -> Option<Ending> needs { Curves } {
-    if w.can_stop && w.must_stop() {
-        if is_lent { m.frames[m.frames.len() - 1].memory = std.mem.take(mut ask.input) }
-        return .Some(failed())
-    }
     let is_own = ask.op == 0xf2 || ask.op == 0xf4
     let me = if is_own { from } else { ask.to }
     let mark = w.mark()
-    if !is_own { w.send(from, me, ask.value) }
+    if !is_own {
+        w.send(from, me, ask.value)
+        if env.fork != .Osaka && from != me { w.log_transfer(from_address, w.accounts[me].address, ask.value) }
+    }
     if ask.builtin != 0 {
         // One of these can't be stopped. So a transaction doesn't run by itself if one could take long.
         let most = if w.is_apart { std.num.min(ask.gas, MOST_APART) } else { ask.gas }
         let ending = m.run_builtin(ask.builtin, part(ask.input, ask.in_at, ask.in_size), most)
-        if is_lent { m.frames[m.frames.len() - 1].memory = std.mem.take(mut ask.input) }
         if most < ask.gas {
             if ending.is_ok { ending.gas += ask.gas - most } else { m.missing |= 1 }
         }
+        if !ending.is_ok && m.frames.is_empty() { ending.fault = .Some(dislike(ask.builtin, ask.input, ask.gas)) }
+        if is_lent { m.frames[m.frames.len() - 1].memory = std.mem.take(mut ask.input) }
+        ending.state = StateGas.of(ask.state_gas)
         if !ending.is_ok { w.undo(mark) }
         return .Some(ending)
     }
@@ -276,47 +287,55 @@ fn Machine.call(
     if !w.is_modest(ask.code) { w.look_at(me) }
     m.enter(Frame {
         code: ask.code, me, address, caller, value, input: std.mem.take(mut ask.input), in_at: ask.in_at, in_size: ask.in_size,
-        is_lent, is_static, creates: false, mark, gas: ask.gas, memory: [], returned: [], output: [], ask: Ask.none(),
+        is_lent, is_static, creates: false, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [],
+        output: [], ask: Ask.none(),
     })
     .None
 }
 
 /// Starts the creation of a contract. The creator's nonce went up already.
 fn Machine.create(
-    mut m: Machine, mut codes: Vec<Code>, mut w: World, from: u64, creator: uint.U256, address: uint.U256, move ask: Ask,
-) -> Option<Ending> needs { Curves } {
-    if w.can_stop && w.must_stop() { return .Some(failed()) }
-    let me = w.find(address)
-    w.warm_up(me)
-    if !w.is_free(me) { return .Some(failed()) }
+    mut m: Machine, mut codes: Vec<Code>, fork: Fork, mut w: World, from: u64, creator: uint.U256, move ask: Ask,
+) -> Option<Ending> {
+    let me = ask.to
+    if !w.is_free(me) { return .Some(failed_with(ask.state_gas, .Taken)) }
     let mark = w.mark()
     w.start_creation(me)
     w.send(from, me, ask.value)
+    if fork != .Osaka { w.log_transfer(creator, w.accounts[me].address, ask.value) }
     let code = codes.len()
-    codes.push(Code.new(std.mem.take(mut ask.input)))
+    // No account has this code, so nothing can ask for its hash.
+    codes.push(Code.of(std.mem.take(mut ask.input), ZERO))
     w.look_at(me)
     m.enter(Frame {
-        code, me, address, caller: creator, value: ask.value, input: [], is_static: false, creates: true, mark,
-        gas: ask.gas, memory: [], returned: [], output: [], ask: Ask.none(),
+        code, me, address: w.accounts[me].address, caller: creator, value: ask.value, input: [], is_static: false,
+        creates: true, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [], output: [], ask: Ask.none(),
     })
     .None
 }
 
 priv fn Machine.enter(mut m: Machine, move frame: Frame) {
+    frame.depth = m.frames.len()
     m.frames.push(move frame)
     if m.stacks.len() < m.frames.len() { m.stacks.push(Stack.new()) }
 }
 
 /// Keeps what a frame did to the world and, if it was to create a contract, the code of that. Or undoes it all.
-fn finish(mut codes: Vec<Code>, mut w: World, frame: Frame, move ending: Ending) -> Ending {
+priv fn finish(
+    mut codes: Vec<Code>, fork: Fork, mut w: World, frame: Frame, move ending: Ending, halt: Option<view Halt>,
+) -> Ending {
     let result = move ending
     if frame.creates && result.is_ok {
         let size = result.output.len()
-        let cost = 200 * size
-        if size > CODE_LIMIT || size > 0 && result.output[0] == 0xef || result.gas < cost {
-            result = failed()
+        let had = result.gas
+        let is_kept = size <= fork.code_limit() && (size == 0 || result.output[0] != 0xef) && if fork == .Osaka {
+            pay(mut result.gas, 200 * size)
         } else {
-            result.gas -= cost
+            pay(mut result.gas, 6 * words(size)) && result.state.pay(mut result.gas, STATE_BYTE * size)
+        }
+        if !is_kept {
+            result = failed_with(result.state.given, why_not_kept(fork, result.output, had))
+        } else {
             result.created = frame.address
             if size > 0 {
                 w.set_code(frame.me, codes.len())
@@ -324,7 +343,7 @@ fn finish(mut codes: Vec<Code>, mut w: World, frame: Frame, move ending: Ending)
             }
         }
     }
-    if !result.is_ok { w.undo(frame.mark) }
+    if !result.is_ok { w.undo(frame.mark, halt) }
     result
 }
 
@@ -336,7 +355,10 @@ fn Machine.resume(mut m: Machine, move ending: Ending) {
     let sp = m.frames[depth].sp
     m.stacks[depth].w[sp & TOP] = result
     m.frames[depth].sp = sp + 1
-    m.frames[depth].gas += ending.gas
+    let gas = m.frames[depth].gas + ending.gas
+    m.frames[depth].state.merge(mut gas, ending.state, ending.is_ok)
+    if !ending.is_ok && m.frames[depth].ask.is_new { m.frames[depth].state.give_back(mut gas, NEW_ACCOUNT_STATE) }
+    m.frames[depth].gas = gas
     let len = ending.output.len()
     let room = if creates { 0 } else { m.frames[depth].ask.out_size }
     let many = if room < len { room } else { len }

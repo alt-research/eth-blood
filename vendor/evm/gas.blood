@@ -1,16 +1,116 @@
-/// What things cost since Osaka
+/// What things cost, in each fork
 namespace evm
 
-const COLD_ACCOUNT: u64 = 2600
 const COLD_SLOT: u64 = 2100
 const WARM: u64 = 100
-const SENDING: u64 = 9000
 const STIPEND: u64 = 2300
-const NEW_ACCOUNT: u64 = 25000
-const CREATING: u64 = 32000
-const CODE_LIMIT: u64 = 24576
-const FIRST_CODE_LIMIT: u64 = 49152
 const DEPTH_LIMIT: u64 = 1024
+
+/// The rules that a block follows. Forks that only change the blobs differ in their `Schedule`.
+@derive(Copy, Eq, Show)
+pub enum Fork {
+    Osaka
+    Amsterdam
+}
+
+/// The first use of an account in a transaction (EIP-2929, EIP-8038)
+@inline(always)
+fn Fork.cold_account(it: Fork) -> u64 { if it == .Osaka { 2600 } else { 3000 } }
+
+/// What reading another account's code costs besides
+@inline(always)
+fn Fork.reading_code(it: Fork) -> u64 { if it == .Osaka { 0 } else { WARM } }
+
+/// A call with ether. Amsterdam counts the stipend that the called one gets.
+@inline(always)
+fn Fork.sending(it: Fork) -> u64 { if it == .Osaka { 9000 } else { 11300 } }
+
+@inline(always)
+fn Fork.creating(it: Fork) -> u64 { if it == .Osaka { 32000 } else { 12000 } }
+
+/// How long the code of a contract may be (EIP-170, EIP-7954)
+@inline(always)
+fn Fork.code_limit(it: Fork) -> u64 { if it == .Osaka { 0x6000 } else { 0x1_0000 } }
+
+/// How long the code may be that creates one (EIP-3860)
+@inline(always)
+fn Fork.first_code_limit(it: Fork) -> u64 { 2 * it.code_limit() }
+
+/// The gas for writing to an account that nobody has paid for yet, since Amsterdam
+const ACCOUNT_WRITE: u64 = 9000
+
+// Gas for new state, since Amsterdam (EIP-8037): 1530 for each byte, by which an account counts for 120, a slot for 64 and a
+// delegation for 23
+
+const STATE_BYTE: u64 = 1530
+const NEW_ACCOUNT_STATE: u64 = 183_600
+const NEW_SLOT_STATE: u64 = 97_920
+const DELEGATION_STATE: u64 = 35_190
+
+/// The gas of a frame that is only for new state. Osaka has none.
+@derive(Copy, Eq, Show)
+pub struct StateGas {
+    /// What is left. A frame lends all of it to the one that it calls.
+    pub left: u64 = 0
+    /// What it had at first
+    pub given: u64 = 0
+    /// How much of its other gas went into new state, since nothing else was left
+    pub spilled: u64 = 0
+}
+
+pub fn StateGas.of(given: u64) -> StateGas { StateGas { left: given, given } }
+
+/// Pays for new state, with other gas if this kind isn't enough. If neither is, the frame fails.
+@overflow(wrap)
+fn StateGas.pay(mut s: StateGas, mut gas: u64, cost: u64) -> bool {
+    if cost <= s.left {
+        s.left -= cost
+        return true
+    }
+    let rest = cost - s.left
+    if gas < rest { return false }
+    gas -= rest
+    s.left = 0
+    s.spilled += rest
+    true
+}
+
+/// Lends all that is left to another frame.
+@inline(always)
+fn StateGas.lend(mut s: StateGas) -> u64 {
+    let left = s.left
+    s.left = 0
+    left
+}
+
+/// Gives back what new state has cost that isn't there after all, first to the gas that paid for it last.
+@overflow(wrap)
+fn StateGas.give_back(mut s: StateGas, mut gas: u64, amount: u64) {
+    let spilled = if amount < s.spilled { amount } else { s.spilled }
+    gas += spilled
+    s.spilled -= spilled
+    s.left += amount - spilled
+}
+
+/// Takes in what is left of a frame that has ended.
+@overflow(wrap)
+fn StateGas.merge(mut s: StateGas, mut gas: u64, other: StateGas, is_ok: bool) {
+    s.left += other.left
+    s.spilled += other.spilled
+    if is_ok && s.left != 0 && s.spilled != 0 {
+        let back = if s.left < s.spilled { s.left } else { s.spilled }
+        gas += back
+        s.left -= back
+        s.spilled -= back
+    }
+}
+
+/// The frame has failed, so there is no new state. Gives the other gas that it had paid.
+fn StateGas.fail(mut s: StateGas) -> u64 {
+    let spilled = s.spilled
+    s = StateGas.of(s.given)
+    spilled
+}
 
 /// More memory than any gas can pay for
 const MEMORY_LIMIT: u64 = 0xffff_ffff
@@ -29,7 +129,12 @@ priv fn memory_cost(size: u64) -> u64 { 3 * size + (size * size >> 9) }
 @overflow(wrap)
 priv fn reach(mut memory: Vec<u8>, mut gas: u64, at: u64, size: u64) -> bool {
     let have = memory.len()
-    if at < have && size <= have - at { true } else { grow(mut memory, mut gas, at, size) }
+    if at < have && size <= have - at { return true }
+    // A copy, since a variable that is lent to a call can't stay in a register
+    let left = gas
+    let is_fine = grow(mut memory, mut left, at, size)
+    gas = left
+    is_fine
 }
 
 @inline(never)
@@ -45,14 +150,6 @@ priv fn grow(mut memory: Vec<u8>, mut gas: u64, at: u64, size: u64) -> bool {
     gas -= cost
     memory.resize_u8(want << 5, 0)
     true
-}
-
-/// What `reach` would cost with so much memory, or more than anybody has
-fn cost_to_reach(have: u64, at: u64, size: u64) -> u64 {
-    if size == 0 { return 0 }
-    if at > MEMORY_LIMIT || size > MEMORY_LIMIT { return std.u64.MAX }
-    let want = words(at + size)
-    if want <= have >> 5 { 0 } else { memory_cost(want) - memory_cost(have >> 5) }
 }
 
 /// Pays, if there is enough.

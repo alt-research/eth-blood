@@ -1,0 +1,136 @@
+/// What a block looks at and changes, for its access list (EIP-7928)
+///
+/// An account or a slot counts as looked at where execution-specs reads it: once an opcode has paid for coming to it, even if
+/// it fails afterwards. Undoing a frame doesn't undo that. What was only looked up, loaded or named in a transaction's access
+/// list doesn't count. So `find`, `place` and `warm_up` note nothing, and only `touch`, `look` and those for slots do.
+namespace evm
+
+/// Takes notes from now on, for a new block.
+pub fn World.start_notes(mut w: World) {
+    w.takes_notes = true
+    w.notes = access_list.Notes.new()
+    w.noted = 0
+    w.noted_slots = 0
+    w.unsee()
+}
+
+/// Gives away the notes of the block's parts that are over, and takes no more.
+pub fn World.take_notes(mut w: World) -> access_list.Notes {
+    let notes = std.mem.replace(mut w.notes, access_list.Notes.new())
+    w.start_notes()
+    w.takes_notes = false
+    move notes
+}
+
+/// Somebody has looked at an account. It counts as used from then on. Says whether it wasn't before.
+@inline(always)
+pub fn World.touch(mut w: World, at: u64) -> bool { w.accounts[at].warm != w.turn && w.first_touch(at) }
+
+@inline(always)
+pub fn World.touch_slot(mut w: World, at: u64) -> bool { w.slots[at].warm != w.turn && w.first_slot_touch(at) }
+
+/// Pays for looking at an account, and for what else the opcode costs, and looks at it if there is enough.
+@inline(always)
+fn World.look(mut w: World, at: u64, mut gas: u64, more: u64, cold: u64) -> bool {
+    if w.accounts[at].warm == w.turn { pay(mut gas, more + WARM) } else { w.first_look(at, mut gas, more, cold) }
+}
+
+@inline(always)
+fn World.look_at_slot(mut w: World, at: u64, mut gas: u64) -> bool {
+    if w.slots[at].warm == w.turn { pay(mut gas, WARM) } else { w.first_look_at_slot(at, mut gas) }
+}
+
+// What happens only the first time stays out of the loop over the opcodes, which has a single comparison for all of this.
+
+@inline(never)
+fn World.first_look(mut w: World, at: u64, mut gas: u64, more: u64, cold: u64) -> bool {
+    if !pay(mut gas, more + if w.is_used(at) { WARM } else { cold }) { return false }
+    w.first_touch(at)
+    true
+}
+
+@inline(never)
+fn World.first_look_at_slot(mut w: World, at: u64, mut gas: u64) -> bool {
+    if !pay(mut gas, if w.is_slot_used(at) { WARM } else { COLD_SLOT }) { return false }
+    w.first_slot_touch(at)
+    true
+}
+
+@inline(never)
+fn World.first_touch(mut w: World, at: u64) -> bool {
+    let is_cold = w.warm_up(at)
+    w.accounts[at].warm = w.turn
+    if w.takes_notes && !w.accounts[at].is_seen {
+        w.accounts[at].is_seen = true
+        w.seen.push(at)
+    }
+    is_cold
+}
+
+@inline(never)
+fn World.first_slot_touch(mut w: World, at: u64) -> bool {
+    let is_cold = w.warm_slot(at)
+    w.slots[at].warm = w.turn
+    if w.takes_notes && !w.slots[at].is_seen {
+        w.slots[at].is_seen = true
+        w.seen_slots.push(at)
+    }
+    is_cold
+}
+
+/// Forgets what was looked at since the last note.
+fn World.unsee(mut w: World) {
+    for i in w.noted..w.seen.len() { w.accounts[w.seen[i]].is_seen = false }
+    for i in w.noted_slots..w.seen_slots.len() { w.slots[w.seen_slots[i]].is_seen = false }
+    w.seen.truncate(w.noted)
+    w.seen_slots.truncate(w.noted_slots)
+}
+
+priv fn holding(codes: Vec<Code>, balance: uint.U256, nonce: u64, code: u64) -> access_list.Holding {
+    access_list.Holding { balance, nonce, code: if code == 0 { NO_CODE } else { codes[code].hash } }
+}
+
+priv fn World.holding(w: World, codes: Vec<Code>, at: u64) -> access_list.Holding {
+    // Of an account that is only marked nothing is known, but nothing has changed either.
+    if !w.accounts[at].is_here { return access_list.no_holding() }
+    holding(codes, w.accounts[at].balance, w.accounts[at].nonce, w.accounts[at].code)
+}
+
+/// Notes what the part `part` of the block has looked at and changed since the last `next_transaction`. It has to be settled.
+/// Without `start_notes`, this does nothing.
+pub fn World.note(mut w: World, codes: Vec<Code>, part: u32) {
+    if !w.takes_notes { return }
+    let olds: Vec<Old> = []
+    let old_at: Map<u64, u64> = Map.new()
+    let slots = w.before_transaction(mut olds, mut old_at)
+    for old in olds {
+        let before = holding(codes, old.balance, old.nonce, old.code)
+        let after = w.holding(codes, old.at)
+        w.notes.accounts.push(access_list.AccountNote { at: part, address: w.accounts[old.at].address, before, after })
+        if after.code != before.code && after.code != NO_CODE {
+            w.notes.codes.push(access_list.CodeNote {
+                hash: after.code, code: std.slice.to_vec(codes[w.accounts[old.at].code].view()),
+            })
+        }
+    }
+    for (at, before) in slots {
+        let it = w.slots[at]
+        w.notes.slots.push(access_list.SlotNote {
+            at: part, address: w.accounts[it.account].address, key: it.key, before, after: it.value,
+        })
+    }
+    // Behind the changes, since several notes about one thing go from the first one's `before` to the last one's `after`.
+    for i in w.noted..w.seen.len() {
+        let now = w.holding(codes, w.seen[i])
+        let address = w.accounts[w.seen[i]].address
+        w.notes.accounts.push(access_list.AccountNote { at: part, address, before: now, after: now })
+    }
+    for i in w.noted_slots..w.seen_slots.len() {
+        let it = w.slots[w.seen_slots[i]]
+        w.notes.slots.push(access_list.SlotNote {
+            at: part, address: w.accounts[it.account].address, key: it.key, before: it.value, after: it.value,
+        })
+    }
+    w.noted = w.seen.len()
+    w.noted_slots = w.seen_slots.len()
+}

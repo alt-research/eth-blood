@@ -45,6 +45,14 @@ test "powers and shifts of words" {
     assert byte_at(ZERO, small(0xab).shl(248)) == small(0xab)
 }
 
+test "shifts by each number of bits" {
+    let x = number_of("8123456789abcdeffedcba98765432100123456789abcdeffedcba9876543211")
+    for by in 0..600 {
+        assert shift_left(small(by), x) == x.shl(by) && shift_right(small(by), x) == x.shr(by)
+    }
+    assert shift_left(ONE.shl(64), x) == ZERO && shift_right(ONE.shl(64), x) == ZERO
+}
+
 test "hashes" {
     assert std.slice.eq(ripemd160([]), unhex("9c1185a5c5e9fc54612808977ee8f548b2258d31"))
     assert std.slice.eq(ripemd160(std.bytes.of_str("abc")), unhex("8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"))
@@ -104,7 +112,7 @@ test "the world goes back to a mark" {
     let heir = w.find(small(8))
     w.start_creation(heir)
     w.send(at, heir, small(5))
-    w.destroy(heir, at)
+    w.destroy(heir, at, true)
     w.refund = 4800
     w.logs.push(Log { address: ZERO, topics: [], data: [] })
     w.undo(mark)
@@ -173,6 +181,19 @@ test "headers that may follow, and those that may not" {
     assert problem(Header { excess_blob_gas: 1, ..next_header() }) == .Some(.ExcessBlobGas)
 }
 
+test "the headers of Amsterdam have two more fields" {
+    let schedules: [Schedule; 4] = [OSAKA, BPO1, BPO2, AMSTERDAM]
+    for schedule in schedules {
+        let is_new = schedule.fork == .Amsterdam
+        for (hash, slot, many) in [(Option<uint.U256>.None, Option<u64>.None, 0u64), (.Some(ONE), .Some(3), 2), (.Some(ONE), .None, 1), (.None, .Some(3), 1)] {
+            let header = Header { access_list_hash: hash, slot, ..next_header() }
+            let is_fine = many == if is_new { 2 } else { 0 }
+            // The first block of a fork follows one of the fork before.
+            assert header_problem(schedule, first_header(), header) == if is_fine { .None } else { .Some(.Fields) }
+        }
+    }
+}
+
 test "the base fee follows how full the blocks are" {
     assert next_base_fee(first_header()) == .Some(small(1000))
     assert next_base_fee(Header { gas_used: 30_000_000, ..first_header() }) == .Some(small(1125))
@@ -188,8 +209,399 @@ test "a block needs the contracts that ask the beacon chain" {
     let chain = Chain { chain_id: 1, schedule: OSAKA, hashes: [small(0xabc)] }
     let block = Block { header: next_header(), transactions: [], withdrawals: [], sent: [], returned: [] }
     let problem: Option<BadBlock> = .None
-    provide { NoCurves } {
-        try { let _ = m.apply_block(mut codes, mut w, chain, first_header(), block, nobody)? } catch { NotGiven { .. } => (), why => { problem = .Some(why) } }
+    try { let _ = provide { NoCurves } { m.apply_block(mut codes, mut w, chain, first_header(), block, nobody)? } } catch {
+        NotGiven { .. } => { }
+        Halted { } => { }
+        why => { problem = .Some(why) }
     }
     assert problem == .Some(.SystemCall)
+}
+
+test "what is warm when the protocol itself calls" {
+    // Gives back what BALANCE costs for one account, with 2 for POP and 2 for GAS, and what naming it costs: COINBASE and CALLER
+    // 2 each, PUSH1 3. That is the coinbase, the caller and a precompiled contract.
+    for (who, naming) in [("41", 2u64), ("33", 2u64), ("6001", 3u64)] {
+        for fork in [Fork.Osaka, Fork.Amsterdam] {
+            let codes: Vec<Code> = [Code.empty(), Code.new(unhex("5a${who}31505a90035f5260205ff3"))]
+            let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+            let at = w.find(small(0xc0de))
+            w.accounts[at].code = 1
+            let env = bench_env()
+            env.coinbase = small(0xc0)
+            env.fork = fork
+            let m = Machine.new()
+            let ending = provide { NoCurves } { m.call_system(mut codes, mut env, mut w, small(0xc0de), [], nobody)? }
+            assert ending.is_ok
+            let cost: u64 = if fork == .Osaka { 2600 } else { 100 }
+            assert ending.output == std.slice.to_vec(small(naming + cost + 2 + 2).to_be_bytes())
+        }
+    }
+}
+
+/// A frame of the account 0xc0de that is about to start
+priv fn first_frame(gas: u64) -> Frame {
+    Frame {
+        code: 1, me: 0, address: small(0xc0de), caller: small(0xca11), value: small(5), input: unhex("0102030405"), in_size: 5, is_static: false,
+        creates: false, mark: Mark { changes: 0, logs: 0, refund: 0 }, gas, memory: [], returned: [], output: [], ask: Ask.none(),
+    }
+}
+
+/// Whether nothing is known yet about the block at a place
+@overflow(wrap)
+priv fn is_unknown(p: Plan, c: Code, at: u64) -> bool {
+    let known = p.places[index_of(at)]
+    known >> 32 != at || known & 0xffff_ffff < NEVER
+}
+
+/// Runs a frame in blocks, with a block at every place that may have one, and gives how many blocks it made. On its way it stops
+/// once for a question, near half of the gas.
+@overflow(wrap)
+priv fn run_all_blocks(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World) -> (Exit, u64) {
+    let p = Plan { fork: env.fork, steps: [0; 2048], places: [0; 256] }
+    let many: u64 = 0
+    let due = f.gas / 2
+    loop {
+        if due != 0 && f.gas < due + MARGIN { due = 0 }
+        if is_unknown(p, codes[1], f.pc) {
+            let place = p.compile(codes[1], f.pc)
+            p.places[index_of(f.pc)] = f.pc << 32 | if place == 0 { NEVER } else { place + FIRST }
+            if place != 0 { many += 1 }
+        }
+        let before = f.gas
+        if !run_blocks(mut p, due, codes[1], env, mut s, mut f) { step_back(p, codes[1], mut s, mut f) }
+        if due != 0 && f.gas < due + MARGIN { continue }
+        if f.gas != before && is_unknown(p, codes[1], f.pc) { continue }
+        let exit = provide { NoCurves } { run_bytes(0, 0, codes, env, mut s, mut f, mut w, .None) }
+        if exit is .Some(it) { return (it, many) }
+    }
+}
+
+/// Runs code byte by byte and in blocks, on a stack that holds `height` words, and says whether both end in the same way. Adds
+/// up the blocks in `many`.
+@overflow(wrap)
+priv fn is_same_in_blocks(
+    codes: Vec<Code>, words: [uint.U256], height: u64, gas: u64, mut many: u64, fork: Fork = .Osaka,
+) -> bool {
+    let env = bench_env()
+    env.fork = fork
+    env.slot = 0x5107
+    let ends: Vec<Exit> = []
+    let frames: Vec<Frame> = []
+    let stacks: Vec<Stack> = []
+    for i in 0..2 {
+        let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+        w.find(small(0xc0de))
+        let s = Stack.new()
+        for j in 0..height { s.w[j & TOP] = words[j % words.len()] }
+        let f = first_frame(gas)
+        f.sp = height
+        let exit: Exit = .Failed
+        if i == 0 {
+            exit = provide { NoCurves } { run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) } ?? .Failed
+        } else {
+            let (end, blocks) = run_all_blocks(codes, env, mut s, mut f, mut w)
+            exit = end
+            many += blocks
+        }
+        ends.push(exit)
+        frames.push(move f)
+        stacks.push(move s)
+    }
+    // A frame that has failed is as the opcode found it, so that both give the same reason.
+    if ends[0] != ends[1] || frames[0].gas != frames[1].gas { return false }
+    if frames[0].sp != frames[1].sp || frames[0].pc != frames[1].pc { return false }
+    for i in 0..frames[0].sp {
+        if stacks[0].w[i & TOP] != stacks[1].w[i & TOP] { return false }
+    }
+    std.slice.eq(frames[0].memory, frames[1].memory) && std.slice.eq(frames[0].output, frames[1].output)
+}
+
+test "blocks run out of gas and of stack where single opcodes do" {
+    // Each of these stops at the end or at a STOP.
+    let samples: Vec<str> = [
+        // Constants with what takes them, and constants that are worked out in advance
+        "6005016006026007036008109060090360ff16", "600a11600b14600c1b600d1c", "6001600160a01b0316", "600119166000198116",
+        "5b5b73ffffffffffffffffffffffffffffffffffffffff16", "5b5b7f0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01",
+        "60403560205160405250600035", "600160026003600460056006600701020304",
+        // DUP and SWAP with what comes behind them
+        "8001810182018f01", "80528152", "602081016101008201", "60016020820160408301", "90039091036005900360059003", "905091508f509f50",
+        "600160028180828281", "5b5b66ffffffffffff8201", "5b5b66010000000000008201",
+        "5b5b7f000000000000012000000000000000000000000000000000000000000000000001",
+        "5b5b7f000000000000012000000000000000000000000000000000000000000000000052", "6001600260038391845050505050",
+        // Comparisons with a jump, taken and not taken
+        "81811061000957005b80", "8181101561000a57005b80", "81811161000957005b80", "8181111561000a57005b80", "81811461000957005b80",
+        "80600514610009575b80", "8060011461000957005b80", "801561000857005b80", "8015156100095700005b80", "6001610007575b80",
+        "8161000657005b80", "60016002600361000b57005b80",
+        // The gas that is left, the size of memory, and the place in the code
+        "5a5a6001015a60205260405a5a", "60016002015a90505b5a", "595f5259602052595a", "58585b58385801",
+        // Memory that costs more in the middle of a block
+        "600160205260026104005260036020525b80", "61ffff515050", "8052808052", "5f515f5160205101",
+        // Jumps in the middle of a block, ones that are worked out, and ones to a wrong place
+        "61000556fe5b600161000c56005b80", "600561000101565b80", "600456605b00", "60045660", "610003565b", "6001600657605b0080", "61ffff56",
+        "5b5b5b5b80", "600360035b57005b80",
+        // Code that ends early
+        "80600180617f", "8080807f01", "8080807f", "808080", "60018060", "8101819050",
+    ]
+    let few: Vec<uint.U256> = [small(0), small(1), small(2), small(5), minus(1), small(9), small(33), small(64)]
+    let many: u64 = 0
+    for sample in samples {
+        let codes: Vec<Code> = [Code.empty(), Code.new(unhex(sample))]
+        let before = many
+        for gas in 0..150 { assert is_same_in_blocks(codes, few, 17, gas, mut many) }
+        for height in 0..20 { assert is_same_in_blocks(codes, few, height, 100_000, mut many) }
+        for height in 1000..1025 { assert is_same_in_blocks(codes, few, height, 100_000, mut many) }
+        assert many > before
+    }
+    assert many > 1000
+}
+
+test "blocks run out of gas and of stack at Amsterdam's opcodes where single ones do" {
+    let samples: Vec<str> = [
+        "4b4b01", "60014b80", "e6800180", "e68380e690", "e78001", "60016002e781", "e88e0180", "e8800180", "60056006e88f01", "5be68250",
+        // Numbers without a meaning, a JUMPDEST as the number of an opcode, and code that ends early
+        "80e65b80", "80e75b80", "80e85b80", "80e66000", "80e852", "80e6", "80e7", "80e8", "600456e65b80",
+        // With what comes behind a DUP or a SWAP
+        "e68001", "e68052", "e68057", "e68081", "e78003", "e78050", "e78052", "e7806008575b", "e69250e68114",
+    ]
+    let few: Vec<uint.U256> = [small(0), small(1), small(2), small(5), minus(1), small(9), small(33), small(64)]
+    let many: u64 = 0
+    for sample in samples {
+        let codes: Vec<Code> = [Code.empty(), Code.new(unhex(sample))]
+        for fork in [Fork.Osaka, .Amsterdam] {
+            for gas in 0..40 { assert is_same_in_blocks(codes, few, 40, gas, mut many, fork) }
+            for height in 0..40 { assert is_same_in_blocks(codes, few, height, 100_000, mut many, fork) }
+            for height in 1015..1025 { assert is_same_in_blocks(codes, few, height, 100_000, mut many, fork) }
+        }
+    }
+    assert many > 1000
+}
+
+/// Whether a code ends well in Amsterdam, and with which words above the ones 1 to 40, of which 40 is the top
+@overflow(wrap)
+priv fn ends_with(code: str, words: [u64]) -> bool {
+    let codes: Vec<Code> = [Code.empty(), Code.new(unhex(code))]
+    let env = bench_env()
+    env.fork = .Amsterdam
+    env.slot = 0x5107
+    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+    w.find(small(0xc0de))
+    let s = Stack.new()
+    for i in 0..40 { s.w[i] = small(i + 1) }
+    let f = first_frame(1000)
+    f.sp = 40
+    let exit = provide { NoCurves } { run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) }
+    if exit != .Some(.Done) { return false }
+    for i in 0..words.len() { if s.w[f.sp - words.len() + i] != small(words[i]) { return false } }
+    f.gas == 1000 - if code.starts_with("4b") { 2u64 } else { 3 }
+}
+
+test "the opcodes of Amsterdam" {
+    // SLOTNUM
+    assert ends_with("4b", [40, 0x5107])
+    // DUPN with the depths 17 and 35 (EIP-8024)
+    assert ends_with("e680", [40, 24]) && ends_with("e692", [40, 6])
+    // SWAPN with the words 18 and 40, where the top one is the first
+    assert ends_with("e780", [23, 40, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 24]) == false
+    assert ends_with("e780", [22, 40, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 23]) && ends_with("e796", [39, 1])
+    // EXCHANGE of the words 2 and 3, 2 and 17, 2 and 30, and 15 and 16
+    assert ends_with("e88e", [37, 39, 38, 40])
+    assert ends_with("e880", [23, 39, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 24, 40])
+    assert ends_with("e88f", [10, 39, 12]) == false && ends_with("e851", [24, 26, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40])
+    // A byte that isn't there is 0: DUPN with 145, which is too deep here
+    assert !ends_with("e6", []) && !ends_with("e7", []) && ends_with("e8", [40])
+}
+
+/// What each number behind DUPN, SWAPN and EXCHANGE means, by the definition in EIP-8024 the other way round: from the depths to
+/// the number
+test "each number behind DUPN, SWAPN and EXCHANGE" {
+    let singles: Vec<u64> = Vec.filled(256, NO_PLACE)
+    for n in 17u64..236 { singles[(n + 111) & 255] = n }
+    let pairs: Vec<(u64, u64)> = Vec.filled(256, (NO_PLACE, NO_PLACE))
+    for n in 1u64..15 {
+        for m in n + 1..31 - n {
+            let k = if m <= 16 { (n - 1) << 4 | m - 1 } else { 29 - m << 4 | n - 1 }
+            pairs[k ^ 143] = (n, m)
+        }
+    }
+    let many: u64 = 0
+    for x in 0u64..256 {
+        assert far_place(.Amsterdam, x.to_u8()) == singles[x] && far_places(.Amsterdam, x.to_u8()) == pairs[x]
+        assert far_place(.Osaka, x.to_u8()) == NO_PLACE && far_places(.Osaka, x.to_u8()).0 == NO_PLACE
+        if pairs[x].0 != NO_PLACE { many += 1 }
+    }
+    assert many == 210
+}
+
+/// Opcodes for random code: arithmetic, and the others. Most come up often in contracts, and none ends the frame.
+const SUMS: str = "0101010203030405060708090b1010111112131414151515161616171819191a1b1b1c1c1d1e20"
+const OTHERS: str = "3033343536383d4246475050505051515252525358595a5a5b5c5d5f5f5f80808080818181828284858f90909091919293949f"
+
+/// Constants near the borders between the kinds of steps
+priv fn border(x: u64) -> Vec<u8> {
+    let bits: [u64; 12] = [8, 16, 28, 32, 40, 48, 56, 64, 128, 160, 255, 0]
+    let i = (x >> 8) % 24
+    let word = if i < 12 { ONE.shl(bits[i]).wrapping_sub(small(x >> 4 & 1)) } else if i < 22 { small(x >> 16 & 0xff) } else { minus(i) }
+    let size = if word.is_zero() { 1 } else { (263 - word.leading_zeros()) >> 3 }
+    let out: Vec<u8> = [0x5f + size.to_u8()]
+    let bytes = word.to_be_bytes()
+    for j in 32 - size..32 { out.push(bytes[j]) }
+    out
+}
+
+@overflow(wrap)
+priv fn next_random(mut x: u64) -> u64 {
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 8
+}
+
+/// Random code of short parts that jump to each other
+@overflow(wrap)
+priv fn random_code(mut x: u64, fork: Fork = .Osaka) -> Vec<u8> {
+    let picks = unhex(SUMS)
+    picks.append_copy(unhex(OTHERS))
+    if fork != .Osaka { picks.append_copy(unhex("4b4be6e6e6e6e6e6e7e7e7e7e7e7e8e8e8e8e8e8")) }
+    let out: Vec<u8> = []
+    let starts: Vec<u64> = []
+    let holes: Vec<u64> = []
+    for _part in 0..4 {
+        starts.push(out.len())
+        out.push(0x5b)
+        for _i in 0..next_random(mut x) % 12 + 1 {
+            let kind = next_random(mut x)
+            if kind % 3 == 0 {
+                out.append_copy(border(next_random(mut x)))
+            } else {
+                let op = picks[kind / 3 % picks.len()]
+                out.push(op)
+                // Mostly a number that has a meaning, of places near the top
+                if op >= 0xe6 {
+                    let any = next_random(mut x)
+                    out.push(if any % 16 == 0 { (any >> 8 & 255).to_u8() } else if op == 0xe8 { 0x80 + (any >> 8 & 15).to_u8() } else { 0x80 + (any >> 8 & 7).to_u8() })
+                }
+            }
+        }
+        // The comparison that belongs to the jump
+        let kind = next_random(mut x)
+        if kind % 4 != 0 { out.push(0x10 + (kind >> 4 & 1).to_u8() + (kind >> 3 & 1).to_u8() * 4) }
+        if kind >> 8 & 1 != 0 { out.push(0x15) }
+        out.append_copy([0x61, 0, 0, if kind >> 9 & 3 == 0 { 0x56 } else { 0x57 }])
+        holes.push(out.len() - 3)
+    }
+    for hole in holes {
+        let to = next_random(mut x)
+        let at = if to % 32 == 0 { to >> 8 & 63 } else { starts[(to >> 5) % starts.len()] }
+        out[hole] = (at >> 8).to_u8()
+        out[hole + 1] = at.to_u8()
+    }
+    out
+}
+
+test "jumps go to a JUMPDEST that isn't the data of a PUSH" {
+    let code = Code.new(unhex("5b605b5b7f5b"))
+    assert code.is_target(0) && code.is_target(3)
+    assert !code.is_target(1) && !code.is_target(2) && !code.is_target(5) && !code.is_target(6)
+}
+
+test "blocks do what single opcodes do" {
+    let some: Vec<uint.U256> = [
+        ZERO, ONE, small(2), small(31), small(32), small(64), small(255), minus(1), minus(2), small(7), ONE.shl(64), ONE.shl(160),
+        ONE.shl(255), small(1000), small(0xffff_ffff), number_of("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    ]
+    let x: u64 = 0x9e37_79b9_7f4a_7c15
+    let many: u64 = 0
+    for i in 0..3000 {
+        let codes: Vec<Code> = [Code.empty(), Code.new(random_code(mut x))]
+        let height = 16 + next_random(mut x) % 16
+        assert is_same_in_blocks(codes, some, height, 3000, mut many)
+        assert is_same_in_blocks(codes, some, height, next_random(mut x) % 300, mut many)
+        if i % 8 == 0 { assert is_same_in_blocks(codes, some, 1010 + next_random(mut x) % 15, 3000, mut many) }
+    }
+    assert many > 10_000
+
+    // The same with the opcodes of Amsterdam. Osaka doesn't know them, and has to stop at them.
+    for i in 0..3000 {
+        let codes: Vec<Code> = [Code.empty(), Code.new(random_code(mut x, .Amsterdam))]
+        let height = 16 + next_random(mut x) % 24
+        assert is_same_in_blocks(codes, some, height, 3000, mut many, .Amsterdam)
+        assert is_same_in_blocks(codes, some, height, next_random(mut x) % 300, mut many, .Amsterdam)
+        assert is_same_in_blocks(codes, some, height, 3000, mut many)
+        if i % 8 == 0 { assert is_same_in_blocks(codes, some, 1010 + next_random(mut x) % 15, 3000, mut many, .Amsterdam) }
+    }
+}
+
+/// The gas that is left when `run` is through with a long loop, and what slot 0 holds then. Fails if single opcodes disagree.
+priv fn after_long_run(move code: Vec<u8>) -> (u64, uint.U256) {
+    let codes: Vec<Code> = [Code.empty(), Code.new(move code)]
+    let env = bench_env()
+    let ends: Vec<(u64, uint.U256)> = []
+    for i in 0..2 {
+        let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+        w.find(small(0xc0de))
+        let s = Stack.new()
+        let f = first_frame(1_000_000)
+        let exit = provide { NoCurves } {
+            if i == 0 {
+                run(codes, env, mut s, mut f, mut w)
+            } else {
+                run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) ?? .Failed
+            }
+        }
+        assert exit == .Done
+        let slot = w.find_slot(0, ZERO)
+        ends.push((f.gas, w.slots[slot].value))
+    }
+    assert ends[0].0 == ends[1].0 && ends[0].1 == ends[1].1
+    ends[0]
+}
+
+test "a frame that runs for long gets blocks, and the same result" {
+    // 1,000 rounds that call a function, use a slot and memory, and look at the gas
+    let code = "6103e85b61000d600a61002a565b505f546001015f5580602052602051505a50600190038061000357005b6002019056"
+    assert after_long_run(unhex(code)).1 == small(1000)
+
+    // 1,000 rounds at place 3, and then on to place 0x102. Both have the same index in `Plan.places`.
+    assert index_of(3) == index_of(0x102)
+    let bytes = unhex("6103e85b6001900380600357600161010257")
+    bytes.resize_u8(0x102, 0xfe)
+    bytes.append_copy(unhex("5b60075f5500"))
+    assert after_long_run(move bytes).1 == small(7)
+}
+
+/// 0, 1, the largest, only the highest bit, or anything
+priv fn some_limb(mut x: u64) -> u64 {
+    let r = next_random(mut x)
+    match r & 7 {
+        0 => 0
+        1 => 1
+        2 => 0xffff_ffff_ffff_ffff
+        3 => 0x8000_0000_0000_0000
+        _ => next_random(mut x) << 8 ^ r
+    }
+}
+
+priv fn some_word(mut x: u64) -> uint.U256 {
+    uint.U256.from_limbs([some_limb(mut x), some_limb(mut x), some_limb(mut x), some_limb(mut x)])
+}
+
+test "a product is the one of the package for numbers" {
+    let x: u64 = 88_172_645_463_325_252
+    for _ in 0..20_000 {
+        let a = some_word(mut x)
+        let b = some_word(mut x)
+        assert product(a, b) == a.wrapping_mul(b)
+    }
+}
+
+test "precompiled contracts take their price, and nothing less" {
+    let m = Machine.new()
+    for (number, price) in [(1u64, 3000u64), (2, 60 + 12 * 4), (3, 600 + 120 * 4), (4, 15 + 3 * 4), (6, 150), (7, 6000), (8, 45_000), (0x100, 6900)] {
+        let input: Vec<u8> = Vec.zeroed_u8(if number == 8 { 0 } else { 100 })
+        provide { NoCurves } {
+            let enough = m.run_builtin(number, input, price)
+            assert enough.is_ok && enough.gas == 0
+            assert !m.run_builtin(number, input, price - 1).is_ok
+        }
+    }
 }

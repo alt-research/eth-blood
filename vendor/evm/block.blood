@@ -10,11 +10,16 @@ const WITHDRAWAL_QUEUE: uint.U256 = uint.U256.from_limbs([
 const CONSOLIDATION_QUEUE: uint.U256 = uint.U256.from_limbs([
     0x8b00_f3a5_9000_7251, 0xc7ce_4886_42fb_579f, 0x0000_bbdd, 0,
 ])
+/// What builders ask for, since Amsterdam (EIP-8282)
+const BUILDER_DEPOSITS: uint.U256 = uint.U256.from_limbs([0x0a8c_7589_300d_8282, 0x6984_e372_5691_fa54, 0x0000_bff4, 0])
+const BUILDER_EXITS: uint.U256 = uint.U256.from_limbs([0x3bc6_5613_800e_8282, 0x7850_5ad4_8f8c_cb09, 0x0000_64d6, 0])
 const DEPOSITS: uint.U256 = uint.U256.from_limbs([0x9cbe_0530_3d77_05fa, 0x219a_b540_356c_bb83, 0, 0])
 
 /// A block's bytes may be this many at most (EIP-7934).
 const MOST_BYTES: u64 = 8_388_608
 const SYSTEM_GAS: u64 = 30_000_000
+/// Since Amsterdam, a call of the protocol has gas for 16 new slots besides.
+const SYSTEM_STATE_GAS: u64 = 16 * NEW_SLOT_STATE
 
 /// Ether that comes back from the beacon chain (EIP-4895), in units of 10^9 wei
 pub struct Withdrawal { pub index: u64, pub validator: u64, pub address: uint.U256, pub amount: u64 }
@@ -101,29 +106,39 @@ pub fn requests_hash(requests: Vec<Vec<u8>>) -> uint.U256 {
 }
 
 /// The protocol's own call of a contract. It costs nobody anything.
-priv fn Machine.call_system(
+pub fn Machine.call_system(
     mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, to: uint.U256, move input: Vec<u8>,
-    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-) -> Ending needs { Curves } fails { E, NotGiven } {
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
+) -> Ending needs { Curves } fails { E, NotGiven, Halted } {
     env.origin = SYSTEM
     env.gas_price = env.base_fee
     env.blobs = []
+    if env.fork != .Osaka {
+        for address in [env.coinbase, SYSTEM] {
+            let at = w.place(address)
+            w.warm_up(at)
+        }
+        w.warm_builtins()
+    }
     let ending = m.execute(mut codes, env, mut w, Message {
         caller: SYSTEM, to: .Some(to), value: ZERO, input: move input, gas: SYSTEM_GAS,
-    }, read)?
+        state_gas: if env.fork == .Osaka { 0 } else { SYSTEM_STATE_GAS },
+    }, read, halt)?
     w.settle()
     ending
 }
 
-/// What a contract asks of the beacon chain. The block isn't valid if the contract isn't there or fails.
+/// What a contract asks of the beacon chain. The block isn't valid if the contract isn't there or fails. `part` is the number of
+/// the block's last part.
 priv fn Machine.ask_queue(
-    mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, queue: uint.U256,
-    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-) -> Vec<u8> needs { Curves } fails { E, NotGiven, BadBlock } {
+    mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, part: u32, queue: uint.U256,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
+) -> Vec<u8> needs { Curves } fails { E, NotGiven, Halted, BadBlock } {
     let at = w.get(mut codes, queue, read)?
     if w.accounts[at].code == 0 { fail BadBlock.SystemCall }
-    let ending = m.call_system(mut codes, mut env, mut w, queue, [], read)?
+    let ending = m.call_system(mut codes, mut env, mut w, queue, [], read, halt)?
     if !ending.is_ok { fail BadBlock.SystemCall }
+    w.note(codes, part)
     w.next_transaction()
     std.mem.take(mut ending.output)
 }
@@ -193,64 +208,99 @@ pub struct Chain {
     pub hashes: Vec<uint.U256>
 }
 
+/// Whether the root of the state after a block is the one in its header
+@derive(Copy, Eq, Show)
+pub enum StateRoot {
+    /// It is.
+    Compared
+    /// Nobody knows yet, since only a whole world has a root. The block is valid if the changes in `World.changed` make this
+    /// root out of the state before.
+    NotCompared
+}
+
 /// Applies a block to the world that `parent` has left, and compares what comes of it with the block's header. If the
 /// block isn't valid, the world is of no use afterwards.
 ///
-/// What isn't in the world yet comes from `read`. If that fails, nothing is known about the block. Says whether the root
-/// of the state was compared too. Only a whole world has one: with any other, the caller has to make the root out of
-/// `World.changed` and compare it, or the block isn't checked.
+/// What isn't in the world yet comes from `read`. If that fails, nothing is known about the block, nor if `halt` ends it.
 pub fn Machine.apply_block(
     mut m: Machine, mut codes: Vec<Code>, mut w: World, chain: Chain, parent: Header, block: Block,
-    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-) -> bool needs { Curves } fails { E, NotGiven, BadBlock } {
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
+) -> StateRoot needs { Curves } fails { E, NotGiven, Halted, BadBlock } {
     let header: view Header = block.header
     if header_problem(chain.schedule, parent, header) is .Some(problem) { fail problem }
+    let fork = chain.schedule.fork
     let .Some(price) = blob_price(chain.schedule, header.excess_blob_gas) else { fail BadBlock.ExcessBlobGas }
     let env = Env {
         chain_id: chain.chain_id, coinbase: header.coinbase, gas_limit: header.gas_limit, number: header.number,
         timestamp: header.timestamp, random: header.random, base_fee: header.base_fee, blob_base_fee: price,
-        blob_limit: chain.schedule.most, block_hashes: chain.hashes.clone(), blobs: [],
+        blob_limit: chain.schedule.most, block_hashes: chain.hashes.clone(), blobs: [], fork, slot: header.slot ?? 0,
     }
+    if fork != .Osaka { w.start_notes() }
 
     // Two contracts learn of the blocks before (EIP-4788, EIP-2935).
-    let _ = m.call_system(mut codes, mut env, mut w, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()), read)?
+    m.call_system(mut codes, mut env, mut w, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()), read, halt)?
+    w.note(codes, 0)
     w.next_transaction()
-    let _ = m.call_system(mut codes, mut env, mut w, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()), read)?
+    m.call_system(mut codes, mut env, mut w, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()), read, halt)?
+    w.note(codes, 0)
     w.next_transaction()
 
     let used = Used { }
+    // What the senders have paid for so far. A receipt has this sum, and the header what counts for the block.
+    let paid: u64 = 0
     let receipts: Vec<Vec<u8>> = []
     let logs: Vec<Log> = []
     for i in 0..block.transactions.len() {
         let tx: view Transaction = block.transactions[i]
-        let receipt = match m.try_transact(mut codes, mut env, used, mut w, tx, read)? {
+        let receipt = match m.transact(mut codes, mut env, used, mut w, tx, read, halt)? {
             .Ok(receipt) => receipt
             .Err(why) => fail BadBlock.Transaction { why }
         }
-        used.gas += receipt.gas_used
+        paid += receipt.gas_used
+        used.gas += receipt.block_gas
+        used.state_gas += receipt.state_gas
         used.blob_gas += blob_gas(tx)
         let own = w.take_logs()
         let kind: u8 = if block.sent[i][0] >= 0xc0 { 0 } else { block.sent[i][0] }
-        receipts.push(receipt_bytes(kind, receipt.is_ok, used.gas, own))
+        receipts.push(receipt_bytes(kind, receipt.is_ok, paid, own))
         logs.append_move(move own)
+        w.note(codes, i.to_u32() + 1)
         w.next_transaction()
     }
+    let last = block.transactions.len().to_u32() + 1
     for it in block.withdrawals {
         let at = w.get(mut codes, it.address, read)?
+        w.touch(at)
         w.add_balance(at, uint.U256.from_u64(it.amount).wrapping_mul(uint.U256.from_u64(1_000_000_000)))
     }
     w.settle()
+    w.note(codes, last)
+    w.next_transaction()
     let requests: Vec<Vec<u8>> = [deposits_in(logs)?]
-    requests.push(m.ask_queue(mut codes, mut env, mut w, WITHDRAWAL_QUEUE, read)?)
-    requests.push(m.ask_queue(mut codes, mut env, mut w, CONSOLIDATION_QUEUE, read)?)
+    let queues: Vec<uint.U256> = if fork == .Osaka {
+        [WITHDRAWAL_QUEUE, CONSOLIDATION_QUEUE]
+    } else {
+        [WITHDRAWAL_QUEUE, CONSOLIDATION_QUEUE, BUILDER_DEPOSITS, BUILDER_EXITS]
+    }
+    for queue in queues { requests.push(m.ask_queue(mut codes, mut env, mut w, last, queue, read, halt)?) }
+    if fork != .Osaka {
+        // Notes that don't fit together would be a mistake here, and no block is valid then.
+        let list = try { w.take_notes().list()? } catch { access_list.BadNotes { } => fail BadBlock.AccessList }
+        let is_right = header.access_list_hash == .Some(list.hash())
+        let is_short = list.count() <= access_list.most_items(header.gas_limit)
+        w.accesses = move list
+        if !is_short { fail BadBlock.AccessListTooLong }
+        if !is_right { fail BadBlock.AccessList }
+    }
 
-    if header.gas_used != used.gas { fail BadBlock.GasUsed }
+    if header.gas_used != used.block_gas() { fail BadBlock.GasUsed }
     if header.blob_gas_used != used.blob_gas { fail BadBlock.BlobGasUsed }
     if header.transactions_root != ordered_root(block.sent) { fail BadBlock.TransactionsRoot }
     if header.receipts_root != ordered_root(receipts) { fail BadBlock.ReceiptsRoot }
     if !std.slice.eq(header.bloom, bloom_of(logs)) { fail BadBlock.Bloom }
     if header.withdrawals_root != ordered_root(block.returned) { fail BadBlock.WithdrawalsRoot }
     if header.requests_hash != requests_hash(requests) { fail BadBlock.Requests }
-    if w.is_whole && header.state_root != state_root(codes, w) { fail BadBlock.StateRoot }
-    w.is_whole
+    let .Some(root) = state_root(codes, w) else { return .NotCompared }
+    if header.state_root != root { fail BadBlock.StateRoot }
+    .Compared
 }

@@ -1,0 +1,62 @@
+/// Tests of worlds that can be stopped. `ahead_tests.blood` in `pkg/chain` has those of transactions that run by themselves.
+namespace evm
+
+/// Says to stop after it was asked so many times.
+priv layer Stopping(asked: std.sync.Shared<std.sync.Atomic<u64>>, most: u64): Curves {
+    fn run(_number: u64, _input: [u8]) -> Answer { .Unknown }
+    fn is_stopped() -> bool { std.sync.Shared.with(asked) { it => it.fetch_add(1, .Relaxed) >= most } }
+}
+
+test "a run that is stopped anywhere, also where memory is lent, is undone and runs again" {
+    // Three rounds that each write a slot and pass 2000 bytes to CONTRACT, which passes them on to nobody, and to a precompiled contract
+    let inner = "${push3(1500)}${push3(3)}${push3(1100)}${push3(40)}${push_address(NOT_THERE)}5afa50"
+    let round = "80805d8080555f5f${push3(2000)}${push3(100)}${push_address(CONTRACT)}5afa50"
+    let other = "5f5f${push3(2000)}${push3(100)}${push_address(BUILTIN)}5afa50"
+    let all = accounts("365f5f3760035b$round${other}6001900380600657", "365f5f37$inner")
+    let asked = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    defer std.sync.Shared.release(move asked)
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(.Whole, mut codes, all)
+    w.let_stop()
+    let m = Machine.new()
+    let most: u64 = 0
+    loop {
+        std.sync.Shared.with(asked) { it => it.store(0, .Relaxed) }
+        w.is_cut = false
+        let ending = provide { Stopping(asked, most) } {
+            m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(1_000_000) }, nobody) ?? failed()
+        }
+        if !w.was_stopped() {
+            assert ending.is_ok && most > 10 && w.changed(codes).len() == 1
+            return
+        }
+        w.undo_transaction()
+        assert !ending.is_ok && w.changed(codes).is_empty()
+        most += 1
+    }
+}
+
+test "a world that nobody lets stop never asks" {
+    let asked = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    defer std.sync.Shared.release(move asked)
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(.Given, mut codes, held("600035600a575b600a565b00", 9))
+    let m = Machine.new()
+    provide { Stopping(asked, 0) } { let _ = m.execute(mut codes, bench_env(), mut w, message_home(1_000_000), nobody) ?? failed() }
+    assert !w.was_stopped() && std.sync.Shared.with(asked) { it => it.load(.Relaxed) } == 0
+}
+
+test "an account that was only read hasn't changed" {
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let bare = Record { nonce: 0, balance: ZERO, root: ONE, code: NO_CODE }
+    w.give_account(mut codes, PERSON, .Some(bare))
+    // One with nothing at all is the same as none.
+    w.give_account(mut codes, HOME, .Some(Record { root: NO_SLOTS, ..bare }))
+    assert w.changed(codes).is_empty()
+    let at = w.find(PERSON)
+    w.add_balance(at, ONE)
+    w.settle()
+    let all = w.changed_by_transaction(codes)
+    assert all.len() == 1 && all[0].before == .Some(bare) && all[0].after == .Some(Record { balance: ONE, ..bare })
+}

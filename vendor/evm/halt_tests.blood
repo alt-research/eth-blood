@@ -1,0 +1,347 @@
+/// Tests of runs that are ended from outside. They count the questions, so none of them depends on a clock.
+namespace evm
+
+/// More questions than any run here asks
+const MANY: u64 = 1 << 40
+
+priv fn repeat(times: u64, code: str) -> str {
+    let out = ""
+    for _ in 0..times { out.push(code) }
+    out
+}
+
+/// A world with HOME and CONTRACT, which have these codes and some ether
+priv fn two_codes(mut codes: Vec<Code>, home: Vec<u8>, contract: Vec<u8>) -> World {
+    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+    for (address, code) in [(HOME, home.clone()), (CONTRACT, contract.clone())] {
+        let at = w.find(address)
+        w.accounts[at].balance = small(100)
+        w.accounts[at].code = codes.len()
+        codes.push(Code.new(code.clone()))
+    }
+    w
+}
+
+/// How often a call of `home` asks, and how much gas it takes. It has to end well.
+priv fn questions(home: str, contract: str, fork: Fork = .Osaka) -> (u64, u64) fails { NotGiven, Halted } {
+    let codes: Vec<Code> = [Code.empty()]
+    let w = two_codes(mut codes, unhex(home), unhex(contract))
+    let env = bench_env()
+    env.fork = fork
+    let halt = Halt.after(MANY)
+    let m = Machine.new()
+    let ending = provide { NoCurves } { m.execute(mut codes, env, mut w, message_home(16_000_000), nobody, .Some(halt))? }
+    assert ending.is_ok
+    (MANY - halt.left(), 16_000_000 - ending.gas)
+}
+
+/// What a call asks that does nothing: before its first opcode, when its frame has ended, and when all is over
+const LEAST: u64 = 3
+
+test "code without a jump asks behind each opcode that can take long" {
+    assert questions("00", "")?.0 == LEAST
+    // Each of these steps costs more than a slice, so each of the ten asks.
+    let big = "618000"
+    for step in [
+        "${big}5f2050", "${big}5f5f37", "${big}5f5f39", "${big}5f5f303c", "${big}60015f5e", "${big}5fa0",
+    ] {
+        // Copies cost less than hashes, so they take more memory.
+        let is_copy = !step.ends_with("2050") && !step.ends_with("a0")
+        let one = if is_copy { "62010000${step[6..]}" } else { step.clone() }
+        // The memory is there before, up to 64 KB and one word.
+        let (many, _) = questions("5f6201000052${repeat(10, one)}", "")?
+        assert many >= LEAST + 10
+    }
+    // What costs less asks once in a slice, or in little more than that.
+    for (step, first) in [
+        ("81810a50", ""), ("818102", ""), ("81810450", ""), ("81810650", ""), ("303150", ""), ("303b50", ""), ("303f50", ""),
+        ("5f5450", ""), ("5f5f55", ""), ("5f5fa0", ""),
+    ] {
+        let head = "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80$first"
+        let code = "$head${repeat(if step == "818102" { 1000 } else { 4000 }, step)}"
+        let (many, gas) = questions(code, "")?
+        assert many >= LEAST + gas / (SLICE + MARGIN) - 1 && gas > 2 * SLICE
+    }
+}
+
+test "loops ask once in a slice of gas" {
+    // Cheap ones in blocks, one that no block can hold, and one whose rounds are longer than a block
+    for code in [
+        "620186a05b60019003806004570000", "6127105b5f5450600190038060035700", "6127105b5f600a52600190038060035700",
+        "6103e85b${repeat(200, "8050")}60019003806003570000", "6103e85b${repeat(20, "600a600a0a50")}60019003806003570000",
+    ] {
+        let (many, gas) = questions(code, "")?
+        assert many >= LEAST + gas / (SLICE + MARGIN) - 1 && gas > 10 * SLICE
+        // And not much more often, as each question takes a frame out of its blocks.
+        assert many <= LEAST + gas / (SLICE - MARGIN) + 1
+    }
+    // The first 120 jumps, before there are any blocks, may be far apart.
+    let (many, gas) = questions("605a5b${repeat(2000, "5b")}60019003806002570000", "")?
+    assert many >= LEAST + gas / (SLICE + 2100) - 1
+    // 60 jumps forward, each over 700 opcodes
+    let code = ""
+    for i in 1u64..61 { code.push("${repeat(700, "5b")}61${hex_of(705 * i - 1)}565b") }
+    let (many, gas) = questions(code, "")?
+    assert many >= LEAST + gas / (SLICE + 1000) - 1 && gas > 5 * SLICE
+}
+
+/// Four digits
+priv fn hex_of(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for shift in [12u64, 8, 4, 0] { out.push(digits[n >> shift & 15..(n >> shift & 15) + 1]) }
+    out
+}
+
+test "a long hash asks after each piece of it" {
+    // 1 MB in 32 pieces. The memory comes first.
+    let (one, _) = questions("5f620fffe05200", "")?
+    let (many, _) = questions("5f620fffe052621000005f2000", "")?
+    assert many >= one + 31
+}
+
+test "calls and creations ask when they start and when they end" {
+    // Ten calls of a contract, of a precompiled one and of nobody, and ten creations
+    for (call, each) in [
+        ("5f5f5f5f5f61aa025af150", 2u64), ("5f5f5f5f5f60045af150", 1u64), ("5f5f5f5f5f61aa995af150", 2u64), ("5f5f5ff050", 2u64),
+        ("5a5f5f5ff550", 2u64),
+    ] {
+        assert questions(repeat(10, call), "00")?.0 >= LEAST + 10 * each
+    }
+}
+
+test "undoing many changes asks too" {
+    // CONTRACT writes 10,000 times and gives up. Undoing that asks more often.
+    let writes = "6127105b5f5f5d60019003806003575f5f"
+    let (kept, _) = questions("5f5f5f5f5f61aa025af100", "${writes}f3")?
+    let (undone, _) = questions("5f5f5f5f5f61aa025af100", "${writes}fd")?
+    assert undone == kept + 10_000 / CHANGES
+}
+
+/// HOME: a slot, a log, a hash, a call of CONTRACT with ether, a creation, a call that gives up, a slot, and a word as answer
+priv fn busy_home() -> str {
+    let create = "68602a5f526001601ff35f52600960176001f050"
+    let calls = "60205f5f5f600161aa025af150"
+    "60015460010160015560205fa0${calls}${create}60205f5f5f5f61bb025af450${calls}60205f2060025560205ff3"
+}
+
+/// What a transaction with a list and a delegation comes to, if it is ended after `noes` questions first and then runs again
+priv fn run_again(fork: Fork, noes: Option<u64>, way: Way, mut asked: u64, mut is_halted: bool) -> str fails { NotGiven, Halted } {
+    let all = held(busy_home(), 1000)
+    for i in 0..all.len() { if all[i].address == PERSON { all[i].balance = small(10_000_000) } }
+    // 200 rounds that write a slot in passing, a hash, and a failure
+    let fails = "60c85b60015f5d6001900380600257608060002050fe"
+    all.push(Held { address: small(0xbb02), nonce: 1, balance: ZERO, code: unhex(fails), slots: [] })
+    let signed = Authorization { chain_id: ZERO, address: PLAIN, nonce: 3, signer: .Some(TO_BUILTIN) }
+    let tx = Transaction {
+        to: .Some(HOME), gas: 2_000_000, authorizations: .Some([signed]),
+        access_list: [Access { address: CONTRACT, keys: [small(1), small(2)] }], ..sent_by(PERSON, 9)
+    }
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(way, mut codes, all)
+    let env = bench_env()
+    env.coinbase = PLAIN
+    env.fork = fork
+    if fork != .Osaka { w.start_notes() }
+    let m = Machine.new()
+    if noes is .Some(noes) {
+        let halt = Halt.after(noes)
+        try {
+            let _ = provide { NoCurves } {
+                m.transact(mut codes, mut env, Used { }, mut w, tx, { v, c, want => give(mut v, mut c, all, want) }, .Some(halt))?
+            }
+        } catch { NotGiven { want } => fail NotGiven { want }, Halted { } => { is_halted = true } }
+        w.undo_transaction()
+        assert w.changed(codes).is_empty() && w.logs.is_empty()
+    }
+    let halt = Halt.after(MANY)
+    let done = provide { NoCurves } {
+        m.transact(mut codes, mut env, Used { }, mut w, tx, { v, c, want => give(mut v, mut c, all, want) }, .Some(halt))?
+    }
+    asked = MANY - halt.left()
+    let .Ok(it) = done else { return "refused" }
+    // Too late to change anything
+    halt.now()
+    let seen = all_seen(Ending { is_ok: it.is_ok, gas: it.gas_used, output: it.output.clone(), fault: it.fault }, w, codes)
+    w.note(codes, 1)
+    let list = try { number(w.take_notes().list()?.hash()) } catch { access_list.BadNotes { } => "bad notes" }
+    "$seen\nblock gas ${it.block_gas}, state gas ${it.state_gas}, $list"
+}
+
+test "a transaction that is ended at any question leaves nothing, and runs again as if it were new" {
+    for fork in [Fork.Osaka, Fork.Amsterdam] {
+        for way in [Way.Whole, Way.Asked] {
+            let asked: u64 = 0
+            let is_halted = false
+            let want = run_again(fork, .None, way, mut asked, mut is_halted)?
+            assert want.starts_with("ok true") && !is_halted && asked > 20
+            let many = asked
+            for noes in 0..many {
+                is_halted = false
+                let said = run_again(fork, .Some(noes), way, mut asked, mut is_halted)?
+                assert is_halted && said == want
+            }
+            // With as many answers as it has questions, it comes to its end.
+            let _ = run_again(fork, .Some(many), way, mut asked, mut is_halted)?
+            is_halted = false
+            assert run_again(fork, .Some(many), way, mut asked, mut is_halted)? == want && !is_halted
+        }
+    }
+}
+
+/// How often a transaction asks that calls an account without code
+priv fn asked_by_list(move access_list: Vec<Access>, move authorizations: Option<Vec<Authorization>>) -> u64 fails { NotGiven, Halted } {
+    let all = held("00", 9)
+    for i in 0..all.len() { if all[i].address == PERSON { all[i].balance = small(10_000_000) } }
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(.Whole, mut codes, all)
+    let tx = Transaction {
+        to: .Some(PLAIN), gas: 2_000_000, access_list: move access_list, authorizations: move authorizations, ..sent_by(PERSON, 9)
+    }
+    let halt = Halt.after(MANY)
+    let m = Machine.new()
+    let env = bench_env()
+    let done = provide { NoCurves } { m.transact(mut codes, mut env, Used { }, mut w, tx, nobody, .Some(halt))? }
+    assert done is .Ok(_)
+    MANY - halt.left()
+}
+
+test "what comes before the first opcode asks for each address, slot and delegation" {
+    let least = asked_by_list([], .None)?
+    let bare: Vec<Access> = []
+    for i in 0u64..10 { bare.push(Access { address: small(0x5000 + i), keys: [] }) }
+    assert asked_by_list(move bare, .None)? == least + 10
+    let keys: Vec<uint.U256> = []
+    for i in 0u64..10 { keys.push(small(i)) }
+    assert asked_by_list([Access { address: CONTRACT, keys: move keys }], .None)? == least + 11
+    let list: Vec<Authorization> = []
+    for i in 0u64..10 { list.push(Authorization { chain_id: ZERO, address: PLAIN, nonce: 0, signer: .Some(small(0x6000 + i)) }) }
+    assert asked_by_list([], .Some(move list))? == least + 10
+}
+
+test "a transaction that is ended before it starts isn't even refused" {
+    // PERSON can't pay for it.
+    for (noes, says) in [(0u64, "halted"), (1, "refused")] {
+        let codes: Vec<Code> = [Code.empty()]
+        let w = world_of(.Whole, mut codes, held("00", 9))
+        let env = bench_env()
+        let m = Machine.new()
+        let tx = Transaction { value: small(1 << 40), ..sent_by(PERSON, 9) }
+        let said = try {
+            let done = provide { NoCurves } { m.transact(mut codes, mut env, Used { }, mut w, tx, nobody, .Some(Halt.after(noes)))? }
+            if done is .Err(_) { "refused" } else { "ran" }
+        } catch { NotGiven { .. } => "not given", Halted { } => "halted" }
+        assert said == says
+    }
+}
+
+/// Runs a message to its end, or up to a question, and gives what came of it.
+priv fn said_by(
+    mut m: Machine, mut codes: Vec<Code>, mut w: World, to: uint.U256, input: Vec<u8>, noes: u64, mut asked: u64,
+) -> str fails { NotGiven } {
+    let halt = Halt.after(noes)
+    let said = try {
+        let ending = provide { NoCurves } {
+            m.execute(
+                mut codes, bench_env(), mut w, Message { caller: PERSON, to: .Some(to), value: ZERO, input: input.clone(), gas: 10_000_000 },
+                nobody, .Some(halt),
+            )?
+        }
+        all_seen(ending, w, codes)
+    } catch { NotGiven { want } => fail NotGiven { want }, Halted { } => "halted" }
+    asked = noes - halt.left()
+    w.undo_transaction()
+    said
+}
+
+test "a run that is ended in a call with the memory of its caller leaves nothing in the machine" {
+    // HOME lends its memory to CONTRACT, which hashes its input, lends its own memory to a precompiled contract and to HOME's
+    // code again, and gives its input back.
+    let inner = "${push3(1500)}5f${push3(1100)}${push3(40)}60045afa505f5f${push3(1100)}5f${push_address(PLAIN)}5afa50"
+    let home = calling("fa", CONTRACT, .None, 100, 2000, 150, 1500)
+    let all = accounts(home, "365f5f37365f2050${inner}365ff3")
+    let input = pattern()
+    let messages: Vec<(uint.U256, Vec<u8>)> = [(CONTRACT, []), (CONTRACT, [1, 2, 3]), (HOME, input.clone())]
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(.Whole, mut codes, all)
+    let asked: u64 = 0
+    let wants: Vec<str> = []
+    for (to, input) in messages {
+        let m = Machine.new()
+        wants.push(said_by(mut m, mut codes, mut w, to, input, MANY, mut asked)?)
+    }
+    assert wants[2].starts_with("ok true") && asked > 5
+    let lent: u64 = 0
+    let most = asked
+    for noes in 0..most {
+        for i in 0..3 {
+            let m = Machine.new()
+            assert said_by(mut m, mut codes, mut w, HOME, input, noes, mut asked)? == "halted"
+            if m.frames.len() > 1 && m.frames[1].is_lent && m.frames[0].memory.is_empty() { lent += 1 }
+            let (to, next) = messages[i]
+            assert said_by(mut m, mut codes, mut w, to, next, MANY, mut asked)? == wants[i]
+        }
+    }
+    assert lent >= 9
+}
+
+test "a block that is ended is neither valid nor invalid" {
+    let all = held("00", 9)
+    for address in [WITHDRAWAL_QUEUE, CONSOLIDATION_QUEUE, BEACON_ROOTS, HISTORY] {
+        all.push(Held { address, nonce: 1, balance: ZERO, code: [0], slots: [] })
+    }
+    let header = Header {
+        gas_used: 0, transactions_root: NO_SLOTS, receipts_root: NO_SLOTS, withdrawals_root: NO_SLOTS, requests_hash: requests_hash([]),
+        ..next_header()
+    }
+    let block = Block { header: move header, transactions: [], withdrawals: [], sent: [], returned: [] }
+    let chain = Chain { chain_id: 1, schedule: OSAKA, hashes: [small(0xabc)] }
+    // Each of the four calls of the protocol asks as a call does that does nothing.
+    for noes in 0..4 * LEAST + 1 {
+        let codes: Vec<Code> = [Code.empty()]
+        let w = world_of(.Given, mut codes, all)
+        let m = Machine.new()
+        let said = try {
+            let _ = provide { NoCurves } {
+                m.apply_block(
+                    mut codes, mut w, chain, first_header(), block, { v, c, want => give(mut v, mut c, all, want) },
+                    .Some(Halt.after(noes)),
+                )?
+            }
+            "valid"
+        } catch {
+            NotGiven { .. } => "not given"
+            Halted { } => "halted"
+            why => "$why"
+        }
+        assert said == if noes < 4 * LEAST { "halted" } else { "valid" }
+    }
+}
+
+test "another thread ends a run that would never end" {
+    // Two endless loops, one of them with a call in it, and gas for some thousand years
+    for code in ["5b5f56", "5b5f5f5f5f5f61aa995af1505f56"] {
+        let codes: Vec<Code> = [Code.empty()]
+        let w = two_codes(mut codes, unhex(code), [])
+        let m = Machine.new()
+        let halt = Halt.new()
+        let is_halted = provide { std.tasks.PoolTasks } {
+            scope {
+                let other = fork { halt.now() }
+                let said = try {
+                    let _ = provide { NoCurves } { m.execute(mut codes, bench_env(), mut w, message_home(1 << 62), nobody, .Some(halt))? }
+                    false
+                } catch { NotGiven { .. } => false, Halted { } => true }
+                std.tasks.Task.join_ok(move other)
+                said
+            }
+        }
+        assert is_halted
+        // It stays so.
+        let is_halted = try {
+            let _ = provide { NoCurves } { m.execute(mut codes, bench_env(), mut w, message_home(100), nobody, .Some(halt))? }
+            false
+        } catch { NotGiven { .. } => false, Halted { } => true }
+        assert is_halted
+    }
+}

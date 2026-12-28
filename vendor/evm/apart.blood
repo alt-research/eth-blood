@@ -4,6 +4,22 @@
 /// then running it again would do the same, so its changes can be taken as they are.
 namespace evm
 
+/// What an account of such a world was when the transaction began, and what the transaction depends on there
+@derive(Copy)
+struct Start {
+    nonce: u64 = 0
+    balance: uint.U256 = uint.U256.ZERO
+    /// Where its code is in the list of codes
+    code: u64 = 0
+    /// Whether something has looked at the balance itself, how much the account had to have at the start, and whether its nonce
+    /// was only assumed
+    is_looked_at: bool = false
+    least: uint.U256 = uint.U256.ZERO
+    is_assumed: bool = false
+    /// What was added to what the state has, since transactions before this one are likely to do that
+    guess: Option<AccountLeft> = .None
+}
+
 /// What a transaction has done in a world of its own
 pub struct Left { priv world: World, priv codes: Vec<Code>, pub receipt: Receipt, pub logs: Vec<Log> }
 
@@ -25,19 +41,19 @@ pub fn Machine.run_apart(
         let sender = w.get(mut codes, tx.sender, read)?
         if w.accounts[sender].nonce != tx.nonce {
             w.accounts[sender].nonce = tx.nonce
-            w.accounts[sender].was_nonce = tx.nonce
-            w.accounts[sender].is_assumed = true
+            w.starts[sender].nonce = tx.nonce
+            w.starts[sender].is_assumed = true
         }
-        m.try_transact(mut codes, mut env, Used { }, mut w, tx, read)?
+        m.transact(mut codes, mut env, Used { }, mut w, tx, read)?
     } catch {
-        NotGiven { .. } => { m.gas_apart = most; return .None }
+        NotGiven { .. } | Halted { } => { m.gas_apart = most; return .None }
     }
     // The block finds out itself why it can't be run.
     let .Ok(receipt) = move done else { return .None }
     // If it was stopped, it hasn't come to its end, whatever it looks like.
     if m.missing != 0 || w.is_cut { m.gas_apart = most; return .None }
     m.gas_apart = receipt.gas_used
-    w.note(NOT_HERE)
+    w.remember(NOT_HERE)
     .Some(Left { logs: w.take_logs(), receipt: move receipt, world: move w, codes: move codes })
 }
 
@@ -46,7 +62,7 @@ pub fn Machine.run_apart(
 pub fn Left.give_back(mut l: Left) -> Vec<(Code, bool)> {
     let out: Vec<(Code, bool)> = []
     for i in 0..l.world.accounts.len() {
-        let at = l.world.accounts[i].was_code
+        let at = l.world.starts[i].code
         if at == 0 || l.codes[at].len == 0 { continue }
         let hash = l.codes[at].hash
         out.push((std.mem.replace(mut l.codes[at], Code.stub(hash)), l.world.is_modest(at)))
@@ -54,9 +70,7 @@ pub fn Left.give_back(mut l: Left) -> Vec<(Code, bool)> {
     out
 }
 
-/// From now on `Curves.is_stopped` ends what runs in this world. A contract that has called another one sees that as a failure like any
-/// other, and may still end well. So whoever says this has to ask `was_stopped` before he uses anything of what came of it. The world of a
-/// block never has this.
+/// From now on `Curves.is_stopped` ends what runs in this world, with the error `Halted`. The world of a block never has this.
 pub fn World.let_stop(mut w: World) { w.can_stop = true }
 
 pub fn World.was_stopped(w: World) -> bool { w.is_cut }
@@ -66,6 +80,39 @@ pub fn World.was_stopped(w: World) -> bool { w.is_cut }
 fn World.must_stop(mut w: World) -> bool needs { Curves } {
     if Curves.is_stopped() { w.is_cut = true }
     w.is_cut
+}
+
+/// Whether the transaction has used an account or a slot, for tests that compare worlds
+pub fn World.was_used(w: World, at: u64) -> bool { w.accounts[at].warm + 1 >= w.turn }
+
+pub fn World.was_slot_used(w: World, at: u64) -> bool { w.slots[at].warm + 1 >= w.turn }
+
+/// Remembers which account an opcode has found. If it doesn't say what for, it may have been for the balance.
+fn World.remember(mut w: World, at: u64) {
+    if w.found != NOT_HERE { w.look_at(w.found) }
+    w.found = at
+}
+
+/// Says that what happens next depends on an account's balance itself.
+@inline
+pub fn World.look_at(mut w: World, at: u64) { if w.is_apart { w.starts[at].is_looked_at = true } }
+
+/// Whether an account has this much. If it does, all that matters is that it had enough at the start.
+pub fn World.can_spend(mut w: World, at: u64, amount: uint.U256) -> bool {
+    let has = w.accounts[at].balance
+    if is_below(has, amount) {
+        w.look_at(at)
+        return false
+    }
+    if w.is_apart {
+        // `amount` less what has come since the start, or more what has gone
+        let had = w.starts[at].balance
+        if is_below(has, had) || is_below(has.wrapping_sub(had), amount) {
+            let least = amount.wrapping_add(had).wrapping_sub(has)
+            if is_below(w.starts[at].least, least) { w.starts[at].least = least }
+        }
+    }
+    true
 }
 
 /// Whether a code has an opcode that depends on the balance of the account that it runs for: SELFBALANCE or SELFDESTRUCT
@@ -98,7 +145,7 @@ pub fn World.know_modest(mut w: World, address: uint.U256) {
 /// Gives a slot of an account that is here.
 pub fn World.give_slot_of(mut w: World, address: uint.U256, key: uint.U256, value: uint.U256) {
     let at = w.seek(address)
-    if at != NOT_HERE { w.give_slot(at, key, value) }
+    if at != NOT_HERE { w.give_slot_at(at, key, value) }
 }
 
 /// What a transaction makes of an account: its new nonce, if that is another one, and what is added to its balance (or
@@ -128,16 +175,17 @@ pub fn Left.writes(l: Left) -> Writes {
     let out = Writes { accounts: [], slots: [] }
     let has_new_slots: Vec<bool> = Vec.filled(own.accounts.len(), false)
     for it in own.slots {
-        if !it.is_here || is_same(it.value, it.was) { continue }
+        if !it.is_here || is_same(it.value, it.first) { continue }
         out.slots.push(SlotLeft { address: own.accounts[it.account].address, key: it.key, value: it.value })
         if !own.accounts[it.account].has_more { has_new_slots[it.account] = true }
     }
     for i in 0..own.accounts.len() {
         let it: view Account = own.accounts[i]
         if !it.is_here { continue }
+        let start = own.starts[i]
         let left = AccountLeft {
-            nonce: if it.nonce == it.was_nonce && !it.is_assumed { .None } else { .Some(it.nonce) },
-            more: it.balance.wrapping_sub(it.was_balance), has_code: it.code != it.was_code, has_slots: has_new_slots[i],
+            nonce: if it.nonce == start.nonce && !start.is_assumed { .None } else { .Some(it.nonce) },
+            more: it.balance.wrapping_sub(start.balance), has_code: it.code != start.code, has_slots: has_new_slots[i],
         }
         if left != NOTHING_LEFT { out.accounts.push((it.address, left)) }
     }
@@ -166,13 +214,13 @@ pub fn writes_of(changes: Vec<AccountChange>) -> Writes {
 pub fn World.guess_account(mut w: World, address: uint.U256, left: AccountLeft) {
     let at = w.seek(address)
     if at == NOT_HERE { return }
-    w.accounts[at].guess = .Some(left)
+    w.starts[at].guess = .Some(left)
     if left.nonce is .Some(nonce) {
         w.accounts[at].nonce = nonce
-        w.accounts[at].was_nonce = nonce
+        w.starts[at].nonce = nonce
     }
     w.accounts[at].balance = w.accounts[at].balance.wrapping_add(left.more)
-    w.accounts[at].was_balance = w.accounts[at].balance
+    w.starts[at].balance = w.accounts[at].balance
     if left.has_slots { w.accounts[at].has_more = true }
 }
 
@@ -180,7 +228,7 @@ pub fn World.guess_account(mut w: World, address: uint.U256, left: AccountLeft) 
 pub fn World.guess_slot(mut w: World, address: uint.U256, key: uint.U256, value: uint.U256) {
     let at = w.seek(address)
     if at == NOT_HERE { return }
-    w.give_slot(at, key, value)
+    w.give_slot_at(at, key, value)
     let slot = w.place_slot(at, key)
     w.slots[slot].is_guess = true
 }
@@ -194,23 +242,24 @@ pub fn Left.is_old(
     for i in 0..own.accounts.len() {
         let it: view Account = own.accounts[i]
         if !it.is_here { continue }
+        let start = own.starts[i]
         let now = account(it.address)
-        if now == it.guess { continue }
+        if now == start.guess { continue }
         let new = now ?? NOTHING_LEFT
-        let old = it.guess ?? NOTHING_LEFT
+        let old = start.guess ?? NOTHING_LEFT
         if new.has_code != old.has_code || new.has_slots != old.has_slots { return true }
-        if new.nonce != old.nonce && !it.is_assumed {
-            if new.nonce is .Some(nonce) { if nonce != it.was_nonce { return true } } else { return true }
+        if new.nonce != old.nonce && !start.is_assumed {
+            if new.nonce is .Some(nonce) { if nonce != start.nonce { return true } } else { return true }
         }
         if is_same(new.more, old.more) { continue }
-        let balance = it.was_balance.wrapping_add(new.more.wrapping_sub(old.more))
-        if it.is_looked_at || is_below(balance, it.least) { return true }
+        let balance = start.balance.wrapping_add(new.more.wrapping_sub(old.more))
+        if start.is_looked_at || is_below(balance, start.least) { return true }
     }
     for i in 0..own.slots.len() {
         let it: view Slot = own.slots[i]
         if !it.is_here { continue }
         if slot(own.accounts[it.account].address, it.key) is .Some(value) {
-            if !is_same(value, it.was) { return true }
+            if !is_same(value, it.first) { return true }
         } else if it.is_guess {
             return true
         }
@@ -234,23 +283,24 @@ pub fn World.agrees(w: World, codes: Vec<Code>, left: Left) -> bool {
         if !it.is_here || !it.is_guess { continue }
         let .Some(account) = w.account_at.get_cloned(Address { word: own.accounts[it.account].address }) else { return false }
         let .Some(now) = w.slot_at.get_cloned(Place { account, key: it.key }) else { return false }
-        if !w.slots[now].is_here || w.slots[now].value != it.was { return false }
+        if !w.slots[now].is_here || w.slots[now].value != it.first { return false }
     }
     // Where each account of `own` is in `w`
     let places: Vec<u64> = Vec.with_capacity(own.accounts.len())
     for i in 0..own.accounts.len() {
         let it: view Account = own.accounts[i]
+        let start = own.starts[i]
         let found = if it.is_here { w.account_at.get_cloned(Address { word: it.address }) ?? NOT_HERE } else { NOT_HERE }
         if found == NOT_HERE || !w.accounts[found].is_here {
-            if it.is_assumed || it.guess is .Some(_) { return false }
+            if start.is_assumed || start.guess is .Some(_) { return false }
             places.push(NOT_HERE)
             continue
         }
         places.push(found)
         let now: view Account = w.accounts[found]
-        if now.nonce != it.was_nonce || (now.code == 0) != (it.was_code == 0) { return false }
-        if now.code != 0 && codes[now.code].hash != left.codes[it.was_code].hash { return false }
-        if it.is_looked_at && now.balance != it.was_balance || is_below(now.balance, it.least) { return false }
+        if now.nonce != start.nonce || (now.code == 0) != (start.code == 0) { return false }
+        if now.code != 0 && codes[now.code].hash != left.codes[start.code].hash { return false }
+        if start.is_looked_at && now.balance != start.balance || is_below(now.balance, start.least) { return false }
     }
     for i in 0..own.slots.len() {
         let it: view Slot = own.slots[i]
@@ -258,7 +308,7 @@ pub fn World.agrees(w: World, codes: Vec<Code>, left: Left) -> bool {
         let account = places[it.account]
         let now = if account == NOT_HERE { NOT_HERE } else { w.slot_at.get_cloned(Place { account, key: it.key }) ?? NOT_HERE }
         if now != NOT_HERE && w.slots[now].is_here {
-            if w.slots[now].value != it.was { return false }
+            if w.slots[now].value != it.first { return false }
         }
     }
     true
@@ -270,18 +320,19 @@ pub fn World.take(mut w: World, mut codes: Vec<Code>, mut left: Left) {
     let places = w.learn(mut codes, mut left)
     for i in 0..left.world.accounts.len() {
         let it = left.world.accounts[i]
+        let start = left.world.starts[i]
         if places[i] == NOT_HERE { continue }
         let at = places[i]
         // Of a sum, both parts are there, so this can't go wrong.
-        w.accounts[at].balance = w.accounts[at].balance.wrapping_add(it.balance.wrapping_sub(it.was_balance))
+        w.accounts[at].balance = w.accounts[at].balance.wrapping_add(it.balance.wrapping_sub(start.balance))
         w.accounts[at].nonce = it.nonce
-        if it.code == it.was_code { continue }
+        if it.code == start.code { continue }
         w.accounts[at].code = if it.code == 0 { 0 } else { codes.len() }
         if it.code != 0 { codes.push(left.codes[it.code].clone()) }
     }
     for i in 0..left.world.slots.len() {
         let it = left.world.slots[i]
-        if !it.is_here || it.value == it.was { continue }
+        if !it.is_here || it.value == it.first { continue }
         let slot = w.place_slot(places[it.account], it.key)
         w.put_slot(slot, it.value)
     }
@@ -294,24 +345,22 @@ pub fn World.learn(mut w: World, mut codes: Vec<Code>, mut left: Left) -> Vec<u6
     let places: Vec<u64> = Vec.with_capacity(left.world.accounts.len())
     for i in 0..left.world.accounts.len() {
         let it = left.world.accounts[i]
-        if !it.is_here || (it.is_assumed || it.guess is .Some(_)) && !w.has(it.address) {
+        let start = left.world.starts[i]
+        if !it.is_here || (start.is_assumed || start.guess is .Some(_)) && !w.has(it.address) {
             places.push(NOT_HERE)
             continue
         }
-        let hash = if it.was_code == 0 { NO_CODE } else { left.codes[it.was_code].hash }
-        let record: Option<Record> = .None
-        if it.was_there { record = .Some(Record { nonce: it.was_nonce, balance: it.was_balance, root: it.root, code: hash }) }
-        w.give_account(mut codes, it.address, record)
+        w.give_account(mut codes, it.address, left.world.firsts[i])
         let at = w.place(it.address)
         places.push(at)
-        if it.was_code != 0 && left.codes[it.was_code].len != 0 && w.is_stub(codes, at) {
-            w.give_code(mut codes, it.address, std.mem.replace(mut left.codes[it.was_code], Code.empty()))
-            left.codes[it.was_code].hash = hash
+        if start.code != 0 && left.codes[start.code].len != 0 && w.is_stub(codes, at) {
+            let hash = left.codes[start.code].hash
+            w.give_code(mut codes, it.address, std.mem.replace(mut left.codes[start.code], Code.stub(hash)))
         }
     }
     for i in 0..left.world.slots.len() {
         let it = left.world.slots[i]
-        if it.is_here && !it.is_guess && places[it.account] != NOT_HERE { w.give_slot(places[it.account], it.key, it.was) }
+        if it.is_here && !it.is_guess && places[it.account] != NOT_HERE { w.give_slot_at(places[it.account], it.key, it.first) }
     }
     places
 }

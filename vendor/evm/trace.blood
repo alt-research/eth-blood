@@ -1,7 +1,7 @@
 /// What a message does, opcode by opcode, for whoever wants to know. It is `run` itself that runs each opcode: the frame gets a copy of
-/// its code in which every byte is an opcode that nobody knows, but for the one whose turn it is and what belongs to it. There `run`
-/// stops, and `go_back` says where, with nothing spent, since the world is made to wait for something. So a trace can't differ from
-/// what the EVM does, and a machine that nobody watches looks at that once for each message.
+/// its code in which every byte is an opcode that nobody knows, but for the one whose turn it is and what belongs to it. So `run` fails
+/// right after that one, and an opcode that fails leaves the frame as it found it. So a trace can't differ from what the EVM does, and a
+/// machine that nobody watches looks at that once for each message.
 namespace evm
 
 /// What to write down
@@ -22,54 +22,6 @@ pub struct Look {
     pub turns: u64 = std.u64.MAX
 }
 
-/// Why something came to nothing
-@derive(Copy, Eq, Show)
-pub enum Fault {
-    Reverted
-    OutOfGas
-    Underflow { have: u64, need: u64 }
-    Overflow { have: u64, most: u64 }
-    Unknown { op: u8 }
-    Jump
-    /// A call, or an end, that can't pay for the account it names
-    TooDear
-    /// It wants to change something, but was called to read only. `is_early` if that was found before all of its gas was paid.
-    Static { is_early: bool }
-    /// It wants more of the last output than there is.
-    PastReturned
-    /// A place in memory that no gas can pay for. `is_huge` if 64 bits don't hold it.
-    TooFar { is_huge: bool }
-    /// SSTORE needs more gas than a call gives away for free.
-    Sentry
-    Depth
-    TooPoor
-    /// Somebody is there already.
-    Taken
-    NonceIsMax
-    CodeTooLong { size: u64 }
-    /// The code that would create a contract
-    FirstCodeTooLong { size: u64 }
-    /// The code begins with 0xEF.
-    BadCode
-    /// Nobody can pay for keeping the code.
-    CodeTooDear
-    Builtin { number: u64, about: About }
-}
-
-/// What a precompiled contract doesn't like about its input
-@derive(Copy, Eq, Show)
-pub enum About {
-    Length
-    Flag
-    /// The bytes above a number aren't all 0.
-    Range
-    /// A number isn't below the field's prime.
-    Prime
-    /// Blobs aren't the ones that the hash names.
-    Hash
-    Value
-}
-
 /// The value that an opcode has read from a slot or written there
 @derive(Copy, Eq)
 pub struct Touched { pub address: uint.U256, pub key: uint.U256, pub value: uint.U256 }
@@ -81,6 +33,9 @@ pub struct Step {
     /// The gas before it, and what it took. What a call lends to its frame counts.
     pub gas: u64
     pub cost: u64 = 0
+    /// The gas for new state before it, and what it took of that kind, whichever gas paid for it. Below 0 if it gave some back.
+    pub state_gas: u64
+    pub state_cost: i64 = 0
     pub depth: u64
     pub refund: u64
     pub fault: Option<Fault> = .None
@@ -108,6 +63,9 @@ pub struct Seen {
     pub input: Vec<u8>
     pub gas: u64
     pub gas_left: u64 = 0
+    /// The gas for new state that it had, and how much of that kind it used in the end, with all that it called
+    pub state_gas: u64
+    pub state_used: i64 = 0
     pub output: Vec<u8>
     pub fault: Option<Fault> = .None
 }
@@ -172,21 +130,22 @@ priv fn Trace.has_room(mut t: Trace, bytes: u64) -> bool {
     !t.is_too_long
 }
 
-priv fn Trace.enter(mut t: Trace, op: u8, from: uint.U256, to: uint.U256, value: uint.U256, input: [u8], gas: u64) {
+priv fn Trace.enter(mut t: Trace, op: u8, from: uint.U256, to: uint.U256, value: uint.U256, input: [u8], gas: u64, state_gas: u64) {
     if !t.look.calls { return }
     let parent = if t.open.is_empty() { NOT_HERE } else { t.open[t.open.len() - 1] }
     if parent != NOT_HERE { t.calls[parent].many += 1 }
     t.open.push(t.calls.len())
     let is_kept = t.has_room(input.len() + 200)
-    t.calls.push(Seen { op, parent, from, to, value, input: if is_kept { std.slice.to_vec(input) } else { [] }, gas, output: [] })
+    t.calls.push(Seen { op, parent, from, to, value, input: if is_kept { std.slice.to_vec(input) } else { [] }, gas, state_gas, output: [] })
 }
 
-priv fn Trace.leave(mut t: Trace, gas_left: u64, output: [u8], fault: Option<Fault>) {
+priv fn Trace.leave(mut t: Trace, gas_left: u64, state: StateGas, output: [u8], fault: Option<Fault>) {
     // The message itself ends last.
     t.fault = fault
     if !t.look.calls { return }
     let .Some(at) = t.open.try_pop() else { return }
     t.calls[at].gas_left = gas_left
+    t.calls[at].state_used = difference(state.given + state.spilled, state.left)
     t.calls[at].fault = fault
     if t.has_room(output.len()) { t.calls[at].output = std.slice.to_vec(output) }
 }
@@ -220,7 +179,7 @@ priv fn Trace.before(mut t: Trace, op: u8, f: Frame, s: Stack, w: World, depth: 
     let memory_to = t.bytes.len()
     if t.look.returned { t.bytes.append_copy(f.returned) }
     t.steps.push(Step {
-        pc: f.pc, op, gas: f.gas, depth, refund: if w.refund > 0 { w.refund.to_u64() } else { 0 }, memory_size: f.memory.len(), stack_from,
+        pc: f.pc, op, gas: f.gas, state_gas: f.state.left, depth, refund: if w.refund > 0 { w.refund.to_u64() } else { 0 }, memory_size: f.memory.len(), stack_from,
         stack_to: t.words.len(), memory_from, memory_to, returned_to: t.bytes.len(),
     })
 }
@@ -231,112 +190,35 @@ priv fn Trace.delegate(mut t: Trace, codes: Vec<Code>, w: World, at: u64) {
     if codes[w.accounts[at].code].delegate() is .Some(other) { let _ = t.delegates.put(other, true) }
 }
 
-/// Why a precompiled contract has failed: it had too little gas, or didn't like what it got.
-/// The prime of BLS12-381's field, as two numbers
-const BLS_HIGH: uint.U256 = uint.U256.from_limbs([0x4b1b_a7b6_434b_acd7, 0x1a01_11ea_397f_e69a, 0, 0])
-const BLS_LOW: uint.U256 = uint.U256.from_limbs([0xb9fe_ffff_ffff_aaab, 0x1eab_fffe_b153_ffff, 0x6730_d2a0_f6b0_f624, 0x6477_4b84_f385_12bf])
+priv fn difference(a: u64, b: u64) -> i64 { if a >= b { (a - b).to_i64() } else { -(b - a).to_i64() } }
 
-/// What a power would cost if its numbers could be of any length
-priv fn power_cost(input: [u8]) -> uint.U256 {
-    let base = load_padded(input, 0).to_u64_saturating()
-    let exponent = load_padded(input, 32).to_u64_saturating()
-    let longest = std.num.max(base, load_padded(input, 64).to_u64_saturating())
-    let words = uint.U256.from_u64(longest / 8 + if longest % 8 != 0 { 1 } else { 0 })
-    let each = if longest > 32 { words.wrapping_mul(words).wrapping_mul(uint.U256.from_u64(2)) } else { uint.U256.from_u64(16) }
-    let head = if base >= input.len() { ZERO } else { uint.U256.from_be_slice(padded(input, 96 + base, std.num.min(exponent, 32))) ?? ZERO }
-    let bits = 256 - head.leading_zeros()
-    let steps = (if exponent > 32 { uint.U256.from_u64(exponent - 32).wrapping_mul(uint.U256.from_u64(16)) } else { ZERO }).wrapping_add(uint.U256.from_u64(if bits > 1 { bits - 1 } else { 0 }))
-    if steps.is_zero() { steps = uint.U256.from_u64(1) }
-    let cost = each.wrapping_mul(steps)
-    if cost.lt(uint.U256.from_u64(500)) { uint.U256.from_u64(500) } else { cost }
-}
-
-priv fn dislike(number: u64, input: [u8], gas: u64) -> Fault {
-    let is_poor = match number {
-        5 => {
-            let is_long = false
-            for i in 0..3 { if load_padded(input, 32 * i).to_u64_saturating() > 1024 { is_long = true } }
-            !is_long || uint.U256.from_u64(gas).lt(power_cost(input))
-        }
-        6 => gas < 150
-        7 => gas < 6000
-        8 => gas < 45_000 + 34_000 * (input.len() / 192)
-        9 => input.len() == 213 && input[212] <= 1
-        10 => gas < 50_000
-        11 | 12 | 13 | 14 | 15 | 16 | 17 => gas < curve_cost(number, input.len())
-        _ => true
-    }
-    if is_poor { return .OutOfGas }
-    if number == 6 || number == 7 || number == 8 && input.len() % 192 == 0 {
-        // Points on bn254: two of them, one, or pairs with one on its twist
-        let curve = bn254()
-        for i in 0..(if number == 6 { 4 } else if number == 7 { 2 } else { input.len() / 32 }) {
-            if !load_padded(input, 32 * i).lt(curve.f.p) { return .Builtin { number, about: .Prime } }
-        }
-        return .Builtin { number, about: .Value }
-    }
-    // How long a part of the input is, and how many bytes of it are numbers of 64 bytes each
-    let (part, numbers): (u64, u64) = match number {
-        8 => (192, 0)
-        9 => (213, 0)
-        10 => (192, 0)
-        11 => (256, 256)
-        12 => (160, 128)
-        13 => (512, 512)
-        14 => (288, 256)
-        15 => (384, 384)
-        16 => (64, 64)
-        17 => (128, 128)
-        _ => return .Builtin { number, about: .Value }
-    }
-    let is_list = number == 8 || number == 12 || number == 14 || number == 15
-    if input.len() % part != 0 || !is_list && input.len() != part || number != 8 && input.is_empty() { return .Builtin { number, about: .Length } }
-    if number == 9 { return .Builtin { number, about: .Flag } }
-    if number == 10 {
-        let hash = std.crypto.sha256(input[96..144])
-        hash[0] = 1
-        if load_padded(input, 0) != uint.U256.from_be_bytes(hash) { return .Builtin { number, about: .Hash } }
-    }
-    let at: u64 = 0
-    while at < input.len() {
-        // The first 16 bytes of each number are 0.
-        if at % part < numbers {
-            let (high, low) = (load_padded(input, at), load_padded(input, at + 32))
-            if !high.shr(128).is_zero() { return .Builtin { number, about: .Range } }
-            if high.cmp(BLS_HIGH) == .Greater || high == BLS_HIGH && !low.lt(BLS_LOW) { return .Builtin { number, about: .Prime } }
-        }
-        at += if at % part < numbers { 64 } else { part - numbers }
-        if numbers == 0 { break }
-    }
-    .Builtin { number, about: .Value }
-}
-
-/// Completes the last opcode, which has left this much gas. A call's or a creation's own opcodes haven't come yet. What it cost is counted
-/// from its first try, since it may have paid for its memory before it had to wait.
-priv fn Trace.after(mut t: Trace, left: u64, fault: Option<Fault>, touched: Option<Touched>) {
+/// Completes the last opcode, which has left this much gas, and for new state what is in `state` besides `lent` for the frame that it
+/// starts. `spilled` is what new state had taken of the other gas before it. A call's or a creation's own opcodes haven't come yet. What
+/// it cost is counted from its first try, since it may have paid for its memory before it had to wait.
+priv fn Trace.after(mut t: Trace, left: u64, state: StateGas, lent: u64, spilled: u64, touched: Option<Touched>) {
     if !t.look.steps || t.is_too_long { return }
     let last = t.steps.len() - 1
-    t.steps[last].cost = if fault is .Some(_) { 0 } else { t.steps[last].gas - left }
-    t.steps[last].fault = fault
+    t.steps[last].cost = t.steps[last].gas + spilled - left - state.spilled
+    t.steps[last].state_cost = difference(t.steps[last].state_gas + state.spilled, state.left + lent + spilled)
     t.steps[last].touched = touched
 }
 
-priv fn Trace.log(mut t: Trace, w: World) {
-    if !t.look.calls || t.open.is_empty() || w.logs.is_empty() { return }
-    let index = w.logs.len() - 1
-    let log: view Log = w.logs[index]
-    if !t.has_room(log.data.len() + 200) { return }
+/// Writes down the logs that have come since there were `had`.
+priv fn Trace.log(mut t: Trace, w: World, had: u64) {
+    if !t.look.calls || t.open.is_empty() { return }
     let call = t.open[t.open.len() - 1]
-    t.logs.push(SeenLog {
-        call, position: t.calls[call].many, index, begun: t.calls.len(), log: Log { address: log.address, topics: log.topics.clone(), data: log.data.clone() },
-    })
+    for index in had..w.logs.len() {
+        let log: view Log = w.logs[index]
+        if !t.has_room(log.data.len() + 200) { return }
+        t.logs.push(SeenLog {
+            call, position: t.calls[call].many, index, begun: t.calls.len(),
+            log: Log { address: log.address, topics: log.topics.clone(), data: log.data.clone() },
+        })
+    }
 }
 
-/// An opcode that nobody knows and that EIP-3541 keeps free, below the calls, since `go_back` gives back all the gas only there
+/// An opcode that nobody knows and that EIP-3541 keeps free
 const COVER: u8 = 0xef
-
-/// What nobody ever reads, but a world that waits for it doesn't let a frame lose its gas.
-priv fn nothing_real() -> Want { Want.Slot { address: uint.U256.MAX, key: uint.U256.MAX } }
 
 /// How many bytes after an opcode may belong to it, and itself
 const SHOWN: u64 = 33
@@ -345,7 +227,7 @@ const SHOWN: u64 = 33
 priv enum Turn {
     /// The frame goes on.
     On
-    /// It has to read something, and comes again then.
+    /// It has to read something, or the run is over. The opcode comes again.
     Again
     Ends { exit: Exit, fault: Option<Fault> }
 }
@@ -354,20 +236,20 @@ priv enum Turn {
 priv fn show(mut codes: Vec<Code>, own: u64, copy: u64, pc: u64, is_shown: bool) {
     let some: [u8; 33] = [COVER; 33]
     let many = if codes[own].bytes.len() - pc < SHOWN { codes[own].bytes.len() - pc } else { SHOWN }
-    // A PUSH's bytes, but not the opcode after them
+    // The bytes that belong to it, but not the opcode after them. Before Amsterdam, 0xe6 to 0xe8 fail in any case.
     let op = codes[own].bytes[pc]
-    let all: u64 = if op >= 0x60 && op <= 0x7f { op.to_u64() - 0x5e } else { 1 }
+    let all: u64 = if op >= 0x60 && op <= 0x7f { op.to_u64() - 0x5e } else if op >= 0xe6 && op <= 0xe8 { 2 } else { 1 }
     if is_shown { for i in 0..(if all < many { all } else { many }) { some[i] = codes[own].bytes[pc + i] } }
     for i in 0..many { codes[copy].bytes[pc + i] = some[i] }
 }
 
 /// Runs one opcode of the top frame.
 priv fn Machine.turn(
-    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut t: Trace, copy: u64, is_again: bool,
+    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut t: Trace, copy: u64, is_again: bool, halt: Option<view Halt>,
 ) -> Turn needs { Curves } {
     let d = m.frames.len() - 1
     let own = m.frames[d].code
-    let (pc, sp, gas, had) = (m.frames[d].pc, m.frames[d].sp, m.frames[d].gas, m.frames[d].memory.len())
+    let (pc, sp, had, spilled) = (m.frames[d].pc, m.frames[d].sp, w.logs.len(), m.frames[d].state.spilled)
     let op = codes[own].bytes[pc]
     let me = m.frames[d].address
     // Whoever calls an account without a code sees no opcode there.
@@ -378,28 +260,18 @@ priv fn Machine.turn(
     let first = if sp >= 1 { m.stacks[d].w[(sp - 1) & TOP] } else { ZERO }
     let second = if sp >= 2 { m.stacks[d].w[(sp - 2) & TOP] } else { ZERO }
 
-    // Of an end that fails, only this says for what it had too little gas.
-    let was_cold = op == 0xff && sp >= 1 && {
-        let heir = w.find(to_address(first))
-        heir == NOT_HERE || !w.is_warm(heir)
-    }
-
     show(mut codes, own, copy, pc, true)
     m.frames[d].code = copy
-    w.wanted = .Some(nothing_real())
-    let exit = run(codes, env, mut m.stacks[d], mut m.frames[d], mut w)
+    let exit = run(codes, env, mut m.stacks[d], mut m.frames[d], mut w, halt)
     m.frames[d].code = own
     show(mut codes, own, copy, pc, false)
-    let is_real = w.wanted is .Some(want) && want != nothing_real()
-    if !is_real { w.wanted = .None }
 
-    if exit == .Lacks && is_real { return .Again }
-    let is_over = exit == .Lacks && m.frames[d].pc == pc || exit == .Failed
+    if exit == .Lacks { return .Again }
+    let is_over = exit == .Failed && m.frames[d].pc == pc
     if t.look.places { t.name(op, me, sp, first, second, !is_over) }
     if is_over {
-        let fault = why(op, sp, gas, had, m.frames[d].is_static, was_cold, m.stacks[d])
-        m.frames[d].gas = 0
-        if is_seen { t.after(0, .Some(fault), .None) }
+        let fault = why(codes, env.fork, w, m.frames[d], m.stacks[d])
+        if is_seen && t.look.steps && !t.is_too_long { t.steps[t.steps.len() - 1].fault = .Some(fault) }
         return .Ends { exit: .Failed, fault: .Some(fault) }
     }
     if op == 0x39 {
@@ -412,149 +284,64 @@ priv fn Machine.turn(
         0x55 => .Some(Touched { address: me, key: first, value: second })
         _ => .None
     }
-    if is_seen { t.after(m.frames[d].gas, .None, touched) }
-    if op >= 0xa0 && op <= 0xa4 { t.log(w) }
+    if is_seen { t.after(m.frames[d].gas, m.frames[d].state, if exit == .Waits { m.frames[d].ask.state_gas } else { 0 }, spilled, touched) }
+    // Since Amsterdam an end leaves a log too, for the ether that it sends.
+    t.log(w, had)
     if t.look.places && exit == .Waits && op != 0xf0 && op != 0xf5 { t.delegate(codes, w, m.frames[d].ask.to) }
     if op == 0xff {
-        t.enter(op, me, to_address(first), ether, [], 0)
-        t.leave(0, [], .None)
+        t.enter(op, me, to_address(first), ether, [], 0, 0)
+        t.leave(0, StateGas { }, [], .None)
         if t.look.places && w.accounts[m.frames[d].me].destroyed == w.turn { let _ = t.destroyed.put(me, true) }
     }
-    if exit == .Lacks { return .On }
+    if exit == .Failed { return .On }
     .Ends { exit, fault: if exit == .Reverted { .Some(Fault.Reverted) } else { .None } }
 }
 
-/// What an opcode takes off the stack, how many words it then puts there, and what it costs at least. Nothing if there is no such opcode.
-priv fn shape(op: u8) -> Option<(u64, u64, u64)> {
-    let n = op.to_u64()
-    .Some(match op {
-        0x00 => (0, 0, 0)
-        0x01 | 0x03 | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x18 | 0x1a | 0x1b | 0x1c | 0x1d => (2, 1, 3)
-        0x02 | 0x04 | 0x05 | 0x06 | 0x07 | 0x0b => (2, 1, 5)
-        0x08 | 0x09 => (3, 1, 8)
-        0x0a => (2, 1, 10)
-        0x15 | 0x19 | 0x35 | 0x49 | 0x51 => (1, 1, 3)
-        0x1e => (1, 1, 5)
-        0x20 => (2, 1, 30)
-        0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x48 | 0x4a | 0x58 | 0x59 | 0x5a
-        | 0x5f => (0, 1, 2)
-        0x31 | 0x3b | 0x3f | 0x5c => (1, 1, WARM)
-        0x37 | 0x39 | 0x3e | 0x5e => (3, 0, 3)
-        0x3c => (4, 0, WARM)
-        0x40 => (1, 1, 20)
-        0x47 => (0, 1, 5)
-        0x50 => (1, 0, 2)
-        0x52 | 0x53 => (2, 0, 3)
-        0x54 => (1, 1, 0)
-        0x55 => (2, 0, 0)
-        0x56 => (1, 0, 8)
-        0x57 => (2, 0, 10)
-        0x5b => (0, 0, 1)
-        0x5d => (2, 0, WARM)
-        0xf0 => (3, 1, CREATING)
-        0xf1 | 0xf2 => (7, 1, WARM)
-        0xf3 | 0xfd => (2, 0, 0)
-        0xf4 | 0xfa => (6, 1, WARM)
-        0xf5 => (4, 1, CREATING)
-        0xff => (1, 0, 5000)
-        _ => {
-            if n >= 0x60 && n <= 0x7f { return .Some((0, 1, 3)) }
-            if n >= 0x80 && n <= 0x8f { return .Some((n - 0x7f, n - 0x7e, 3)) }
-            if n >= 0x90 && n <= 0x9f { return .Some((n - 0x8e, n - 0x8e, 3)) }
-            if n >= 0xa0 && n <= 0xa4 { return .Some((n - 0x9e, 0, 0)) }
-            return .None
-        }
-    })
+/// The end of a message that couldn't pay for what comes before its first frame. `nonce` is its caller's.
+fn Machine.not_run(mut m: Machine, message: Message, nonce: u64, fault: Fault) -> Ending {
+    if std.mem.replace(mut m.trace, .None) is .Some(seen) {
+        let t = seen
+        let to = message.to ?? created_address(message.caller, nonce - 1)
+        t.enter(if message.to is .Some(_) { 0xf1 } else { 0xf0 }, message.caller, to, message.value, message.input, message.gas, message.state_gas)
+        t.leave(0, StateGas { }, [], .Some(fault))
+        m.trace = .Some(move t)
+    }
+    not_run(message, fault)
 }
 
-/// Why an opcode has failed, from the stack's height, the gas and the memory's size before it. `run` only knows that it has. The order
-/// of the questions is the one in which Geth asks them, so that both give the same reason if there are several.
-priv fn why(op: u8, sp: u64, gas: u64, had: u64, is_static: bool, is_cold: bool, s: Stack) -> Fault {
-    let .Some((takes, gives, least)) = shape(op) else { return .Unknown { op } }
-    if sp < takes { return .Underflow { have: sp, need: takes } }
-    let most = 1024 + takes - gives
-    if sp > most { return .Overflow { have: sp, most } }
-    if gas < least { return .OutOfGas }
-    // Where it reaches in memory, as the numbers of the two words that say so. 32 bytes or 1 have no word.
-    let parts: Vec<(u64, u64)> = match op {
-        0x20 | 0xf3 | 0xfd | 0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => [(0, 1)]
-        0x37 | 0x39 | 0x3e => [(0, 2)]
-        0x3c => [(1, 3)]
-        0x51 | 0x52 => [(0, 132)]
-        0x53 => [(0, 101)]
-        0x5e => [(0, 2), (1, 2)]
-        0xf0 | 0xf5 => [(1, 2)]
-        0xf1 | 0xf2 => [(3, 4), (5, 6)]
-        0xf4 | 0xfa => [(2, 3), (4, 5)]
-        _ => []
-    }
-    let end: u64 = 0
-    let size: u64 = 0
-    let is_far = false
-    for (at, many) in parts {
-        let long = if many > 100 { uint.U256.from_u64(many - 100) } else { s.w[(sp - 1 - many) & TOP] }
-        size = long.to_u64_saturating()
-        if long.is_zero() { continue }
-        let (last, is_over) = s.w[(sp - 1 - at) & TOP].overflowing_add(long)
-        if is_over || last.gt(uint.U256.from_u64(0xffff_ffff_ffff_ffe0)) { return .TooFar { is_huge: true } }
-        if last.gt(uint.U256.from_u64(0x1f_ffff_ffe0)) { is_far = true }
-        if last.to_u64_saturating() > end { end = last.to_u64_saturating() }
-    }
-    if is_static {
-        if op == 0x55 || op == 0xf0 || op == 0xf5 || op == 0xff || op == 0xf1 && !s.w[(sp - 3) & TOP].is_zero() { return .Static { is_early: true } }
-    }
-    if op == 0x55 && gas <= STIPEND { return .Sentry }
-    if is_far { return .TooFar { is_huge: false } }
-    if (op == 0xf0 || op == 0xf5) && size > FIRST_CODE_LIMIT { return .FirstCodeTooLong { size } }
-    let cost = least + if words(end) << 5 > had { memory_cost(words(end)) - memory_cost(had >> 5) } else { 0 }
-    match op {
-        0x56 | 0x57 => .Jump
-        0x3e => if gas < cost + 3 * words(size) { .OutOfGas } else { .PastReturned }
-        0x5d => if is_static { .Static { is_early: false } } else { .OutOfGas }
-        0xf1 | 0xf2 | 0xf4 | 0xfa => .TooDear
-        0xff => if is_cold && gas - least < 2600 { .TooDear } else { .OutOfGas }
-        0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
-            if is_static && gas >= cost + 375 * (op.to_u64() - 0x9f) + 8 * size { .Static { is_early: false } } else { .OutOfGas }
-        }
-        _ => .OutOfGas
-    }
-}
-
-/// Runs a message to its end, opcode by opcode, and writes into `trace` what it does. `first` is what it asks for, and `caller` the place
-/// of the account that sends it.
+/// Does what is left of `Machine.execute` opcode by opcode, and writes into `trace` what the message does. `first` is what it asks for,
+/// `caller` the place of the account that sends it, and `state` what was paid of the gas for new state.
 fn Machine.watch(
-    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, caller: u64, from: uint.U256, move first: Ask,
-    read: |mut World, mut Vec<Code>, Want| -> () fails E,
-) -> Ending needs { Curves } fails { E, NotGiven } {
+    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, caller: u64, message: Message, move first: Ask, state: StateGas,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
+) -> Ending needs { Curves } fails { E, NotGiven, Halted } {
     let t = std.mem.replace(mut m.trace, .None) ?? Trace.new(Look { })
-    let creates = first.op == 0xf0
-    let to = if creates { created_address(from, w.accounts[caller].nonce - 1) } else { w.accounts[first.to].address }
-    t.enter(first.op, from, to, first.value, first.input, first.gas)
+    let (creates, from, to, had) = (first.op == 0xf0, message.caller, w.accounts[first.to].address, w.logs.len())
+    t.enter(first.op, from, to, first.value, first.input, first.gas, first.state_gas)
     let begun = if creates {
-        let _ = w.get(mut codes, to, read)?
-        m.create(mut codes, mut w, caller, from, to, move first)
+        m.create(mut codes, env.fork, mut w, caller, from, move first)
     } else {
         first.builtin = t.moved.get_cloned(to) ?? first.builtin
-        let (number, value, gas) = (first.builtin, first.value, first.gas)
-        let input: Vec<u8> = if number != 0 { first.input.clone() } else { [] }
-        let begun = m.call(env, mut w, caller, from, from, value, false, false, move first)
-        if begun is .Some(ending) { t.leave(ending.gas, ending.output, if ending.is_ok { .None } else { .Some(dislike(number, input, gas)) }) }
-        move begun
+        m.call(env, mut w, caller, from, from, message.value, false, false, move first)
     }
-    if move begun is .Some(ending) {
-        if creates { t.leave(0, [], .Some(.Taken)) }
+    t.log(w, had)
+    if begun is .Some(ending) {
+        t.leave(ending.gas, ending.state, ending.output, ending.fault)
         m.trace = .Some(move t)
-        return ending
+        return Ending { state: if ending.is_ok { state } else { StateGas.of(message.state_gas) }, ..ending.clone() }
     }
+    m.frames[0].state = state
     // Where the covered copy of each code is
     let copies: std.Map<u64, u64> = std.Map.new()
     let is_again = false
     loop {
+        if w.must_end(halt) { fail Halted { } }
         if t.turns >= t.look.turns {
             t.is_cut = true
             m.trace = .Some(move t)
             w.undo(m.frames[0].mark)
-            return failed()
+            // As if its gas had been all
+            return failed_with(message.state_gas, .OutOfGas)
         }
         t.turns += 1
         let d = m.frames.len() - 1
@@ -565,51 +352,36 @@ fn Machine.watch(
             let _ = copies.put(own, copy)
             codes.push(codes[own].covered())
         }
-        let (exit, fault) = match m.turn(mut codes, env, mut w, mut t, copy, is_again) {
+        let (exit, fault) = match m.turn(mut codes, env, mut w, mut t, copy, is_again, halt) {
             .On => { is_again = false; continue }
             .Again => {
                 is_again = true
-                if m.can_pay(codes, mut w) {
-                    w.fetch(mut codes, read)?
-                    continue
-                }
-                if t.look.places {
-                    let f: view Frame = m.frames[d]
-                    let first = if f.sp >= 1 { m.stacks[d].w[(f.sp - 1) & TOP] } else { ZERO }
-                    let second = if f.sp >= 2 { m.stacks[d].w[(f.sp - 2) & TOP] } else { ZERO }
-                    t.name(codes[own].bytes[f.pc], f.address, f.sp, first, second, false)
-                }
-                m.frames[d].gas = 0
-                t.after(0, .Some(Fault.OutOfGas), .None)
-                (Exit.Failed, Option<Fault>.Some(.OutOfGas))
+                if w.must_end(halt) { fail Halted { } }
+                m.count_wait(codes)
+                w.fetch(mut codes, read)?
+                continue
             }
             .Ends { exit, fault } => (exit, fault)
         }
         is_again = false
         let ended: Option<Ending> = if exit == .Waits {
-            m.start_seen(mut codes, env, mut w, mut t, read)?
+            m.start_seen(mut codes, env, mut w, mut t)
         } else {
             let frame = m.frames.pop() ?? unreachable_frame()
             if frame.is_lent { m.frames[d - 1].memory = std.mem.take(mut frame.input) }
-            let ending = Ending { is_ok: exit == .Done, gas: frame.gas, output: std.mem.take(mut frame.output) }
-            if frame.creates && ending.is_ok {
-                let size = ending.output.len()
-                fault = if size > 0 && ending.output[0] == 0xef {
-                    .Some(.BadCode)
-                } else if ending.gas < 200 * size {
-                    .Some(.CodeTooDear)
-                } else if size > CODE_LIMIT {
-                    .Some(.CodeTooLong { size })
-                } else {
-                    .None
-                }
+            let ending = Ending { is_ok: exit == .Done, gas: frame.gas, output: std.mem.take(mut frame.output), state: frame.state }
+            if exit != .Done {
+                let back = ending.state.fail()
+                ending.gas = if exit == .Reverted { ending.gas + back } else { 0 }
+                ending.fault = fault
             }
-            let ending = finish(mut codes, mut w, frame, move ending)
-            t.leave(ending.gas, ending.output, fault)
+            let ending = finish(mut codes, env.fork, mut w, frame, move ending, halt)
+            t.leave(ending.gas, ending.state, ending.output, ending.fault)
             .Some(move ending)
         }
         if move ended is .Some(ending) {
             if m.frames.is_empty() {
+                if w.must_end(halt) { fail Halted { } }
                 m.trace = .Some(move t)
                 return ending
             }
@@ -619,10 +391,8 @@ fn Machine.watch(
 }
 
 /// Starts what the top frame asks for, as `go_on` does. If that ends at once, says how.
-priv fn Machine.start_seen(
-    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut t: Trace, read: |mut World, mut Vec<Code>, Want| -> () fails E,
-) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
-    let d = m.frames.len() - 1
+priv fn Machine.start_seen(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut t: Trace) -> Option<Ending> needs { Curves } {
+    let (d, had) = (m.frames.len() - 1, w.logs.len())
     let me = m.frames[d].me
     let from = m.frames[d].address
     if !t.moved.is_empty() && m.frames[d].ask.op >= 0xf1 && m.frames[d].ask.op != 0xf5 {
@@ -630,53 +400,32 @@ priv fn Machine.start_seen(
         m.frames[d].ask.builtin = t.moved.get_cloned(at) ?? m.frames[d].ask.builtin
     }
     let ask: view Ask = m.frames[d].ask
-    let (op, builtin, own_value) = (ask.op, ask.builtin, m.frames[d].value)
+    let (op, builtin, in_at, in_size) = (ask.op, ask.builtin, ask.in_at, ask.in_size)
     let creates = op == 0xf0 || op == 0xf5
-    let (in_at, in_size) = (ask.in_at, ask.in_size)
-    let given: [u8] = if creates { ask.input } else { part(m.frames[d].memory, in_at, in_size) }
-    let is_poor = is_below(w.accounts[me].balance, ask.value)
-    let nonce = w.accounts[me].nonce
-    let gas = if creates { m.frames[d].gas - m.frames[d].gas / 64 } else { ask.gas }
-    let to = if op == 0xf5 { salted_address(from, ask.salt, ask.input) } else if op == 0xf0 { created_address(from, nonce) } else { w.accounts[ask.to].address }
+    let to = if ask.to != NOT_HERE {
+        w.accounts[ask.to].address
+    } else if op == 0xf5 {
+        // The salt was the last word that it took off the stack.
+        salted_address(from, m.stacks[d].w[m.frames[d].sp & TOP], ask.input)
+    } else { created_address(from, w.accounts[me].nonce) }
     if t.look.places && creates { let _ = t.created.put(to, true) }
-    t.enter(op, from, to, if op == 0xf4 { own_value } else { ask.value }, given, gas)
-    let fault: Option<Fault> = if m.frames.len() > DEPTH_LIMIT {
-        .Some(.Depth)
-    } else if is_poor {
-        .Some(.TooPoor)
-    } else if creates && nonce == std.u64.MAX {
-        .Some(.NonceIsMax)
-    } else {
-        .None
-    }
-    loop {
-        let next = Exit.Lacks
-        let ended = m.start(mut codes, env, mut w, mut next)
-        if next == .Waits {
-            w.fetch(mut codes, read)?
-            continue
+    let gas = if creates { m.frames[d].gas - m.frames[d].gas / 64 } else { ask.gas }
+    let given: [u8] = if creates { ask.input } else { part(m.frames[d].memory, in_at, in_size) }
+    t.enter(op, from, to, if op == 0xf4 { m.frames[d].value } else { ask.value }, given, gas, ask.state_gas)
+    let ended = m.start(mut codes, env, mut w)
+    t.log(w, had)
+    if ended is .Some(ending) {
+        let fault = if ending.is_ok || ending.fault is .Some(_) { ending.fault } else {
+            // The caller has its memory again, and nothing has been written there yet. Copying the input before each call would cost far
+            // more than its gas.
+            Option.Some { value: dislike(builtin, part(m.frames[d].memory, in_at, in_size), gas) }
         }
-        if ended is .Some(ending) {
-            if fault is .Some(_) {
-                t.leave(gas, [], fault)
-            } else {
-                // It has ended at once, so the caller has its memory again, and nothing has been written there yet. Copying the input before
-                // each call would cost far more than its gas.
-                t.leave(ending.gas, ending.output, if ending.is_ok {
-                    .None
-                } else if creates {
-                    .Some(.Taken)
-                } else {
-                    .Some(dislike(builtin, part(m.frames[d].memory, in_at, in_size), gas))
-                })
-            }
-        }
-        return ended
+        // What didn't even start has its gas back.
+        let left = if fault == .Some(.Depth) || fault == .Some(.TooPoor) || fault == .Some(.NonceIsMax) { gas } else { ending.gas }
+        t.leave(left, ending.state, ending.output, fault)
     }
+    ended
 }
 
 /// The same code with every byte covered. It has the same jumps and the same length.
-priv fn Code.covered(c: Code) -> Code {
-    let copy = Code { bytes: Vec.filled(c.bytes.len(), COVER), len: c.len, jumps: c.jumps.clone(), hash: c.hash }
-    copy
-}
+priv fn Code.covered(c: Code) -> Code { Code { bytes: Vec.filled(c.bytes.len(), COVER), len: c.len, jumps: c.jumps.clone(), hash: c.hash } }

@@ -1,8 +1,9 @@
-/// The code of a contract, and where its jumps may go
+/// The code of a contract, where its jumps may go, and blocks of steps for the parts of it that run often
 namespace evm
 
-/// How many zero bytes follow the code, so that no PUSH reads past the end and every code ends with a STOP
-const PADDING: u64 = 33
+/// How many zero bytes follow the code, so that every code ends with a STOP, and nothing reads past the end: neither a PUSH nor
+/// a look at the opcode behind the next one
+const PADDING: u64 = 34
 
 pub struct Code {
     /// The code and its padding
@@ -18,17 +19,28 @@ pub fn Code.empty() -> Code { Code.new([]) }
 /// Stands for a code of which only the hash is known.
 fn Code.stub(hash: uint.U256) -> Code { Code { bytes: [], len: 0, jumps: [], hash } }
 
-@overflow(wrap)
 pub fn Code.new(move bytes: Vec<u8>) -> Code {
     let hash = keccak(bytes)
+    Code.of(move bytes, hash)
+}
+
+/// The same for code whose hash is known, or that nobody asks for
+@overflow(wrap)
+fn Code.of(move bytes: Vec<u8>, hash: uint.U256) -> Code {
     let len = bytes.len()
     bytes.resize_u8(len + PADDING, 0)
     let jumps: Vec<u64> = Vec.filled(len / 64 + 1, 0)
     let at: u64 = 0
     while at < len {
         let op = bytes[at]
-        if op == 0x5b { jumps[at >> 6] |= 1 << (at & 63) }
-        at += if op >= 0x60 && op <= 0x7f { op.to_u64() - 0x5e } else { 1 }
+        // Two ways, so that the processor can guess where the next opcode is and needn't wait for this one. For the bit it
+        // needn't guess.
+        if op >= 0x60 && op <= 0x7f {
+            at += op.to_u64() - 0x5e
+        } else {
+            jumps[at >> 6] |= (if op == 0x5b { 1u64 } else { 0u64 }) << (at & 63)
+            at += 1
+        }
     }
     Code { bytes: move bytes, len, jumps: move jumps, hash }
 }
@@ -46,4 +58,581 @@ pub fn designation(address: uint.U256) -> Vec<u8> {
     let bytes: Vec<u8> = [0xef, 0x01, 0x00]
     bytes.append_copy(address_bytes(address))
     bytes
+}
+
+// Blocks. A frame first runs its code byte by byte. If it's still running after a while, the parts of the code that come up
+// again are turned into blocks of steps. A block takes its gas and looks at the stack only once, and a step often does the work
+// of several opcodes. The blocks belong to the frame and are gone when it stops.
+
+/// How often a frame in blocks comes by a place before that gets a block of its own
+const HOT: u64 = 2
+const NEVER: u64 = 15
+const FIRST: u64 = 16
+/// How many steps a block takes up at most, and how many opcodes it reads at most and at least
+const ROOM: u64 = 128
+const LONGEST: u64 = 128
+const SHORTEST: u64 = 4
+/// The number of 2048 steps, and of 256 places, less one
+const LAST_STEP: u64 = 2047
+const LAST_PLACE: u64 = 255
+
+/// The blocks of a frame
+struct Plan {
+    fork: Fork
+    /// One block behind the other. The first number of each says what the block costs in the lowest 32 bits, then in 16 bits each
+    /// how many words it needs, and how many more than those there may be. The others are its steps.
+    steps: [u64; 2048]
+    taken: u64 = 0
+    /// What is known about a place in the code, at the index that `index_of` gives. The upper 32 bits hold the place. The
+    /// lower ones hold where its block starts among the steps, plus `FIRST`. Smaller numbers count how often the code came
+    /// by, and `NEVER` says that there will be no block.
+    places: [u64; 256]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn index_of(at: u64) -> u64 { (at ^ at >> 8) & LAST_PLACE }
+
+// What the lowest 6 bits of a step say. The upper 56 bits hold a number. The first ones do what an opcode does.
+
+/// The end of a block in front of an opcode that isn't for one. That opcode runs by itself, and then another block may
+/// start. The number is the opcode's place.
+const DO_STEP: u64 = 0
+const DO_ADD: u64 = 1
+const DO_MUL: u64 = 2
+const DO_SUB: u64 = 3
+const DO_DIV: u64 = 4
+const DO_MOD: u64 = 5
+const DO_SIGN_EXTEND: u64 = 6
+const DO_LT: u64 = 7
+const DO_GT: u64 = 8
+const DO_SLT: u64 = 9
+const DO_SGT: u64 = 10
+const DO_EQ: u64 = 11
+const DO_IS_ZERO: u64 = 12
+const DO_AND: u64 = 13
+const DO_OR: u64 = 14
+const DO_XOR: u64 = 15
+const DO_NOT: u64 = 16
+const DO_BYTE: u64 = 17
+const DO_SHL: u64 = 18
+const DO_SHR: u64 = 19
+const DO_SAR: u64 = 20
+const DO_CLZ: u64 = 21
+const DO_INPUT: u64 = 22
+const DO_LOAD: u64 = 23
+const DO_STORE: u64 = 24
+
+/// Pushes what an opcode such as CALLER gives. The number is the opcode.
+const DO_ENV: u64 = 25
+/// How many words
+const DO_POP: u64 = 26
+const DO_JUMP: u64 = 27
+/// The next step's number is where the code goes on without the jump, here and for the jumps below.
+const DO_JUMP_IF_TOP: u64 = 28
+const DO_PUSH: u64 = 29
+/// Two constants of at most 28 bits, the upper one in the higher bits
+const DO_PUSH_TWO: u64 = 30
+/// The next four steps are the word.
+const DO_PUSH_WORD: u64 = 31
+/// How deep the word is
+const DO_DUP: u64 = 32
+const DO_SWAP: u64 = 33
+
+// A constant, and the opcode that takes it from the top of the stack
+
+const DO_ADD_TO: u64 = 34
+const DO_TAKE_FROM: u64 = 35
+/// SWAP1 and SUB: takes the constant from the word.
+const DO_TAKE: u64 = 36
+const DO_TIMES: u64 = 37
+/// Whether the word is above the constant, below it, or the same
+const DO_ABOVE: u64 = 38
+const DO_BELOW: u64 = 39
+const DO_SAME: u64 = 40
+const DO_MASK: u64 = 41
+/// The next four steps are the constant.
+const DO_MASK_WORD: u64 = 42
+const DO_LEFT_BY: u64 = 43
+const DO_RIGHT_BY: u64 = 44
+const DO_LOAD_AT: u64 = 45
+const DO_STORE_AT: u64 = 46
+const DO_INPUT_AT: u64 = 47
+
+// Jumps to a place that the code names, some with the comparison before them
+
+const DO_JUMP_IF: u64 = 48
+const DO_JUMP_UNLESS: u64 = 49
+/// Jumps if the top word is the constant in the upper 32 bits. The target is in the lower 24.
+const DO_JUMP_IF_SAME: u64 = 50
+const DO_JUMP_IF_BELOW: u64 = 51
+const DO_JUMP_IF_ABOVE: u64 = 52
+const DO_JUMP_UNLESS_BELOW: u64 = 53
+const DO_JUMP_UNLESS_ABOVE: u64 = 54
+
+/// DUP and ADD
+const DO_DUP_ADD: u64 = 55
+/// A constant, DUP and ADD: the depth in 8 bits, then the constant
+const DO_DUP_PLUS: u64 = 56
+const DO_DUP_STORE: u64 = 57
+const DO_SWAP_POP: u64 = 58
+/// SWAP1 and SUB
+const DO_TAKE_TOP: u64 = 59
+
+/// The end of a block. The number is where the code goes on.
+const DO_GO: u64 = 60
+/// Pushes the gas that is left, before the end.
+const DO_GAS: u64 = 61
+const DO_ADD_MOD: u64 = 62
+const DO_MUL_MOD: u64 = 63
+
+/// The step for an opcode that works on the stack and the memory alone, or 0. The others end a block, so that whatever looks
+/// at the gas, at an account or at a slot finds the exact gas and its own place in the code.
+priv fn plain(op: u8) -> u64 {
+    match op {
+        0x01 => DO_ADD
+        0x02 => DO_MUL
+        0x03 => DO_SUB
+        0x04 => DO_DIV
+        0x06 => DO_MOD
+        0x08 => DO_ADD_MOD
+        0x09 => DO_MUL_MOD
+        0x0b => DO_SIGN_EXTEND
+        0x10 => DO_LT
+        0x11 => DO_GT
+        0x12 => DO_SLT
+        0x13 => DO_SGT
+        0x14 => DO_EQ
+        0x15 => DO_IS_ZERO
+        0x16 => DO_AND
+        0x17 => DO_OR
+        0x18 => DO_XOR
+        0x19 => DO_NOT
+        0x1a => DO_BYTE
+        0x1b => DO_SHL
+        0x1c => DO_SHR
+        0x1d => DO_SAR
+        0x1e => DO_CLZ
+        0x35 => DO_INPUT
+        0x51 => DO_LOAD
+        0x52 => DO_STORE
+        0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a | 0x3d | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x48 | 0x4a | 0x59 => DO_ENV
+        _ => DO_STEP
+    }
+}
+
+/// What an opcode of a block costs, how many words it takes, and how many it gives
+priv fn shape(op: u8) -> (u64, u64, u64) {
+    match op {
+        0x02 | 0x04 | 0x06 | 0x0b => (5, 2, 1)
+        0x08 | 0x09 => (8, 3, 1)
+        0x15 | 0x19 | 0x35 | 0x51 => (3, 1, 1)
+        0x1e => (5, 1, 1)
+        0x52 => (3, 2, 0)
+        _ => if op < 0x30 { (3, 2, 1) } else { (2, 0, 1) }
+    }
+}
+
+/// The step for a constant and the opcode that takes it, or 0
+priv fn with_constant(op: u8) -> u64 {
+    match op {
+        0x01 => DO_ADD_TO
+        0x02 => DO_TIMES
+        0x03 => DO_TAKE_FROM
+        0x10 => DO_ABOVE
+        0x11 => DO_BELOW
+        0x14 => DO_SAME
+        0x16 => DO_MASK
+        0x1b => DO_LEFT_BY
+        0x1c => DO_RIGHT_BY
+        0x35 => DO_INPUT_AT
+        0x51 => DO_LOAD_AT
+        0x52 => DO_STORE_AT
+        _ => 0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn step_of(kind: u64, number: u64) -> u64 { number << 8 | kind }
+
+@inline(always)
+@overflow(wrap)
+priv fn is_short(x: uint.U256, bits: u64) -> bool { x.limbs[1] | x.limbs[2] | x.limbs[3] | x.limbs[0] >> bits == 0 }
+
+/// A height of the stack that is far from 0, where each block starts to count
+const GROUND: u64 = 0x1_0000_0000
+
+/// A block in the making
+struct Draft {
+    /// The block as it goes into `Plan.steps`
+    steps: [u64; 128]
+    many: u64 = 1
+    /// The last two steps, or 0 where a word of four numbers lies or the block starts
+    last: u64 = 0
+    before: u64 = 0
+    /// Constants that the code has pushed and that no step pushes yet, since the next opcode may take them
+    held: [uint.U256; 4]
+    holds: u64 = 0
+    /// What the block costs so far, and the stack's height now, at its lowest and at its highest
+    cost: u64 = 0
+    now: u64 = GROUND
+    low: u64 = GROUND
+    high: u64 = GROUND
+}
+
+@overflow(wrap)
+fn Draft.add(mut d: Draft, step: u64) {
+    d.steps[d.many & 127] = step
+    d.many += 1
+    d.before = d.last
+    d.last = step
+}
+
+/// Takes the last step back.
+@overflow(wrap)
+fn Draft.drop(mut d: Draft) {
+    d.many -= 1
+    d.last = d.before
+    d.before = 0
+}
+
+@overflow(wrap)
+fn Draft.add_word(mut d: Draft, kind: u64, x: uint.U256) {
+    d.add(kind)
+    for i in 0..4 { d.add(x.limbs[i & 3]) }
+    d.last = 0
+    d.before = 0
+}
+
+@overflow(wrap)
+fn Draft.count(mut d: Draft, cost: u64, takes: u64, gives: u64) {
+    d.cost += cost
+    d.now -= takes
+    if d.now < d.low { d.low = d.now }
+    d.now += gives
+    if d.now > d.high { d.high = d.now }
+}
+
+/// The constant that is `depth` words below the top one
+@overflow(wrap)
+fn Draft.top(d: Draft, depth: u64) -> uint.U256 { d.held[(d.holds - 1 - depth) & 3] }
+
+/// Writes the pushes of the lowest `many` constants, and forgets all of them.
+@overflow(wrap)
+fn Draft.flush(mut d: Draft, many: u64) {
+    let i: u64 = 0
+    while i < many {
+        let x = d.held[i & 3]
+        let y = d.held[(i + 1) & 3]
+        if i + 1 < many && is_short(x, 28) && is_short(y, 28) {
+            d.add(step_of(DO_PUSH_TWO, x.limbs[0] | y.limbs[0] << 28))
+            i += 1
+        } else if is_short(x, 56) {
+            d.add(step_of(DO_PUSH, x.limbs[0]))
+        } else {
+            d.add_word(DO_PUSH_WORD, x)
+        }
+        i += 1
+    }
+    d.holds = 0
+}
+
+@overflow(wrap)
+fn Draft.hold(mut d: Draft, x: uint.U256) {
+    if d.holds == 4 { d.flush(4) }
+    d.held[d.holds & 3] = x
+    d.holds += 1
+}
+
+/// Writes a step that takes the top constant with it, behind the pushes of the others.
+@overflow(wrap)
+fn Draft.join(mut d: Draft, step: u64) {
+    d.flush(d.holds - 1)
+    d.add(step)
+}
+
+/// Puts in what an opcode does.
+@overflow(wrap)
+fn Draft.work(mut d: Draft, op: u8) {
+    if d.holds > 0 {
+        let x = d.top(0)
+        if op == 0x19 {
+            d.holds -= 1
+            d.hold(x.bit_not())
+            return
+        }
+        if d.holds > 1 && (op == 0x1b || op == 0x03) {
+            // Contracts write long constants like this: 1 << 160 - 1, say.
+            let y = d.top(1)
+            d.holds -= 2
+            d.hold(if op == 0x1b { shift_left(x, y) } else { x.wrapping_sub(y) })
+            return
+        }
+        let kind = with_constant(op)
+        if kind != 0 && is_short(x, 56) {
+            d.join(step_of(kind, x.limbs[0]))
+            return
+        }
+        if op == 0x16 {
+            d.flush(d.holds - 1)
+            d.add_word(DO_MASK_WORD, x)
+            return
+        }
+        d.flush(d.holds)
+    }
+    let last = d.last
+    if (op == 0x01 || op == 0x52) && last & 63 == DO_DUP {
+        d.drop()
+        d.add(step_of(if op == 0x01 { DO_DUP_ADD } else { DO_DUP_STORE }, last >> 8))
+        return
+    }
+    d.add(step_of(plain(op), op.to_u64()))
+}
+
+/// Puts in a DUP and, if there is a way to join them, the opcode behind it. Gives how many opcodes that were.
+@overflow(wrap)
+fn Draft.dup(mut d: Draft, depth: u64, next: u8) -> u64 {
+    d.count(3, depth, depth + 1)
+    if depth <= d.holds {
+        d.hold(d.top(depth - 1))
+        return 1
+    }
+    if d.holds > 0 && next == 0x01 && is_short(d.top(0), 48) {
+        d.count(3, 2, 1)
+        // The constant doesn't get onto the stack, so the word is one place higher.
+        d.join(step_of(DO_DUP_PLUS, d.top(0).limbs[0] << 8 | depth - 1))
+        return 2
+    }
+    d.flush(d.holds)
+    d.add(step_of(DO_DUP, depth))
+    1
+}
+
+@overflow(wrap)
+fn Draft.swap(mut d: Draft, depth: u64, next: u8) -> u64 {
+    d.count(3, depth + 1, depth + 1)
+    if depth == 1 && next == 0x03 {
+        d.count(3, 2, 1)
+        if d.holds > 0 && is_short(d.top(0), 56) {
+            d.join(step_of(DO_TAKE, d.top(0).limbs[0]))
+        } else {
+            d.flush(d.holds)
+            d.add(step_of(DO_TAKE_TOP, 0))
+        }
+        return 2
+    }
+    d.flush(d.holds)
+    if next == 0x50 {
+        d.count(2, 1, 0)
+        d.add(step_of(DO_SWAP_POP, depth))
+        return 2
+    }
+    d.add(step_of(DO_SWAP, depth))
+    1
+}
+
+/// Puts in a JUMPI, with its target and a comparison before it if there is a way. `next` is the place behind it.
+@overflow(wrap)
+fn Draft.branch(mut d: Draft, c: Code, next: u64) {
+    d.count(10, 2, 0)
+    if d.holds == 0 || !is_short(d.top(0), 24) || !c.is_target(d.top(0).limbs[0]) {
+        d.flush(d.holds)
+        d.add(step_of(DO_JUMP_IF_TOP, 0))
+        d.add(step_of(DO_GO, next))
+        return
+    }
+    let to = d.top(0).limbs[0]
+    let kind = DO_JUMP_IF
+    if d.holds > 1 {
+        d.flush(d.holds - 1)
+    } else {
+        d.holds = 0
+        if d.last & 63 == DO_IS_ZERO {
+            d.drop()
+            kind = DO_JUMP_UNLESS
+        }
+        let last = d.last
+        if last & 63 == DO_LT {
+            d.drop()
+            kind = if kind == DO_JUMP_IF { DO_JUMP_IF_BELOW } else { DO_JUMP_UNLESS_BELOW }
+        } else if last & 63 == DO_GT {
+            d.drop()
+            kind = if kind == DO_JUMP_IF { DO_JUMP_IF_ABOVE } else { DO_JUMP_UNLESS_ABOVE }
+        } else if last & 63 == DO_SAME && kind == DO_JUMP_IF && last >> 40 == 0 {
+            d.drop()
+            kind = DO_JUMP_IF_SAME
+            to |= last >> 8 << 24
+        }
+    }
+    d.add(step_of(kind, to))
+    d.add(step_of(DO_GO, next))
+}
+
+/// Whether a jump may go to a place
+@inline(always)
+@overflow(wrap)
+fn Code.is_target(c: Code, at: u64) -> bool { at < c.len && c.jumps[at >> 6] >> (at & 63) & 1 != 0 }
+
+/// Where the block starts that stands for the code from a place on, or 0. Counts how often this is asked, and makes the block
+/// once it's worth it.
+@inline(always)
+@overflow(wrap)
+fn Plan.find(mut p: Plan, c: Code, at: u64) -> u64 {
+    let known = p.places[index_of(at)]
+    if known >> 32 == at && known & 0xffff_ffff >= FIRST { (known & 0xffff_ffff) - FIRST } else { p.count(c, at) }
+}
+
+@inline(never)
+@overflow(wrap)
+fn Plan.count(mut p: Plan, c: Code, at: u64) -> u64 {
+    let known = p.places[index_of(at)]
+    let times = if known >> 32 == at { known & 0xffff_ffff } else { 0 }
+    if times == NEVER { return 0 }
+    if times + 1 < HOT {
+        p.places[index_of(at)] = at << 32 | (times + 1)
+        return 0
+    }
+    let place = p.compile(c, at)
+    p.places[index_of(at)] = at << 32 | if place == 0 { NEVER } else { place + FIRST }
+    place
+}
+
+/// Makes the block for the code from a place on. Gives where it starts, or 0 if there is no room left, or if it isn't worth it.
+@overflow(wrap)
+fn Plan.compile(mut p: Plan, c: Code, from: u64) -> u64 {
+    if p.taken + ROOM > LAST_STEP { return 0 }
+    let d = Draft { steps: [0; 128], held: [ZERO; 4] }
+    let _ = d.read(p.fork, c, from, ROOM)
+    let taken = d.high - d.low
+    if d.many == 0 || taken > 1024 { return 0 }
+    d.steps[0] = d.cost | (GROUND - d.low) << 32 | (1024 - taken) << 48
+    // The first step isn't used, since a place of 0 says that there is no block.
+    let place = p.taken + 1
+    for i in 0..d.many { p.steps[(place + i) & LAST_STEP] = d.steps[i & 127] }
+    p.taken += d.many
+    place
+}
+
+/// Whether a step can fail although its block has the gas and the words: it needs memory, or it jumps to where the stack says.
+priv fn may_fail(step: u64) -> bool {
+    match step & 63 {
+        DO_LOAD | DO_STORE | DO_JUMP | DO_JUMP_IF_TOP | DO_LOAD_AT | DO_STORE_AT | DO_DUP_STORE => true
+        _ => false
+    }
+}
+
+/// Finds the opcode that made a step which can fail, in the block for the code from a place on. `step` counts from the block's
+/// start. Gives the opcode's place in the code, and what those before it in the block cost.
+fn origin(fork: Fork, c: Code, from: u64, step: u64) -> (u64, u64) {
+    let d = Draft { steps: [0; 128], held: [ZERO; 4] }
+    d.read(fork, c, from, step)
+}
+
+/// Reads the code from a place on into a block. If that isn't worth it, the block has no steps. Stops early behind the opcode that
+/// makes the step with the number `sought`, if that step can fail. No later opcode changes such a step. Gives where the last opcode
+/// is, and what those before it cost.
+@overflow(wrap)
+fn Draft.read(mut d: Draft, fork: Fork, c: Code, from: u64, sought: u64) -> (u64, u64) {
+    let code: [u8] = c.bytes.view_of()
+    let at = from
+    let read: u64 = 0
+    let last = (from, 0u64)
+    loop {
+        if d.many > sought && may_fail(d.steps[sought & 127]) { break }
+        last = (at, d.cost)
+        // From here on, at most 27 more steps come in: five constants of five steps each, a step and the end.
+        if read >= LONGEST || d.many > ROOM - 32 {
+            d.flush(d.holds)
+            d.add(step_of(DO_GO, at))
+            break
+        }
+        read += 1
+        let op = code[at]
+        let next = code[at + 1]
+        if op == 0x5b {
+            d.count(1, 0, 0)
+            at += 1
+        } else if op >= 0x5f && op <= 0x7f {
+            let size = op.to_u64() - 0x5f
+            d.count(if size == 0 { 2 } else { 3 }, 0, 1)
+            d.hold(if size == 0 { ZERO } else { load_word(code, at + 1).shr(256 - 8 * size) })
+            at += size + 1
+        } else if op >= 0x80 && op <= 0x8f {
+            at += d.dup(op.to_u64() - 0x7f, next)
+        } else if op >= 0x90 && op <= 0x9f {
+            at += d.swap(op.to_u64() - 0x8f, next)
+        } else if op == 0xe6 && far_place(fork, next) != NO_PLACE {
+            at += 1 + d.dup(far_place(fork, next), code[at + 2])
+        } else if op == 0xe7 && far_place(fork, next) != NO_PLACE {
+            at += 1 + d.swap(far_place(fork, next), code[at + 2])
+        } else if op == 0xe8 && far_places(fork, next).0 != NO_PLACE {
+            // Three swaps with the top word leave that one where it was.
+            let (one, other) = far_places(fork, next)
+            let depth = if one < other { other } else { one }
+            d.count(3, depth + 1, depth + 1)
+            d.flush(d.holds)
+            d.add(step_of(DO_SWAP, one))
+            d.add(step_of(DO_SWAP, other))
+            d.add(step_of(DO_SWAP, one))
+            at += 2
+        } else if op == 0x4b && fork != .Osaka {
+            d.count(2, 0, 1)
+            d.flush(d.holds)
+            d.add(step_of(DO_ENV, op.to_u64()))
+            at += 1
+        } else if op == 0x38 || op == 0x58 {
+            d.count(2, 0, 1)
+            d.hold(uint.U256.from_u64(if op == 0x38 { c.len } else { at }))
+            at += 1
+        } else if op == 0x50 {
+            d.count(2, 1, 0)
+            if d.holds > 0 {
+                d.holds -= 1
+            } else if d.last & 63 == DO_POP {
+                let last = d.last
+                d.drop()
+                d.add(last + 0x100)
+            } else {
+                d.add(step_of(DO_POP, 1))
+            }
+            at += 1
+        } else if op == 0x56 {
+            d.count(8, 1, 0)
+            if d.holds > 0 && is_short(d.top(0), 56) && c.is_target(d.top(0).limbs[0]) {
+                // The block goes on where the jump goes.
+                at = d.top(0).limbs[0]
+                d.holds -= 1
+            } else {
+                d.flush(d.holds)
+                d.add(step_of(DO_JUMP, 0))
+                break
+            }
+        } else if op == 0x57 {
+            d.branch(c, at + 1)
+            break
+        } else if op == 0x5a {
+            // The block ends here, so that the gas that is left is exact.
+            d.count(2, 0, 1)
+            d.flush(d.holds)
+            d.add(step_of(DO_GAS, 0))
+            d.add(step_of(DO_GO, at + 1))
+            break
+        } else if plain(op) != DO_STEP {
+            let (cost, takes, gives) = shape(op)
+            d.count(cost, takes, gives)
+            d.work(op)
+            at += 1
+        } else {
+            // A way back and forth costs more than a few steps save.
+            if read < SHORTEST {
+                d.many = 0
+                break
+            }
+            d.flush(d.holds)
+            d.add(step_of(DO_STEP, at))
+            break
+        }
+    }
+    last
 }

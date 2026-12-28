@@ -23,6 +23,10 @@ pub struct Header {
     pub excess_blob_gas: u64
     pub beacon_root: uint.U256
     pub requests_hash: uint.U256
+    /// The hash of the block's access list (EIP-7928) and the number of its slot on the beacon chain (EIP-7843). Only Amsterdam's
+    /// headers have them.
+    pub access_list_hash: Option<uint.U256> = .None
+    pub slot: Option<u64> = .None
     /// The hash of all of its bytes, by which the next block names it
     pub hash: uint.U256
 }
@@ -30,7 +34,8 @@ pub struct Header {
 /// The header that is this item of `bytes`
 pub fn read_header(bytes: [u8], list: Item) -> Header fails { NotRlp } {
     let i = read_items(bytes, list)?
-    if i.len() != 21 { fail NotRlp { } }
+    if i.len() != 21 && i.len() != 23 { fail NotRlp { } }
+    let is_new = i.len() == 23
     let bloom = read_bytes(bytes, i[6])?
     if bloom.len() != 256 { fail NotRlp { } }
     Header {
@@ -55,17 +60,21 @@ pub fn read_header(bytes: [u8], list: Item) -> Header fails { NotRlp } {
         excess_blob_gas: read_u64(bytes, i[18])?,
         beacon_root: read_exactly(bytes, i[19], 32)?,
         requests_hash: read_exactly(bytes, i[20], 32)?,
+        access_list_hash: if is_new { .Some(read_exactly(bytes, i[21], 32)?) } else { .None },
+        slot: if is_new { .Some(read_u64(bytes, i[22])?) } else { .None },
         hash: keccak(bytes[list.start..list.to]),
     }
 }
 
-/// How many blobs a block should have and may have, and how slowly their price follows (EIP-7892)
+/// What holds from some time on: how many blobs a block should have and may have, how slowly their price follows (EIP-7892), and
+/// the other rules
 @derive(Copy, Eq)
-pub struct Schedule { pub target: u64, pub most: u64, pub fraction: u64 }
+pub struct Schedule { pub target: u64, pub most: u64, pub fraction: u64, pub fork: Fork = .Osaka }
 
 pub const OSAKA: Schedule = Schedule { target: 6, most: 9, fraction: 5007716 }
 pub const BPO1: Schedule = Schedule { target: 10, most: 15, fraction: 8346193 }
 pub const BPO2: Schedule = Schedule { target: 14, most: 21, fraction: 11684671 }
+pub const AMSTERDAM: Schedule = Schedule { target: 14, most: 21, fraction: 11684671, fork: .Amsterdam }
 
 /// The price of a unit of blob gas: an approximation of e to the power of `excess / fraction` (EIP-4844). Nothing if a
 /// step on the way doesn't fit a word. Then the price is higher than anyone could pay.
@@ -140,11 +149,17 @@ pub enum BadBlock {
     Requests
     DepositLayout
     SystemCall
+    /// It has fields of another fork, or lacks some.
+    Fields
+    AccessList
+    AccessListTooLong
     Transaction { why: Refusal }
 }
 
 /// What is wrong with a header that comes after `parent`
 pub fn header_problem(schedule: Schedule, parent: Header, header: Header) -> Option<BadBlock> {
+    let is_new = schedule.fork != .Osaka
+    if header.access_list_hash is .Some(_) != is_new || header.slot is .Some(_) != is_new { return .Some(.Fields) }
     let .Some(excess) = next_excess(schedule, parent) else { return .Some(.ExcessBlobGas) }
     if header.excess_blob_gas != excess { return .Some(.ExcessBlobGas) }
     if header.gas_used > header.gas_limit { return .Some(.GasUsedAboveLimit) }

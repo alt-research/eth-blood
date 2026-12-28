@@ -1,11 +1,27 @@
---- a/apart.blood
+--- /dev/null
 +++ b/apart.blood
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,371 @@
 +/// Transactions that run by themselves, before their turn or at the same time as others. Each has a world of its own, which
 +/// is given what the state had before the block, or what others may have left. That world knows afterwards what it was given
 +/// and what has become of it. If the block comes to the transaction and everything that it depends on is still the same,
 +/// then running it again would do the same, so its changes can be taken as they are.
 +namespace evm
++
++/// What an account of such a world was when the transaction began, and what the transaction depends on there
++@derive(Copy)
++struct Start {
++    nonce: u64 = 0
++    balance: uint.U256 = uint.U256.ZERO
++    /// Where its code is in the list of codes
++    code: u64 = 0
++    /// Whether something has looked at the balance itself, how much the account had to have at the start, and whether its nonce
++    /// was only assumed
++    is_looked_at: bool = false
++    least: uint.U256 = uint.U256.ZERO
++    is_assumed: bool = false
++    /// What was added to what the state has, since transactions before this one are likely to do that
++    guess: Option<AccountLeft> = .None
++}
 +
 +/// What a transaction has done in a world of its own
 +pub struct Left { priv world: World, priv codes: Vec<Code>, pub receipt: Receipt, pub logs: Vec<Log> }
@@ -28,19 +44,19 @@
 +        let sender = w.get(mut codes, tx.sender, read)?
 +        if w.accounts[sender].nonce != tx.nonce {
 +            w.accounts[sender].nonce = tx.nonce
-+            w.accounts[sender].was_nonce = tx.nonce
-+            w.accounts[sender].is_assumed = true
++            w.starts[sender].nonce = tx.nonce
++            w.starts[sender].is_assumed = true
 +        }
-+        m.try_transact(mut codes, mut env, Used { }, mut w, tx, read)?
++        m.transact(mut codes, mut env, Used { }, mut w, tx, read)?
 +    } catch {
-+        NotGiven { .. } => { m.gas_apart = most; return .None }
++        NotGiven { .. } | Halted { } => { m.gas_apart = most; return .None }
 +    }
 +    // The block finds out itself why it can't be run.
 +    let .Ok(receipt) = move done else { return .None }
 +    // If it was stopped, it hasn't come to its end, whatever it looks like.
 +    if m.missing != 0 || w.is_cut { m.gas_apart = most; return .None }
 +    m.gas_apart = receipt.gas_used
-+    w.note(NOT_HERE)
++    w.remember(NOT_HERE)
 +    .Some(Left { logs: w.take_logs(), receipt: move receipt, world: move w, codes: move codes })
 +}
 +
@@ -49,7 +65,7 @@
 +pub fn Left.give_back(mut l: Left) -> Vec<(Code, bool)> {
 +    let out: Vec<(Code, bool)> = []
 +    for i in 0..l.world.accounts.len() {
-+        let at = l.world.accounts[i].was_code
++        let at = l.world.starts[i].code
 +        if at == 0 || l.codes[at].len == 0 { continue }
 +        let hash = l.codes[at].hash
 +        out.push((std.mem.replace(mut l.codes[at], Code.stub(hash)), l.world.is_modest(at)))
@@ -57,9 +73,7 @@
 +    out
 +}
 +
-+/// From now on `Curves.is_stopped` ends what runs in this world. A contract that has called another one sees that as a failure like any
-+/// other, and may still end well. So whoever says this has to ask `was_stopped` before he uses anything of what came of it. The world of a
-+/// block never has this.
++/// From now on `Curves.is_stopped` ends what runs in this world, with the error `Halted`. The world of a block never has this.
 +pub fn World.let_stop(mut w: World) { w.can_stop = true }
 +
 +pub fn World.was_stopped(w: World) -> bool { w.is_cut }
@@ -69,6 +83,39 @@
 +fn World.must_stop(mut w: World) -> bool needs { Curves } {
 +    if Curves.is_stopped() { w.is_cut = true }
 +    w.is_cut
++}
++
++/// Whether the transaction has used an account or a slot, for tests that compare worlds
++pub fn World.was_used(w: World, at: u64) -> bool { w.accounts[at].warm + 1 >= w.turn }
++
++pub fn World.was_slot_used(w: World, at: u64) -> bool { w.slots[at].warm + 1 >= w.turn }
++
++/// Remembers which account an opcode has found. If it doesn't say what for, it may have been for the balance.
++fn World.remember(mut w: World, at: u64) {
++    if w.found != NOT_HERE { w.look_at(w.found) }
++    w.found = at
++}
++
++/// Says that what happens next depends on an account's balance itself.
++@inline
++pub fn World.look_at(mut w: World, at: u64) { if w.is_apart { w.starts[at].is_looked_at = true } }
++
++/// Whether an account has this much. If it does, all that matters is that it had enough at the start.
++pub fn World.can_spend(mut w: World, at: u64, amount: uint.U256) -> bool {
++    let has = w.accounts[at].balance
++    if is_below(has, amount) {
++        w.look_at(at)
++        return false
++    }
++    if w.is_apart {
++        // `amount` less what has come since the start, or more what has gone
++        let had = w.starts[at].balance
++        if is_below(has, had) || is_below(has.wrapping_sub(had), amount) {
++            let least = amount.wrapping_add(had).wrapping_sub(has)
++            if is_below(w.starts[at].least, least) { w.starts[at].least = least }
++        }
++    }
++    true
 +}
 +
 +/// Whether a code has an opcode that depends on the balance of the account that it runs for: SELFBALANCE or SELFDESTRUCT
@@ -101,7 +148,7 @@
 +/// Gives a slot of an account that is here.
 +pub fn World.give_slot_of(mut w: World, address: uint.U256, key: uint.U256, value: uint.U256) {
 +    let at = w.seek(address)
-+    if at != NOT_HERE { w.give_slot(at, key, value) }
++    if at != NOT_HERE { w.give_slot_at(at, key, value) }
 +}
 +
 +/// What a transaction makes of an account: its new nonce, if that is another one, and what is added to its balance (or
@@ -131,16 +178,17 @@
 +    let out = Writes { accounts: [], slots: [] }
 +    let has_new_slots: Vec<bool> = Vec.filled(own.accounts.len(), false)
 +    for it in own.slots {
-+        if !it.is_here || is_same(it.value, it.was) { continue }
++        if !it.is_here || is_same(it.value, it.first) { continue }
 +        out.slots.push(SlotLeft { address: own.accounts[it.account].address, key: it.key, value: it.value })
 +        if !own.accounts[it.account].has_more { has_new_slots[it.account] = true }
 +    }
 +    for i in 0..own.accounts.len() {
 +        let it: view Account = own.accounts[i]
 +        if !it.is_here { continue }
++        let start = own.starts[i]
 +        let left = AccountLeft {
-+            nonce: if it.nonce == it.was_nonce && !it.is_assumed { .None } else { .Some(it.nonce) },
-+            more: it.balance.wrapping_sub(it.was_balance), has_code: it.code != it.was_code, has_slots: has_new_slots[i],
++            nonce: if it.nonce == start.nonce && !start.is_assumed { .None } else { .Some(it.nonce) },
++            more: it.balance.wrapping_sub(start.balance), has_code: it.code != start.code, has_slots: has_new_slots[i],
 +        }
 +        if left != NOTHING_LEFT { out.accounts.push((it.address, left)) }
 +    }
@@ -169,13 +217,13 @@
 +pub fn World.guess_account(mut w: World, address: uint.U256, left: AccountLeft) {
 +    let at = w.seek(address)
 +    if at == NOT_HERE { return }
-+    w.accounts[at].guess = .Some(left)
++    w.starts[at].guess = .Some(left)
 +    if left.nonce is .Some(nonce) {
 +        w.accounts[at].nonce = nonce
-+        w.accounts[at].was_nonce = nonce
++        w.starts[at].nonce = nonce
 +    }
 +    w.accounts[at].balance = w.accounts[at].balance.wrapping_add(left.more)
-+    w.accounts[at].was_balance = w.accounts[at].balance
++    w.starts[at].balance = w.accounts[at].balance
 +    if left.has_slots { w.accounts[at].has_more = true }
 +}
 +
@@ -183,7 +231,7 @@
 +pub fn World.guess_slot(mut w: World, address: uint.U256, key: uint.U256, value: uint.U256) {
 +    let at = w.seek(address)
 +    if at == NOT_HERE { return }
-+    w.give_slot(at, key, value)
++    w.give_slot_at(at, key, value)
 +    let slot = w.place_slot(at, key)
 +    w.slots[slot].is_guess = true
 +}
@@ -197,23 +245,24 @@
 +    for i in 0..own.accounts.len() {
 +        let it: view Account = own.accounts[i]
 +        if !it.is_here { continue }
++        let start = own.starts[i]
 +        let now = account(it.address)
-+        if now == it.guess { continue }
++        if now == start.guess { continue }
 +        let new = now ?? NOTHING_LEFT
-+        let old = it.guess ?? NOTHING_LEFT
++        let old = start.guess ?? NOTHING_LEFT
 +        if new.has_code != old.has_code || new.has_slots != old.has_slots { return true }
-+        if new.nonce != old.nonce && !it.is_assumed {
-+            if new.nonce is .Some(nonce) { if nonce != it.was_nonce { return true } } else { return true }
++        if new.nonce != old.nonce && !start.is_assumed {
++            if new.nonce is .Some(nonce) { if nonce != start.nonce { return true } } else { return true }
 +        }
 +        if is_same(new.more, old.more) { continue }
-+        let balance = it.was_balance.wrapping_add(new.more.wrapping_sub(old.more))
-+        if it.is_looked_at || is_below(balance, it.least) { return true }
++        let balance = start.balance.wrapping_add(new.more.wrapping_sub(old.more))
++        if start.is_looked_at || is_below(balance, start.least) { return true }
 +    }
 +    for i in 0..own.slots.len() {
 +        let it: view Slot = own.slots[i]
 +        if !it.is_here { continue }
 +        if slot(own.accounts[it.account].address, it.key) is .Some(value) {
-+            if !is_same(value, it.was) { return true }
++            if !is_same(value, it.first) { return true }
 +        } else if it.is_guess {
 +            return true
 +        }
@@ -237,23 +286,24 @@
 +        if !it.is_here || !it.is_guess { continue }
 +        let .Some(account) = w.account_at.get_cloned(Address { word: own.accounts[it.account].address }) else { return false }
 +        let .Some(now) = w.slot_at.get_cloned(Place { account, key: it.key }) else { return false }
-+        if !w.slots[now].is_here || w.slots[now].value != it.was { return false }
++        if !w.slots[now].is_here || w.slots[now].value != it.first { return false }
 +    }
 +    // Where each account of `own` is in `w`
 +    let places: Vec<u64> = Vec.with_capacity(own.accounts.len())
 +    for i in 0..own.accounts.len() {
 +        let it: view Account = own.accounts[i]
++        let start = own.starts[i]
 +        let found = if it.is_here { w.account_at.get_cloned(Address { word: it.address }) ?? NOT_HERE } else { NOT_HERE }
 +        if found == NOT_HERE || !w.accounts[found].is_here {
-+            if it.is_assumed || it.guess is .Some(_) { return false }
++            if start.is_assumed || start.guess is .Some(_) { return false }
 +            places.push(NOT_HERE)
 +            continue
 +        }
 +        places.push(found)
 +        let now: view Account = w.accounts[found]
-+        if now.nonce != it.was_nonce || (now.code == 0) != (it.was_code == 0) { return false }
-+        if now.code != 0 && codes[now.code].hash != left.codes[it.was_code].hash { return false }
-+        if it.is_looked_at && now.balance != it.was_balance || is_below(now.balance, it.least) { return false }
++        if now.nonce != start.nonce || (now.code == 0) != (start.code == 0) { return false }
++        if now.code != 0 && codes[now.code].hash != left.codes[start.code].hash { return false }
++        if start.is_looked_at && now.balance != start.balance || is_below(now.balance, start.least) { return false }
 +    }
 +    for i in 0..own.slots.len() {
 +        let it: view Slot = own.slots[i]
@@ -261,7 +311,7 @@
 +        let account = places[it.account]
 +        let now = if account == NOT_HERE { NOT_HERE } else { w.slot_at.get_cloned(Place { account, key: it.key }) ?? NOT_HERE }
 +        if now != NOT_HERE && w.slots[now].is_here {
-+            if w.slots[now].value != it.was { return false }
++            if w.slots[now].value != it.first { return false }
 +        }
 +    }
 +    true
@@ -273,18 +323,19 @@
 +    let places = w.learn(mut codes, mut left)
 +    for i in 0..left.world.accounts.len() {
 +        let it = left.world.accounts[i]
++        let start = left.world.starts[i]
 +        if places[i] == NOT_HERE { continue }
 +        let at = places[i]
 +        // Of a sum, both parts are there, so this can't go wrong.
-+        w.accounts[at].balance = w.accounts[at].balance.wrapping_add(it.balance.wrapping_sub(it.was_balance))
++        w.accounts[at].balance = w.accounts[at].balance.wrapping_add(it.balance.wrapping_sub(start.balance))
 +        w.accounts[at].nonce = it.nonce
-+        if it.code == it.was_code { continue }
++        if it.code == start.code { continue }
 +        w.accounts[at].code = if it.code == 0 { 0 } else { codes.len() }
 +        if it.code != 0 { codes.push(left.codes[it.code].clone()) }
 +    }
 +    for i in 0..left.world.slots.len() {
 +        let it = left.world.slots[i]
-+        if !it.is_here || it.value == it.was { continue }
++        if !it.is_here || it.value == it.first { continue }
 +        let slot = w.place_slot(places[it.account], it.key)
 +        w.put_slot(slot, it.value)
 +    }
@@ -297,24 +348,22 @@
 +    let places: Vec<u64> = Vec.with_capacity(left.world.accounts.len())
 +    for i in 0..left.world.accounts.len() {
 +        let it = left.world.accounts[i]
-+        if !it.is_here || (it.is_assumed || it.guess is .Some(_)) && !w.has(it.address) {
++        let start = left.world.starts[i]
++        if !it.is_here || (start.is_assumed || start.guess is .Some(_)) && !w.has(it.address) {
 +            places.push(NOT_HERE)
 +            continue
 +        }
-+        let hash = if it.was_code == 0 { NO_CODE } else { left.codes[it.was_code].hash }
-+        let record: Option<Record> = .None
-+        if it.was_there { record = .Some(Record { nonce: it.was_nonce, balance: it.was_balance, root: it.root, code: hash }) }
-+        w.give_account(mut codes, it.address, record)
++        w.give_account(mut codes, it.address, left.world.firsts[i])
 +        let at = w.place(it.address)
 +        places.push(at)
-+        if it.was_code != 0 && left.codes[it.was_code].len != 0 && w.is_stub(codes, at) {
-+            w.give_code(mut codes, it.address, std.mem.replace(mut left.codes[it.was_code], Code.empty()))
-+            left.codes[it.was_code].hash = hash
++        if start.code != 0 && left.codes[start.code].len != 0 && w.is_stub(codes, at) {
++            let hash = left.codes[start.code].hash
++            w.give_code(mut codes, it.address, std.mem.replace(mut left.codes[start.code], Code.stub(hash)))
 +        }
 +    }
 +    for i in 0..left.world.slots.len() {
 +        let it = left.world.slots[i]
-+        if it.is_here && !it.is_guess && places[it.account] != NOT_HERE { w.give_slot(places[it.account], it.key, it.was) }
++        if it.is_here && !it.is_guess && places[it.account] != NOT_HERE { w.give_slot_at(places[it.account], it.key, it.first) }
 +    }
 +    places
 +}
@@ -323,14 +372,79 @@
 +priv fn World.has(w: World, address: uint.U256) -> bool {
 +    if w.account_at.get_cloned(Address { word: address }) is .Some(at) { w.accounts[at].is_here } else { false }
 +}
+--- /dev/null
++++ b/apart_tests.blood
+@@ -0,0 +1,62 @@
++/// Tests of worlds that can be stopped. `ahead_tests.blood` in `pkg/chain` has those of transactions that run by themselves.
++namespace evm
++
++/// Says to stop after it was asked so many times.
++priv layer Stopping(asked: std.sync.Shared<std.sync.Atomic<u64>>, most: u64): Curves {
++    fn run(_number: u64, _input: [u8]) -> Answer { .Unknown }
++    fn is_stopped() -> bool { std.sync.Shared.with(asked) { it => it.fetch_add(1, .Relaxed) >= most } }
++}
++
++test "a run that is stopped anywhere, also where memory is lent, is undone and runs again" {
++    // Three rounds that each write a slot and pass 2000 bytes to CONTRACT, which passes them on to nobody, and to a precompiled contract
++    let inner = "${push3(1500)}${push3(3)}${push3(1100)}${push3(40)}${push_address(NOT_THERE)}5afa50"
++    let round = "80805d8080555f5f${push3(2000)}${push3(100)}${push_address(CONTRACT)}5afa50"
++    let other = "5f5f${push3(2000)}${push3(100)}${push_address(BUILTIN)}5afa50"
++    let all = accounts("365f5f3760035b$round${other}6001900380600657", "365f5f37$inner")
++    let asked = std.sync.Shared.new(std.sync.Atomic.new(0u64))
++    defer std.sync.Shared.release(move asked)
++    let codes: Vec<Code> = [Code.empty()]
++    let w = world_of(.Whole, mut codes, all)
++    w.let_stop()
++    let m = Machine.new()
++    let most: u64 = 0
++    loop {
++        std.sync.Shared.with(asked) { it => it.store(0, .Relaxed) }
++        w.is_cut = false
++        let ending = provide { Stopping(asked, most) } {
++            m.execute(mut codes, bench_env(), mut w, Message { input: pattern(), ..message_home(1_000_000) }, nobody) ?? failed()
++        }
++        if !w.was_stopped() {
++            assert ending.is_ok && most > 10 && w.changed(codes).len() == 1
++            return
++        }
++        w.undo_transaction()
++        assert !ending.is_ok && w.changed(codes).is_empty()
++        most += 1
++    }
++}
++
++test "a world that nobody lets stop never asks" {
++    let asked = std.sync.Shared.new(std.sync.Atomic.new(0u64))
++    defer std.sync.Shared.release(move asked)
++    let codes: Vec<Code> = [Code.empty()]
++    let w = world_of(.Given, mut codes, held("600035600a575b600a565b00", 9))
++    let m = Machine.new()
++    provide { Stopping(asked, 0) } { let _ = m.execute(mut codes, bench_env(), mut w, message_home(1_000_000), nobody) ?? failed() }
++    assert !w.was_stopped() && std.sync.Shared.with(asked) { it => it.load(.Relaxed) } == 0
++}
++
++test "an account that was only read hasn't changed" {
++    let codes: Vec<Code> = [Code.empty()]
++    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
++    let bare = Record { nonce: 0, balance: ZERO, root: ONE, code: NO_CODE }
++    w.give_account(mut codes, PERSON, .Some(bare))
++    // One with nothing at all is the same as none.
++    w.give_account(mut codes, HOME, .Some(Record { root: NO_SLOTS, ..bare }))
++    assert w.changed(codes).is_empty()
++    let at = w.find(PERSON)
++    w.add_balance(at, ONE)
++    w.settle()
++    let all = w.changed_by_transaction(codes)
++    assert all.len() == 1 && all[0].before == .Some(bare) && all[0].after == .Some(Record { balance: ONE, ..bare })
++}
 --- a/builtins.blood
 +++ b/builtins.blood
-@@ -153,10 +153,14 @@
+@@ -154,10 +154,14 @@ pub enum Answer {
  /// know a faster way. If the answer is `Unknown`, it goes its own.
  pub shareable service Curves default NoCurves {
      fn run(number: u64, input: [u8]) -> Answer
-+    /// Whether nobody needs what runs in a world that can be stopped (`World.let_stop`) anymore. Then it ends soon, and what it
-+    /// leaves is of no use. It is asked at jumps backwards, at hashes and at calls.
++    /// Whether nobody needs what runs in a world that can be stopped (`World.let_stop`) anymore. The run then fails with
++    /// `Halted`, as with a `Halt`, and is asked at the same places.
 +    fn is_stopped() -> bool
  }
  
@@ -342,268 +456,293 @@
  /// The price of a contract of `Curves`
 --- a/calls.blood
 +++ b/calls.blood
-@@ -22,6 +22,8 @@
-     pub waits: [u64; 256] = [0; 256]
-     /// If somebody watches the next message, what they want to know, and afterwards what they have seen
-     pub trace: Option<Trace> = .None
+@@ -30,6 +30,10 @@ pub struct Machine {
+     /// The precompiled contracts that something called and that nobody could answer for, a bit for each number. Unless this
+     /// is 0, neither a result nor an error counts. Nothing here clears it.
+     pub missing: u64 = 0
++    /// How often each opcode had to wait for something that wasn't here
++    pub waits: [u64; 256] = [0; 256]
 +    /// How much gas the last transaction took that ran by itself, or all that it had if it didn't come to its end
 +    pub gas_apart: u64 = 0
  }
  
  pub fn Machine.new() -> Machine { Machine { frames: [], stacks: [] } }
-@@ -155,11 +157,26 @@
-     let .Some(want) = w.wanted else { return false }
-     // A call has looked at its gas itself, and SSTORE reads before it pays.
-     if op == 0x55 || op >= 0xf0 && op != 0xff { return true }
--    if m.frames[depth].gas >= w.least_cost(want) { return true }
-+    let least = w.least_cost(want)
-+    // For SELFDESTRUCT a warm account costs nothing more. One can be warm that nobody has read, by an access list.
-+    if op == 0xff && least == WARM { least = 0 }
-+    if m.frames[depth].gas >= least.saturating_add(m.other_cost(op)) { return true }
-     w.wanted = .None
-     false
+@@ -123,15 +127,22 @@ pub fn Machine.execute(
+     }
+     // What was paid before the frame started belongs to it, and comes back if it fails.
+     m.frames[0].state = state
+-    if must_end(halt) { fail Halted { } }
++    if w.must_end(halt) { fail Halted { } }
+     loop {
+         if m.go_on(mut codes, env, mut w, halt) is .Some(ending) { return ending }
+         // Before each read, and also where `go_on` gave up because of the same question
+-        if must_end(halt) { fail Halted { } }
++        if w.must_end(halt) { fail Halted { } }
++        m.count_wait(codes)
+         w.fetch(mut codes, read)?
+     }
  }
  
-+/// What an opcode costs at least besides the account that it uses: SELFDESTRUCT itself, or the memory and the copy of
-+/// EXTCODECOPY. The frame has gone back, so what it takes off the stack is still there.
-+priv fn Machine.other_cost(m: Machine, op: u8) -> u64 {
-+    if op == 0xff { return 5000 }
-+    if op != 0x3c { return 0 }
++/// Counts that the top frame has to wait.
++priv fn Machine.count_wait(mut m: Machine, codes: Vec<Code>) {
 +    let depth = m.frames.len() - 1
-+    let sp = m.frames[depth].sp
-+    let to = m.stacks[depth].w[sp - 2].to_u64_saturating()
-+    let many = m.stacks[depth].w[sp - 4].to_u64_saturating()
-+    cost_to_reach(m.frames[depth].memory.len(), to, many).saturating_add(if many > MEMORY_LIMIT { std.u64.MAX } else { 3 * words(many) })
++    m.waits[codes[m.frames[depth].code].bytes[m.frames[depth].pc].to_u64()] += 1
 +}
 +
- /// A frame that nothing runs. The list of frames is never empty where this is named.
- priv fn unreachable_frame() -> Frame {
-     Frame {
-@@ -180,7 +197,7 @@
-     m.frames[depth].ask.op = ask.op
-     m.frames[depth].ask.out_at = ask.out_at
-     m.frames[depth].ask.out_size = ask.out_size
--    let is_poor = is_below(w.accounts[me].balance, ask.value)
-+    let is_poor = !w.can_spend(me, ask.value)
-     if ask.op == 0xf0 || ask.op == 0xf5 {
-         let nonce = w.accounts[me].nonce
-         if is_poor || nonce == std.u64.MAX || m.frames.len() > DEPTH_LIMIT {
-@@ -211,21 +228,31 @@
-     m.call(env, mut w, me, address, address, value, is_static, move ask)
+ /// A message that couldn't pay for what comes before its first frame. That takes the gas, but not the gas for new state.
+ priv fn not_run(message: Message) -> Ending {
+     Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(message.state_gas), has_run: false }
+@@ -146,7 +157,7 @@ priv fn Machine.go_on(
+         let depth = m.frames.len() - 1
+         let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w, halt)
+         // Before a call or a creation starts, and before the caller goes on
+-        if exit == .Lacks || must_end(halt) { return .None }
++        if exit == .Lacks || w.must_end(halt) { return .None }
+         let ended: Option<Ending> = if exit == .Waits {
+             m.start(mut codes, env, mut w)
+         } else {
+@@ -165,7 +176,7 @@ priv fn Machine.go_on(
+         if move ended is .Some(ending) {
+             if m.frames.is_empty() {
+                 // What was to be undone may still be there.
+-                if must_end(halt) { return .None }
++                if w.must_end(halt) { return .None }
+                 return .Some(move ending)
+             }
+             m.resume(move ending)
+@@ -202,7 +213,7 @@ priv fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: Wor
+         w.set_nonce(me, w.accounts[me].nonce + 1)
+         return m.create(mut codes, env.fork, mut w, me, address, move ask)
+     }
+-    if is_below(w.accounts[me].balance, ask.value) || m.frames.len() > DEPTH_LIMIT {
++    if !w.can_spend(me, ask.value) || m.frames.len() > DEPTH_LIMIT {
+         return .Some(Ending { is_ok: false, gas: ask.gas, output: [], state: StateGas.of(ask.state_gas) })
+     }
+     // A call pays for its input only once, when the memory grows to hold it. So a caller may pass on the same large input over
+@@ -223,6 +234,9 @@ priv fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: Wor
+     m.call(env, mut w, me, address, address, value, is_static, is_lent, move ask)
  }
  
 +/// How much gas a precompiled contract may take in a transaction that runs by itself
 +const MOST_APART: u64 = 1_000_000
 +
- /// Starts a call that `from` makes. The frame reads `caller` and `value`, which are other ones in a DELEGATECALL.
- fn Machine.call(
-     mut m: Machine, env: Env, mut w: World, from: u64, from_address: uint.U256, caller: uint.U256, value: uint.U256,
-     is_static: bool, move ask: Ask,
- ) -> Option<Ending> needs { Curves } {
-+    if w.can_stop && w.must_stop() { return .Some(failed()) }
-     let is_own = ask.op == 0xf2 || ask.op == 0xf4
-     let me = if is_own { from } else { ask.to }
-     let mark = w.mark()
-     if !is_own { w.send(from, me, ask.value) }
+ /// Starts a call that `from` makes. The frame reads `caller` and `value`, which are other ones in a DELEGATECALL. If the input
+ /// is lent, it is the memory of the top frame.
+ priv fn Machine.call(
+@@ -237,13 +251,19 @@ priv fn Machine.call(
+         if env.fork != .Osaka && from != me { w.log_transfer(from_address, w.accounts[me].address, ask.value) }
+     }
      if ask.builtin != 0 {
--        let ending = m.run_builtin(ask.builtin, ask.input, ask.gas)
+-        let ending = m.run_builtin(ask.builtin, part(ask.input, ask.in_at, ask.in_size), ask.gas)
 +        // One of these can't be stopped. So a transaction doesn't run by itself if one could take long.
 +        let most = if w.is_apart { std.num.min(ask.gas, MOST_APART) } else { ask.gas }
-+        let ending = m.run_builtin(ask.builtin, ask.input, most)
++        let ending = m.run_builtin(ask.builtin, part(ask.input, ask.in_at, ask.in_size), most)
 +        if most < ask.gas {
 +            if ending.is_ok { ending.gas += ask.gas - most } else { m.missing |= 1 }
 +        }
+         if is_lent { m.frames[m.frames.len() - 1].memory = std.mem.take(mut ask.input) }
+         ending.state = StateGas.of(ask.state_gas)
          if !ending.is_ok { w.undo(mark) }
          return .Some(ending)
      }
      let address = if is_own { from_address } else { w.accounts[me].address }
 +    if !w.is_modest(ask.code) { w.look_at(me) }
      m.enter(Frame {
-         code: ask.code, me, address, caller, value, input: std.mem.take(mut ask.input), is_static, creates: false, mark,
-         gas: ask.gas, memory: [], returned: [], output: [], ask: Ask.none(),
-@@ -236,7 +263,8 @@
- /// Starts the creation of a contract. The creator's nonce went up already.
- fn Machine.create(
-     mut m: Machine, mut codes: Vec<Code>, mut w: World, from: u64, creator: uint.U256, address: uint.U256, move ask: Ask,
--) -> Option<Ending> {
-+) -> Option<Ending> needs { Curves } {
-+    if w.can_stop && w.must_stop() { return .Some(failed()) }
-     let me = w.find(address)
-     w.warm_up(me)
-     if !w.is_free(me) { return .Some(failed()) }
-@@ -245,6 +273,7 @@
-     w.send(from, me, ask.value)
+         code: ask.code, me, address, caller, value, input: std.mem.take(mut ask.input), in_at: ask.in_at, in_size: ask.in_size,
+         is_lent, is_static, creates: false, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [],
+@@ -265,6 +285,7 @@ priv fn Machine.create(
      let code = codes.len()
-     codes.push(Code.new(std.mem.take(mut ask.input)))
+     // No account has this code, so nothing can ask for its hash.
+     codes.push(Code.of(std.mem.take(mut ask.input), ZERO))
 +    w.look_at(me)
      m.enter(Frame {
-         code, me, address, caller: creator, value: ask.value, input: [], is_static: false, creates: true, mark,
-         gas: ask.gas, memory: [], returned: [], output: [], ask: Ask.none(),
+         code, me, address: w.accounts[me].address, caller: creator, value: ask.value, input: [], is_static: false,
+         creates: true, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [], output: [], ask: Ask.none(),
 --- a/code.blood
 +++ b/code.blood
-@@ -15,6 +15,9 @@
+@@ -16,6 +16,9 @@ pub struct Code {
  
  pub fn Code.empty() -> Code { Code.new([]) }
  
 +/// Stands for a code of which only the hash is known.
 +fn Code.stub(hash: uint.U256) -> Code { Code { bytes: [], len: 0, jumps: [], hash } }
 +
- @overflow(wrap)
  pub fn Code.new(move bytes: Vec<u8>) -> Code {
      let hash = keccak(bytes)
---- a/gas.blood
-+++ b/gas.blood
-@@ -47,6 +47,14 @@
-     true
- }
- 
-+/// What `reach` would cost with so much memory, or more than anybody has
-+fn cost_to_reach(have: u64, at: u64, size: u64) -> u64 {
-+    if size == 0 { return 0 }
-+    if at > MEMORY_LIMIT || size > MEMORY_LIMIT { return std.u64.MAX }
-+    let want = words(at + size)
-+    if want <= have >> 5 { 0 } else { memory_cost(want) - memory_cost(have >> 5) }
-+}
-+
- /// Pays, if there is enough.
- @inline(always)
- @overflow(wrap)
---- a/reads_tests.blood
-+++ b/reads_tests.blood
-@@ -433,11 +433,15 @@
- }
- 
- /// What a run asks for with this much gas
--priv fn asked_with(all: Vec<Held>, gas: u64) -> Vec<Want> {
-+priv fn asked_with(all: Vec<Held>, gas: u64) -> Vec<Want> { asked_if_warm(all, HOME, gas) }
-+
-+/// The same with an account that is warm from the start, but not here
-+priv fn asked_if_warm(all: Vec<Held>, warm: uint.U256, gas: u64) -> Vec<Want> {
-     let codes: Vec<Code> = [Code.empty()]
-     let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
-     let m = Machine.new()
-     let asked: Vec<Want> = []
-+    let _ = w.warm_up(w.place(warm))
-     provide { NoCurves } {
-         let _ = m.execute(mut codes, bench_env(), mut w, Message { caller: PERSON, to: .Some(HOME), value: ZERO, input: [], gas }) { v, c, want =>
-             asked.push(want)
-@@ -471,6 +475,31 @@
+     Code.of(move bytes, hash)
+--- a/curves_tests.blood
++++ b/curves_tests.blood
+@@ -13,6 +13,7 @@ priv layer Echo: Curves {
+         if input.len() > 0 && input[0] == 1 { return .Refused }
+         .Output { bytes: [number.to_u8(), (input.len() >> 8).to_u8(), (input.len() & 0xff).to_u8()] }
      }
-     let all = held("600154", 9)
-     assert asked_with(all, 2102).len() == 2 && asked_with(all, 2103).len() == 3
-+    // SELFDESTRUCT costs 5,000 besides its heir.
-+    let all = held("${push_address(CONTRACT)}ff", 9)
-+    assert asked_with(all, 7602).len() == 2 && asked_with(all, 7603).len() == 3
-+    assert asked_if_warm(all, CONTRACT, 5002).len() == 2 && asked_if_warm(all, CONTRACT, 5003).len() == 3
-+    // EXTCODECOPY of 64 bytes: 10 for the numbers, 6 for the memory, 6 for the copy
-+    let all = held("60405f5f${push_address(CONTRACT)}3c", 9)
-+    assert asked_with(all, 2621).len() == 2 && asked_with(all, 2622).len() == 4
-+    assert asked_if_warm(all, CONTRACT, 121).len() == 2 && asked_if_warm(all, CONTRACT, 122).len() == 4
-+    // The memory is there already.
-+    let all = held("60ff60205260405f5f${push_address(CONTRACT)}3c", 9)
-+    assert asked_with(all, 9 + 6 + 2615).len() == 2 && asked_with(all, 9 + 6 + 2616).len() == 4
-+    // So many bytes that nobody can pay for them
-+    let all = held("67ffffffffffffffff5f5f${push_address(CONTRACT)}3c", 9)
-+    assert asked_with(all, 10_000_000).len() == 2
-+}
-+
-+test "an account that was only read hasn't changed" {
-+    // Also not an empty one, which the state of no network has since the merge.
-+    let codes: Vec<Code> = [Code.empty()]
-+    let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
-+    w.give_account(mut codes, PERSON, .Some(Record { nonce: 0, balance: ZERO, root: small(5), code: NO_CODE }))
-+    let at = w.find(PERSON)
-+    assert at != NOT_HERE && w.changed(codes).is_empty()
-+    w.set_balance(at, small(1))
-+    assert w.changed(codes).len() == 1
++    fn is_stopped() -> bool { false }
  }
  
- test "slots cost what the rules say" {
+ /// Whether a contract takes just this much gas
+--- a/halt.blood
++++ b/halt.blood
+@@ -37,6 +37,10 @@ fn Halt.is_over(h: Halt) -> bool {
+ @inline
+ fn must_end(halt: Option<view Halt>) -> bool { if halt is .Some(it) { it.is_over() } else { false } }
+ 
++/// The same for a run in this world. If the world can be stopped, `Curves` may say so too.
++@inline
++fn World.must_end(mut w: World, halt: Option<view Halt>) -> bool needs { Curves } { must_end(halt) || w.can_stop && w.must_stop() }
++
+ /// How much gas a frame uses at most before it asks. Whatever the code does with that much, it doesn't take long. What costs
+ /// little gas for its time, or nothing, asks by itself.
+ const SLICE: u64 = 4096
+@@ -55,13 +59,13 @@ const PIECE: u64 = 0x8000
+ 
+ /// The hash of many bytes, or nothing if the run has to end
+ @inline(never)
+-fn long_hash(bytes: [u8], halt: Option<view Halt>) -> Option<uint.U256> {
++fn long_hash(bytes: [u8], mut w: World, halt: Option<view Halt>) -> Option<uint.U256> needs { Curves } {
+     let hasher = std.crypto.Keccak256.new()
+     let at: u64 = 0
+     while bytes.len() - at > PIECE {
+         hasher.update(bytes[at..at + PIECE])
+         at += PIECE
+-        if must_end(halt) { return .None }
++        if w.must_end(halt) { return .None }
+     }
+     hasher.update(bytes[at..bytes.len()])
+     .Some(uint.U256.from_be_bytes(hasher.finish()))
 --- a/run.blood
 +++ b/run.blood
-@@ -5,8 +5,11 @@
- /// The number of 1024 words, less one
- const TOP: u64 = 1023
- 
-+/// From how many bytes on a copy is long enough to ask first whether it is still needed
-+const LONG: u64 = 4096
-+
+@@ -11,7 +11,7 @@ const COLD: u64 = 120
+ /// Runs a frame until it ends, waits for a call or has to end (`Halt`).
+ pub fn run(
+     codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World, halt: Option<view Halt> = .None,
+-) -> Exit {
++) -> Exit needs { Curves } {
+     let due = next_question(f.gas)
+     if run_bytes(COLD, due, codes, env, mut s, mut f, mut w, halt) is .Some(exit) { return exit }
+     run_hot(due, codes, env, mut s, mut f, mut w, halt)
+@@ -23,7 +23,7 @@ pub fn run(
  @overflow(wrap)
--pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World) -> Exit {
-+pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World) -> Exit needs { Curves } {
-     let code: [u8] = codes[f.code].bytes.view_of()
-     let jumps: [u64] = codes[f.code].jumps.view_of()
-     let size: u64 = codes[f.code].len
-@@ -89,6 +92,7 @@
-                 sp -= 1
-                 let exponent = s.w[(sp - 1) & TOP]
-                 if !pay(mut gas, 10 + 50 * ((263 - exponent.leading_zeros()) >> 3)) { break }
-+                if w.can_stop && w.must_stop() { break }
-                 s.w[(sp - 1) & TOP] = power(s.w[sp & TOP], exponent)
-                 pc += 1
-             }
-@@ -207,6 +211,7 @@
+ priv fn run_hot(
+     first_due: u64, codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World, halt: Option<view Halt>,
+-) -> Exit {
++) -> Exit needs { Curves } {
+     let p = Plan { fork: env.fork, steps: [0; 2048], places: [0; 256] }
+     let own = f.code
+     // Where there are no blocks, asking for them only costs time. So it asks less often if there were none a few times.
+@@ -31,7 +31,7 @@ priv fn run_hot(
+     let due = first_due
+     loop {
+         if due != 0 && f.gas < due + MARGIN {
+-            if must_end(halt) { return .Lacks }
++            if w.must_end(halt) { return .Lacks }
+             due = next_question(f.gas)
+         }
+         let before = f.gas
+@@ -54,7 +54,7 @@ priv fn run_hot(
+ @overflow(wrap)
+ priv fn run_bytes(
+     turns: u64, due: u64, codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World, halt: Option<view Halt>,
+-) -> Option<Exit> {
++) -> Option<Exit> needs { Curves } {
+     let own = f.code
+     let code: [u8] = codes[own].bytes.view_of()
+     let pc: u64 = f.pc
+@@ -266,7 +266,7 @@ priv fn run_bytes(
                  let at = s.w[sp & TOP].to_u64_saturating()
                  let many = s.w[(sp - 1) & TOP].to_u64_saturating()
-                 if !reach(mut f.memory, mut gas, at, many) || !pay(mut gas, 30 + 6 * words(many)) { break }
-+                if w.can_stop && w.must_stop() { break }
-                 s.w[(sp - 1) & TOP] = keccak(part(f.memory, at, many))
+                 if !reach(mut f.memory, mut gas, at, many) || !pay(mut gas, 30 + 6 * words(many)) { return spent(mut f) }
+-                if !hash_memory(f, at, many, halt, mut s.w[(sp - 1) & TOP]) { return stop(mut f, pc, sp + 1, gas, .Lacks) }
++                if !hash_memory(f, at, many, mut w, halt, mut s.w[(sp - 1) & TOP]) { return stop(mut f, pc, sp + 1, gas, .Lacks) }
                  pc += 1
+                 if gas < due { return pause(mut f, pc, sp, gas) }
              }
-@@ -239,6 +244,7 @@
-                 let from = s.w[(sp + 1) & TOP].to_u64_saturating()
-                 let many = s.w[sp & TOP].to_u64_saturating()
-                 if !reach(mut f.memory, mut gas, to, many) || !pay(mut gas, 3 + 3 * words(many)) { break }
-+                if many > LONG && w.can_stop && w.must_stop() { break }
-                 if op == 0x37 {
-                     copy_padded(mut f.memory, to, f.input, from, many)
-                 } else if op == 0x39 {
-@@ -275,6 +281,7 @@
-                 let many = s.w[sp & TOP].to_u64_saturating()
-                 if !reach(mut f.memory, mut gas, to, many) { break }
-                 if !pay(mut gas, 3 * words(many) + if w.warm_up(at) { COLD_ACCOUNT } else { WARM }) { break }
-+                if many > LONG && w.can_stop && w.must_stop() { break }
-                 copy_padded(mut f.memory, to, codes[w.accounts[at].code].view(), from, many)
-                 pc += 1
-             }
-@@ -356,6 +363,7 @@
-                 sp -= 1
-                 let to = s.w[sp & TOP].to_u64_saturating()
-                 if to >= size || jumps[to >> 6] >> (to & 63) & 1 == 0 { break }
-+                if to <= pc && w.can_stop && w.must_stop() { break }
-                 pc = to
-             }
-             0x57 => {
-@@ -367,6 +375,7 @@
-                 } else {
-                     let to = s.w[(sp + 1) & TOP].to_u64_saturating()
-                     if to >= size || jumps[to >> 6] >> (to & 63) & 1 == 0 { break }
-+                    if to <= pc && w.can_stop && w.must_stop() { break }
-                     pc = to
-                 }
-             }
-@@ -408,6 +417,7 @@
-                 let many = s.w[sp & TOP].to_u64_saturating()
-                 if !pay(mut gas, 3 + 3 * words(many)) { break }
-                 if !reach(mut f.memory, mut gas, to, many) || !reach(mut f.memory, mut gas, from, many) { break }
-+                if many > LONG && w.can_stop && w.must_stop() { break }
-                 if many != 0 { f.memory.copy_within(to, from, many) }
-                 pc += 1
-             }
+@@ -1026,13 +1026,13 @@ priv fn load_input(f: Frame, at: u64) -> uint.U256 { load_padded(part(f.input, f
+ 
+ /// Hashes a part of the memory. Gives false if the run has to end.
+ @inline(never)
+-priv fn hash_memory(f: Frame, at: u64, size: u64, halt: Option<view Halt>, mut hash: uint.U256) -> bool {
++priv fn hash_memory(f: Frame, at: u64, size: u64, mut w: World, halt: Option<view Halt>, mut hash: uint.U256) -> bool needs { Curves } {
+     let bytes = part(f.memory, at, size)
+     if size <= PIECE {
+         hash = keccak(bytes)
+         return true
+     }
+-    let .Some(it) = long_hash(bytes, halt) else { return false }
++    let .Some(it) = long_hash(bytes, mut w, halt) else { return false }
+     hash = it
+     true
+ }
+@@ -1218,7 +1218,7 @@ priv fn ask_creation(op: u8, fork: Fork, s: Stack, sp: u64, mut gas: u64, mut f:
+     let value = s.w[(sp - 1) & TOP]
+     let nonce = w.accounts[f.me].nonce
+     let to = NOT_HERE
+-    if nonce != std.u64.MAX && f.depth < DEPTH_LIMIT && !is_below(w.accounts[f.me].balance, value) {
++    if nonce != std.u64.MAX && f.depth < DEPTH_LIMIT && w.can_spend(f.me, value) {
+         to = w.find(if op == 0xf5 {
+             salted_address(f.address, s.w[(sp - 4) & TOP], part(f.memory, at, size))
+         } else {
+--- a/tests.blood
++++ b/tests.blood
+@@ -274,7 +274,8 @@ priv fn run_all_blocks(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, m
+         }
+         if due != 0 && f.gas < due + MARGIN { continue }
+         if f.gas != before && is_unknown(p, codes[1], f.pc) { continue }
+-        if run_bytes(0, 0, codes, env, mut s, mut f, mut w, .None) is .Some(exit) { return (exit, many) }
++        let exit = provide { NoCurves } { run_bytes(0, 0, codes, env, mut s, mut f, mut w, .None) }
++        if exit is .Some(it) { return (it, many) }
+     }
+ }
+ 
+@@ -299,7 +300,7 @@ priv fn is_same_in_blocks(
+         f.sp = height
+         let exit: Exit = .Failed
+         if i == 0 {
+-            exit = run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) ?? .Failed
++            exit = provide { NoCurves } { run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) } ?? .Failed
+         } else {
+             let (end, blocks) = run_all_blocks(codes, env, mut s, mut f, mut w)
+             exit = end
+@@ -391,7 +392,8 @@ priv fn ends_with(code: str, words: [u64]) -> bool {
+     for i in 0..40 { s.w[i] = small(i + 1) }
+     let f = first_frame(1000)
+     f.sp = 40
+-    if run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) != .Some(.Done) { return false }
++    let exit = provide { NoCurves } { run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) }
++    if exit != .Some(.Done) { return false }
+     for i in 0..words.len() { if s.w[f.sp - words.len() + i] != small(words[i]) { return false } }
+     f.gas == 1000 - if code.starts_with("4b") { 2u64 } else { 3 }
+ }
+@@ -542,10 +544,12 @@ priv fn after_long_run(move code: Vec<u8>) -> (u64, uint.U256) {
+         w.find(small(0xc0de))
+         let s = Stack.new()
+         let f = first_frame(1_000_000)
+-        let exit = if i == 0 {
+-            run(codes, env, mut s, mut f, mut w)
+-        } else {
+-            run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) ?? .Failed
++        let exit = provide { NoCurves } {
++            if i == 0 {
++                run(codes, env, mut s, mut f, mut w)
++            } else {
++                run_bytes(std.u64.MAX, 0, codes, env, mut s, mut f, mut w, .None) ?? .Failed
++            }
+         }
+         assert exit == .Done
+         let slot = w.find_slot(0, ZERO)
 --- a/trie.blood
 +++ b/trie.blood
-@@ -88,7 +88,7 @@
- pub fn state_root(codes: Vec<Code>, w: World) -> uint.U256 {
+@@ -89,7 +89,7 @@ pub fn state_root(codes: Vec<Code>, w: World) -> Option<uint.U256> {
+     if !w.is_whole { return .None }
      let entries: Vec<Entry> = []
      for at in 0..w.accounts.len() {
--        if w.is_empty(at) { continue }
-+        if w.has_nothing(at) { continue }
+-        if w.is_empty(at) && w.accounts[at].filled == 0 { continue }
++        if w.has_nothing(at) && w.accounts[at].filled == 0 { continue }
          let slots: Vec<Entry> = []
          for (key, value) in w.filled_slots(at) {
              let encoded: Vec<u8> = []
 --- a/tx.blood
 +++ b/tx.blood
-@@ -129,7 +129,7 @@
+@@ -182,7 +182,7 @@ pub fn refusal(
      let let_blobs = times_plus(most_blobs, uint.U256.from_u64(blob_gas(tx)), tx.value)
      let .Some(rest) = let_blobs else { return .Some(.TooPoor) }
      let .Some(most) = times_plus(tx.max_fee, uint.U256.from_u64(tx.gas), rest) else { return .Some(.TooPoor) }
@@ -612,63 +751,131 @@
      .None
  }
  
+@@ -196,7 +196,7 @@ priv struct Paid {
+ 
+ /// Pays for one delegation, since Amsterdam. `at` is the signer's account, as it was before that.
+ priv fn Paid.pay(
+-    mut p: Paid, codes: Vec<Code>, w: World, at: u64, is_ending: bool, mut gas: u64, mut state: StateGas,
++    mut p: Paid, codes: Vec<Code>, mut w: World, at: u64, is_ending: bool, mut gas: u64, mut state: StateGas,
+ ) -> bool {
+     if w.is_empty(at) && !state.pay(mut gas, NEW_ACCOUNT_STATE) { return false }
+     if !p.written.contains(at) {
+@@ -216,12 +216,12 @@ priv fn Paid.pay(
+ priv fn delegate_each(
+     mut codes: Vec<Code>, env: Env, mut w: World, tx: Transaction, list: Vec<Authorization>, mut gas: u64,
+     mut state: StateGas, read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
+-) -> bool fails { E, NotGiven, Halted } {
++) -> bool needs { Curves } fails { E, NotGiven, Halted } {
+     let paid = Paid { written: Set.new(), delegates: Map.new() }
+     paid.written.insert(w.place(tx.sender))
+     if tx.to is .Some(to) { if !tx.value.is_zero() { paid.written.insert(w.place(to)) } }
+     for it in list {
+-        if must_end(halt) { fail Halted { } }
++        if w.must_end(halt) { fail Halted { } }
+         if !it.chain_id.is_zero() && !is_same(it.chain_id, uint.U256.from_u64(env.chain_id)) { continue }
+         if it.nonce == std.u64.MAX { continue }
+         let .Some(signer) = it.signer else { continue }
+@@ -232,7 +232,7 @@ priv fn delegate_each(
+         if w.accounts[at].nonce != it.nonce { continue }
+         if env.fork == .Osaka {
+             if !w.is_empty(at) { w.refund += 12500 }
+-        } else if !paid.pay(codes, w, at, it.address.is_zero(), mut gas, mut state) {
++        } else if !paid.pay(codes, mut w, at, it.address.is_zero(), mut gas, mut state) {
+             return false
+         }
+         if it.address.is_zero() {
+@@ -265,7 +265,7 @@ pub fn Machine.transact(
+     mut m: Machine, mut codes: Vec<Code>, mut env: Env, used: Used, mut w: World, tx: Transaction,
+     read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
+ ) -> Result<Receipt, Refusal> needs { Curves } fails { E, NotGiven, Halted } {
+-    if must_end(halt) { fail Halted { } }
++    if w.must_end(halt) { fail Halted { } }
+     if refusal(mut codes, env, used, mut w, tx, read)? is .Some(why) { return .Err(why) }
+     let (base, floor) = base_costs(tx, env.fork)
+     let room = tx.max_fee.wrapping_sub(env.base_fee)
+@@ -276,7 +276,7 @@ pub fn Machine.transact(
+     env.blobs = if tx.blobs is .Some(blobs) { blobs.hashes.clone() } else { [] }
+ 
+     let gas = uint.U256.from_u64(tx.gas)
+-    let sender = w.find(tx.sender)
++    let sender = w.seek(tx.sender)
+     // What counts as used from the start isn't read for that.
+     let coinbase = w.place(env.coinbase)
+     let blob_cost = env.blob_base_fee.wrapping_mul(uint.U256.from_u64(blob_gas(tx)))
+@@ -288,11 +288,11 @@ pub fn Machine.transact(
+     w.warm_up(coinbase)
+     w.warm_builtins()
+     for access in tx.access_list {
+-        if must_end(halt) { fail Halted { } }
++        if w.must_end(halt) { fail Halted { } }
+         let at = w.place(access.address)
+         w.warm_up(at)
+         for key in access.keys {
+-            if must_end(halt) { fail Halted { } }
++            if w.must_end(halt) { fail Halted { } }
+             let slot = w.place_slot(at, key)
+             w.warm_slot(slot)
+         }
 --- a/world.blood
 +++ b/world.blood
-@@ -80,6 +80,13 @@
-     priv was_balance: uint.U256 = uint.U256.ZERO
-     priv was_code: u64 = 0
-     priv root: uint.U256 = NO_SLOTS
-+    /// What a transaction depends on that has run by itself (`World.agrees`): whether something has looked at the balance
-+    /// itself, how much the account had to have at the start, and whether its nonce was only assumed
-+    priv is_looked_at: bool = false
-+    priv least: uint.U256 = uint.U256.ZERO
-+    priv is_assumed: bool = false
-+    /// What was added to what the state has, since transactions before this one are likely to do that
-+    priv guess: Option<AccountLeft> = .None
- }
- 
- @derive(Copy)
-@@ -96,6 +103,8 @@
-     priv is_here: bool
+@@ -95,6 +95,8 @@ pub struct Slot {
+     priv is_seen: bool = false
      /// What the state had
-     priv was: uint.U256
+     priv first: uint.U256
 +    /// Whether that is only what transactions before this one are likely to leave
 +    priv is_guess: bool = false
  }
  
  /// A slot's key and its account, as one key of a map
-@@ -160,6 +169,14 @@
-     /// Whether what isn't here is empty
-     priv is_whole: bool
+@@ -144,6 +146,8 @@ pub struct World {
+     pub accounts: Vec<Account>
+     /// What the state had of each of them. Apart, so that they stay small.
+     priv firsts: Vec<Option<Record>>
++    /// In a world apart, what each of them was when the transaction began, and what the transaction depends on
++    priv starts: Vec<Start>
+     priv account_at: std.SecureMap<Address, u64>
+     pub slots: Vec<Slot>
+     priv slot_at: std.SecureMap<Place, u64>
+@@ -174,6 +178,14 @@ pub struct World {
+     priv noted: u64
+     priv noted_slots: u64
      priv wanted: Option<Want>
 +    /// For a transaction that runs by itself: the account that was found last, if nothing says yet what for, and which
 +    /// codes never ask for the balance of the account that they run for
 +    priv is_apart: bool
++    priv found: u64
++    priv modest: Vec<bool>
 +    /// Whether `Curves.is_stopped` may end what runs here (`let_stop`), and whether it did, so that this world says nothing
 +    priv can_stop: bool
 +    priv is_cut: bool
-+    priv found: u64
-+    priv modest: Vec<bool>
  }
  
- /// A world with nothing in it, which has to be given all that it wants. Its maps use `key`, so that nobody who doesn't
-@@ -185,16 +202,35 @@
-         turn: 1,
-         is_whole,
+ /// A world that has nothing yet and asks for all that it needs. Its maps use `key`, so that nobody who doesn't know it can
+@@ -187,6 +199,7 @@ priv fn new_world(key: std.crypto.SipKey, is_whole: bool) -> World {
+     World {
+         accounts: [],
+         firsts: [],
++        starts: [],
+         account_at: std.SecureMap.with_key(key),
+         slots: [],
+         slot_at: std.SecureMap.with_key(key),
+@@ -208,12 +221,25 @@ priv fn new_world(key: std.crypto.SipKey, is_whole: bool) -> World {
+         noted: 0,
+         noted_slots: 0,
          wanted: .None,
 +        is_apart: false,
-+        can_stop: false,
-+        is_cut: false,
 +        found: NOT_HERE,
 +        modest: [],
++        can_stop: false,
++        is_cut: false,
      }
  }
  
- /// The place of an account in `accounts`, or NOT_HERE if it has to be read first. In a whole world one that isn't there
+ /// The place of an account in `accounts`, or NOT_HERE if it has to be read first. In a whole world, one that isn't there
  /// yet is empty.
  pub fn World.find(mut w: World, address: uint.U256) -> u64 {
 +    let at = w.seek(address)
-+    if w.is_apart { w.note(at) }
++    if w.is_apart { w.remember(at) }
 +    at
 +}
 +
@@ -678,42 +885,41 @@
      if w.account_at.get_cloned(Address { word: address }) is .Some(at) { if w.accounts[at].is_here { return at } }
      w.find_new(address)
  }
- 
-+/// Remembers which account an opcode has found. If it doesn't say what for, it may have been for the balance.
-+fn World.note(mut w: World, at: u64) {
-+    if w.found != NOT_HERE { w.look_at(w.found) }
-+    w.found = at
-+}
-+
- /// The same for an account that isn't here
- @cold
- priv fn World.find_new(mut w: World, address: uint.U256) -> u64 {
-@@ -222,13 +258,14 @@
- pub fn World.want_nothing(mut w: World) { w.wanted = .None }
+@@ -235,6 +261,7 @@ priv fn World.add_account(mut w: World, address: uint.U256) -> u64 {
+     let at = w.accounts.len()
+     w.accounts.push(Account { address, balance: ZERO, nonce: 0, code: 0, is_here: w.is_whole })
+     w.firsts.push(.None)
++    if w.is_apart { w.starts.push(Start { }) }
+     w.account_at.insert(Address { word: address }, at)
+     at
+ }
+@@ -247,7 +274,7 @@ pub fn World.want_nothing(mut w: World) { w.wanted = .None }
  
  /// Whether an account has a code that isn't here yet. The list keeps a place for it, with nothing but its hash.
+ @inline
 -priv fn World.is_stub(w: World, codes: Vec<Code>, at: u64) -> bool {
 +fn World.is_stub(w: World, codes: Vec<Code>, at: u64) -> bool {
      let code = w.accounts[at].code
      code != 0 && codes[code].len == 0
  }
- 
+@@ -255,6 +282,7 @@ priv fn World.is_stub(w: World, codes: Vec<Code>, at: u64) -> bool {
  /// The same, and if so, that code is wanted
+ @inline
  pub fn World.lacks_code(mut w: World, codes: Vec<Code>, at: u64) -> bool {
 +    if w.found == at { w.found = NOT_HERE }
      if !w.is_stub(codes, at) { return false }
-     let code = w.accounts[at].code
-     w.wanted = .Some(Want.Code { address: w.accounts[at].address, hash: codes[code].hash })
-@@ -256,7 +293,7 @@
-     // An account that names itself is warm by then.
-     let more = if is_same(delegate, address) { WARM } else { w.cost_of(delegate) }
-     if gas < cost + more { return false }
--    let other = w.find(delegate)
-+    let other = w.seek(delegate)
-     other != NOT_HERE && (is_builtin(delegate) || !w.lacks_code(codes, other))
+     w.wanted = .Some(Want.Code { address: w.accounts[at].address, hash: codes[w.accounts[at].code].hash })
+     true
+@@ -294,7 +322,7 @@ pub fn World.has_delegate(
+     if gas < if is_same(delegate, address) || w.is_warm(delegate) { WARM } else { cold } { return false }
+     // Nothing is read of a precompiled contract that is named like this. No code runs then.
+     if is_builtin(delegate) { return true }
+-    let at = w.find(delegate)
++    let at = w.seek(delegate)
+     at != NOT_HERE && !w.lacks_code(codes, at)
  }
  
-@@ -284,13 +321,13 @@
+@@ -309,13 +337,13 @@ pub fn World.fetch(
      w.wanted = .None
      read(mut w, mut codes, want)?
      let is_here = match want {
@@ -730,7 +936,7 @@
              at != NOT_HERE && !w.is_stub(codes, at)
          }
      }
-@@ -302,10 +339,10 @@
+@@ -327,10 +355,10 @@ pub fn World.fetch(
  pub fn World.get(
      mut w: World, mut codes: Vec<Code>, address: uint.U256, read: |mut World, mut Vec<Code>, Want| -> () fails E,
  ) -> u64 fails { E, NotGiven } {
@@ -742,8 +948,19 @@
 +    w.seek(address)
  }
  
- /// The place of a slot of an account that is here
-@@ -358,10 +395,38 @@
+ /// The same as `get`, with the account's code
+@@ -358,8 +386,9 @@ pub fn World.give_account(mut w: World, mut codes: Vec<Code>, address: uint.U256
+         codes.push(move stub)
+     }
+     w.accounts[at].has_more = r.root != NO_SLOTS && !w.is_whole
++    if w.is_apart { w.starts[at] = Start { nonce: r.nonce, balance: r.balance, code: w.accounts[at].code } }
+     // An account with nothing in it is the same as none.
+-    if !w.is_empty(at) || r.root != NO_SLOTS { w.firsts[at] = record }
++    if !w.has_nothing(at) || r.root != NO_SLOTS { w.firsts[at] = record }
+ }
+ 
+ /// Gives the code of an account that is here and lacks it. A code with another hash isn't taken.
+@@ -370,7 +399,16 @@ pub fn World.give_code(mut w: World, mut codes: Vec<Code>, address: uint.U256, m
  }
  
  @inline
@@ -756,42 +973,20 @@
 +}
 +
 +/// The same for somebody outside of transactions
++@inline
 +pub fn World.has_nothing(w: World, at: u64) -> bool {
      w.accounts[at].nonce == 0 && w.accounts[at].code == 0 && w.accounts[at].balance.is_zero()
  }
  
-+/// Says that what happens next depends on an account's balance itself.
-+@inline
-+pub fn World.look_at(mut w: World, at: u64) { w.accounts[at].is_looked_at = true }
-+
-+/// Whether an account has this much. If it does, all that matters is that it had enough at the start.
-+pub fn World.can_spend(mut w: World, at: u64, amount: uint.U256) -> bool {
-+    let has = w.accounts[at].balance
-+    if is_below(has, amount) {
-+        w.look_at(at)
-+        return false
-+    }
-+    // `amount` less what has come since the start, or more what has gone
-+    let had = w.accounts[at].was_balance
-+    if is_below(has, had) || is_below(has.wrapping_sub(had), amount) {
-+        let least = amount.wrapping_add(had).wrapping_sub(has)
-+        if is_below(w.accounts[at].least, least) { w.accounts[at].least = least }
-+    }
-+    true
-+}
-+
- /// Marks an account as used in this transaction. Says whether it wasn't before.
- pub fn World.warm_up(mut w: World, at: u64) -> bool {
-     if w.accounts[at].warm == w.turn { return false }
-@@ -410,6 +475,7 @@
- 
- /// Gives all ether of an account to its heir. If the account is as young as the transaction, it ends with it.
- pub fn World.destroy(mut w: World, at: u64, heir: u64) {
+@@ -427,6 +465,7 @@ pub fn World.start_creation(mut w: World, at: u64) {
+ /// Gives all ether of an account to its heir. If the account is as young as the transaction, it ends with it. `burns` says
+ /// whether ether is lost if it is its own heir, or gets some later on (not since EIP-8246).
+ pub fn World.destroy(mut w: World, at: u64, heir: u64, burns: bool) {
 +    w.look_at(at)
      w.send(at, heir, w.accounts[at].balance)
      if w.accounts[at].created != w.turn { return }
-     w.set_balance(at, ZERO)
-@@ -466,7 +532,7 @@
+     w.burns = burns
+@@ -487,7 +526,7 @@ pub fn World.warm_slot(mut w: World, at: u64) -> bool {
      true
  }
  
@@ -800,39 +995,15 @@
      let account = w.slots[at].account
      if !w.slots[at].value.is_zero() { w.accounts[account].filled -= 1 }
      if !value.is_zero() { w.accounts[account].filled += 1 }
-@@ -622,6 +688,9 @@
-     for at in 0..w.accounts.len() {
-         let it = w.accounts[at]
-         if !it.is_here { continue }
-+        // One that was only read isn't in the list, whatever the state had.
-+        let is_same_record = it.nonce == it.was_nonce && it.code == it.was_code && is_same(it.balance, it.was_balance)
-+        if is_same_record && slots[at].is_empty() { continue }
-         let after = record_of(codes, it.root, it.nonce, it.balance, it.code)
-         let before: Option<Record> = .None
-         if it.was_there {
-@@ -642,7 +711,8 @@
- pub fn World.changed_by_transaction(w: World, codes: Vec<Code>) -> Vec<AccountChange> {
-     let olds: Vec<Old> = []
-     let old_at: std.Map<u64, u64> = std.Map.new()
--    let seen: std.Map<u64, bool> = std.Map.new()
-+    // Where each slot is in the list of its account. The same one can be written many thousand times.
-+    let seen: std.Map<u64, u64> = std.Map.new()
-     // From the last change to the first, so that the first one has the last word.
-     let many = w.settled.len() + w.changes.len()
-     for i in 0..many {
-@@ -654,11 +724,11 @@
-             .Code { at, was } => { let i = w.old_place(mut olds, mut old_at, at); olds[i].code = was }
-             .Slot { at, was } => {
-                 let i = w.old_place(mut olds, mut old_at, w.slots[at].account)
--                if seen.get_cloned(at) is .None {
--                    let _ = seen.insert(at, true)
--                    olds[i].slots.push((at, was))
-+                if seen.get_cloned(at) is .Some(j) {
-+                    olds[i].slots[j].1 = was
-                 } else {
--                    for j in 0..olds[i].slots.len() { if olds[i].slots[j].0 == at { olds[i].slots[j].1 = was } }
-+                    let _ = seen.insert(at, olds[i].slots.len())
-+                    olds[i].slots.push((at, was))
-                 }
-             }
-             _ => { }
+@@ -503,6 +542,11 @@ pub fn World.set_slot(mut w: World, at: u64, value: uint.U256) {
+ /// the first transaction.
+ pub fn World.give_slot(mut w: World, address: uint.U256, key: uint.U256, value: uint.U256) {
+     let account = w.place(address)
++    w.give_slot_at(account, key, value)
++}
++
++/// The same for a slot of the account at this place
++fn World.give_slot_at(mut w: World, account: u64, key: uint.U256, value: uint.U256) {
+     let at = w.place_slot(account, key)
+     if w.slots[at].is_here && !w.is_whole { return }
+     w.slots[at].is_here = true

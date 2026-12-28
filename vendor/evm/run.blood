@@ -1,266 +1,323 @@
-/// The interpreter: one loop over the opcodes. The stack is an array of 1024 words, and each index is cut to 10 bits,
-/// so an access needs no further check. Each opcode first looks once at the stack's height and at the gas.
+/// The interpreter. `run_bytes` is a loop over the opcodes, and `run_blocks` is one over the steps of `Plan` for frames that
+/// run for long. The stack is an array of 1024 words, and each index is cut to 10 bits, so an access needs no further check.
 namespace evm
 
 /// The number of 1024 words, less one
 const TOP: u64 = 1023
 
-/// From how many bytes on a copy is long enough to ask first whether it is still needed
-const LONG: u64 = 4096
+/// How many jumps and the like a frame takes before it gets blocks. Most calls end long before that.
+const COLD: u64 = 120
 
+/// Runs a frame until it ends, waits for a call or has to end (`Halt`).
+pub fn run(
+    codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World, halt: Option<view Halt> = .None,
+) -> Exit needs { Curves } {
+    let due = next_question(f.gas)
+    if run_bytes(COLD, due, codes, env, mut s, mut f, mut w, halt) is .Some(exit) { return exit }
+    run_hot(due, codes, env, mut s, mut f, mut w, halt)
+}
+
+/// Runs a frame with blocks where that helps, and byte by byte in between. Both stop soon once the gas is below `due`, and
+/// then it asks whether the run has to end.
+@inline(never)
 @overflow(wrap)
-pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World) -> Exit needs { Curves } {
-    let code: [u8] = codes[f.code].bytes.view_of()
-    let jumps: [u64] = codes[f.code].jumps.view_of()
-    let size: u64 = codes[f.code].len
+priv fn run_hot(
+    first_due: u64, codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World, halt: Option<view Halt>,
+) -> Exit needs { Curves } {
+    let p = Plan { fork: env.fork, steps: [0; 2048], places: [0; 256] }
+    let own = f.code
+    // Where there are no blocks, asking for them only costs time. So it asks less often if there were none a few times.
+    let misses: u64 = 0
+    let due = first_due
+    loop {
+        if due != 0 && f.gas < due + MARGIN {
+            if w.must_end(halt) { return .Lacks }
+            due = next_question(f.gas)
+        }
+        let before = f.gas
+        if !run_blocks(mut p, due, codes[own], env, mut s, mut f) { step_back(p, codes[own], mut s, mut f) }
+        // The next block runs behind the question.
+        if due != 0 && f.gas < due + MARGIN { continue }
+        misses = if f.gas != before { 0 } else { misses + 1 }
+        let turns: u64 = if misses < 8 { 0 } else { 64 }
+        if run_bytes(turns, due, codes, env, mut s, mut f, mut w, halt) is .Some(exit) { return exit }
+    }
+}
+
+/// Runs a frame byte by byte. Each opcode first looks once at the stack's height and at the gas. A block can start behind a
+/// jump, and behind a short opcode that isn't for a block. The loop stops at the first such place after `turns` others, and
+/// gives nothing then. It also stops behind an opcode that can take long, if the gas is below `due`.
+@inline(never)
+@overflow(wrap)
+priv fn run_bytes(
+    turns: u64, due: u64, codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World, halt: Option<view Halt>,
+) -> Option<Exit> needs { Curves } {
+    let own = f.code
+    let code: [u8] = codes[own].bytes.view_of()
     let pc: u64 = f.pc
     let sp: u64 = f.sp
     let gas: u64 = f.gas
-    let exit: Exit = .Failed
+    let left: u64 = turns
     loop {
         let op: u8 = code[pc]
         match op {
             0x00 => {
-                exit = .Done
-                break
+                return stop(mut f, pc, sp, gas, .Done)
             }
             0x01 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = s.w[sp & TOP].wrapping_add(s.w[(sp - 1) & TOP])
                 pc += 1
             }
             0x02 => {
-                if sp < 2 || gas < 5 { break }
+                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
                 gas -= 5
                 sp -= 1
-                s.w[(sp - 1) & TOP] = s.w[sp & TOP].wrapping_mul(s.w[(sp - 1) & TOP])
+                s.w[(sp - 1) & TOP] = product(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
+                if gas < due { return pause(mut f, pc, sp, gas) }
             }
             0x03 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = s.w[sp & TOP].wrapping_sub(s.w[(sp - 1) & TOP])
                 pc += 1
             }
             0x04 => {
-                if sp < 2 || gas < 5 { break }
+                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
                 gas -= 5
                 sp -= 1
                 s.w[(sp - 1) & TOP] = div(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
+                if gas < due { return pause(mut f, pc, sp, gas) }
             }
             0x05 => {
-                if sp < 2 || gas < 5 { break }
+                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
                 gas -= 5
                 sp -= 1
                 s.w[(sp - 1) & TOP] = signed_div(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x06 => {
-                if sp < 2 || gas < 5 { break }
+                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
                 gas -= 5
                 sp -= 1
                 s.w[(sp - 1) & TOP] = rem(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
+                if gas < due { return pause(mut f, pc, sp, gas) }
             }
             0x07 => {
-                if sp < 2 || gas < 5 { break }
+                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
                 gas -= 5
                 sp -= 1
                 s.w[(sp - 1) & TOP] = signed_rem(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x08 => {
-                if sp < 3 || gas < 8 { break }
+                if sp < 3 || gas < 8 { return spent(mut f, pc, sp, gas) }
                 gas -= 8
                 sp -= 2
                 s.w[(sp - 1) & TOP] = add_mod(s.w[(sp + 1) & TOP], s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x09 => {
-                if sp < 3 || gas < 8 { break }
+                if sp < 3 || gas < 8 { return spent(mut f, pc, sp, gas) }
                 gas -= 8
                 sp -= 2
                 s.w[(sp - 1) & TOP] = mul_mod(s.w[(sp + 1) & TOP], s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x0a => {
-                if sp < 2 { break }
+                if sp < 2 { return spent(mut f, pc, sp, gas) }
                 sp -= 1
                 let exponent = s.w[(sp - 1) & TOP]
-                if !pay(mut gas, 10 + 50 * ((263 - exponent.leading_zeros()) >> 3)) { break }
-                if w.can_stop && w.must_stop() { break }
+                if !pay(mut gas, 10 + 50 * ((263 - exponent.leading_zeros()) >> 3)) { return spent(mut f, pc, sp + 1, gas) }
                 s.w[(sp - 1) & TOP] = power(s.w[sp & TOP], exponent)
                 pc += 1
+                if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x0b => {
-                if sp < 2 || gas < 5 { break }
+                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
                 gas -= 5
                 sp -= 1
                 s.w[(sp - 1) & TOP] = sign_extend(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
             }
             0x10 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = flag(is_below(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
                 pc += 1
             }
             0x11 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = flag(is_below(s.w[(sp - 1) & TOP], s.w[sp & TOP]))
                 pc += 1
             }
             0x12 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = flag(is_signed_below(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
                 pc += 1
             }
             0x13 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = flag(is_signed_below(s.w[(sp - 1) & TOP], s.w[sp & TOP]))
                 pc += 1
             }
             0x14 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = flag(is_same(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
                 pc += 1
             }
             0x15 => {
-                if sp < 1 || gas < 3 { break }
+                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
-                s.w[(sp - 1) & TOP] = flag(s.w[(sp - 1) & TOP].is_zero())
+                s.w[(sp - 1) & TOP] = flag(is_nothing(s.w[(sp - 1) & TOP]))
                 pc += 1
             }
             0x16 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
-                s.w[(sp - 1) & TOP] = s.w[sp & TOP].bit_and(s.w[(sp - 1) & TOP])
+                s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_and(same(s.w[(sp - 1) & TOP]))
                 pc += 1
             }
             0x17 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
-                s.w[(sp - 1) & TOP] = s.w[sp & TOP].bit_or(s.w[(sp - 1) & TOP])
+                s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_or(same(s.w[(sp - 1) & TOP]))
                 pc += 1
             }
             0x18 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
-                s.w[(sp - 1) & TOP] = s.w[sp & TOP].bit_xor(s.w[(sp - 1) & TOP])
+                s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_xor(same(s.w[(sp - 1) & TOP]))
                 pc += 1
             }
             0x19 => {
-                if sp < 1 || gas < 3 { break }
+                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
-                s.w[(sp - 1) & TOP] = s.w[(sp - 1) & TOP].bit_not()
+                s.w[(sp - 1) & TOP] = same(s.w[(sp - 1) & TOP]).bit_not()
                 pc += 1
             }
             0x1a => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = byte_at(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
             }
             0x1b => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = shift_left(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
             }
             0x1c => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = shift_right(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
             }
             0x1d => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 1
                 s.w[(sp - 1) & TOP] = shift_right_signed(s.w[sp & TOP], s.w[(sp - 1) & TOP])
                 pc += 1
             }
             0x1e => {
-                if sp < 1 || gas < 5 { break }
+                if sp < 1 || gas < 5 { return spent(mut f, pc, sp, gas) }
                 gas -= 5
                 s.w[(sp - 1) & TOP] = uint.U256.from_u64(s.w[(sp - 1) & TOP].leading_zeros())
                 pc += 1
             }
             0x20 => {
-                if sp < 2 { break }
+                if sp < 2 { return spent(mut f, pc, sp, gas) }
                 sp -= 1
                 let at = s.w[sp & TOP].to_u64_saturating()
                 let many = s.w[(sp - 1) & TOP].to_u64_saturating()
-                if !reach(mut f.memory, mut gas, at, many) || !pay(mut gas, 30 + 6 * words(many)) { break }
-                if w.can_stop && w.must_stop() { break }
-                s.w[(sp - 1) & TOP] = keccak(part(f.memory, at, many))
+                if !reach(mut f.memory, mut gas, at, many) || !pay(mut gas, 30 + 6 * words(many)) { return spent(mut f, pc, sp + 1, gas) }
+                if !hash_memory(f, at, many, mut w, halt, mut s.w[(sp - 1) & TOP]) { return stop(mut f, pc, sp + 1, gas, .Lacks) }
                 pc += 1
+                if gas < due { return pause(mut f, pc, sp, gas) }
             }
             0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x48
             | 0x4a => {
-                if sp > TOP || gas < 2 { break }
+                if sp > TOP || gas < 2 { return spent(mut f, pc, sp, gas) }
                 gas -= 2
-                s.w[sp & TOP] = read_env(op, env, f, size)
+                s.w[sp & TOP] = read_env(op, env, f, codes[own].len)
                 sp += 1
                 pc += 1
             }
             0x31 => {
-                if sp < 1 { break }
+                if sp < 1 { return spent(mut f, pc, sp, gas) }
                 let at = w.find(to_address(s.w[(sp - 1) & TOP]))
-                if at == NOT_HERE { break }
-                if !pay(mut gas, if w.warm_up(at) { COLD_ACCOUNT } else { WARM }) { break }
+                if at == NOT_HERE { return lack(mut f, mut w, pc, sp, gas, WARM, env.fork.cold_account()) }
+                if !w.look(at, mut gas, 0, env.fork.cold_account()) { return spent(mut f, pc, sp, gas) }
                 s.w[(sp - 1) & TOP] = w.accounts[at].balance
                 pc += 1
+                if gas < due { return pause(mut f, pc, sp, gas) }
             }
             0x35 => {
-                if sp < 1 || gas < 3 { break }
+                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 s.w[(sp - 1) & TOP] = load_input(f, s.w[(sp - 1) & TOP].to_u64_saturating())
                 pc += 1
             }
             0x37 | 0x39 | 0x3e => {
-                if sp < 3 { break }
+                if sp < 3 { return spent(mut f, pc, sp, gas) }
                 sp -= 3
                 let to = s.w[(sp + 2) & TOP].to_u64_saturating()
                 let from = s.w[(sp + 1) & TOP].to_u64_saturating()
                 let many = s.w[sp & TOP].to_u64_saturating()
-                if !reach(mut f.memory, mut gas, to, many) || !pay(mut gas, 3 + 3 * words(many)) { break }
-                if many > LONG && w.can_stop && w.must_stop() { break }
+                if !reach(mut f.memory, mut gas, to, many) || !pay(mut gas, 3 + 3 * words(many)) { return spent(mut f, pc, sp + 3, gas) }
                 if op == 0x37 {
                     copy_input(mut f, to, from, many)
                 } else if op == 0x39 {
-                    copy_padded(mut f.memory, to, code[0..size], from, many)
+                    copy_padded(mut f.memory, to, codes[own].view(), from, many)
                 } else {
                     let have = f.returned.len()
-                    if from > have || many > have - from { break }
+                    if from > have || many > have - from { return spent(mut f, pc, sp + 3, gas + 3 + 3 * words(many)) }
                     copy_padded(mut f.memory, to, f.returned, from, many)
                 }
                 pc += 1
+                if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x3b | 0x3f => {
-                if sp < 1 { break }
+                if sp < 1 { return spent(mut f, pc, sp, gas) }
                 let at = w.find(to_address(s.w[(sp - 1) & TOP]))
-                if at == NOT_HERE || op == 0x3b && w.lacks_code(codes, at) { break }
-                if !pay(mut gas, if w.warm_up(at) { COLD_ACCOUNT } else { WARM }) { break }
+                let reading = if op == 0x3b { env.fork.reading_code() } else { 0 }
+                if at == NOT_HERE || op == 0x3b && w.lacks_code(codes, at) {
+                    return lack(mut f, mut w, pc, sp, gas, reading + WARM, reading + env.fork.cold_account())
+                }
+                if !w.look(at, mut gas, reading, env.fork.cold_account()) { return spent(mut f, pc, sp, gas) }
                 let other = w.accounts[at].code
                 s.w[(sp - 1) & TOP] = if op == 0x3b {
                     uint.U256.from_u64(codes[other].len)
@@ -270,23 +327,27 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
                     codes[other].hash
                 }
                 pc += 1
+                if gas < due { return pause(mut f, pc, sp, gas) }
             }
             0x3c => {
-                if sp < 4 { break }
+                if sp < 4 { return spent(mut f, pc, sp, gas) }
                 sp -= 4
-                let at = w.find(to_address(s.w[(sp + 3) & TOP]))
-                if at == NOT_HERE || w.lacks_code(codes, at) { break }
                 let to = s.w[(sp + 2) & TOP].to_u64_saturating()
                 let from = s.w[(sp + 1) & TOP].to_u64_saturating()
                 let many = s.w[sp & TOP].to_u64_saturating()
-                if !reach(mut f.memory, mut gas, to, many) { break }
-                if !pay(mut gas, 3 * words(many) + if w.warm_up(at) { COLD_ACCOUNT } else { WARM }) { break }
-                if many > LONG && w.can_stop && w.must_stop() { break }
+                if !reach(mut f.memory, mut gas, to, many) { return spent(mut f, pc, sp + 4, gas) }
+                let at = w.find(to_address(s.w[(sp + 3) & TOP]))
+                let copying = 3 * words(many) + env.fork.reading_code()
+                if at == NOT_HERE || w.lacks_code(codes, at) {
+                    return lack(mut f, mut w, pc, sp + 4, gas, copying + WARM, copying + env.fork.cold_account())
+                }
+                if !w.look(at, mut gas, copying, env.fork.cold_account()) { return spent(mut f, pc, sp + 4, gas) }
                 copy_padded(mut f.memory, to, codes[w.accounts[at].code].view(), from, many)
                 pc += 1
+                if gas < due { return pause(mut f, pc, sp, gas) }
             }
             0x40 => {
-                if sp < 1 || gas < 20 { break }
+                if sp < 1 || gas < 20 { return spent(mut f, pc, sp, gas) }
                 gas -= 20
                 let number = s.w[(sp - 1) & TOP].to_u64_saturating()
                 let ago = env.number - 1 - number
@@ -296,91 +357,111 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
                     ZERO
                 }
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x47 => {
-                if sp > TOP || gas < 5 { break }
+                if sp > TOP || gas < 5 { return spent(mut f, pc, sp, gas) }
                 gas -= 5
                 s.w[sp & TOP] = w.accounts[f.me].balance
                 sp += 1
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x49 => {
-                if sp < 1 || gas < 3 { break }
+                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 let index = s.w[(sp - 1) & TOP].to_u64_saturating()
                 s.w[(sp - 1) & TOP] = if index < env.blobs.len() { env.blobs[index] } else { ZERO }
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
+            }
+            0x4b | 0xe6 | 0xe7 | 0xe8 => {
+                let height = run_new(op, code[pc + 1], env, mut s, sp, gas)
+                if height == NO_PLACE { return spent(mut f, pc, sp, gas) }
+                sp = height
+                gas -= if op == 0x4b { 2 } else { 3 }
+                pc += if op == 0x4b { 1 } else { 2 }
             }
             0x50 => {
-                if sp < 1 || gas < 2 { break }
+                if sp < 1 || gas < 2 { return spent(mut f, pc, sp, gas) }
                 gas -= 2
                 sp -= 1
                 pc += 1
             }
             0x51 => {
-                if sp < 1 || gas < 3 { break }
+                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 let at = s.w[(sp - 1) & TOP].to_u64_saturating()
-                if !reach(mut f.memory, mut gas, at, 32) { break }
-                s.w[(sp - 1) & TOP] = load_word(f.memory, at)
+                if !reach(mut f.memory, mut gas, at, 32) { return spent(mut f, pc, sp, gas + 3) }
+                s.w[(sp - 1) & TOP] = load_stored(f.memory, at)
                 pc += 1
             }
             0x52 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 2
                 let at = s.w[(sp + 1) & TOP].to_u64_saturating()
-                if !reach(mut f.memory, mut gas, at, 32) { break }
-                store_word(mut f.memory, at, s.w[sp & TOP])
+                if !reach(mut f.memory, mut gas, at, 32) { return spent(mut f, pc, sp + 2, gas + 3) }
+                store_word(mut f.memory, at, same(s.w[sp & TOP]))
                 pc += 1
             }
             0x53 => {
-                if sp < 2 || gas < 3 { break }
+                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 sp -= 2
                 let at = s.w[(sp + 1) & TOP].to_u64_saturating()
-                if !reach(mut f.memory, mut gas, at, 1) { break }
+                if !reach(mut f.memory, mut gas, at, 1) { return spent(mut f, pc, sp + 2, gas + 3) }
                 f.memory[at] = s.w[sp & TOP].limbs[0].to_u8()
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x54 => {
-                if sp < 1 { break }
+                if sp < 1 || gas < due { return early(mut f, pc, sp, gas, 1) }
                 let at = w.find_slot(f.me, s.w[(sp - 1) & TOP])
-                if at == NOT_HERE { break }
-                if !pay(mut gas, if w.warm_slot(at) { COLD_SLOT } else { WARM }) { break }
+                if at == NOT_HERE { return lack(mut f, mut w, pc, sp, gas, WARM, COLD_SLOT) }
+                if !w.look_at_slot(at, mut gas) { return spent(mut f, pc, sp, gas) }
                 s.w[(sp - 1) & TOP] = w.slots[at].value
                 pc += 1
             }
             0x55 => {
-                if sp < 2 { break }
+                if sp < 2 || gas < due { return early(mut f, pc, sp, gas, 2) }
                 sp -= 2
-                if f.is_static || !store(mut w, f.me, s.w[(sp + 1) & TOP], s.w[sp & TOP], mut gas) { break }
+                let rest = gas
+                let is_fine = !f.is_static && store(env.fork, mut w, mut f, s.w[(sp + 1) & TOP], s.w[sp & TOP], mut rest)
+                if !is_fine { return give_up(mut f, w, pc, sp + 2, gas, rest) }
+                gas = rest
                 pc += 1
             }
             0x56 => {
-                if sp < 1 || gas < 8 { break }
+                if sp < 1 || gas < 8 { return spent(mut f, pc, sp, gas) }
                 gas -= 8
                 sp -= 1
                 let to = s.w[sp & TOP].to_u64_saturating()
-                if to >= size || jumps[to >> 6] >> (to & 63) & 1 == 0 { break }
-                if to <= pc && w.can_stop && w.must_stop() { break }
+                if !codes[own].is_target(to) { return spent(mut f, pc, sp + 1, gas + 8) }
                 pc = to
+                if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x57 => {
-                if sp < 2 || gas < 10 { break }
+                if sp < 2 || gas < 10 { return spent(mut f, pc, sp, gas) }
                 gas -= 10
                 sp -= 2
-                if s.w[sp & TOP].is_zero() {
+                if is_nothing(s.w[sp & TOP]) {
                     pc += 1
                 } else {
                     let to = s.w[(sp + 1) & TOP].to_u64_saturating()
-                    if to >= size || jumps[to >> 6] >> (to & 63) & 1 == 0 { break }
-                    if to <= pc && w.can_stop && w.must_stop() { break }
+                    if !codes[own].is_target(to) { return spent(mut f, pc, sp + 2, gas + 10) }
                     pc = to
                 }
+                if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x58 | 0x59 | 0x5a | 0x5f => {
-                if sp > TOP || gas < 2 { break }
+                if sp > TOP || gas < 2 { return spent(mut f, pc, sp, gas) }
                 gas -= 2
                 s.w[sp & TOP] = uint.U256.from_u64(match op {
                     0x58 => pc
@@ -390,53 +471,64 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
                 })
                 sp += 1
                 pc += 1
+                if op == 0x59 || op == 0x5a {
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
+            }
             }
             0x5b => {
-                if gas < 1 { break }
+                if gas < 1 { return spent(mut f, pc, sp, gas) }
                 gas -= 1
                 pc += 1
             }
             0x5c => {
-                if sp < 1 || gas < WARM { break }
+                if sp < 1 || gas < WARM { return spent(mut f, pc, sp, gas) }
                 gas -= WARM
                 s.w[(sp - 1) & TOP] = w.passing(f.me, s.w[(sp - 1) & TOP])
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x5d => {
-                if sp < 2 || gas < WARM || f.is_static { break }
+                if sp < 2 || gas < WARM || f.is_static { return spent(mut f, pc, sp, gas) }
                 gas -= WARM
                 sp -= 2
                 w.set_passing(f.me, s.w[(sp + 1) & TOP], s.w[sp & TOP])
                 pc += 1
+                if left == 0 { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x5e => {
-                if sp < 3 { break }
+                if sp < 3 { return spent(mut f, pc, sp, gas) }
                 sp -= 3
                 let to = s.w[(sp + 2) & TOP].to_u64_saturating()
                 let from = s.w[(sp + 1) & TOP].to_u64_saturating()
                 let many = s.w[sp & TOP].to_u64_saturating()
-                if !pay(mut gas, 3 + 3 * words(many)) { break }
-                if !reach(mut f.memory, mut gas, to, many) || !reach(mut f.memory, mut gas, from, many) { break }
-                if many > LONG && w.can_stop && w.must_stop() { break }
+                if !pay(mut gas, 3 + 3 * words(many)) { return spent(mut f, pc, sp + 3, gas) }
+                if !reach(mut f.memory, mut gas, to, many) || !reach(mut f.memory, mut gas, from, many) {
+                    return spent(mut f, pc, sp + 3, gas + 3 + 3 * words(many))
+                }
                 if many != 0 { f.memory.copy_within(to, from, many) }
                 pc += 1
+                if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                left -= 1
             }
             0x60 => {
-                if sp > TOP || gas < 3 { break }
+                if sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 s.w[sp & TOP] = uint.U256.from_u64(code[pc + 1].to_u64())
                 sp += 1
                 pc += 2
             }
             0x61 => {
-                if sp > TOP || gas < 3 { break }
+                if sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 s.w[sp & TOP] = uint.U256.from_u64(std.bytes.load_u16_be(code, pc + 1).to_u64())
                 sp += 1
                 pc += 3
             }
             0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 => {
-                if sp > TOP || gas < 3 { break }
+                if sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 let many = op.to_u64() - 0x5f
                 s.w[sp & TOP] = uint.U256.from_u64(std.bytes.load_u64_be(code, pc + 1) >> (64 - 8 * many))
@@ -445,79 +537,518 @@ pub fn run(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World)
             }
             0x68 | 0x69 | 0x6a | 0x6b | 0x6c | 0x6d | 0x6e | 0x6f | 0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76
             | 0x77 | 0x78 | 0x79 | 0x7a | 0x7b | 0x7c | 0x7d | 0x7e | 0x7f => {
-                if sp > TOP || gas < 3 { break }
+                if sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
                 let many = op.to_u64() - 0x5f
-                s.w[sp & TOP] = load_word(code, pc + 1).shr(256 - 8 * many)
+                s.w[sp & TOP] = shift_right_by(256 - 8 * many, load_stored(code, pc + 1))
                 sp += 1
                 pc += many + 1
             }
             0x80 | 0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 | 0x8a | 0x8b | 0x8c | 0x8d | 0x8e
             | 0x8f => {
                 let depth = op.to_u64() - 0x7f
-                if sp < depth || sp > TOP || gas < 3 { break }
+                if sp < depth || sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
-                s.w[sp & TOP] = s.w[(sp - depth) & TOP]
+                s.w[sp & TOP] = same(s.w[(sp - depth) & TOP])
                 sp += 1
                 pc += 1
             }
             0x90 | 0x91 | 0x92 | 0x93 | 0x94 | 0x95 | 0x96 | 0x97 | 0x98 | 0x99 | 0x9a | 0x9b | 0x9c | 0x9d | 0x9e
             | 0x9f => {
                 let depth = op.to_u64() - 0x8e
-                if sp < depth || gas < 3 { break }
+                if sp < depth || gas < 3 { return spent(mut f, pc, sp, gas) }
                 gas -= 3
-                let top = s.w[(sp - 1) & TOP]
-                s.w[(sp - 1) & TOP] = s.w[(sp - depth) & TOP]
+                let top = same(s.w[(sp - 1) & TOP])
+                s.w[(sp - 1) & TOP] = same(s.w[(sp - depth) & TOP])
                 s.w[(sp - depth) & TOP] = top
                 pc += 1
             }
             0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
-                if f.is_static || !log(op, s, mut sp, mut gas, mut f, mut w) { break }
+                let rest = gas
+                let is_fine = !f.is_static && log(op, s, sp, mut rest, mut f, mut w)
+                if !is_fine { return spent(mut f, pc, sp, gas) }
+                gas = rest
+                sp -= op.to_u64() - 0x9e
                 pc += 1
+                if gas < due { return pause(mut f, pc, sp, gas) }
             }
             0xf0 | 0xf5 => {
-                if f.is_static || !ask_creation(op, s, mut sp, mut gas, mut f) { break }
+                let rest = gas
+                let is_fine = !f.is_static && ask_creation(op, env.fork, s, sp, mut rest, mut f, mut w)
+                if !is_fine { return give_up(mut f, w, pc, sp, gas, rest) }
+                gas = rest
+                sp -= if op == 0xf5 { 4 } else { 3 }
                 pc += 1
-                exit = .Waits
-                break
+                return stop(mut f, pc, sp, gas, .Waits)
             }
             0xf1 | 0xf2 | 0xf4 | 0xfa => {
-                if !ask_call(op, codes, s, mut sp, mut gas, mut f, mut w) { break }
+                let rest = gas
+                let is_fine = ask_call(op, env.fork, codes, s, sp, mut rest, mut f, mut w)
+                if !is_fine { return give_up(mut f, w, pc, sp, gas, rest) }
+                gas = rest
+                sp -= if op <= 0xf2 { 7 } else { 6 }
                 pc += 1
-                exit = .Waits
-                break
+                return stop(mut f, pc, sp, gas, .Waits)
             }
             0xf3 | 0xfd => {
-                if sp < 2 { break }
+                if sp < 2 { return spent(mut f, pc, sp, gas) }
                 let at = s.w[(sp - 1) & TOP].to_u64_saturating()
                 let many = s.w[(sp - 2) & TOP].to_u64_saturating()
-                if !reach(mut f.memory, mut gas, at, many) { break }
+                if !reach(mut f.memory, mut gas, at, many) { return spent(mut f, pc, sp, gas) }
                 f.output = std.slice.to_vec(part(f.memory, at, many))
-                exit = if op == 0xf3 { .Done } else { .Reverted }
-                break
+                return stop(mut f, pc, sp, gas, if op == 0xf3 { .Done } else { .Reverted })
             }
             0xff => {
-                if sp < 1 || f.is_static { break }
+                if sp < 1 || f.is_static { return spent(mut f, pc, sp, gas) }
                 let heir = w.find(to_address(s.w[(sp - 1) & TOP]))
-                if heir == NOT_HERE { break }
-                let is_new = w.is_empty(heir) && !w.accounts[f.me].balance.is_zero()
-                let cost = 5000 + (if w.warm_up(heir) { COLD_ACCOUNT } else { 0 }) + if is_new { NEW_ACCOUNT } else { 0 }
-                if !pay(mut gas, cost) { break }
-                w.destroy(f.me, heir)
-                exit = .Done
-                break
+                if heir == NOT_HERE { return lack(mut f, mut w, pc, sp, gas, 5000, 5000 + env.fork.cold_account()) }
+                let rest = gas
+                if !end_account(env.fork, mut w, mut f, heir, mut rest) { return spent(mut f, pc, sp, gas) }
+                gas = rest
+                return stop(mut f, pc, sp, gas, .Done)
             }
-            _ => { break }
+            _ => { return spent(mut f, pc, sp, gas) }
         }
     }
-    if exit == .Failed && w.is_waiting() {
-        f.go_back(code[pc], pc, sp, gas)
-        return .Lacks
-    }
+}
+
+/// The end of a frame that fails. `pc`, `sp` and `gas` say how the opcode found the frame, but without the gas of memory that it
+/// has paid for, so that `why` can tell what it lacked. Whoever takes the frame away takes all of its gas.
+@inline(never)
+priv fn spent(mut f: Frame, pc: u64, sp: u64, gas: u64) -> Option<Exit> { stop(mut f, pc, sp, gas, .Failed) }
+
+@inline(always)
+priv fn save(mut f: Frame, pc: u64, sp: u64, gas: u64) {
     f.pc = pc
     f.sp = sp
-    f.gas = if exit == .Failed { 0 } else { gas }
-    exit
+    f.gas = gas
+}
+
+@inline(always)
+priv fn stop(mut f: Frame, pc: u64, sp: u64, gas: u64, exit: Exit) -> Option<Exit> {
+    save(mut f, pc, sp, gas)
+    .Some(exit)
+}
+
+/// Leaves an opcode that needs something that isn't here. It has paid for nothing but memory and marked nothing. `pc`, `sp`
+/// and `gas` say how it found the frame, but without that memory's gas, so it can run again. If the gas isn't enough for what
+/// it costs, `warm` or `cold`, it fails now, and nothing is read.
+@cold
+priv fn lack(mut f: Frame, mut w: World, pc: u64, sp: u64, gas: u64, warm: u64, cold: u64) -> Option<Exit> {
+    if w.can_read(gas, warm, cold) { stop(mut f, pc, sp, gas, .Lacks) } else { spent(mut f, pc, sp, gas) }
+}
+
+/// The same for an opcode that has looked at its gas already, and either fails or needs something. `rest` is the gas without that of
+/// the memory.
+@cold
+priv fn give_up(mut f: Frame, w: World, pc: u64, sp: u64, gas: u64, rest: u64) -> Option<Exit> {
+    if w.is_waiting() { stop(mut f, pc, sp, rest, .Lacks) } else { spent(mut f, pc, sp, gas) }
+}
+
+/// The end in front of an opcode that takes `needs` words. Either they aren't there, or a question is due.
+@cold
+priv fn early(mut f: Frame, pc: u64, sp: u64, gas: u64, needs: u64) -> Option<Exit> {
+    if sp < needs { spent(mut f, pc, sp, gas) } else { pause(mut f, pc, sp, gas) }
+}
+
+/// `run_bytes` stops here, and the frame goes on.
+@inline(always)
+priv fn pause(mut f: Frame, pc: u64, sp: u64, gas: u64) -> Option<Exit> {
+    save(mut f, pc, sp, gas)
+    .None
+}
+
+/// Runs block after block from `f.pc` on, up to a place that has no block, or where one opcode must run by itself. If there is
+/// too little gas for a block, or if its opcodes would find too few or too many words on the stack, it stops in front of the
+/// block, and `run_bytes` finds the opcode that fails. It also stops there if the gas would get below `due`. Gives false if a step
+/// fails, with its number in place of `f.pc`. Then it's up to `step_back` to go on.
+@inline(never)
+@overflow(wrap)
+priv fn run_blocks(mut p: Plan, due: u64, c: Code, env: Env, mut s: Stack, mut f: Frame) -> bool {
+    let at: u64 = f.pc
+    let sp: u64 = f.sp
+    let gas: u64 = f.gas
+    loop {
+        let pc = p.find(c, at)
+        if pc == 0 { break }
+        let needs = p.steps[pc & LAST_STEP]
+        let cost = needs & 0xffff_ffff
+        if gas < due + cost || sp - (needs >> 32 & 0xffff) > needs >> 48 { break }
+        gas -= cost
+        pc += 1
+        loop {
+            let it: u64 = p.steps[pc & LAST_STEP]
+            let number: u64 = it >> 8
+            match it & 63 {
+                DO_SIGN_EXTEND => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = sign_extend(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_CLZ => {
+                    s.w[(sp - 1) & TOP] = uint.U256.from_u64(s.w[(sp - 1) & TOP].leading_zeros())
+                    pc += 1
+                }
+                DO_ADD => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = s.w[sp & TOP].wrapping_add(s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_MUL => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = product(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_SUB => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = s.w[sp & TOP].wrapping_sub(s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_DIV => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = div(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_MOD => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = rem(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_LT => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = flag(is_below(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
+                    pc += 1
+                }
+                DO_GT => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = flag(is_below(s.w[(sp - 1) & TOP], s.w[sp & TOP]))
+                    pc += 1
+                }
+                DO_SLT => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = flag(is_signed_below(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
+                    pc += 1
+                }
+                DO_SGT => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = flag(is_signed_below(s.w[(sp - 1) & TOP], s.w[sp & TOP]))
+                    pc += 1
+                }
+                DO_EQ => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = flag(is_same(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
+                    pc += 1
+                }
+                DO_IS_ZERO => {
+                    s.w[(sp - 1) & TOP] = flag(is_nothing(s.w[(sp - 1) & TOP]))
+                    pc += 1
+                }
+                DO_AND => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_and(same(s.w[(sp - 1) & TOP]))
+                    pc += 1
+                }
+                DO_OR => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_or(same(s.w[(sp - 1) & TOP]))
+                    pc += 1
+                }
+                DO_XOR => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_xor(same(s.w[(sp - 1) & TOP]))
+                    pc += 1
+                }
+                DO_NOT => {
+                    s.w[(sp - 1) & TOP] = same(s.w[(sp - 1) & TOP]).bit_not()
+                    pc += 1
+                }
+                DO_BYTE => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = byte_at(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_SHL => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = shift_left(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_SHR => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = shift_right(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_SAR => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = shift_right_signed(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_ENV => {
+                    s.w[sp & TOP] = read_env(number.to_u8(), env, f, c.len)
+                    sp += 1
+                    pc += 1
+                }
+                DO_INPUT => {
+                    s.w[(sp - 1) & TOP] = load_input(f, s.w[(sp - 1) & TOP].to_u64_saturating())
+                    pc += 1
+                }
+                DO_POP => {
+                    sp -= number
+                    pc += 1
+                }
+                DO_LOAD => {
+                    let at = s.w[(sp - 1) & TOP].to_u64_saturating()
+                    if !reach(mut f.memory, mut gas, at, 32) { return stuck(mut f, pc, sp, gas) }
+                    s.w[(sp - 1) & TOP] = load_stored(f.memory, at)
+                    pc += 1
+                }
+                DO_STORE => {
+                    sp -= 2
+                    let at = s.w[(sp + 1) & TOP].to_u64_saturating()
+                    if !reach(mut f.memory, mut gas, at, 32) { return stuck(mut f, pc, sp + 2, gas) }
+                    store_word(mut f.memory, at, same(s.w[sp & TOP]))
+                    pc += 1
+                }
+                DO_JUMP => {
+                    sp -= 1
+                    at = s.w[sp & TOP].to_u64_saturating()
+                    if !c.is_target(at) { return stuck(mut f, pc, sp + 1, gas) }
+                    break
+                }
+                DO_JUMP_IF_TOP => {
+                    sp -= 2
+                    at = p.steps[(pc + 1) & LAST_STEP] >> 8
+                    if !is_nothing(s.w[sp & TOP]) {
+                        at = s.w[(sp + 1) & TOP].to_u64_saturating()
+                        if !c.is_target(at) { return stuck(mut f, pc, sp + 2, gas) }
+                    }
+                    break
+                }
+                DO_PUSH => {
+                    s.w[sp & TOP] = uint.U256.from_u64(number)
+                    sp += 1
+                    pc += 1
+                }
+                DO_PUSH_TWO => {
+                    s.w[sp & TOP] = uint.U256.from_u64(number & 0xfff_ffff)
+                    s.w[(sp + 1) & TOP] = uint.U256.from_u64(number >> 28)
+                    sp += 2
+                    pc += 1
+                }
+                DO_PUSH_WORD => {
+                    s.w[sp & TOP] = word_in(p, pc + 1)
+                    sp += 1
+                    pc += 5
+                }
+                DO_DUP => {
+                    s.w[sp & TOP] = same(s.w[(sp - number) & TOP])
+                    sp += 1
+                    pc += 1
+                }
+                DO_SWAP => {
+                    let top = same(s.w[(sp - 1) & TOP])
+                    s.w[(sp - 1) & TOP] = same(s.w[(sp - 1 - number) & TOP])
+                    s.w[(sp - 1 - number) & TOP] = top
+                    pc += 1
+                }
+                DO_ADD_TO => {
+                    s.w[(sp - 1) & TOP] = s.w[(sp - 1) & TOP].wrapping_add(uint.U256.from_u64(number))
+                    pc += 1
+                }
+                DO_TAKE_FROM => {
+                    s.w[(sp - 1) & TOP] = uint.U256.from_u64(number).wrapping_sub(s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_TAKE => {
+                    s.w[(sp - 1) & TOP] = s.w[(sp - 1) & TOP].wrapping_sub(uint.U256.from_u64(number))
+                    pc += 1
+                }
+                DO_TIMES => {
+                    s.w[(sp - 1) & TOP] = product(s.w[(sp - 1) & TOP], uint.U256.from_u64(number))
+                    pc += 1
+                }
+                DO_ABOVE => {
+                    s.w[(sp - 1) & TOP] = flag(is_below(uint.U256.from_u64(number), s.w[(sp - 1) & TOP]))
+                    pc += 1
+                }
+                DO_BELOW => {
+                    s.w[(sp - 1) & TOP] = flag(is_below(s.w[(sp - 1) & TOP], uint.U256.from_u64(number)))
+                    pc += 1
+                }
+                DO_SAME => {
+                    s.w[(sp - 1) & TOP] = flag(is_same(s.w[(sp - 1) & TOP], uint.U256.from_u64(number)))
+                    pc += 1
+                }
+                DO_MASK => {
+                    s.w[(sp - 1) & TOP] = uint.U256.from_u64(s.w[(sp - 1) & TOP].limbs[0] & number)
+                    pc += 1
+                }
+                DO_MASK_WORD => {
+                    s.w[(sp - 1) & TOP] = same(s.w[(sp - 1) & TOP]).bit_and(word_in(p, pc + 1))
+                    pc += 5
+                }
+                DO_LEFT_BY => {
+                    s.w[(sp - 1) & TOP] = shift_left_by(number, s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_RIGHT_BY => {
+                    s.w[(sp - 1) & TOP] = shift_right_by(number, s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_LOAD_AT => {
+                    if !reach(mut f.memory, mut gas, number, 32) { return stuck(mut f, pc, sp, gas) }
+                    s.w[sp & TOP] = load_stored(f.memory, number)
+                    sp += 1
+                    pc += 1
+                }
+                DO_STORE_AT => {
+                    if !reach(mut f.memory, mut gas, number, 32) { return stuck(mut f, pc, sp, gas) }
+                    sp -= 1
+                    store_word(mut f.memory, number, same(s.w[sp & TOP]))
+                    pc += 1
+                }
+                DO_INPUT_AT => {
+                    s.w[sp & TOP] = load_input(f, number)
+                    sp += 1
+                    pc += 1
+                }
+                DO_JUMP_IF => {
+                    sp -= 1
+                    at = if !is_nothing(s.w[sp & TOP]) { number } else { p.steps[(pc + 1) & LAST_STEP] >> 8 }
+                    break
+                }
+                DO_JUMP_UNLESS => {
+                    sp -= 1
+                    at = if is_nothing(s.w[sp & TOP]) { number } else { p.steps[(pc + 1) & LAST_STEP] >> 8 }
+                    break
+                }
+                DO_JUMP_IF_SAME => {
+                    sp -= 1
+                    at = if is_same(s.w[sp & TOP], uint.U256.from_u64(number >> 24)) { number & 0xff_ffff } else { p.steps[(pc + 1) & LAST_STEP] >> 8 }
+                    break
+                }
+                DO_JUMP_IF_BELOW => {
+                    sp -= 2
+                    at = if is_below(s.w[(sp + 1) & TOP], s.w[sp & TOP]) { number } else { p.steps[(pc + 1) & LAST_STEP] >> 8 }
+                    break
+                }
+                DO_JUMP_IF_ABOVE => {
+                    sp -= 2
+                    at = if is_below(s.w[sp & TOP], s.w[(sp + 1) & TOP]) { number } else { p.steps[(pc + 1) & LAST_STEP] >> 8 }
+                    break
+                }
+                DO_JUMP_UNLESS_BELOW => {
+                    sp -= 2
+                    at = if !is_below(s.w[(sp + 1) & TOP], s.w[sp & TOP]) { number } else { p.steps[(pc + 1) & LAST_STEP] >> 8 }
+                    break
+                }
+                DO_JUMP_UNLESS_ABOVE => {
+                    sp -= 2
+                    at = if !is_below(s.w[sp & TOP], s.w[(sp + 1) & TOP]) { number } else { p.steps[(pc + 1) & LAST_STEP] >> 8 }
+                    break
+                }
+                DO_DUP_ADD => {
+                    s.w[(sp - 1) & TOP] = s.w[(sp - 1) & TOP].wrapping_add(s.w[(sp - number) & TOP])
+                    pc += 1
+                }
+                DO_DUP_PLUS => {
+                    s.w[sp & TOP] = s.w[(sp - (number & 0xff)) & TOP].wrapping_add(uint.U256.from_u64(number >> 8))
+                    sp += 1
+                    pc += 1
+                }
+                DO_DUP_STORE => {
+                    let at = s.w[(sp - number) & TOP].to_u64_saturating()
+                    if !reach(mut f.memory, mut gas, at, 32) { return stuck(mut f, pc, sp, gas) }
+                    sp -= 1
+                    store_word(mut f.memory, at, same(s.w[sp & TOP]))
+                    pc += 1
+                }
+                DO_SWAP_POP => {
+                    sp -= 1
+                    s.w[(sp - number) & TOP] = same(s.w[sp & TOP])
+                    pc += 1
+                }
+                DO_TAKE_TOP => {
+                    sp -= 1
+                    s.w[(sp - 1) & TOP] = s.w[(sp - 1) & TOP].wrapping_sub(s.w[sp & TOP])
+                    pc += 1
+                }
+                DO_GAS => {
+                    s.w[sp & TOP] = uint.U256.from_u64(gas)
+                    sp += 1
+                    pc += 1
+                }
+                DO_GO => {
+                    at = number
+                    break
+                }
+                DO_ADD_MOD => {
+                    sp -= 2
+                    s.w[(sp - 1) & TOP] = add_mod(s.w[(sp + 1) & TOP], s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                DO_MUL_MOD => {
+                    sp -= 2
+                    s.w[(sp - 1) & TOP] = mul_mod(s.w[(sp + 1) & TOP], s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                    pc += 1
+                }
+                _ => {
+                    save(mut f, number, sp, gas)
+                    return true
+                }
+            }
+        }
+    }
+    save(mut f, at, sp, gas)
+    true
+}
+
+/// The end of `run_blocks` where a step has failed. `sp` is the stack's height before that step.
+@inline(always)
+priv fn stuck(mut f: Frame, pc: u64, sp: u64, gas: u64) -> bool {
+    save(mut f, pc, sp, gas)
+    false
+}
+
+/// Puts the frame back in front of the opcode whose step has failed, with the gas of what comes behind it in the block. There
+/// `run_bytes` goes on, opcode by opcode, and finds which one fails and how, this one or one behind it.
+@cold
+@overflow(wrap)
+priv fn step_back(p: Plan, c: Code, mut s: Stack, mut f: Frame) {
+    let (pc, sp) = (f.pc, f.sp)
+    // The block is the last one that starts before the step. The place of a block that runs is always known.
+    let at: u64 = 0
+    let start: u64 = 0
+    for known in p.places {
+        let from = known & 0xffff_ffff
+        if from >= FIRST && from - FIRST <= pc && from - FIRST > start {
+            start = from - FIRST
+            at = known >> 32
+        }
+    }
+    let (place, before) = origin(p.fork, c, at, pc - start)
+    let cost = p.steps[start & LAST_STEP] & 0xffff_ffff
+    let step = p.steps[pc & LAST_STEP]
+    let number = step >> 8
+    let height = sp
+    // Some steps stand for an opcode and for the word that another one has pushed for it.
+    if step & 63 == DO_LOAD_AT || step & 63 == DO_STORE_AT {
+        s.w[sp & TOP] = uint.U256.from_u64(number)
+        height += 1
+    } else if step & 63 == DO_DUP_STORE {
+        s.w[sp & TOP] = same(s.w[(sp - number) & TOP])
+        height += 1
+    }
+    save(mut f, place, height, f.gas + cost - before)
+}
+
+/// The constant that lies in four steps
+@inline(always)
+@overflow(wrap)
+priv fn word_in(p: Plan, at: u64) -> uint.U256 {
+    uint.U256.from_limbs([
+        p.steps[at & LAST_STEP], p.steps[(at + 1) & LAST_STEP], p.steps[(at + 2) & LAST_STEP],
+        p.steps[(at + 3) & LAST_STEP],
+    ])
 }
 
 /// The part of the memory that a frame has paid for. Without a size, it may start anywhere.
@@ -529,6 +1060,19 @@ priv fn part(memory: Vec<u8>, at: u64, size: u64) -> [u8] {
 /// The word at a place of the input. This and the next one stay out of the loops, which get slower with more code.
 @inline(never)
 priv fn load_input(f: Frame, at: u64) -> uint.U256 { load_padded(part(f.input, f.in_at, f.in_size), at) }
+
+/// Hashes a part of the memory. Gives false if the run has to end.
+@inline(never)
+priv fn hash_memory(f: Frame, at: u64, size: u64, mut w: World, halt: Option<view Halt>, mut hash: uint.U256) -> bool needs { Curves } {
+    let bytes = part(f.memory, at, size)
+    if size <= PIECE {
+        hash = keccak(bytes)
+        return true
+    }
+    let .Some(it) = long_hash(bytes, mut w, halt) else { return false }
+    hash = it
+    true
+}
 
 /// Copies from the input to a place in memory that is paid for.
 @inline(never)
@@ -562,16 +1106,20 @@ priv fn read_env(op: u8, env: Env, f: Frame, size: u64) -> uint.U256 {
         0x45 => uint.U256.from_u64(env.gas_limit)
         0x46 => uint.U256.from_u64(env.chain_id)
         0x48 => env.base_fee
+        0x4b => uint.U256.from_u64(env.slot)
+        0x59 => uint.U256.from_u64(f.memory.len())
         _ => env.blob_base_fee
     }
 }
 
-/// SSTORE (EIP-2200, EIP-2929 and EIP-3529)
-priv fn store(mut w: World, me: u64, key: uint.U256, new: uint.U256, mut gas: u64) -> bool {
+/// SSTORE (EIP-2200, EIP-2929 and EIP-3529). The slot is read before anything is paid.
+priv fn store(fork: Fork, mut w: World, mut f: Frame, key: uint.U256, new: uint.U256, mut gas: u64) -> bool {
     if gas <= STIPEND { return false }
-    let at = w.find_slot(me, key)
+    if fork != .Osaka { return store_with_state_gas(mut w, mut f, key, new, mut gas) }
+    let at = w.find_slot(f.me, key)
     if at == NOT_HERE { return false }
-    let cold = if w.warm_slot(at) { COLD_SLOT } else { 0 }
+    // If the gas doesn't suffice, the frame fails, and undoing it undoes this too.
+    let cold = if w.touch_slot(at) { COLD_SLOT } else { 0 }
     let old = w.slots[at].value
     let original = w.slots[at].original
     let is_first = is_same(old, original)
@@ -593,7 +1141,96 @@ priv fn store(mut w: World, me: u64, key: uint.U256, new: uint.U256, mut gas: u6
     true
 }
 
-priv fn log(op: u8, s: Stack, mut sp: u64, mut gas: u64, mut f: Frame, mut w: World) -> bool {
+/// SSTORE since Amsterdam (EIP-8037, EIP-8038). A slot that held nothing before the transaction costs gas for new state, which
+/// comes back if it holds nothing again.
+@inline(never)
+priv fn store_with_state_gas(mut w: World, mut f: Frame, key: uint.U256, new: uint.U256, mut gas: u64) -> bool {
+    let at = w.find_slot(f.me, key)
+    if at == NOT_HERE { return false }
+    // There is gas enough for this. If there isn't for the rest, the slot counts as looked at all the same.
+    let cost = if w.touch_slot(at) { COLD_SLOT } else { WARM }
+    let old = w.slots[at].value
+    let original = w.slots[at].original
+    if is_same(old, new) { return pay(mut gas, cost) }
+    let is_first = is_same(old, original)
+    if !original.is_zero() {
+        if old.is_zero() { w.refund -= 11616 } else if new.is_zero() { w.refund += 11616 }
+    }
+    if is_same(new, original) {
+        w.refund += 10000
+        if original.is_zero() { f.state.give_back(mut gas, NEW_SLOT_STATE) }
+    }
+    if !pay(mut gas, cost + if is_first { 10000 } else { 0 }) { return false }
+    if is_first && original.is_zero() && !f.state.pay(mut gas, NEW_SLOT_STATE) { return false }
+    w.set_slot(at, new)
+    true
+}
+
+/// SELFDESTRUCT, once its heir is here
+@inline(never)
+priv fn end_account(fork: Fork, mut w: World, mut f: Frame, heir: u64, mut gas: u64) -> bool {
+    let is_new = w.is_empty(heir) && !w.accounts[f.me].balance.is_zero()
+    if !pay(mut gas, 5000 + if w.is_used(heir) { 0 } else { fork.cold_account() }) { return false }
+    w.touch(heir)
+    if fork == .Osaka {
+        if is_new && !pay(mut gas, 25000) { return false }
+        w.destroy(f.me, heir, true)
+        return true
+    }
+    if is_new && (!pay(mut gas, ACCOUNT_WRITE) || !f.state.pay(mut gas, NEW_ACCOUNT_STATE)) { return false }
+    if heir != f.me { w.log_transfer(f.address, w.accounts[heir].address, w.accounts[f.me].balance) }
+    w.destroy(f.me, heir, false)
+    true
+}
+
+/// SLOTNUM, DUPN, SWAPN and EXCHANGE (EIP-7843, EIP-8024). `x` is the byte behind the opcode. Gives the new height of the stack,
+/// or NO_PLACE if the frame fails, as it always does before Amsterdam.
+@inline(never)
+@overflow(wrap)
+priv fn run_new(op: u8, x: u8, env: Env, mut s: Stack, sp: u64, gas: u64) -> u64 {
+    if env.fork == .Osaka || gas < if op == 0x4b { 2 } else { 3 } { return NO_PLACE }
+    if op == 0x4b {
+        if sp > TOP { return NO_PLACE }
+        s.w[sp & TOP] = uint.U256.from_u64(env.slot)
+        return sp + 1
+    }
+    if op == 0xe6 {
+        let depth = far_place(env.fork, x)
+        if sp < depth || sp > TOP { return NO_PLACE }
+        s.w[sp & TOP] = same(s.w[(sp - depth) & TOP])
+        return sp + 1
+    }
+    let (one, other) = if op == 0xe7 { (0u64, far_place(env.fork, x)) } else { far_places(env.fork, x) }
+    if sp <= one || sp <= other { return NO_PLACE }
+    let word = same(s.w[(sp - 1 - one) & TOP])
+    s.w[(sp - 1 - one) & TOP] = same(s.w[(sp - 1 - other) & TOP])
+    s.w[(sp - 1 - other) & TOP] = word
+    sp
+}
+
+/// Which word DUPN and SWAPN mean by the byte behind them (EIP-8024): for DUPN counted from 1, and for SWAPN from the top word,
+/// which is 0. A number above every stack if none, and before Amsterdam.
+@inline(always)
+@overflow(wrap)
+priv fn far_place(fork: Fork, x: u8) -> u64 {
+    if fork == .Osaka || x > 90 && x < 128 { return NO_PLACE }
+    (x.to_u64() + 145) & 255
+}
+
+/// The same for the two words of EXCHANGE, counted from 0
+@inline(always)
+@overflow(wrap)
+priv fn far_places(fork: Fork, x: u8) -> (u64, u64) {
+    if fork == .Osaka || x > 81 && x < 128 { return (NO_PLACE, NO_PLACE) }
+    let k = x.to_u64() ^ 143
+    let q = k >> 4
+    let r = k & 15
+    if q < r { (q + 1, r + 1) } else { (r + 1, 29 - q) }
+}
+
+const NO_PLACE: u64 = 0xffff
+
+priv fn log(op: u8, s: Stack, sp: u64, mut gas: u64, mut f: Frame, mut w: World) -> bool {
     let many: u64 = op.to_u64() - 0xa0
     if sp < many + 2 { return false }
     let at = s.w[(sp - 1) & TOP].to_u64_saturating()
@@ -602,23 +1239,41 @@ priv fn log(op: u8, s: Stack, mut sp: u64, mut gas: u64, mut f: Frame, mut w: Wo
     let topics: Vec<uint.U256> = []
     for i in 0..many { topics.push(s.w[(sp - 3 - i) & TOP]) }
     w.logs.push(Log { address: f.address, topics: move topics, data: std.slice.to_vec(part(f.memory, at, size)) })
-    sp -= many + 2
     true
 }
 
 /// CREATE and CREATE2, up to the point where the creation starts
-priv fn ask_creation(op: u8, s: Stack, mut sp: u64, mut gas: u64, mut f: Frame) -> bool {
+priv fn ask_creation(op: u8, fork: Fork, s: Stack, sp: u64, mut gas: u64, mut f: Frame, mut w: World) -> bool {
     let takes: u64 = if op == 0xf5 { 4 } else { 3 }
     if sp < takes { return false }
     let at = s.w[(sp - 2) & TOP].to_u64_saturating()
     let size = s.w[(sp - 3) & TOP].to_u64_saturating()
-    if size > FIRST_CODE_LIMIT || !reach(mut f.memory, mut gas, at, size) { return false }
-    if !pay(mut gas, CREATING + (if op == 0xf5 { 8 } else { 2 }) * words(size)) { return false }
-    f.ask = Ask {
-        op, value: s.w[(sp - 1) & TOP], input: std.slice.to_vec(part(f.memory, at, size)),
-        salt: if op == 0xf5 { s.w[(sp - 4) & TOP] } else { ZERO }, ..Ask.none()
+    if size > fork.first_code_limit() || !reach(mut f.memory, mut gas, at, size) { return false }
+    let cost = fork.creating() + (if op == 0xf5 { 8 } else { 2 }) * words(size)
+    if gas < cost { return false }
+
+    let value = s.w[(sp - 1) & TOP]
+    let nonce = w.accounts[f.me].nonce
+    let to = NOT_HERE
+    if nonce != std.u64.MAX && f.depth < DEPTH_LIMIT && w.can_spend(f.me, value) {
+        to = w.find(if op == 0xf5 {
+            salted_address(f.address, s.w[(sp - 4) & TOP], part(f.memory, at, size))
+        } else {
+            created_address(f.address, nonce)
+        })
+        // Nothing but the memory is paid for yet, so this can start again.
+        if to == NOT_HERE { return false }
     }
-    sp -= takes
+    gas -= cost
+    let is_new = false
+    if to != NOT_HERE {
+        w.touch(to)
+        is_new = fork != .Osaka && w.is_empty(to)
+        if is_new && !f.state.pay(mut gas, NEW_ACCOUNT_STATE) { return false }
+    }
+    f.ask = Ask {
+        op, to, value, input: std.slice.to_vec(part(f.memory, at, size)), state_gas: f.state.lend(), is_new, ..Ask.none()
+    }
     true
 }
 
@@ -630,7 +1285,7 @@ pub fn is_builtin(address: uint.U256) -> bool {
 
 /// CALL, CALLCODE, DELEGATECALL and STATICCALL, up to the point where the call starts
 priv fn ask_call(
-    op: u8, codes: Vec<Code>, s: Stack, mut sp: u64, mut gas: u64, mut f: Frame, mut w: World,
+    op: u8, fork: Fork, codes: Vec<Code>, s: Stack, sp: u64, mut gas: u64, mut f: Frame, mut w: World,
 ) -> bool {
     let takes: u64 = if op <= 0xf2 { 7 } else { 6 }
     if sp < takes { return false }
@@ -646,29 +1301,41 @@ priv fn ask_call(
 
     let sends = !value.is_zero()
     if op == 0xf1 && f.is_static && sends { return false }
+    let sending: u64 = if sends { fork.sending() } else { 0 }
+    let cold = fork.cold_account()
     let at = w.find(to)
-    // Nothing but the memory is paid for yet, and nothing is marked. So if something has to be read, it can start again.
-    if (at == NOT_HERE || w.accounts[at].code != 0) && !w.is_callable(codes, to, at, gas, sends) {
-        f.gas = gas
+    // Nothing but the memory is paid for yet, and nothing is marked. So if something has to be read, this can start again.
+    if at == NOT_HERE || w.lacks_code(codes, at) {
+        w.can_read(gas, sending + WARM, sending + cold)
         return false
     }
-    if !pay(mut gas, (if w.warm_up(at) { COLD_ACCOUNT } else { WARM }) + if sends { SENDING } else { 0 }) { return false }
     let code = w.accounts[at].code
+    let delegate = codes[code].delegate()
+    let reaching = sending + if w.is_used(at) { WARM } else { cold }
+    if gas < reaching { return false }
+    if delegate is .Some(other) && !w.has_delegate(codes, to, other, gas - reaching, cold) {
+        // If the gas doesn't suffice for the delegate, the account counts as looked at. If something is to be read, nothing does.
+        if !w.is_waiting() { w.touch(at) }
+        return false
+    }
+
+    gas -= reaching
+    w.touch(at)
     let builtin: u64 = if is_builtin(to) { to.limbs[0] } else { 0 }
-    if codes[code].delegate() is .Some(delegate) {
-        let other = w.find(delegate)
-        if !pay(mut gas, if w.warm_up(other) { COLD_ACCOUNT } else { WARM }) { return false }
+    if delegate is .Some(delegate) {
+        let other = w.place(delegate)
+        if !w.look(other, mut gas, 0, cold) { return false }
         code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
         builtin = 0
     }
-    if op == 0xf1 && sends && w.is_empty(at) && !pay(mut gas, NEW_ACCOUNT) { return false }
+    let is_new = op == 0xf1 && sends && w.is_empty(at)
+    if is_new && !if fork == .Osaka { pay(mut gas, 25000) } else { f.state.pay(mut gas, NEW_ACCOUNT_STATE) } { return false }
     let most = gas - gas / 64
     let lent = if asked < most { asked } else { most }
     gas -= lent
     f.ask = Ask {
-        op, gas: lent + if sends { STIPEND } else { 0 }, to: at, code, builtin, value,
-        input: [], in_at, in_size, salt: ZERO, out_at, out_size,
+        op, gas: lent + if sends { STIPEND } else { 0 }, to: at, code, builtin, value, input: [], in_at, in_size, out_at, out_size,
+        state_gas: f.state.lend(), is_new: is_new && fork != .Osaka,
     }
-    sp = base
     true
 }

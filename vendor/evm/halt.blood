@@ -1,0 +1,72 @@
+/// Ending a run from outside, from another thread too
+namespace evm
+
+/// Whoever starts a run can hand one over and end the run with it. The run then fails with `Halted`, and
+/// `World.undo_transaction` undoes what it has done so far.
+pub struct Halt {
+    /// How many more questions get a no, or `ALWAYS` for all of them
+    priv noes: std.sync.Atomic<u64>
+}
+
+/// Somebody has ended the run, so nobody knows what would have come of it.
+@derive(Copy, Eq, Show)
+pub struct Halted { }
+
+const ALWAYS: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn Halt.new() -> Halt { Halt.after(ALWAYS) }
+
+/// Ends the run once it has asked more than `questions` times. This is for tests, and for one run at a time.
+pub fn Halt.after(questions: u64) -> Halt { Halt { noes: std.sync.Atomic.new(questions) } }
+
+/// Ends all runs that have this one, now and later. It can't be taken back.
+pub fn Halt.now(h: Halt) { h.noes.store(0, .Relaxed) }
+
+/// How many more questions get a no
+pub fn Halt.left(h: Halt) -> u64 { h.noes.load(.Relaxed) }
+
+fn Halt.is_over(h: Halt) -> bool {
+    let noes = h.noes.load(.Relaxed)
+    if noes == ALWAYS { return false }
+    // Only if nobody has ended it in between
+    if noes != 0 { let _ = h.noes.compare_exchange(noes, noes - 1, .Relaxed, .Relaxed) }
+    noes == 0
+}
+
+/// Whether the run has to end. Once it has to, that stays so.
+@inline
+fn must_end(halt: Option<view Halt>) -> bool { if halt is .Some(it) { it.is_over() } else { false } }
+
+/// The same for a run in this world. If the world can be stopped, `Curves` may say so too.
+@inline
+fn World.must_end(mut w: World, halt: Option<view Halt>) -> bool needs { Curves } { must_end(halt) || w.can_stop && w.must_stop() }
+
+/// How much gas a frame uses at most before it asks. Whatever the code does with that much, it doesn't take long. What costs
+/// little gas for its time, or nothing, asks by itself.
+const SLICE: u64 = 4096
+/// More than a block of opcodes can cost, so that one always fits in what is left of a slice
+const MARGIN: u64 = 1280
+
+/// The gas at which the next question is due. At the end of the gas there is none.
+@inline(always)
+fn next_question(gas: u64) -> u64 { if gas > SLICE { gas - SLICE } else { 0 } }
+
+/// How many changes are undone between two questions
+const CHANGES: u64 = 4096
+
+/// How many bytes are hashed between two questions
+const PIECE: u64 = 0x8000
+
+/// The hash of many bytes, or nothing if the run has to end
+@inline(never)
+fn long_hash(bytes: [u8], mut w: World, halt: Option<view Halt>) -> Option<uint.U256> needs { Curves } {
+    let hasher = std.crypto.Keccak256.new()
+    let at: u64 = 0
+    while bytes.len() - at > PIECE {
+        hasher.update(bytes[at..at + PIECE])
+        at += PIECE
+        if w.must_end(halt) { return .None }
+    }
+    hasher.update(bytes[at..bytes.len()])
+    .Some(uint.U256.from_be_bytes(hasher.finish()))
+}

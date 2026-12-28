@@ -17,6 +17,21 @@ pub fn to_address(x: uint.U256) -> uint.U256 {
     uint.U256.from_limbs([x.limbs[0], x.limbs[1], x.limbs[2] & 0xffff_ffff, 0])
 }
 
+/// The same word, read limb by limb. A processor can hand a word that was just written on to a read only if one write
+/// covers all of the read, and results are written limb by limb. `black_box` keeps the compiler from joining the reads.
+@inline(always)
+pub fn same(x: uint.U256) -> uint.U256 {
+    uint.U256.from_limbs([
+        x.limbs[0].black_box(), x.limbs[1].black_box(), x.limbs[2].black_box(), x.limbs[3].black_box(),
+    ])
+}
+
+/// Whether a word is 0, read limb by limb as in `same`
+@inline(always)
+pub fn is_nothing(x: uint.U256) -> bool {
+    x.limbs[0].black_box() | x.limbs[1].black_box() | x.limbs[2].black_box() | x.limbs[3].black_box() == 0
+}
+
 @inline(always)
 pub fn is_below(a: uint.U256, b: uint.U256) -> bool {
     let (_, b0) = a.limbs[0].borrowing_sub(b.limbs[0], false)
@@ -73,6 +88,23 @@ pub fn mul_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
     r
 }
 
+/// a·b modulo 2²⁵⁶, like `a.wrapping_mul(b)`. The compiler calls or inlines that one depending on the rest of the program,
+/// and a call makes MUL slower in loops.
+@inline(always)
+@overflow(wrap)
+priv fn product(a: uint.U256, b: uint.U256) -> uint.U256 {
+    let x = a.limbs
+    let y = b.limbs
+    let (r0, c0) = step(0, x[0], y[0], 0)
+    let (r1, c1) = step(0, x[1], y[0], c0)
+    let (r2, c2) = step(0, x[2], y[0], c1)
+    let (s1, d0) = step(r1, x[0], y[1], 0)
+    let (s2, d1) = step(r2, x[1], y[1], d0)
+    let (t2, e0) = step(s2, x[0], y[2], 0)
+    let top = c2 + d1 + e0 + x[3] * y[0] + x[2] * y[1] + x[1] * y[2] + x[0] * y[3]
+    uint.U256.from_limbs([r0, s1, t2, top])
+}
+
 @inline(never)
 @overflow(wrap)
 pub fn power(base: uint.U256, exponent: uint.U256) -> uint.U256 {
@@ -103,11 +135,40 @@ pub fn byte_at(index: uint.U256, x: uint.U256) -> uint.U256 {
     uint.U256.from_u64(x.limbs[(from_low >> 3) & 3] >> ((from_low & 7) * 8) & 0xff)
 }
 
+/// `uint` moves the limbs in a loop. Here each limb of the result is read at its place, without a branch.
 @inline(always)
-pub fn shift_left(shift: uint.U256, x: uint.U256) -> uint.U256 { x.shl(shift.to_u64_saturating()) }
+@overflow(wrap)
+pub fn shift_left_by(by: u64, x: uint.U256) -> uint.U256 {
+    if by > 255 { return ZERO }
+    let b: [u64; 8] = [0, 0, 0, 0, x.limbs[0], x.limbs[1], x.limbs[2], x.limbs[3]]
+    let from = 4 - (by >> 6)
+    let bits = by & 63
+    let back = 63 - bits
+    uint.U256.from_limbs([
+        b[from & 7] << bits, b[(from + 1) & 7] << bits | b[from & 7] >> 1 >> back,
+        b[(from + 2) & 7] << bits | b[(from + 1) & 7] >> 1 >> back, b[(from + 3) & 7] << bits | b[(from + 2) & 7] >> 1 >> back,
+    ])
+}
 
 @inline(always)
-pub fn shift_right(shift: uint.U256, x: uint.U256) -> uint.U256 { x.shr(shift.to_u64_saturating()) }
+@overflow(wrap)
+pub fn shift_right_by(by: u64, x: uint.U256) -> uint.U256 {
+    if by > 255 { return ZERO }
+    let b: [u64; 8] = [x.limbs[0], x.limbs[1], x.limbs[2], x.limbs[3], 0, 0, 0, 0]
+    let from = by >> 6
+    let bits = by & 63
+    let back = 63 - bits
+    uint.U256.from_limbs([
+        b[from & 7] >> bits | b[(from + 1) & 7] << 1 << back, b[(from + 1) & 7] >> bits | b[(from + 2) & 7] << 1 << back,
+        b[(from + 2) & 7] >> bits | b[(from + 3) & 7] << 1 << back, b[(from + 3) & 7] >> bits,
+    ])
+}
+
+@inline(always)
+pub fn shift_left(shift: uint.U256, x: uint.U256) -> uint.U256 { shift_left_by(shift.to_u64_saturating(), x) }
+
+@inline(always)
+pub fn shift_right(shift: uint.U256, x: uint.U256) -> uint.U256 { shift_right_by(shift.to_u64_saturating(), x) }
 
 pub fn shift_right_signed(shift: uint.U256, x: uint.U256) -> uint.U256 {
     let by = shift.to_u64_saturating()
@@ -125,6 +186,18 @@ pub fn load_word(bytes: [u8], at: u64) -> uint.U256 {
     uint.U256.from_limbs([
         std.bytes.load_u64_be(b, 24), std.bytes.load_u64_be(b, 16), std.bytes.load_u64_be(b, 8),
         std.bytes.load_u64_be(b, 0),
+    ])
+}
+
+/// The same word, read limb by limb as in `same`: for bytes that were just written, and where the next step takes the limbs one
+/// by one
+@inline(always)
+@overflow(wrap)
+pub fn load_stored(bytes: [u8], at: u64) -> uint.U256 {
+    let b: [u8] = bytes[at..at + 32]
+    uint.U256.from_limbs([
+        std.bytes.load_u64_be(b, 24).black_box(), std.bytes.load_u64_be(b, 16).black_box(),
+        std.bytes.load_u64_be(b, 8).black_box(), std.bytes.load_u64_be(b, 0).black_box(),
     ])
 }
 

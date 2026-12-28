@@ -1,0 +1,1699 @@
+--- a/calls.blood
++++ b/calls.blood
+@@ -11,13 +11,15 @@ pub struct Ending {
+     pub state: StateGas = StateGas { }
+     /// Whether anything ran. Since Amsterdam a message pays for some things before that, and may lack the gas.
+     pub has_run: bool = true
++    /// Why the message has failed, if it has. Nobody works that out for the calls and creations inside it.
++    pub fault: Option<Fault> = .None
+ }
+ 
+ priv fn failed() -> Ending { Ending { is_ok: false, gas: 0, output: [] } }
+ 
+ /// A frame that has failed, and gives back only the gas for new state that it was lent
+-priv fn failed_with(state_gas: u64) -> Ending {
+-    Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(state_gas) }
++priv fn failed_with(state_gas: u64, fault: Fault) -> Ending {
++    Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(state_gas), fault: .Some(fault) }
+ }
+ 
+ /// Up to this size, copying an input is faster than lending the memory that it lies in.
+@@ -91,14 +93,14 @@ pub fn Machine.execute(
+         let at = w.get_with_code(mut codes, to, read)?
+         w.touch(at)
+         if is_new_rule && !message.value.is_zero() && w.is_empty(at) && !state.pay(mut gas, NEW_ACCOUNT_STATE) {
+-            return not_run(message)
++            return not_run(message, .OutOfGas)
+         }
+         let code = w.accounts[at].code
+         let builtin: u64 = if is_builtin(to) { to.limbs[0] } else { 0 }
+         if codes[code].delegate() is .Some(delegate) {
+             let other = w.place(delegate)
+             let cost = if w.is_used(other) { WARM } else { env.fork.cold_account() }
+-            if is_new_rule && !pay(mut gas, cost) { return not_run(message) }
++            if is_new_rule && !pay(mut gas, cost) { return not_run(message, .OutOfGas) }
+             if !is_builtin(delegate) { w.get_with_code(mut codes, delegate, read)? }
+             w.touch(other)
+             code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
+@@ -111,9 +113,8 @@ pub fn Machine.execute(
+     } else {
+         let to = w.get(mut codes, created_address(message.caller, w.accounts[caller].nonce - 1), read)?
+         w.touch(to)
+-        if is_new_rule && (!w.is_free(to) || w.is_empty(to) && !state.pay(mut gas, NEW_ACCOUNT_STATE)) {
+-            return not_run(message)
+-        }
++        if is_new_rule && !w.is_free(to) { return not_run(message, .Taken) }
++        if is_new_rule && w.is_empty(to) && !state.pay(mut gas, NEW_ACCOUNT_STATE) { return not_run(message, .OutOfGas) }
+         Ask {
+             op: 0xf0, gas, to, value: message.value, input: std.mem.take(mut message.input), state_gas: state.left, ..Ask.none()
+         }
+@@ -146,8 +147,8 @@ priv fn Machine.count_wait(mut m: Machine, codes: Vec<Code>) {
+ }
+ 
+ /// A message that couldn't pay for what comes before its first frame. That takes the gas, but not the gas for new state.
+-priv fn not_run(message: Message) -> Ending {
+-    Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(message.state_gas), has_run: false }
++priv fn not_run(message: Message, fault: Fault) -> Ending {
++    Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(message.state_gas), has_run: false, fault: .Some(fault) }
+ }
+ 
+ /// Runs the frames to the end of the message, or gives nothing if something is wanted that isn't here, or if the run has to
+@@ -169,9 +170,15 @@ priv fn Machine.go_on(
+                 is_ok: exit == .Done, gas: frame.gas, output: std.mem.take(mut frame.output), state: frame.state,
+             }
+             if exit != .Done {
+-                // What went into new state comes back, but a frame that broke a rule loses that too.
++                // What went into new state comes back, but a frame that broke a rule loses that too, and all of its gas.
+                 let back = ending.state.fail()
+-                if exit == .Reverted { ending.gas += back }
++                if exit == .Reverted {
++                    ending.gas += back
++                    ending.fault = .Some(.Reverted)
++                } else {
++                    ending.gas = 0
++                    if depth == 0 { ending.fault = .Some(why(codes, env.fork, w, frame, m.stacks[0])) }
++                }
+             }
+             .Some(finish(mut codes, env.fork, mut w, frame, move ending, halt))
+         }
+@@ -195,7 +202,7 @@ priv fn unreachable_frame() -> Frame {
+ }
+ 
+ /// Starts what the top frame asks for. If that ends at once, says how.
+-priv fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -> Option<Ending> needs { Curves } {
++fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -> Option<Ending> needs { Curves } {
+     let depth = m.frames.len() - 1
+     let me = m.frames[depth].me
+     let address = m.frames[depth].address
+@@ -207,7 +214,14 @@ priv fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: Wor
+     m.frames[depth].ask.is_new = ask.is_new
+     if ask.op == 0xf0 || ask.op == 0xf5 {
+         if ask.to == NOT_HERE || m.frames.len() > DEPTH_LIMIT {
+-            return .Some(Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(ask.state_gas) })
++            let fault: Fault = if m.frames.len() > DEPTH_LIMIT {
++                .Depth
++            } else if is_below(w.accounts[me].balance, ask.value) {
++                .TooPoor
++            } else {
++                .NonceIsMax
++            }
++            return .Some(failed_with(ask.state_gas, fault))
+         }
+         let all = m.frames[depth].gas
+         ask.gas = all - all / 64
+@@ -216,7 +230,8 @@ priv fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: Wor
+         return m.create(mut codes, env.fork, mut w, me, address, move ask)
+     }
+     if !w.can_spend(me, ask.value) || m.frames.len() > DEPTH_LIMIT {
+-        return .Some(Ending { is_ok: false, gas: ask.gas, output: [], state: StateGas.of(ask.state_gas) })
++        let fault: Fault = if m.frames.len() > DEPTH_LIMIT { .Depth } else { .TooPoor }
++        return .Some(Ending { gas: ask.gas, ..failed_with(ask.state_gas, fault) })
+     }
+     // A call pays for its input only once, when the memory grows to hold it. So a caller may pass on the same large input over
+     // and over for little gas, and copying it each time would take far too long. While a frame waits, its memory can't change.
+@@ -259,6 +274,7 @@ priv fn Machine.call(
+         if most < ask.gas {
+             if ending.is_ok { ending.gas += ask.gas - most } else { m.missing |= 1 }
+         }
++        if !ending.is_ok && m.frames.is_empty() { ending.fault = .Some(dislike(ask.builtin, ask.input, ask.gas)) }
+         if is_lent { m.frames[m.frames.len() - 1].memory = std.mem.take(mut ask.input) }
+         ending.state = StateGas.of(ask.state_gas)
+         if !ending.is_ok { w.undo(mark) }
+@@ -279,7 +295,7 @@ priv fn Machine.create(
+     mut m: Machine, mut codes: Vec<Code>, fork: Fork, mut w: World, from: u64, creator: uint.U256, move ask: Ask,
+ ) -> Option<Ending> {
+     let me = ask.to
+-    if !w.is_free(me) { return .Some(failed_with(ask.state_gas)) }
++    if !w.is_free(me) { return .Some(failed_with(ask.state_gas, .Taken)) }
+     let mark = w.mark()
+     w.start_creation(me)
+     w.send(from, me, ask.value)
+@@ -308,13 +324,14 @@ priv fn finish(
+     let result = move ending
+     if frame.creates && result.is_ok {
+         let size = result.output.len()
++        let had = result.gas
+         let is_kept = size <= fork.code_limit() && (size == 0 || result.output[0] != 0xef) && if fork == .Osaka {
+             pay(mut result.gas, 200 * size)
+         } else {
+             pay(mut result.gas, 6 * words(size)) && result.state.pay(mut result.gas, STATE_BYTE * size)
+         }
+         if !is_kept {
+-            result = failed_with(result.state.given)
++            result = failed_with(result.state.given, why_not_kept(fork, result.output, had))
+         } else {
+             result.created = frame.address
+             if size > 0 {
+--- a/code.blood
++++ b/code.blood
+@@ -502,11 +502,45 @@ fn Plan.count(mut p: Plan, c: Code, at: u64) -> u64 {
+ @overflow(wrap)
+ fn Plan.compile(mut p: Plan, c: Code, from: u64) -> u64 {
+     if p.taken + ROOM > LAST_STEP { return 0 }
+-    let code: [u8] = c.bytes.view_of()
+     let d = Draft { steps: [0; 128], held: [ZERO; 4] }
++    let _ = d.read(p.fork, c, from, ROOM)
++    let taken = d.high - d.low
++    if d.many == 0 || taken > 1024 { return 0 }
++    d.steps[0] = d.cost | (GROUND - d.low) << 32 | (1024 - taken) << 48
++    // The first step isn't used, since a place of 0 says that there is no block.
++    let place = p.taken + 1
++    for i in 0..d.many { p.steps[(place + i) & LAST_STEP] = d.steps[i & 127] }
++    p.taken += d.many
++    place
++}
++
++/// Whether a step can fail although its block has the gas and the words: it needs memory, or it jumps to where the stack says.
++priv fn may_fail(step: u64) -> bool {
++    match step & 63 {
++        DO_LOAD | DO_STORE | DO_JUMP | DO_JUMP_IF_TOP | DO_LOAD_AT | DO_STORE_AT | DO_DUP_STORE => true
++        _ => false
++    }
++}
++
++/// Finds the opcode that made a step which can fail, in the block for the code from a place on. `step` counts from the block's
++/// start. Gives the opcode's place in the code, and what those before it in the block cost.
++fn origin(fork: Fork, c: Code, from: u64, step: u64) -> (u64, u64) {
++    let d = Draft { steps: [0; 128], held: [ZERO; 4] }
++    d.read(fork, c, from, step)
++}
++
++/// Reads the code from a place on into a block. If that isn't worth it, the block has no steps. Stops early behind the opcode that
++/// makes the step with the number `sought`, if that step can fail. No later opcode changes such a step. Gives where the last opcode
++/// is, and what those before it cost.
++@overflow(wrap)
++fn Draft.read(mut d: Draft, fork: Fork, c: Code, from: u64, sought: u64) -> (u64, u64) {
++    let code: [u8] = c.bytes.view_of()
+     let at = from
+     let read: u64 = 0
++    let last = (from, 0u64)
+     loop {
++        if d.many > sought && may_fail(d.steps[sought & 127]) { break }
++        last = (at, d.cost)
+         // From here on, at most 27 more steps come in: five constants of five steps each, a step and the end.
+         if read >= LONGEST || d.many > ROOM - 32 {
+             d.flush(d.holds)
+@@ -528,13 +562,13 @@ fn Plan.compile(mut p: Plan, c: Code, from: u64) -> u64 {
+             at += d.dup(op.to_u64() - 0x7f, next)
+         } else if op >= 0x90 && op <= 0x9f {
+             at += d.swap(op.to_u64() - 0x8f, next)
+-        } else if op == 0xe6 && far_place(p.fork, next) != NO_PLACE {
+-            at += 1 + d.dup(far_place(p.fork, next), code[at + 2])
+-        } else if op == 0xe7 && far_place(p.fork, next) != NO_PLACE {
+-            at += 1 + d.swap(far_place(p.fork, next), code[at + 2])
+-        } else if op == 0xe8 && far_places(p.fork, next).0 != NO_PLACE {
++        } else if op == 0xe6 && far_place(fork, next) != NO_PLACE {
++            at += 1 + d.dup(far_place(fork, next), code[at + 2])
++        } else if op == 0xe7 && far_place(fork, next) != NO_PLACE {
++            at += 1 + d.swap(far_place(fork, next), code[at + 2])
++        } else if op == 0xe8 && far_places(fork, next).0 != NO_PLACE {
+             // Three swaps with the top word leave that one where it was.
+-            let (one, other) = far_places(p.fork, next)
++            let (one, other) = far_places(fork, next)
+             let depth = if one < other { other } else { one }
+             d.count(3, depth + 1, depth + 1)
+             d.flush(d.holds)
+@@ -542,7 +576,7 @@ fn Plan.compile(mut p: Plan, c: Code, from: u64) -> u64 {
+             d.add(step_of(DO_SWAP, other))
+             d.add(step_of(DO_SWAP, one))
+             at += 2
+-        } else if op == 0x4b && p.fork != .Osaka {
++        } else if op == 0x4b && fork != .Osaka {
+             d.count(2, 0, 1)
+             d.flush(d.holds)
+             d.add(step_of(DO_ENV, op.to_u64()))
+@@ -591,18 +625,14 @@ fn Plan.compile(mut p: Plan, c: Code, from: u64) -> u64 {
+             at += 1
+         } else {
+             // A way back and forth costs more than a few steps save.
+-            if read < SHORTEST { return 0 }
++            if read < SHORTEST {
++                d.many = 0
++                break
++            }
+             d.flush(d.holds)
+             d.add(step_of(DO_STEP, at))
+             break
+         }
+     }
+-    let taken = d.high - d.low
+-    if taken > 1024 { return 0 }
+-    d.steps[0] = d.cost | (GROUND - d.low) << 32 | (1024 - taken) << 48
+-    // The first step isn't used, since a place of 0 says that there is no block.
+-    let place = p.taken + 1
+-    for i in 0..d.many { p.steps[(place + i) & LAST_STEP] = d.steps[i & 127] }
+-    p.taken += d.many
+-    place
++    last
+ }
+--- /dev/null
++++ b/fault.blood
+@@ -0,0 +1,285 @@
++/// Why a message came to nothing. While the opcodes run, nobody works that out: one that fails only leaves the frame as it found
++/// it, and `why` looks at that once the message itself has failed.
++namespace evm
++
++/// The names and the order of the questions are Geth's, since wallets and tests know those.
++@derive(Copy, Eq, Show)
++pub enum Fault {
++    /// The code said so itself, with its output as the reason.
++    Reverted
++    OutOfGas
++    Underflow { have: u64, need: u64 }
++    Overflow { have: u64, most: u64 }
++    Unknown { op: u8 }
++    /// DUPN, SWAPN or EXCHANGE with a byte behind it that they don't take
++    BadOperand { op: u8, operand: u8 }
++    Jump
++    /// A call, or an end, that can't pay for the account it names
++    TooDear
++    /// It wants to change something, but was called to read only. `is_early` if that was found before all of its gas was paid.
++    Static { is_early: bool }
++    /// It wants more of the last output than there is.
++    PastReturned
++    /// A place in memory that no gas can pay for. `is_huge` if 64 bits don't hold it.
++    TooFar { is_huge: bool }
++    /// SSTORE needs more gas than a call gives away for free.
++    Sentry
++    Depth
++    TooPoor
++    /// Somebody is there already.
++    Taken
++    NonceIsMax
++    CodeTooLong { size: u64, most: u64 }
++    /// The code that would create a contract
++    FirstCodeTooLong { size: u64, most: u64 }
++    /// The code begins with 0xEF.
++    BadCode
++    /// Nobody can pay for keeping the code.
++    CodeTooDear
++    Builtin { number: u64, about: About }
++}
++
++/// What a precompiled contract doesn't like about its input
++@derive(Copy, Eq, Show)
++pub enum About {
++    Length
++    Flag
++    /// The bytes above a number aren't all 0.
++    Range
++    /// A number isn't below the field's prime.
++    Prime
++    /// Blobs aren't the ones that the hash names.
++    Hash
++    Value
++}
++
++/// What an opcode takes off the stack, how many words it then puts there, and what it costs at least. Nothing if the fork has no
++/// such opcode.
++priv fn price(op: u8, fork: Fork) -> Option<(u64, u64, u64)> {
++    let n = op.to_u64()
++    .Some(match op {
++        0x00 => (0, 0, 0)
++        0x01 | 0x03 | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x18 | 0x1a | 0x1b | 0x1c | 0x1d => (2, 1, 3)
++        0x02 | 0x04 | 0x05 | 0x06 | 0x07 | 0x0b => (2, 1, 5)
++        0x08 | 0x09 => (3, 1, 8)
++        0x0a => (2, 1, 10)
++        0x15 | 0x19 | 0x35 | 0x49 | 0x51 => (1, 1, 3)
++        0x1e => (1, 1, 5)
++        0x20 => (2, 1, 30)
++        0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x48 | 0x4a | 0x58 | 0x59
++        | 0x5a | 0x5f => (0, 1, 2)
++        0x31 | 0x3b | 0x3f | 0x5c => (1, 1, WARM)
++        0x37 | 0x39 | 0x3e | 0x5e => (3, 0, 3)
++        0x3c => (4, 0, WARM)
++        0x40 => (1, 1, 20)
++        0x47 => (0, 1, 5)
++        0x50 => (1, 0, 2)
++        0x52 | 0x53 => (2, 0, 3)
++        0x54 => (1, 1, 0)
++        0x55 => (2, 0, 0)
++        0x56 => (1, 0, 8)
++        0x57 => (2, 0, 10)
++        0x5b => (0, 0, 1)
++        0x5d => (2, 0, WARM)
++        0xf0 => (3, 1, fork.creating())
++        0xf1 | 0xf2 => (7, 1, WARM)
++        0xf3 | 0xfd => (2, 0, 0)
++        0xf4 | 0xfa => (6, 1, WARM)
++        0xf5 => (4, 1, fork.creating())
++        0xff => (1, 0, 5000)
++        _ => {
++            if n >= 0x60 && n <= 0x7f { return .Some((0, 1, 3)) }
++            if n >= 0x80 && n <= 0x8f { return .Some((n - 0x7f, n - 0x7e, 3)) }
++            if n >= 0x90 && n <= 0x9f { return .Some((n - 0x8e, n - 0x8e, 3)) }
++            if n >= 0xa0 && n <= 0xa4 { return .Some((n - 0x9e, 0, 0)) }
++            if fork == .Osaka { return .None }
++            // The words that these mean besides are a question of their own.
++            if op == 0x4b { return .Some((0, 1, 2)) }
++            if op == 0xe6 { return .Some((1, 2, 3)) }
++            if op == 0xe7 || op == 0xe8 { return .Some((2, 2, 3)) }
++            return .None
++        }
++    })
++}
++
++/// Where an opcode reaches in memory, as the numbers of the two words that say from where on and how many bytes. For 32 bytes or 1
++/// there is no word, and 100 more stands here.
++priv fn reaches(op: u8) -> Vec<(u64, u64)> {
++    match op {
++        0x20 | 0xf3 | 0xfd | 0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => [(0, 1)]
++        0x37 | 0x39 | 0x3e => [(0, 2)]
++        0x3c => [(1, 3)]
++        0x51 | 0x52 => [(0, 132)]
++        0x53 => [(0, 101)]
++        0x5e => [(0, 2), (1, 2)]
++        0xf0 | 0xf5 => [(1, 2)]
++        0xf1 | 0xf2 => [(3, 4), (5, 6)]
++        0xf4 | 0xfa => [(2, 3), (4, 5)]
++        _ => []
++    }
++}
++
++/// Why DUPN, SWAPN or EXCHANGE has failed with all that the others need, too
++priv fn why_new(op: u8, x: u8, fork: Fork, sp: u64) -> Fault {
++    let need = if op == 0xe8 {
++        let (one, other) = far_places(fork, x)
++        (if one < other { other } else { one }) + 1
++    } else {
++        far_place(fork, x) + if op == 0xe7 { 1 } else { 0 }
++    }
++    if need >= NO_PLACE { .BadOperand { op, operand: x } } else { .Underflow { have: sp, need } }
++}
++
++/// Why the opcode at `f.pc` has failed. The frame is as the opcode found it, but where it has paid for memory, that memory is there
++/// and its gas is gone. In the world, an account counts as used if the opcode could pay for coming to it.
++@cold
++priv fn why(codes: Vec<Code>, fork: Fork, w: World, f: Frame, s: Stack) -> Fault {
++    let op = codes[f.code].bytes[f.pc]
++    let (sp, gas) = (f.sp, f.gas)
++    let .Some((takes, gives, least)) = price(op, fork) else { return .Unknown { op } }
++    if sp < takes { return .Underflow { have: sp, need: takes } }
++    let most = 1024 + takes - gives
++    if sp > most { return .Overflow { have: sp, most } }
++    if gas < least { return .OutOfGas }
++    if op >= 0xe6 && op <= 0xe8 { return why_new(op, codes[f.code].bytes[f.pc + 1], fork, sp) }
++
++    let end: u64 = 0
++    let size: u64 = 0
++    let is_far = false
++    for (at, many) in reaches(op) {
++        let long = if many > 100 { uint.U256.from_u64(many - 100) } else { s.w[(sp - 1 - many) & TOP] }
++        size = long.to_u64_saturating()
++        if long.is_zero() { continue }
++        let (last, is_over) = s.w[(sp - 1 - at) & TOP].overflowing_add(long)
++        if is_over || last.gt(uint.U256.from_u64(0xffff_ffff_ffff_ffe0)) { return .TooFar { is_huge: true } }
++        if last.gt(uint.U256.from_u64(0x1f_ffff_ffe0)) { is_far = true }
++        if last.to_u64_saturating() > end { end = last.to_u64_saturating() }
++    }
++    if f.is_static {
++        let changes = op == 0x55 || op == 0xf0 || op == 0xf5 || op == 0xff || op == 0xf1 && !s.w[(sp - 3) & TOP].is_zero()
++        if changes { return .Static { is_early: true } }
++    }
++    if op == 0x55 && gas <= STIPEND { return .Sentry }
++    let is_call = op == 0xf1 || op == 0xf2 || op == 0xf4 || op == 0xfa
++    // Of all that a call pays for, coming to the account is the first.
++    if is_call && gas < fork.cold_account() && !w.is_known(s.w[(sp - 2) & TOP]) { return .TooDear }
++    if is_far { return .TooFar { is_huge: false } }
++    if is_call { return .TooDear }
++    if (op == 0xf0 || op == 0xf5) && size > fork.first_code_limit() { return .FirstCodeTooLong { size, most: fork.first_code_limit() } }
++    let cost = least + if words(end) << 5 > f.memory.len() { memory_cost(words(end)) - memory_cost(f.memory.len() >> 5) } else { 0 }
++    match op {
++        0x56 | 0x57 => .Jump
++        0x3e => if gas < cost + 3 * words(size) { .OutOfGas } else { .PastReturned }
++        0x5d => if f.is_static { .Static { is_early: false } } else { .OutOfGas }
++        // If it could have paid for coming to its heir, that one would be used by now.
++        0xff => if w.is_known(s.w[(sp - 1) & TOP]) { .OutOfGas } else { .TooDear }
++        0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
++            let all = cost + 375 * (op.to_u64() - 0x9f) + 8 * size
++            if f.is_static && gas >= all { .Static { is_early: false } } else { .OutOfGas }
++        }
++        _ => .OutOfGas
++    }
++}
++
++/// Whether the transaction has used the account that a word names
++priv fn World.is_known(w: World, word: uint.U256) -> bool {
++    if w.account_at.get_cloned(Address { word: to_address(word) }) is .Some(at) { w.is_used(at) } else { false }
++}
++
++/// Why the code that a creation gave can't be kept. `gas` is what the creation had left then.
++@cold
++priv fn why_not_kept(fork: Fork, code: [u8], gas: u64) -> Fault {
++    let size = code.len()
++    if size != 0 && code[0] == 0xef { return .BadCode }
++    let is_long = size > fork.code_limit()
++    // Osaka's order is that the gas comes first.
++    if is_long && (fork != .Osaka || gas >= 200 * size) { return .CodeTooLong { size, most: fork.code_limit() } }
++    .CodeTooDear
++}
++
++/// What a power would cost if its numbers could be of any length
++priv fn power_cost(input: [u8]) -> uint.U256 {
++    let base = load_padded(input, 0).to_u64_saturating()
++    let exponent = load_padded(input, 32).to_u64_saturating()
++    let modulus = load_padded(input, 64).to_u64_saturating()
++    let longest = if base > modulus { base } else { modulus }
++    let words = uint.U256.from_u64(longest / 8 + if longest % 8 != 0 { 1 } else { 0 })
++    let each = if longest > 32 { words.wrapping_mul(words).wrapping_mul(uint.U256.from_u64(2)) } else { uint.U256.from_u64(16) }
++    let first = if exponent < 32 { exponent } else { 32 }
++    let head = if base >= input.len() { ZERO } else { uint.U256.from_be_slice(padded(input, 96 + base, first)) ?? ZERO }
++    let bits = 256 - head.leading_zeros()
++    let steps = if exponent > 32 { uint.U256.from_u64(exponent - 32).wrapping_mul(uint.U256.from_u64(16)) } else { ZERO }
++    if bits > 1 { steps = steps.wrapping_add(uint.U256.from_u64(bits - 1)) }
++    if steps.is_zero() { steps = ONE }
++    let cost = each.wrapping_mul(steps)
++    if cost.lt(uint.U256.from_u64(500)) { uint.U256.from_u64(500) } else { cost }
++}
++
++/// The prime of BLS12-381's field, as two numbers
++const BLS_HIGH: uint.U256 = uint.U256.from_limbs([0x4b1b_a7b6_434b_acd7, 0x1a01_11ea_397f_e69a, 0, 0])
++const BLS_LOW: uint.U256 = uint.U256.from_limbs([0xb9fe_ffff_ffff_aaab, 0x1eab_fffe_b153_ffff, 0x6730_d2a0_f6b0_f624, 0x6477_4b84_f385_12bf])
++
++/// Why a precompiled contract has failed: it had too little gas, or doesn't like its input.
++@cold
++priv fn dislike(number: u64, input: [u8], gas: u64) -> Fault {
++    let is_poor = match number {
++        5 => {
++            let is_long = false
++            for i in 0..3 { if load_padded(input, 32 * i).to_u64_saturating() > 1024 { is_long = true } }
++            !is_long || uint.U256.from_u64(gas).lt(power_cost(input))
++        }
++        6 => gas < 150
++        7 => gas < 6000
++        8 => gas < 45_000 + 34_000 * (input.len() / 192)
++        9 => input.len() == 213 && input[212] <= 1
++        10 => gas < 50_000
++        11 | 12 | 13 | 14 | 15 | 16 | 17 => gas < curve_cost(number, input.len())
++        _ => true
++    }
++    if is_poor { return .OutOfGas }
++    if number == 6 || number == 7 || number == 8 && input.len() % 192 == 0 {
++        // Points on bn254: two of them, one, or pairs with one on its twist
++        let curve = bn254()
++        for i in 0..(if number == 6 { 4 } else if number == 7 { 2 } else { input.len() / 32 }) {
++            if !load_padded(input, 32 * i).lt(curve.f.p) { return .Builtin { number, about: .Prime } }
++        }
++        return .Builtin { number, about: .Value }
++    }
++    // How long a part of the input is, and how many bytes of it are numbers of 64 bytes each
++    let (part, numbers): (u64, u64) = match number {
++        8 => (192, 0)
++        9 => (213, 0)
++        10 => (192, 0)
++        11 => (256, 256)
++        12 => (160, 128)
++        13 => (512, 512)
++        14 => (288, 256)
++        15 => (384, 384)
++        16 => (64, 64)
++        17 => (128, 128)
++        _ => return .Builtin { number, about: .Value }
++    }
++    let is_list = number == 8 || number == 12 || number == 14 || number == 15
++    if input.len() % part != 0 || !is_list && input.len() != part || number != 8 && input.is_empty() {
++        return .Builtin { number, about: .Length }
++    }
++    if number == 9 { return .Builtin { number, about: .Flag } }
++    if number == 10 {
++        let hash = std.crypto.sha256(input[96..144])
++        hash[0] = 1
++        if load_padded(input, 0) != uint.U256.from_be_bytes(hash) { return .Builtin { number, about: .Hash } }
++    }
++    let at: u64 = 0
++    while at < input.len() && numbers != 0 {
++        // The first 16 bytes of each number are 0.
++        if at % part < numbers {
++            let (high, low) = (load_padded(input, at), load_padded(input, at + 32))
++            if !high.shr(128).is_zero() { return .Builtin { number, about: .Range } }
++            if high.gt(BLS_HIGH) || high == BLS_HIGH && !low.lt(BLS_LOW) { return .Builtin { number, about: .Prime } }
++            at += 64
++        } else {
++            at += part - numbers
++        }
++    }
++    .Builtin { number, about: .Value }
++}
+--- /dev/null
++++ b/fault_tests.blood
+@@ -0,0 +1,316 @@
++/// Tests of the reasons for which a message fails
++namespace evm
++
++/// Some words for a stack: small ones, one that a place in memory may be but no gas can pay for, and the largest one
++priv fn word_for(kind: u64, i: u64) -> uint.U256 {
++    match kind {
++        0 => ZERO
++        1 => small(i % 3)
++        2 => small(40 * (i % 7))
++        3 => if i % 2 == 0 { ONE.shl(40) } else { ONE }
++        _ => if i % 3 == 0 { small(1) } else { uint.U256.MAX }
++    }
++}
++
++test "an opcode that fails leaves the frame as it found it" {
++    // How often each reason came, by the first letters of its name
++    let seen: Map<str, u64> = Map.new()
++    let amounts: [u64; 16] = [0, 1, 2, 3, 4, 5, 9, 11, 25, 40, 100, 400, 2300, 5000, 14_000, 60_000]
++    let heights: [u64; 9] = [0, 1, 2, 3, 5, 7, 18, 1023, 1024]
++    let s = Stack.new()
++    for fork in [Fork.Osaka, .Amsterdam] {
++        let env = bench_env()
++        env.fork = fork
++        for op in 0u64..256 {
++            let codes: Vec<Code> = [Code.empty(), Code.new([op.to_u8(), 0x5b, 0])]
++            for kind in 0u64..5 {
++                for i in 0..1024 { s.w[i & TOP] = word_for(kind, i) }
++                for height in heights {
++                    // The words that an opcode may reach from there
++                    let near = if height > 20 { height - 20 } else { 0 }
++                    for gas in amounts {
++                        for is_static in [false, true] {
++                            let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
++                            w.next_transaction()
++                            w.find(small(0xc0de))
++                            let f = first_frame(gas)
++                            f.sp = height
++                            f.is_static = is_static
++                            let exit = provide { NoCurves } { run_bytes(0, 0, codes, env, mut s, mut f, mut w, .None) }
++                            let is_failed = exit == .Some(.Failed)
++                            if !is_failed || f.pc != 0 {
++                                // It has worked, unless no gas is left for the JUMPDEST behind it. It may have written on the stack.
++                                assert !is_failed || f.pc == 1 && f.gas == 0
++                                for i in near..near + 22 { s.w[i & TOP] = word_for(kind, i & TOP) }
++                                continue
++                            }
++                            // Only gas for memory may be gone, and then the memory is there.
++                            assert f.pc == 0 && f.sp == height && f.gas <= gas
++                            assert f.gas == gas || f.gas + memory_cost(f.memory.len() / 32) == gas
++                            for i in near..near + 22 { assert s.w[i & TOP] == word_for(kind, i & TOP) }
++                            let name = match why(codes, fork, w, f, s) {
++                                .Underflow { have, need } => { assert have == height && height < need; "underflow" }
++                                .Overflow { have, most } => { assert have == height && height > most; "overflow" }
++                                .Unknown { op: it } => { assert it.to_u64() == op; "unknown" }
++                                .BadOperand { op: it, operand } => { assert it.to_u64() == op && operand == 0x5b; "operand" }
++                                .Static { .. } => { assert is_static; "static" }
++                                .OutOfGas => { assert gas < 60_000 || kind != 0 || fork == .Amsterdam; "gas" }
++                                .TooDear => { assert gas < 60_000 || kind != 0; "dear" }
++                                .Jump => { assert op == 0x56 || op == 0x57; "jump" }
++                                .PastReturned => { assert op == 0x3e; "returned" }
++                                .TooFar { .. } => { assert kind >= 3; "far" }
++                                .Sentry => { assert op == 0x55 && gas <= 2300; "sentry" }
++                                .FirstCodeTooLong { size, most } => { assert size > most && kind >= 3; "code" }
++                                other => { assert "$other" == ""; "" }
++                            }
++                            let many = seen.get_cloned(name) ?? 0
++                            seen.insert(name, many + 1)
++                        }
++                    }
++                }
++            }
++        }
++    }
++    for name in ["underflow", "overflow", "unknown", "operand", "static", "gas", "dear", "jump", "returned", "far", "sentry"] {
++        assert (seen.get_cloned(name) ?? 0) > 20
++    }
++}
++
++/// Why HOME fails with this code, if it does. The others are those of `held`.
++priv fn fault_of(code: str, gas: u64, fork: Fork = .Osaka) -> Option<Fault> {
++    let env = bench_env()
++    env.fork = fork
++    let all = held(code, 9)
++    let codes: Vec<Code> = [Code.empty()]
++    let w = world_of(.Asked, mut codes, all)
++    let m = Machine.new()
++    let ending = provide { NoCurves } {
++        m.execute(mut codes, env, mut w, message_home(gas)) { v, c, want => give(mut v, mut c, all, want) } ?? failed()
++    }
++    assert ending.is_ok == ending.fault.is_none()
++    if ending.fault is .Some(it) { if it != .Reverted { assert ending.gas == 0 } }
++    ending.fault
++}
++
++/// Why a frame that may change nothing fails with this code
++priv fn fault_in_static(code: str, gas: u64) -> Option<Fault> {
++    let codes: Vec<Code> = [Code.empty(), Code.new(unhex(code))]
++    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
++    w.next_transaction()
++    w.find(small(0xc0de))
++    let s = Stack.new()
++    let f = first_frame(gas)
++    f.is_static = true
++    let exit = provide { NoCurves } { run(codes, bench_env(), mut s, mut f, mut w) }
++    if exit == .Failed { .Some(why(codes, .Osaka, w, f, s)) } else { .None }
++}
++
++test "the reasons in Osaka" {
++    let long = Vec.filled(2048, 0x5fu8)
++    let all: Vec<(str, u64, Option<Fault>)> = [
++        ("5f5f00", 1000, .None),
++        ("5f5ffd", 1000, .Some(.Reverted)),
++        ("5f", 1, .Some(.OutOfGas)),
++        ("5f01", 1000, .Some(.Underflow { have: 1, need: 2 })),
++        ("5f5f8f", 1000, .Some(.Underflow { have: 2, need: 16 })),
++        ("5f5f9f", 1000, .Some(.Underflow { have: 2, need: 17 })),
++        (hexed(long), 100_000, .Some(.Overflow { have: 1024, most: 1023 })),
++        ("fe", 1000, .Some(.Unknown { op: 0xfe })),
++        // These two are for Amsterdam.
++        ("4b", 1000, .Some(.Unknown { op: 0x4b })),
++        ("e65b", 1000, .Some(.Unknown { op: 0xe6 })),
++        ("6005565b", 1000, .Some(.Jump)),
++        ("60015f57", 1000, .Some(.Jump)),
++        // Without enough gas for the jump itself
++        ("600556", 10, .Some(.OutOfGas)),
++        // More of the last output than there is, and no gas for the copy
++        ("60015f5f3e", 1000, .Some(.PastReturned)),
++        ("60015f5f3e", 14, .Some(.OutOfGas)),
++        // Memory at 2^40 and at 2^256 - 1
++        ("6501000000000051", 1000, .Some(.TooFar { is_huge: false })),
++        ("5f1951", 1000, .Some(.TooFar { is_huge: true })),
++        ("5f63001000005fa0", 1000, .Some(.OutOfGas)),
++        ("5f5f55", 2304, .Some(.Sentry)),
++        ("60ff5f55", 2400, .Some(.OutOfGas)),
++        // A call to somebody new with too little for that, and one to somebody who is used already, but with ether
++        ("5f5f5f5f5f6112345af1", 2000, .Some(.TooDear)),
++        ("5f5f5f5f6001305af1", 3000, .Some(.TooDear)),
++        ("5f5f5f5f5f305af1", 50, .Some(.OutOfGas)),
++        // The account comes before the memory.
++        ("5f5f6001650100000000005f6112345af1", 1000, .Some(.TooDear)),
++        ("5f5f6001650100000000005f6112345af1", 9000, .Some(.TooFar { is_huge: false })),
++        ("611234ff", 5500, .Some(.TooDear)),
++        ("30ff", 5000, .Some(.OutOfGas)),
++        // One code of 49153 bytes
++        ("61c0015f5ff0", 40_000, .Some(.FirstCodeTooLong { size: 0xc001, most: 0xc000 })),
++        ("61c0005f5ff0", 40_000, .Some(.OutOfGas)),
++    ]
++    for (code, gas, want) in all { assert fault_of(code, gas) == want }
++
++    assert fault_in_static("5f5f55", 100_000) == .Some(.Static { is_early: true })
++    assert fault_in_static("5f5f55", 100) == .Some(.Static { is_early: true })
++    assert fault_in_static("5f5f5ff0", 100_000) == .Some(.Static { is_early: true })
++    assert fault_in_static("5f5f5ff0", 100) == .Some(.OutOfGas)
++    assert fault_in_static("5fff", 100_000) == .Some(.Static { is_early: true })
++    assert fault_in_static("5f5f5f5f60015f5af1", 100_000) == .Some(.Static { is_early: true })
++    assert fault_in_static("5f5f5d", 100_000) == .Some(.Static { is_early: false })
++    assert fault_in_static("5f5fa0", 100_000) == .Some(.Static { is_early: false })
++    assert fault_in_static("5f5fa0", 300) == .Some(.OutOfGas)
++}
++
++test "the reasons in Amsterdam" {
++    let all: Vec<(str, u64, Option<Fault>)> = [
++        ("4b00", 1000, .None),
++        // The byte behind it says which words it means.
++        ("5fe65b", 1000, .Some(.BadOperand { op: 0xe6, operand: 0x5b })),
++        ("5f5fe75b", 1000, .Some(.BadOperand { op: 0xe7, operand: 0x5b })),
++        ("5f5fe852", 1000, .Some(.BadOperand { op: 0xe8, operand: 0x52 })),
++        ("5fe680", 1000, .Some(.Underflow { have: 1, need: 17 })),
++        ("5f5fe780", 1000, .Some(.Underflow { have: 2, need: 18 })),
++        ("5f5fe88e", 1000, .Some(.Underflow { have: 2, need: 3 })),
++        ("e680", 1000, .Some(.Underflow { have: 0, need: 1 })),
++        ("5fe680", 4, .Some(.OutOfGas)),
++        ("5fec", 1000, .Some(.Unknown { op: 0xec })),
++        ("5f5f5f5f5f6112345af1", 2900, .Some(.TooDear)),
++        // Ether for somebody new needs gas for that account.
++        ("5f5f5f5f60016112345af1", 100_000, .Some(.TooDear)),
++        ("611234ff", 7500, .Some(.TooDear)),
++        ("611234ff", 9000, .Some(.OutOfGas)),
++        ("6001610fff55", 50_000, .Some(.OutOfGas)),
++        ("620200015f5ff0", 100_000, .Some(.FirstCodeTooLong { size: 0x2_0001, most: 0x2_0000 })),
++        ("5f5f5ff0", 100_000, .Some(.OutOfGas)),
++    ]
++    for (code, gas, want) in all { assert fault_of(code, gas, .Amsterdam) == want }
++}
++
++/// What a creation with this code comes to. If `is_taken`, somebody is at the new address already.
++priv fn creation(code: str, gas: u64, fork: Fork, is_taken: bool = false) -> Ending {
++    let env = bench_env()
++    env.fork = fork
++    let all = held("", 9)
++    if is_taken { all.push(Held { address: created_address(PERSON, 8), nonce: 1, balance: ZERO, code: [], slots: [] }) }
++    let codes: Vec<Code> = [Code.empty()]
++    let w = world_of(.Asked, mut codes, all)
++    let m = Machine.new()
++    let message = Message { caller: PERSON, to: .None, value: ZERO, input: unhex(code), gas, state_gas: if fork == .Osaka { 0 } else { 1000 } }
++    provide { NoCurves } { m.execute(mut codes, env, mut w, move message) { v, c, want => give(mut v, mut c, all, want) } ?? failed() }
++}
++
++test "the reasons for which nothing is created" {
++    let all: Vec<(str, u64, Fork, Option<Fault>)> = [
++        // Ten bytes cost 2000, and 8 were paid before that.
++        ("600a5ff3", 2008, .Osaka, .None),
++        ("600a5ff3", 2007, .Osaka, .Some(.CodeTooDear)),
++        ("60ef5f5360015ff3", 100_000, .Osaka, .Some(.BadCode)),
++        ("60ef5f5360015ff3", 20, .Osaka, .Some(.BadCode)),
++        ("6160015ff3", 10_000_000, .Osaka, .Some(.CodeTooLong { size: 0x6001, most: 0x6000 })),
++        ("6160015ff3", 1_000_000, .Osaka, .Some(.CodeTooDear)),
++        ("5f5ffd", 100_000, .Osaka, .Some(.Reverted)),
++        ("fe", 100_000, .Osaka, .Some(.Unknown { op: 0xfe })),
++        ("5f5ffd", 300_000, .Amsterdam, .Some(.Reverted)),
++        ("600a5ff3", 300_000, .Amsterdam, .None),
++        ("600a5ff3", 185_000, .Amsterdam, .Some(.CodeTooDear)),
++        ("60ef5f5360015ff3", 300_000, .Amsterdam, .Some(.BadCode)),
++        // There the length comes first.
++        ("620100015ff3", 300_000, .Amsterdam, .Some(.CodeTooLong { size: 0x1_0001, most: 0x1_0000 })),
++        // Not even the new account can be paid for, so nothing runs.
++        ("", 100_000, .Amsterdam, .Some(.OutOfGas)),
++    ]
++    for (code, gas, fork, want) in all {
++        let it = creation(code, gas, fork)
++        assert it.fault == want && it.is_ok == want.is_none()
++    }
++    for fork in [Fork.Osaka, .Amsterdam] {
++        let it = creation("", 300_000, fork, true)
++        assert it.fault == .Some(.Taken) && !it.is_ok && it.gas == 0
++    }
++}
++
++/// Native libraries that like nothing
++priv layer Refusing: Curves {
++    fn run(_number: u64, _input: [u8]) -> Answer { .Refused }
++    fn is_stopped() -> bool { false }
++}
++
++priv fn fault_of_builtin(number: u64, input: Vec<u8>, gas: u64) -> Option<Fault> {
++    let codes: Vec<Code> = [Code.empty()]
++    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
++    let m = Machine.new()
++    let message = Message { caller: PERSON, to: .Some(small(number)), value: ZERO, input: input.clone(), gas }
++    let ending = provide { Refusing } { m.execute(mut codes, bench_env(), mut w, move message, nobody) ?? failed() }
++    ending.fault
++}
++
++/// Bytes that are all 0 but for one
++priv fn with_byte(size: u64, at: u64, byte: u8) -> Vec<u8> {
++    let out = Vec.zeroed_u8(size)
++    out[at] = byte
++    out
++}
++
++test "the reasons of precompiled contracts" {
++    let gas: u64 = 1_000_000
++    let all: Vec<(u64, Vec<u8>, u64, Option<Fault>)> = [
++        (4, [1], 18, .None),
++        (1, [], 2999, .Some(.OutOfGas)), (2, [], 59, .Some(.OutOfGas)), (3, [], 599, .Some(.OutOfGas)), (4, [1], 17, .Some(.OutOfGas)),
++        (5, [], 499, .Some(.OutOfGas)), (6, [], 149, .Some(.OutOfGas)), (7, [], 5999, .Some(.OutOfGas)), (8, [], 44_999, .Some(.OutOfGas)),
++        (9, Vec.zeroed_u8(213), 0, .None), (9, with_byte(213, 3, 5), 4, .Some(.OutOfGas)), (0x100, [], 6899, .Some(.OutOfGas)),
++        // A base of 1025 bytes, with enough gas and without
++        (5, with_byte(96, 30, 4), 10_000_000, .None),
++        (5, { let it = with_byte(96, 30, 4); it[31] = 1; it }, 10_000_000, .Some(.Builtin { number: 5, about: .Value })),
++        (5, { let it = with_byte(96, 30, 4); it[31] = 1; it }, 1000, .Some(.OutOfGas)),
++        // The point (1, 0), and a number with all bits
++        (6, with_byte(128, 31, 1), gas, .Some(.Builtin { number: 6, about: .Value })),
++        (6, Vec.filled(128, 255), gas, .Some(.Builtin { number: 6, about: .Prime })),
++        (7, with_byte(96, 31, 1), gas, .Some(.Builtin { number: 7, about: .Value })),
++        (8, Vec.zeroed_u8(191), gas, .Some(.Builtin { number: 8, about: .Length })),
++        (8, with_byte(192, 31, 1), gas, .Some(.Builtin { number: 8, about: .Value })),
++        (9, Vec.zeroed_u8(212), gas, .Some(.Builtin { number: 9, about: .Length })),
++        (9, with_byte(213, 212, 2), gas, .Some(.Builtin { number: 9, about: .Flag })),
++        (10, Vec.zeroed_u8(192), 49_999, .Some(.OutOfGas)),
++        (10, Vec.zeroed_u8(191), gas, .Some(.Builtin { number: 10, about: .Length })),
++        (10, Vec.zeroed_u8(192), gas, .Some(.Builtin { number: 10, about: .Hash })),
++        (11, Vec.zeroed_u8(256), 374, .Some(.OutOfGas)),
++        (11, Vec.zeroed_u8(255), gas, .Some(.Builtin { number: 11, about: .Length })),
++        (11, with_byte(256, 64, 1), gas, .Some(.Builtin { number: 11, about: .Range })),
++        (11, with_byte(256, 80, 0x1b), gas, .Some(.Builtin { number: 11, about: .Prime })),
++        (11, with_byte(256, 127, 1), gas, .Some(.Builtin { number: 11, about: .Value })),
++        // The number behind each point may be anything.
++        (12, with_byte(320, 128, 255), gas, .Some(.Builtin { number: 12, about: .Value })),
++        (12, with_byte(320, 160, 255), gas, .Some(.Builtin { number: 12, about: .Range })),
++        (12, [], gas, .Some(.Builtin { number: 12, about: .Length })),
++        (15, Vec.zeroed_u8(385), gas, .Some(.Builtin { number: 15, about: .Length })),
++        (17, Vec.zeroed_u8(256), gas, .Some(.Builtin { number: 17, about: .Length })),
++    ]
++    for (number, input, gas, want) in move all { assert fault_of_builtin(number, input, gas) == want }
++}
++
++/// What a call or a creation comes to that ends before it starts
++priv fn start_of(op: u8, value: u64, nonce: u64, depth: u64) -> Option<Ending> {
++    let codes: Vec<Code> = [Code.empty()]
++    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
++    w.next_transaction()
++    let me = w.find(HOME)
++    w.accounts[me].nonce = nonce
++    let m = Machine.new()
++    for _ in 0..depth {
++        let f = unreachable_frame()
++        f.me = me
++        m.frames.push(move f)
++    }
++    let is_creation = op == 0xf0
++    m.frames[depth - 1].ask = Ask { op, value: small(value), to: if is_creation { NOT_HERE } else { me }, gas: 77, ..Ask.none() }
++    provide { NoCurves } { m.start(mut codes, bench_env(), mut w) }
++}
++
++test "the reasons for which a call or a creation doesn't start" {
++    for (op, value, nonce, depth, want) in [
++        (0xf1u8, 1u64, 0u64, 1u64, Fault.TooPoor), (0xf1, 0, 0, 1025, .Depth), (0xf1, 1, 0, 1025, .Depth), (0xf0, 1, 0, 1, .TooPoor),
++        (0xf0, 0, 0, 1025, .Depth), (0xf0, 0, std.u64.MAX, 1, .NonceIsMax), (0xf0, 1, std.u64.MAX, 1, .TooPoor),
++    ] {
++        let ending = start_of(op, value, nonce, depth) ?? failed()
++        assert ending.fault == .Some(want) && !ending.is_ok
++        // A call gives its gas back. A creation hasn't taken any yet.
++        assert ending.gas == if op == 0xf1 { 77 } else { 0 }
++    }
++}
+--- a/halt_tests.blood
++++ b/halt_tests.blood
+@@ -162,7 +162,7 @@ priv fn run_again(fork: Fork, noes: Option<u64>, way: Way, mut asked: u64, mut i
+     let .Ok(it) = done else { return "refused" }
+     // Too late to change anything
+     halt.now()
+-    let seen = all_seen(Ending { is_ok: it.is_ok, gas: it.gas_used, output: it.output.clone() }, w, codes)
++    let seen = all_seen(Ending { is_ok: it.is_ok, gas: it.gas_used, output: it.output.clone(), fault: it.fault }, w, codes)
+     w.note(codes, 1)
+     let list = try { number(w.take_notes().list()?.hash()) } catch { access_list.BadNotes { } => "bad notes" }
+     "$seen\nblock gas ${it.block_gas}, state gas ${it.state_gas}, $list"
+--- a/reads_tests.blood
++++ b/reads_tests.blood
+@@ -110,7 +110,7 @@ priv fn all_seen(ending: Ending, w: World, codes: Vec<Code>) -> str {
+     lines.sort()
+     if ending.has_run { lines.push("it has run") }
+     for log in w.logs { lines.push("log of ${number(log.address)}, ${log.topics.len()} topics, ${log.data.len()} bytes") }
+-    "ok ${ending.is_ok}, gas ${ending.gas}, ${ending.state}, refund ${w.refund}, created ${number(ending.created)}, output ${hexed(ending.output)} $lines"
++    "ok ${ending.is_ok}, gas ${ending.gas}, ${ending.state}, refund ${w.refund}, created ${number(ending.created)}, output ${hexed(ending.output)}, ${ending.fault} $lines"
+ }
+ 
+ priv fn is_about_home(want: Want) -> bool {
+@@ -800,7 +800,7 @@ priv fn transact_all(all: Vec<Held>, coinbase: uint.U256, tx: Transaction, fork:
+             }
+             match result {
+                 .Ok(it) => {
+-                    let ending = Ending { is_ok: it.is_ok, gas: it.gas_used, output: it.output.clone() }
++                    let ending = Ending { is_ok: it.is_ok, gas: it.gas_used, output: it.output.clone(), fault: it.fault }
+                     let seen = all_seen(ending, w, codes)
+                     w.note(codes, 1)
+                     let list = try { w.take_notes().list()? } catch { access_list.BadNotes { } => access_list.AccessList { accounts: [] } }
+--- a/run.blood
++++ b/run.blood
+@@ -35,10 +35,7 @@ priv fn run_hot(
+             due = next_question(f.gas)
+         }
+         let before = f.gas
+-        if !run_blocks(mut p, due, codes[own], env, mut s, mut f) {
+-            f.gas = 0
+-            return .Failed
+-        }
++        if !run_blocks(mut p, due, codes[own], env, mut s, mut f) { step_back(p, codes[own], mut s, mut f) }
+         // The next block runs behind the question.
+         if due != 0 && f.gas < due + MARGIN { continue }
+         misses = if f.gas != before { 0 } else { misses + 1 }
+@@ -68,14 +65,14 @@ priv fn run_bytes(
+                 return stop(mut f, pc, sp, gas, .Done)
+             }
+             0x01 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = s.w[sp & TOP].wrapping_add(s.w[(sp - 1) & TOP])
+                 pc += 1
+             }
+             0x02 => {
+-                if sp < 2 || gas < 5 { return spent(mut f) }
++                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
+                 gas -= 5
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = product(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+@@ -83,14 +80,14 @@ priv fn run_bytes(
+                 if gas < due { return pause(mut f, pc, sp, gas) }
+             }
+             0x03 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = s.w[sp & TOP].wrapping_sub(s.w[(sp - 1) & TOP])
+                 pc += 1
+             }
+             0x04 => {
+-                if sp < 2 || gas < 5 { return spent(mut f) }
++                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
+                 gas -= 5
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = div(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+@@ -98,7 +95,7 @@ priv fn run_bytes(
+                 if gas < due { return pause(mut f, pc, sp, gas) }
+             }
+             0x05 => {
+-                if sp < 2 || gas < 5 { return spent(mut f) }
++                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
+                 gas -= 5
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = signed_div(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+@@ -107,7 +104,7 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x06 => {
+-                if sp < 2 || gas < 5 { return spent(mut f) }
++                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
+                 gas -= 5
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = rem(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+@@ -115,7 +112,7 @@ priv fn run_bytes(
+                 if gas < due { return pause(mut f, pc, sp, gas) }
+             }
+             0x07 => {
+-                if sp < 2 || gas < 5 { return spent(mut f) }
++                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
+                 gas -= 5
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = signed_rem(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+@@ -124,7 +121,7 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x08 => {
+-                if sp < 3 || gas < 8 { return spent(mut f) }
++                if sp < 3 || gas < 8 { return spent(mut f, pc, sp, gas) }
+                 gas -= 8
+                 sp -= 2
+                 s.w[(sp - 1) & TOP] = add_mod(s.w[(sp + 1) & TOP], s.w[sp & TOP], s.w[(sp - 1) & TOP])
+@@ -133,7 +130,7 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x09 => {
+-                if sp < 3 || gas < 8 { return spent(mut f) }
++                if sp < 3 || gas < 8 { return spent(mut f, pc, sp, gas) }
+                 gas -= 8
+                 sp -= 2
+                 s.w[(sp - 1) & TOP] = mul_mod(s.w[(sp + 1) & TOP], s.w[sp & TOP], s.w[(sp - 1) & TOP])
+@@ -142,171 +139,171 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x0a => {
+-                if sp < 2 { return spent(mut f) }
++                if sp < 2 { return spent(mut f, pc, sp, gas) }
+                 sp -= 1
+                 let exponent = s.w[(sp - 1) & TOP]
+-                if !pay(mut gas, 10 + 50 * ((263 - exponent.leading_zeros()) >> 3)) { return spent(mut f) }
++                if !pay(mut gas, 10 + 50 * ((263 - exponent.leading_zeros()) >> 3)) { return spent(mut f, pc, sp + 1, gas) }
+                 s.w[(sp - 1) & TOP] = power(s.w[sp & TOP], exponent)
+                 pc += 1
+                 if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                 left -= 1
+             }
+             0x0b => {
+-                if sp < 2 || gas < 5 { return spent(mut f) }
++                if sp < 2 || gas < 5 { return spent(mut f, pc, sp, gas) }
+                 gas -= 5
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = sign_extend(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                 pc += 1
+             }
+             0x10 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = flag(is_below(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
+                 pc += 1
+             }
+             0x11 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = flag(is_below(s.w[(sp - 1) & TOP], s.w[sp & TOP]))
+                 pc += 1
+             }
+             0x12 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = flag(is_signed_below(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
+                 pc += 1
+             }
+             0x13 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = flag(is_signed_below(s.w[(sp - 1) & TOP], s.w[sp & TOP]))
+                 pc += 1
+             }
+             0x14 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = flag(is_same(s.w[sp & TOP], s.w[(sp - 1) & TOP]))
+                 pc += 1
+             }
+             0x15 => {
+-                if sp < 1 || gas < 3 { return spent(mut f) }
++                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 s.w[(sp - 1) & TOP] = flag(is_nothing(s.w[(sp - 1) & TOP]))
+                 pc += 1
+             }
+             0x16 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_and(same(s.w[(sp - 1) & TOP]))
+                 pc += 1
+             }
+             0x17 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_or(same(s.w[(sp - 1) & TOP]))
+                 pc += 1
+             }
+             0x18 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = same(s.w[sp & TOP]).bit_xor(same(s.w[(sp - 1) & TOP]))
+                 pc += 1
+             }
+             0x19 => {
+-                if sp < 1 || gas < 3 { return spent(mut f) }
++                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 s.w[(sp - 1) & TOP] = same(s.w[(sp - 1) & TOP]).bit_not()
+                 pc += 1
+             }
+             0x1a => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = byte_at(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                 pc += 1
+             }
+             0x1b => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = shift_left(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                 pc += 1
+             }
+             0x1c => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = shift_right(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                 pc += 1
+             }
+             0x1d => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 1
+                 s.w[(sp - 1) & TOP] = shift_right_signed(s.w[sp & TOP], s.w[(sp - 1) & TOP])
+                 pc += 1
+             }
+             0x1e => {
+-                if sp < 1 || gas < 5 { return spent(mut f) }
++                if sp < 1 || gas < 5 { return spent(mut f, pc, sp, gas) }
+                 gas -= 5
+                 s.w[(sp - 1) & TOP] = uint.U256.from_u64(s.w[(sp - 1) & TOP].leading_zeros())
+                 pc += 1
+             }
+             0x20 => {
+-                if sp < 2 { return spent(mut f) }
++                if sp < 2 { return spent(mut f, pc, sp, gas) }
+                 sp -= 1
+                 let at = s.w[sp & TOP].to_u64_saturating()
+                 let many = s.w[(sp - 1) & TOP].to_u64_saturating()
+-                if !reach(mut f.memory, mut gas, at, many) || !pay(mut gas, 30 + 6 * words(many)) { return spent(mut f) }
++                if !reach(mut f.memory, mut gas, at, many) || !pay(mut gas, 30 + 6 * words(many)) { return spent(mut f, pc, sp + 1, gas) }
+                 if !hash_memory(f, at, many, mut w, halt, mut s.w[(sp - 1) & TOP]) { return stop(mut f, pc, sp + 1, gas, .Lacks) }
+                 pc += 1
+                 if gas < due { return pause(mut f, pc, sp, gas) }
+             }
+             0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x48
+             | 0x4a => {
+-                if sp > TOP || gas < 2 { return spent(mut f) }
++                if sp > TOP || gas < 2 { return spent(mut f, pc, sp, gas) }
+                 gas -= 2
+                 s.w[sp & TOP] = read_env(op, env, f, codes[own].len)
+                 sp += 1
+                 pc += 1
+             }
+             0x31 => {
+-                if sp < 1 { return spent(mut f) }
++                if sp < 1 { return spent(mut f, pc, sp, gas) }
+                 let at = w.find(to_address(s.w[(sp - 1) & TOP]))
+                 if at == NOT_HERE { return lack(mut f, mut w, pc, sp, gas, WARM, env.fork.cold_account()) }
+-                if !w.look(at, mut gas, 0, env.fork.cold_account()) { return spent(mut f) }
++                if !w.look(at, mut gas, 0, env.fork.cold_account()) { return spent(mut f, pc, sp, gas) }
+                 s.w[(sp - 1) & TOP] = w.accounts[at].balance
+                 pc += 1
+                 if gas < due { return pause(mut f, pc, sp, gas) }
+             }
+             0x35 => {
+-                if sp < 1 || gas < 3 { return spent(mut f) }
++                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 s.w[(sp - 1) & TOP] = load_input(f, s.w[(sp - 1) & TOP].to_u64_saturating())
+                 pc += 1
+             }
+             0x37 | 0x39 | 0x3e => {
+-                if sp < 3 { return spent(mut f) }
++                if sp < 3 { return spent(mut f, pc, sp, gas) }
+                 sp -= 3
+                 let to = s.w[(sp + 2) & TOP].to_u64_saturating()
+                 let from = s.w[(sp + 1) & TOP].to_u64_saturating()
+                 let many = s.w[sp & TOP].to_u64_saturating()
+-                if !reach(mut f.memory, mut gas, to, many) || !pay(mut gas, 3 + 3 * words(many)) { return spent(mut f) }
++                if !reach(mut f.memory, mut gas, to, many) || !pay(mut gas, 3 + 3 * words(many)) { return spent(mut f, pc, sp + 3, gas) }
+                 if op == 0x37 {
+                     copy_input(mut f, to, from, many)
+                 } else if op == 0x39 {
+                     copy_padded(mut f.memory, to, codes[own].view(), from, many)
+                 } else {
+                     let have = f.returned.len()
+-                    if from > have || many > have - from { return spent(mut f) }
++                    if from > have || many > have - from { return spent(mut f, pc, sp + 3, gas + 3 + 3 * words(many)) }
+                     copy_padded(mut f.memory, to, f.returned, from, many)
+                 }
+                 pc += 1
+@@ -314,13 +311,13 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x3b | 0x3f => {
+-                if sp < 1 { return spent(mut f) }
++                if sp < 1 { return spent(mut f, pc, sp, gas) }
+                 let at = w.find(to_address(s.w[(sp - 1) & TOP]))
+                 let reading = if op == 0x3b { env.fork.reading_code() } else { 0 }
+                 if at == NOT_HERE || op == 0x3b && w.lacks_code(codes, at) {
+                     return lack(mut f, mut w, pc, sp, gas, reading + WARM, reading + env.fork.cold_account())
+                 }
+-                if !w.look(at, mut gas, reading, env.fork.cold_account()) { return spent(mut f) }
++                if !w.look(at, mut gas, reading, env.fork.cold_account()) { return spent(mut f, pc, sp, gas) }
+                 let other = w.accounts[at].code
+                 s.w[(sp - 1) & TOP] = if op == 0x3b {
+                     uint.U256.from_u64(codes[other].len)
+@@ -333,24 +330,24 @@ priv fn run_bytes(
+                 if gas < due { return pause(mut f, pc, sp, gas) }
+             }
+             0x3c => {
+-                if sp < 4 { return spent(mut f) }
++                if sp < 4 { return spent(mut f, pc, sp, gas) }
+                 sp -= 4
+                 let to = s.w[(sp + 2) & TOP].to_u64_saturating()
+                 let from = s.w[(sp + 1) & TOP].to_u64_saturating()
+                 let many = s.w[sp & TOP].to_u64_saturating()
+-                if !reach(mut f.memory, mut gas, to, many) { return spent(mut f) }
++                if !reach(mut f.memory, mut gas, to, many) { return spent(mut f, pc, sp + 4, gas) }
+                 let at = w.find(to_address(s.w[(sp + 3) & TOP]))
+                 let copying = 3 * words(many) + env.fork.reading_code()
+                 if at == NOT_HERE || w.lacks_code(codes, at) {
+                     return lack(mut f, mut w, pc, sp + 4, gas, copying + WARM, copying + env.fork.cold_account())
+                 }
+-                if !w.look(at, mut gas, copying, env.fork.cold_account()) { return spent(mut f) }
++                if !w.look(at, mut gas, copying, env.fork.cold_account()) { return spent(mut f, pc, sp + 4, gas) }
+                 copy_padded(mut f.memory, to, codes[w.accounts[at].code].view(), from, many)
+                 pc += 1
+                 if gas < due { return pause(mut f, pc, sp, gas) }
+             }
+             0x40 => {
+-                if sp < 1 || gas < 20 { return spent(mut f) }
++                if sp < 1 || gas < 20 { return spent(mut f, pc, sp, gas) }
+                 gas -= 20
+                 let number = s.w[(sp - 1) & TOP].to_u64_saturating()
+                 let ago = env.number - 1 - number
+@@ -364,7 +361,7 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x47 => {
+-                if sp > TOP || gas < 5 { return spent(mut f) }
++                if sp > TOP || gas < 5 { return spent(mut f, pc, sp, gas) }
+                 gas -= 5
+                 s.w[sp & TOP] = w.accounts[f.me].balance
+                 sp += 1
+@@ -373,7 +370,7 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x49 => {
+-                if sp < 1 || gas < 3 { return spent(mut f) }
++                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 let index = s.w[(sp - 1) & TOP].to_u64_saturating()
+                 s.w[(sp - 1) & TOP] = if index < env.blobs.len() { env.blobs[index] } else { ZERO }
+@@ -383,40 +380,40 @@ priv fn run_bytes(
+             }
+             0x4b | 0xe6 | 0xe7 | 0xe8 => {
+                 let height = run_new(op, code[pc + 1], env, mut s, sp, gas)
+-                if height == NO_PLACE { return spent(mut f) }
++                if height == NO_PLACE { return spent(mut f, pc, sp, gas) }
+                 sp = height
+                 gas -= if op == 0x4b { 2 } else { 3 }
+                 pc += if op == 0x4b { 1 } else { 2 }
+             }
+             0x50 => {
+-                if sp < 1 || gas < 2 { return spent(mut f) }
++                if sp < 1 || gas < 2 { return spent(mut f, pc, sp, gas) }
+                 gas -= 2
+                 sp -= 1
+                 pc += 1
+             }
+             0x51 => {
+-                if sp < 1 || gas < 3 { return spent(mut f) }
++                if sp < 1 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 let at = s.w[(sp - 1) & TOP].to_u64_saturating()
+-                if !reach(mut f.memory, mut gas, at, 32) { return spent(mut f) }
++                if !reach(mut f.memory, mut gas, at, 32) { return spent(mut f, pc, sp, gas + 3) }
+                 s.w[(sp - 1) & TOP] = load_stored(f.memory, at)
+                 pc += 1
+             }
+             0x52 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 2
+                 let at = s.w[(sp + 1) & TOP].to_u64_saturating()
+-                if !reach(mut f.memory, mut gas, at, 32) { return spent(mut f) }
++                if !reach(mut f.memory, mut gas, at, 32) { return spent(mut f, pc, sp + 2, gas + 3) }
+                 store_word(mut f.memory, at, same(s.w[sp & TOP]))
+                 pc += 1
+             }
+             0x53 => {
+-                if sp < 2 || gas < 3 { return spent(mut f) }
++                if sp < 2 || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 sp -= 2
+                 let at = s.w[(sp + 1) & TOP].to_u64_saturating()
+-                if !reach(mut f.memory, mut gas, at, 1) { return spent(mut f) }
++                if !reach(mut f.memory, mut gas, at, 1) { return spent(mut f, pc, sp + 2, gas + 3) }
+                 f.memory[at] = s.w[sp & TOP].limbs[0].to_u8()
+                 pc += 1
+                 if left == 0 { return pause(mut f, pc, sp, gas) }
+@@ -426,7 +423,7 @@ priv fn run_bytes(
+                 if sp < 1 || gas < due { return early(mut f, pc, sp, gas, 1) }
+                 let at = w.find_slot(f.me, s.w[(sp - 1) & TOP])
+                 if at == NOT_HERE { return lack(mut f, mut w, pc, sp, gas, WARM, COLD_SLOT) }
+-                if !w.look_at_slot(at, mut gas) { return spent(mut f) }
++                if !w.look_at_slot(at, mut gas) { return spent(mut f, pc, sp, gas) }
+                 s.w[(sp - 1) & TOP] = w.slots[at].value
+                 pc += 1
+             }
+@@ -435,36 +432,36 @@ priv fn run_bytes(
+                 sp -= 2
+                 let rest = gas
+                 let is_fine = !f.is_static && store(env.fork, mut w, mut f, s.w[(sp + 1) & TOP], s.w[sp & TOP], mut rest)
++                if !is_fine { return give_up(mut f, w, pc, sp + 2, gas, rest) }
+                 gas = rest
+-                if !is_fine { return give_up(mut f, w, pc, sp + 2, gas) }
+                 pc += 1
+             }
+             0x56 => {
+-                if sp < 1 || gas < 8 { return spent(mut f) }
++                if sp < 1 || gas < 8 { return spent(mut f, pc, sp, gas) }
+                 gas -= 8
+                 sp -= 1
+                 let to = s.w[sp & TOP].to_u64_saturating()
+-                if !codes[own].is_target(to) { return spent(mut f) }
++                if !codes[own].is_target(to) { return spent(mut f, pc, sp + 1, gas + 8) }
+                 pc = to
+                 if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                 left -= 1
+             }
+             0x57 => {
+-                if sp < 2 || gas < 10 { return spent(mut f) }
++                if sp < 2 || gas < 10 { return spent(mut f, pc, sp, gas) }
+                 gas -= 10
+                 sp -= 2
+                 if is_nothing(s.w[sp & TOP]) {
+                     pc += 1
+                 } else {
+                     let to = s.w[(sp + 1) & TOP].to_u64_saturating()
+-                    if !codes[own].is_target(to) { return spent(mut f) }
++                    if !codes[own].is_target(to) { return spent(mut f, pc, sp + 2, gas + 10) }
+                     pc = to
+                 }
+                 if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                 left -= 1
+             }
+             0x58 | 0x59 | 0x5a | 0x5f => {
+-                if sp > TOP || gas < 2 { return spent(mut f) }
++                if sp > TOP || gas < 2 { return spent(mut f, pc, sp, gas) }
+                 gas -= 2
+                 s.w[sp & TOP] = uint.U256.from_u64(match op {
+                     0x58 => pc
+@@ -480,12 +477,12 @@ priv fn run_bytes(
+             }
+             }
+             0x5b => {
+-                if gas < 1 { return spent(mut f) }
++                if gas < 1 { return spent(mut f, pc, sp, gas) }
+                 gas -= 1
+                 pc += 1
+             }
+             0x5c => {
+-                if sp < 1 || gas < WARM { return spent(mut f) }
++                if sp < 1 || gas < WARM { return spent(mut f, pc, sp, gas) }
+                 gas -= WARM
+                 s.w[(sp - 1) & TOP] = w.passing(f.me, s.w[(sp - 1) & TOP])
+                 pc += 1
+@@ -493,7 +490,7 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x5d => {
+-                if sp < 2 || gas < WARM || f.is_static { return spent(mut f) }
++                if sp < 2 || gas < WARM || f.is_static { return spent(mut f, pc, sp, gas) }
+                 gas -= WARM
+                 sp -= 2
+                 w.set_passing(f.me, s.w[(sp + 1) & TOP], s.w[sp & TOP])
+@@ -502,34 +499,36 @@ priv fn run_bytes(
+                 left -= 1
+             }
+             0x5e => {
+-                if sp < 3 { return spent(mut f) }
++                if sp < 3 { return spent(mut f, pc, sp, gas) }
+                 sp -= 3
+                 let to = s.w[(sp + 2) & TOP].to_u64_saturating()
+                 let from = s.w[(sp + 1) & TOP].to_u64_saturating()
+                 let many = s.w[sp & TOP].to_u64_saturating()
+-                if !pay(mut gas, 3 + 3 * words(many)) { return spent(mut f) }
+-                if !reach(mut f.memory, mut gas, to, many) || !reach(mut f.memory, mut gas, from, many) { return spent(mut f) }
++                if !pay(mut gas, 3 + 3 * words(many)) { return spent(mut f, pc, sp + 3, gas) }
++                if !reach(mut f.memory, mut gas, to, many) || !reach(mut f.memory, mut gas, from, many) {
++                    return spent(mut f, pc, sp + 3, gas + 3 + 3 * words(many))
++                }
+                 if many != 0 { f.memory.copy_within(to, from, many) }
+                 pc += 1
+                 if left == 0 || gas < due { return pause(mut f, pc, sp, gas) }
+                 left -= 1
+             }
+             0x60 => {
+-                if sp > TOP || gas < 3 { return spent(mut f) }
++                if sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 s.w[sp & TOP] = uint.U256.from_u64(code[pc + 1].to_u64())
+                 sp += 1
+                 pc += 2
+             }
+             0x61 => {
+-                if sp > TOP || gas < 3 { return spent(mut f) }
++                if sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 s.w[sp & TOP] = uint.U256.from_u64(std.bytes.load_u16_be(code, pc + 1).to_u64())
+                 sp += 1
+                 pc += 3
+             }
+             0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 => {
+-                if sp > TOP || gas < 3 { return spent(mut f) }
++                if sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 let many = op.to_u64() - 0x5f
+                 s.w[sp & TOP] = uint.U256.from_u64(std.bytes.load_u64_be(code, pc + 1) >> (64 - 8 * many))
+@@ -538,7 +537,7 @@ priv fn run_bytes(
+             }
+             0x68 | 0x69 | 0x6a | 0x6b | 0x6c | 0x6d | 0x6e | 0x6f | 0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76
+             | 0x77 | 0x78 | 0x79 | 0x7a | 0x7b | 0x7c | 0x7d | 0x7e | 0x7f => {
+-                if sp > TOP || gas < 3 { return spent(mut f) }
++                if sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 let many = op.to_u64() - 0x5f
+                 s.w[sp & TOP] = shift_right_by(256 - 8 * many, load_stored(code, pc + 1))
+@@ -548,7 +547,7 @@ priv fn run_bytes(
+             0x80 | 0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 | 0x8a | 0x8b | 0x8c | 0x8d | 0x8e
+             | 0x8f => {
+                 let depth = op.to_u64() - 0x7f
+-                if sp < depth || sp > TOP || gas < 3 { return spent(mut f) }
++                if sp < depth || sp > TOP || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 s.w[sp & TOP] = same(s.w[(sp - depth) & TOP])
+                 sp += 1
+@@ -557,7 +556,7 @@ priv fn run_bytes(
+             0x90 | 0x91 | 0x92 | 0x93 | 0x94 | 0x95 | 0x96 | 0x97 | 0x98 | 0x99 | 0x9a | 0x9b | 0x9c | 0x9d | 0x9e
+             | 0x9f => {
+                 let depth = op.to_u64() - 0x8e
+-                if sp < depth || gas < 3 { return spent(mut f) }
++                if sp < depth || gas < 3 { return spent(mut f, pc, sp, gas) }
+                 gas -= 3
+                 let top = same(s.w[(sp - 1) & TOP])
+                 s.w[(sp - 1) & TOP] = same(s.w[(sp - depth) & TOP])
+@@ -567,8 +566,8 @@ priv fn run_bytes(
+             0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
+                 let rest = gas
+                 let is_fine = !f.is_static && log(op, s, sp, mut rest, mut f, mut w)
++                if !is_fine { return spent(mut f, pc, sp, gas) }
+                 gas = rest
+-                if !is_fine { return spent(mut f) }
+                 sp -= op.to_u64() - 0x9e
+                 pc += 1
+                 if gas < due { return pause(mut f, pc, sp, gas) }
+@@ -576,8 +575,8 @@ priv fn run_bytes(
+             0xf0 | 0xf5 => {
+                 let rest = gas
+                 let is_fine = !f.is_static && ask_creation(op, env.fork, s, sp, mut rest, mut f, mut w)
++                if !is_fine { return give_up(mut f, w, pc, sp, gas, rest) }
+                 gas = rest
+-                if !is_fine { return give_up(mut f, w, pc, sp, gas) }
+                 sp -= if op == 0xf5 { 4 } else { 3 }
+                 pc += 1
+                 return stop(mut f, pc, sp, gas, .Waits)
+@@ -585,40 +584,38 @@ priv fn run_bytes(
+             0xf1 | 0xf2 | 0xf4 | 0xfa => {
+                 let rest = gas
+                 let is_fine = ask_call(op, env.fork, codes, s, sp, mut rest, mut f, mut w)
++                if !is_fine { return give_up(mut f, w, pc, sp, gas, rest) }
+                 gas = rest
+-                if !is_fine { return give_up(mut f, w, pc, sp, gas) }
+                 sp -= if op <= 0xf2 { 7 } else { 6 }
+                 pc += 1
+                 return stop(mut f, pc, sp, gas, .Waits)
+             }
+             0xf3 | 0xfd => {
+-                if sp < 2 { return spent(mut f) }
++                if sp < 2 { return spent(mut f, pc, sp, gas) }
+                 let at = s.w[(sp - 1) & TOP].to_u64_saturating()
+                 let many = s.w[(sp - 2) & TOP].to_u64_saturating()
+-                if !reach(mut f.memory, mut gas, at, many) { return spent(mut f) }
++                if !reach(mut f.memory, mut gas, at, many) { return spent(mut f, pc, sp, gas) }
+                 f.output = std.slice.to_vec(part(f.memory, at, many))
+                 return stop(mut f, pc, sp, gas, if op == 0xf3 { .Done } else { .Reverted })
+             }
+             0xff => {
+-                if sp < 1 || f.is_static { return spent(mut f) }
++                if sp < 1 || f.is_static { return spent(mut f, pc, sp, gas) }
+                 let heir = w.find(to_address(s.w[(sp - 1) & TOP]))
+                 if heir == NOT_HERE { return lack(mut f, mut w, pc, sp, gas, 5000, 5000 + env.fork.cold_account()) }
+                 let rest = gas
+-                if !end_account(env.fork, mut w, mut f, heir, mut rest) { return spent(mut f) }
++                if !end_account(env.fork, mut w, mut f, heir, mut rest) { return spent(mut f, pc, sp, gas) }
+                 gas = rest
+                 return stop(mut f, pc, sp, gas, .Done)
+             }
+-            _ => { return spent(mut f) }
++            _ => { return spent(mut f, pc, sp, gas) }
+         }
+     }
+ }
+ 
+-/// The end of a frame that fails, which takes all of its gas
++/// The end of a frame that fails. `pc`, `sp` and `gas` say how the opcode found the frame, but without the gas of memory that it
++/// has paid for, so that `why` can tell what it lacked. Whoever takes the frame away takes all of its gas.
+ @inline(never)
+-priv fn spent(mut f: Frame) -> Option<Exit> {
+-    f.gas = 0
+-    .Some(.Failed)
+-}
++priv fn spent(mut f: Frame, pc: u64, sp: u64, gas: u64) -> Option<Exit> { stop(mut f, pc, sp, gas, .Failed) }
+ 
+ @inline(always)
+ priv fn save(mut f: Frame, pc: u64, sp: u64, gas: u64) {
+@@ -638,19 +635,20 @@ priv fn stop(mut f: Frame, pc: u64, sp: u64, gas: u64, exit: Exit) -> Option<Exi
+ /// it costs, `warm` or `cold`, it fails now, and nothing is read.
+ @cold
+ priv fn lack(mut f: Frame, mut w: World, pc: u64, sp: u64, gas: u64, warm: u64, cold: u64) -> Option<Exit> {
+-    if w.can_read(gas, warm, cold) { stop(mut f, pc, sp, gas, .Lacks) } else { spent(mut f) }
++    if w.can_read(gas, warm, cold) { stop(mut f, pc, sp, gas, .Lacks) } else { spent(mut f, pc, sp, gas) }
+ }
+ 
+-/// The same for an opcode that has looked at its gas already, and either fails or needs something
++/// The same for an opcode that has looked at its gas already, and either fails or needs something. `rest` is the gas without that of
++/// the memory.
+ @cold
+-priv fn give_up(mut f: Frame, w: World, pc: u64, sp: u64, gas: u64) -> Option<Exit> {
+-    if w.is_waiting() { stop(mut f, pc, sp, gas, .Lacks) } else { spent(mut f) }
++priv fn give_up(mut f: Frame, w: World, pc: u64, sp: u64, gas: u64, rest: u64) -> Option<Exit> {
++    if w.is_waiting() { stop(mut f, pc, sp, rest, .Lacks) } else { spent(mut f, pc, sp, gas) }
+ }
+ 
+ /// The end in front of an opcode that takes `needs` words. Either they aren't there, or a question is due.
+ @cold
+ priv fn early(mut f: Frame, pc: u64, sp: u64, gas: u64, needs: u64) -> Option<Exit> {
+-    if sp < needs { spent(mut f) } else { pause(mut f, pc, sp, gas) }
++    if sp < needs { spent(mut f, pc, sp, gas) } else { pause(mut f, pc, sp, gas) }
+ }
+ 
+ /// `run_bytes` stops here, and the frame goes on.
+@@ -662,8 +660,8 @@ priv fn pause(mut f: Frame, pc: u64, sp: u64, gas: u64) -> Option<Exit> {
+ 
+ /// Runs block after block from `f.pc` on, up to a place that has no block, or where one opcode must run by itself. If there is
+ /// too little gas for a block, or if its opcodes would find too few or too many words on the stack, it stops in front of the
+-/// block, and `run_bytes` finds the opcode that fails. It also stops there if the gas would get below `due`. Gives false if the
+-/// frame fails here.
++/// block, and `run_bytes` finds the opcode that fails. It also stops there if the gas would get below `due`. Gives false if a step
++/// fails, with its number in place of `f.pc`. Then it's up to `step_back` to go on.
+ @inline(never)
+ @overflow(wrap)
+ priv fn run_blocks(mut p: Plan, due: u64, c: Code, env: Env, mut s: Stack, mut f: Frame) -> bool {
+@@ -799,21 +797,21 @@ priv fn run_blocks(mut p: Plan, due: u64, c: Code, env: Env, mut s: Stack, mut f
+                 }
+                 DO_LOAD => {
+                     let at = s.w[(sp - 1) & TOP].to_u64_saturating()
+-                    if !reach(mut f.memory, mut gas, at, 32) { return false }
++                    if !reach(mut f.memory, mut gas, at, 32) { return stuck(mut f, pc, sp, gas) }
+                     s.w[(sp - 1) & TOP] = load_stored(f.memory, at)
+                     pc += 1
+                 }
+                 DO_STORE => {
+                     sp -= 2
+                     let at = s.w[(sp + 1) & TOP].to_u64_saturating()
+-                    if !reach(mut f.memory, mut gas, at, 32) { return false }
++                    if !reach(mut f.memory, mut gas, at, 32) { return stuck(mut f, pc, sp + 2, gas) }
+                     store_word(mut f.memory, at, same(s.w[sp & TOP]))
+                     pc += 1
+                 }
+                 DO_JUMP => {
+                     sp -= 1
+                     at = s.w[sp & TOP].to_u64_saturating()
+-                    if !c.is_target(at) { return false }
++                    if !c.is_target(at) { return stuck(mut f, pc, sp + 1, gas) }
+                     break
+                 }
+                 DO_JUMP_IF_TOP => {
+@@ -821,7 +819,7 @@ priv fn run_blocks(mut p: Plan, due: u64, c: Code, env: Env, mut s: Stack, mut f
+                     at = p.steps[(pc + 1) & LAST_STEP] >> 8
+                     if !is_nothing(s.w[sp & TOP]) {
+                         at = s.w[(sp + 1) & TOP].to_u64_saturating()
+-                        if !c.is_target(at) { return false }
++                        if !c.is_target(at) { return stuck(mut f, pc, sp + 2, gas) }
+                     }
+                     break
+                 }
+@@ -897,13 +895,13 @@ priv fn run_blocks(mut p: Plan, due: u64, c: Code, env: Env, mut s: Stack, mut f
+                     pc += 1
+                 }
+                 DO_LOAD_AT => {
+-                    if !reach(mut f.memory, mut gas, number, 32) { return false }
++                    if !reach(mut f.memory, mut gas, number, 32) { return stuck(mut f, pc, sp, gas) }
+                     s.w[sp & TOP] = load_stored(f.memory, number)
+                     sp += 1
+                     pc += 1
+                 }
+                 DO_STORE_AT => {
+-                    if !reach(mut f.memory, mut gas, number, 32) { return false }
++                    if !reach(mut f.memory, mut gas, number, 32) { return stuck(mut f, pc, sp, gas) }
+                     sp -= 1
+                     store_word(mut f.memory, number, same(s.w[sp & TOP]))
+                     pc += 1
+@@ -959,7 +957,7 @@ priv fn run_blocks(mut p: Plan, due: u64, c: Code, env: Env, mut s: Stack, mut f
+                 }
+                 DO_DUP_STORE => {
+                     let at = s.w[(sp - number) & TOP].to_u64_saturating()
+-                    if !reach(mut f.memory, mut gas, at, 32) { return false }
++                    if !reach(mut f.memory, mut gas, at, 32) { return stuck(mut f, pc, sp, gas) }
+                     sp -= 1
+                     store_word(mut f.memory, at, same(s.w[sp & TOP]))
+                     pc += 1
+@@ -1004,6 +1002,45 @@ priv fn run_blocks(mut p: Plan, due: u64, c: Code, env: Env, mut s: Stack, mut f
+     true
+ }
+ 
++/// The end of `run_blocks` where a step has failed. `sp` is the stack's height before that step.
++@inline(always)
++priv fn stuck(mut f: Frame, pc: u64, sp: u64, gas: u64) -> bool {
++    save(mut f, pc, sp, gas)
++    false
++}
++
++/// Puts the frame back in front of the opcode whose step has failed, with the gas of what comes behind it in the block. There
++/// `run_bytes` goes on, opcode by opcode, and finds which one fails and how, this one or one behind it.
++@cold
++@overflow(wrap)
++priv fn step_back(p: Plan, c: Code, mut s: Stack, mut f: Frame) {
++    let (pc, sp) = (f.pc, f.sp)
++    // The block is the last one that starts before the step. The place of a block that runs is always known.
++    let at: u64 = 0
++    let start: u64 = 0
++    for known in p.places {
++        let from = known & 0xffff_ffff
++        if from >= FIRST && from - FIRST <= pc && from - FIRST > start {
++            start = from - FIRST
++            at = known >> 32
++        }
++    }
++    let (place, before) = origin(p.fork, c, at, pc - start)
++    let cost = p.steps[start & LAST_STEP] & 0xffff_ffff
++    let step = p.steps[pc & LAST_STEP]
++    let number = step >> 8
++    let height = sp
++    // Some steps stand for an opcode and for the word that another one has pushed for it.
++    if step & 63 == DO_LOAD_AT || step & 63 == DO_STORE_AT {
++        s.w[sp & TOP] = uint.U256.from_u64(number)
++        height += 1
++    } else if step & 63 == DO_DUP_STORE {
++        s.w[sp & TOP] = same(s.w[(sp - number) & TOP])
++        height += 1
++    }
++    save(mut f, place, height, f.gas + cost - before)
++}
++
+ /// The constant that lies in four steps
+ @inline(always)
+ @overflow(wrap)
+--- a/tests.blood
++++ b/tests.blood
+@@ -268,10 +268,7 @@ priv fn run_all_blocks(codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, m
+             if place != 0 { many += 1 }
+         }
+         let before = f.gas
+-        if !run_blocks(mut p, due, codes[1], env, mut s, mut f) {
+-            f.gas = 0
+-            return (.Failed, many)
+-        }
++        if !run_blocks(mut p, due, codes[1], env, mut s, mut f) { step_back(p, codes[1], mut s, mut f) }
+         if due != 0 && f.gas < due + MARGIN { continue }
+         if f.gas != before && is_unknown(p, codes[1], f.pc) { continue }
+         let exit = provide { NoCurves } { run_bytes(0, 0, codes, env, mut s, mut f, mut w, .None) }
+@@ -310,8 +307,8 @@ priv fn is_same_in_blocks(
+         frames.push(move f)
+         stacks.push(move s)
+     }
++    // A frame that has failed is as the opcode found it, so that both give the same reason.
+     if ends[0] != ends[1] || frames[0].gas != frames[1].gas { return false }
+-    if ends[0] == .Failed { return true }
+     if frames[0].sp != frames[1].sp || frames[0].pc != frames[1].pc { return false }
+     for i in 0..frames[0].sp {
+         if stacks[0].w[i & TOP] != stacks[1].w[i & TOP] { return false }
+--- a/tx.blood
++++ b/tx.blood
+@@ -76,6 +76,8 @@ pub struct Receipt {
+     pub block_gas: u64
+     /// The gas for new state
+     pub state_gas: u64 = 0
++    /// Why it has failed, if it has
++    pub fault: Option<Fault> = .None
+ }
+ 
+ /// How much gas a transaction may use at most (EIP-7825), since Amsterdam without that for new state
+@@ -314,7 +316,7 @@ pub fn Machine.transact(
+             caller: tx.sender, to: tx.to, value: tx.value, input: tx.input.clone(), gas: gas_left, state_gas: state.left,
+         }, read, halt)?
+     } else {
+-        Ending { is_ok: false, gas: 0, output: [], has_run: false }
++        Ending { is_ok: false, gas: 0, output: [], has_run: false, fault: .Some(.OutOfGas) }
+     }
+     if ending.has_run {
+         spilled += ending.state.spilled
+@@ -345,5 +347,5 @@ pub fn Machine.transact(
+     } else {
+         before - state_gas
+     }
+-    .Ok(Receipt { is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output), block_gas, state_gas })
++    .Ok(Receipt { is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault })
+ }

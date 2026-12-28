@@ -4,37 +4,49 @@ namespace evm
 const ALL_OF_IT: Look = Look { calls: true, places: true, steps: true, stack: true, memory: true, returned: true }
 
 /// Runs the code of HOME, with somebody who watches or without. Gives all that somebody could see of it, and what was written down.
-priv fn watched(all: Vec<Held>, gas: u64, look: Option<Look>) -> (str, Option<Trace>) {
+priv fn watched(all: Vec<Held>, gas: u64, look: Option<Look>, fork: Fork = .Osaka, state_gas: u64 = 0) -> (str, Option<Trace>) {
+    let env = bench_env()
+    env.fork = fork
     let codes: Vec<Code> = [Code.empty()]
     let w = World.new(std.crypto.SipKey.from_bytes([7; 16]))
     let m = Machine.new()
     if look is .Some(it) { m.trace = .Some(Trace.new(it)) }
     let said = provide { NoCurves } {
         try {
-            let ending = m.execute(mut codes, bench_env(), mut w, Message { caller: PERSON, to: .Some(HOME), value: ZERO, input: [1, 2, 3], gas }) { v, c, want =>
+            let ending = m.execute(mut codes, env, mut w, Message { caller: PERSON, to: .Some(HOME), value: ZERO, input: [1, 2, 3], gas, state_gas }) { v, c, want =>
                 give(mut v, mut c, all, want)
             }?
             w.settle()
             all_seen(ending, w, codes)
-        } catch { NotGiven { want } => "not given: $want" }
+        } catch { NotGiven { want } => "not given: $want", Halted { } => "ended" }
     }
     (said, std.mem.take(mut m.trace))
 }
 
 /// Where a watched run of this code differs from one that nobody watches, for each amount of gas up to one more than it needs
 priv fn watching_changes(home: str, most: u64) -> Option<str> {
+    if watching_changes_in(.Osaka, home, most) is .Some(what) { return .Some("Osaka, $what") }
+    if watching_changes_in(.Amsterdam, home, most) is .Some(what) { return .Some("Amsterdam, $what") }
+    .None
+}
+
+priv fn watching_changes_in(fork: Fork, home: str, most: u64) -> Option<str> {
     let all = held(home, 9)
     let gas: u64 = 0
     while gas <= most {
-        let (alone, _) = watched(all, gas, .None)
-        let (seen, trace) = watched(all, gas, .Some(ALL_OF_IT))
+        let (alone, _) = watched(all, gas, .None, fork)
+        let (seen, trace) = watched(all, gas, .Some(ALL_OF_IT), fork)
         if alone != seen { return .Some("gas $gas\n$alone\n---- and watched\n$seen") }
         let .Some(t) = trace else { return .Some("gas $gas: the trace is gone") }
         // It ends as the trace says, and each step begins with what the last one of its frame has left.
         if alone.starts_with("ok true") != (t.fault is .None) { return .Some("gas $gas: ${t.fault}, but $alone") }
         for i in 1..t.steps.len() {
             let (a, b) = (t.steps[i - 1], t.steps[i])
-            if a.depth == b.depth && a.fault is .None && a.gas - a.cost != b.gas && a.op < 0xf0 { return .Some("gas $gas: step $i has ${b.gas}, not ${a.gas - a.cost}") }
+            // New state takes what there is for it, and the rest from the other gas.
+            let left = (a.gas + a.state_gas - a.cost).to_i64() - a.state_cost
+            if a.depth == b.depth && a.fault is .None && left != (b.gas + b.state_gas).to_i64() && a.op < 0xf0 {
+                return .Some("gas $gas: step $i has ${b.gas} and ${b.state_gas}, not $left")
+            }
         }
         gas += 1
     }
@@ -143,26 +155,26 @@ test "what a precompiled contract says about its input isn't about the rest of t
 }
 
 /// Why the message came to nothing
-priv fn fault_of(home: str, gas: u64) -> Option<Fault> {
+priv fn fault_seen(home: str, gas: u64) -> Option<Fault> {
     let (_, trace) = watched(held(home, 9), gas, .Some(Look { calls: true }))
     let .Some(t) = trace else { return .None }
     t.fault
 }
 
 test "why something came to nothing" {
-    assert fault_of("00", 100) is .None
-    assert fault_of("5f5ffd", 100) == .Some(.Reverted)
-    assert fault_of("6001", 2) == .Some(.OutOfGas)
-    assert fault_of("01", 100) == .Some(Fault.Underflow { have: 0, need: 2 })
-    assert fault_of("5f01", 100) == .Some(Fault.Underflow { have: 1, need: 2 })
-    assert fault_of("0c", 100) == .Some(Fault.Unknown { op: 0x0c })
-    assert fault_of("fe", 100) == .Some(Fault.Unknown { op: 0xfe })
-    assert fault_of("600056", 100) == .Some(.Jump)
-    assert fault_of("60015f5f3e", 100) == .Some(.PastReturned)
-    assert fault_of("60015f55", 2300) == .Some(.Sentry)
+    assert fault_seen("00", 100) is .None
+    assert fault_seen("5f5ffd", 100) == .Some(.Reverted)
+    assert fault_seen("6001", 2) == .Some(.OutOfGas)
+    assert fault_seen("01", 100) == .Some(Fault.Underflow { have: 0, need: 2 })
+    assert fault_seen("5f01", 100) == .Some(Fault.Underflow { have: 1, need: 2 })
+    assert fault_seen("0c", 100) == .Some(Fault.Unknown { op: 0x0c })
+    assert fault_seen("fe", 100) == .Some(Fault.Unknown { op: 0xfe })
+    assert fault_seen("600056", 100) == .Some(.Jump)
+    assert fault_seen("60015f5f3e", 100) == .Some(.PastReturned)
+    assert fault_seen("60015f55", 2300) == .Some(.Sentry)
     // It pays for no memory that far away.
-    assert fault_of("5f641fffffffe152", 100_000) == .Some(Fault.TooFar { is_huge: false })
-    assert fault_of("5f69ffffffffffffffffffff52", 100_000) == .Some(Fault.TooFar { is_huge: true })
+    assert fault_seen("5f641fffffffe152", 100_000) == .Some(Fault.TooFar { is_huge: false })
+    assert fault_seen("5f69ffffffffffffffffffff52", 100_000) == .Some(Fault.TooFar { is_huge: true })
 }
 
 test "a trace that grows too long says so, and the message goes on" {
@@ -230,4 +242,24 @@ test "a creation fails for one reason, just when it gives no address" {
     assert seen.contains("${Option<Fault>.None}")
     assert seen.contains("${Option<Fault>.Some(.OutOfGas)}")
     assert seen.contains("${Option<Fault>.Some(.CodeTooDear)}")
+}
+
+test "new state has a price of its own in each step, whichever gas pays for it" {
+    // Writes a new slot, then its old value again.
+    let all = held("60015f555f5f5500", 9)
+    let (_, trace) = watched(all, 200_000, .Some(ALL_OF_IT), .Amsterdam, 50_000)
+    let .Some(t) = trace else { assert false; return }
+    let writes: Vec<(u64, u64, u64, i64)> = []
+    for it in t.steps { if it.op == 0x55 { writes.push((it.gas, it.cost, it.state_gas, it.state_cost)) } }
+    let slot = NEW_SLOT_STATE.to_i64()
+    assert writes.len() == 2
+    assert (writes[0].2, writes[0].3) == (50_000, slot) && (writes[1].2, writes[1].3) == (0, -slot)
+    // What the first lacked came out of the other gas, and the second gives that back first.
+    let last = t.steps[t.steps.len() - 1]
+    assert writes[0].0 - writes[0].1 - (NEW_SLOT_STATE - 50_000) == writes[1].0 + 4
+    assert (last.gas, last.state_gas) == (writes[1].0 - writes[1].1 + (NEW_SLOT_STATE - 50_000), 50_000)
+    assert (t.calls[0].state_gas, t.calls[0].state_used) == (50_000, 0)
+    let (_, other) = watched(all, 200_000, .Some(ALL_OF_IT))
+    let .Some(osaka) = other else { assert false; return }
+    for it in osaka.steps { assert it.state_gas == 0 && it.state_cost == 0 }
 }

@@ -1,0 +1,316 @@
+/// Tests of the reasons for which a message fails
+namespace evm
+
+/// Some words for a stack: small ones, one that a place in memory may be but no gas can pay for, and the largest one
+priv fn word_for(kind: u64, i: u64) -> uint.U256 {
+    match kind {
+        0 => ZERO
+        1 => small(i % 3)
+        2 => small(40 * (i % 7))
+        3 => if i % 2 == 0 { ONE.shl(40) } else { ONE }
+        _ => if i % 3 == 0 { small(1) } else { uint.U256.MAX }
+    }
+}
+
+test "an opcode that fails leaves the frame as it found it" {
+    // How often each reason came, by the first letters of its name
+    let seen: Map<str, u64> = Map.new()
+    let amounts: [u64; 16] = [0, 1, 2, 3, 4, 5, 9, 11, 25, 40, 100, 400, 2300, 5000, 14_000, 60_000]
+    let heights: [u64; 9] = [0, 1, 2, 3, 5, 7, 18, 1023, 1024]
+    let s = Stack.new()
+    for fork in [Fork.Osaka, .Amsterdam] {
+        let env = bench_env()
+        env.fork = fork
+        for op in 0u64..256 {
+            let codes: Vec<Code> = [Code.empty(), Code.new([op.to_u8(), 0x5b, 0])]
+            for kind in 0u64..5 {
+                for i in 0..1024 { s.w[i & TOP] = word_for(kind, i) }
+                for height in heights {
+                    // The words that an opcode may reach from there
+                    let near = if height > 20 { height - 20 } else { 0 }
+                    for gas in amounts {
+                        for is_static in [false, true] {
+                            let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+                            w.next_transaction()
+                            w.find(small(0xc0de))
+                            let f = first_frame(gas)
+                            f.sp = height
+                            f.is_static = is_static
+                            let exit = provide { NoCurves } { run_bytes(0, 0, codes, env, mut s, mut f, mut w, .None) }
+                            let is_failed = exit == .Some(.Failed)
+                            if !is_failed || f.pc != 0 {
+                                // It has worked, unless no gas is left for the JUMPDEST behind it. It may have written on the stack.
+                                assert !is_failed || f.pc == 1 && f.gas == 0
+                                for i in near..near + 22 { s.w[i & TOP] = word_for(kind, i & TOP) }
+                                continue
+                            }
+                            // Only gas for memory may be gone, and then the memory is there.
+                            assert f.pc == 0 && f.sp == height && f.gas <= gas
+                            assert f.gas == gas || f.gas + memory_cost(f.memory.len() / 32) == gas
+                            for i in near..near + 22 { assert s.w[i & TOP] == word_for(kind, i & TOP) }
+                            let name = match why(codes, fork, w, f, s) {
+                                .Underflow { have, need } => { assert have == height && height < need; "underflow" }
+                                .Overflow { have, most } => { assert have == height && height > most; "overflow" }
+                                .Unknown { op: it } => { assert it.to_u64() == op; "unknown" }
+                                .BadOperand { op: it, operand } => { assert it.to_u64() == op && operand == 0x5b; "operand" }
+                                .Static { .. } => { assert is_static; "static" }
+                                .OutOfGas => { assert gas < 60_000 || kind != 0 || fork == .Amsterdam; "gas" }
+                                .TooDear => { assert gas < 60_000 || kind != 0; "dear" }
+                                .Jump => { assert op == 0x56 || op == 0x57; "jump" }
+                                .PastReturned => { assert op == 0x3e; "returned" }
+                                .TooFar { .. } => { assert kind >= 3; "far" }
+                                .Sentry => { assert op == 0x55 && gas <= 2300; "sentry" }
+                                .FirstCodeTooLong { size, most } => { assert size > most && kind >= 3; "code" }
+                                other => { assert "$other" == ""; "" }
+                            }
+                            let many = seen.get_cloned(name) ?? 0
+                            seen.insert(name, many + 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for name in ["underflow", "overflow", "unknown", "operand", "static", "gas", "dear", "jump", "returned", "far", "sentry"] {
+        assert (seen.get_cloned(name) ?? 0) > 20
+    }
+}
+
+/// Why HOME fails with this code, if it does. The others are those of `held`.
+priv fn fault_of(code: str, gas: u64, fork: Fork = .Osaka) -> Option<Fault> {
+    let env = bench_env()
+    env.fork = fork
+    let all = held(code, 9)
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(.Asked, mut codes, all)
+    let m = Machine.new()
+    let ending = provide { NoCurves } {
+        m.execute(mut codes, env, mut w, message_home(gas)) { v, c, want => give(mut v, mut c, all, want) } ?? failed()
+    }
+    assert ending.is_ok == ending.fault.is_none()
+    if ending.fault is .Some(it) { if it != .Reverted { assert ending.gas == 0 } }
+    ending.fault
+}
+
+/// Why a frame that may change nothing fails with this code
+priv fn fault_in_static(code: str, gas: u64) -> Option<Fault> {
+    let codes: Vec<Code> = [Code.empty(), Code.new(unhex(code))]
+    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+    w.next_transaction()
+    w.find(small(0xc0de))
+    let s = Stack.new()
+    let f = first_frame(gas)
+    f.is_static = true
+    let exit = provide { NoCurves } { run(codes, bench_env(), mut s, mut f, mut w) }
+    if exit == .Failed { .Some(why(codes, .Osaka, w, f, s)) } else { .None }
+}
+
+test "the reasons in Osaka" {
+    let long = Vec.filled(2048, 0x5fu8)
+    let all: Vec<(str, u64, Option<Fault>)> = [
+        ("5f5f00", 1000, .None),
+        ("5f5ffd", 1000, .Some(.Reverted)),
+        ("5f", 1, .Some(.OutOfGas)),
+        ("5f01", 1000, .Some(.Underflow { have: 1, need: 2 })),
+        ("5f5f8f", 1000, .Some(.Underflow { have: 2, need: 16 })),
+        ("5f5f9f", 1000, .Some(.Underflow { have: 2, need: 17 })),
+        (hexed(long), 100_000, .Some(.Overflow { have: 1024, most: 1023 })),
+        ("fe", 1000, .Some(.Unknown { op: 0xfe })),
+        // These two are for Amsterdam.
+        ("4b", 1000, .Some(.Unknown { op: 0x4b })),
+        ("e65b", 1000, .Some(.Unknown { op: 0xe6 })),
+        ("6005565b", 1000, .Some(.Jump)),
+        ("60015f57", 1000, .Some(.Jump)),
+        // Without enough gas for the jump itself
+        ("600556", 10, .Some(.OutOfGas)),
+        // More of the last output than there is, and no gas for the copy
+        ("60015f5f3e", 1000, .Some(.PastReturned)),
+        ("60015f5f3e", 14, .Some(.OutOfGas)),
+        // Memory at 2^40 and at 2^256 - 1
+        ("6501000000000051", 1000, .Some(.TooFar { is_huge: false })),
+        ("5f1951", 1000, .Some(.TooFar { is_huge: true })),
+        ("5f63001000005fa0", 1000, .Some(.OutOfGas)),
+        ("5f5f55", 2304, .Some(.Sentry)),
+        ("60ff5f55", 2400, .Some(.OutOfGas)),
+        // A call to somebody new with too little for that, and one to somebody who is used already, but with ether
+        ("5f5f5f5f5f6112345af1", 2000, .Some(.TooDear)),
+        ("5f5f5f5f6001305af1", 3000, .Some(.TooDear)),
+        ("5f5f5f5f5f305af1", 50, .Some(.OutOfGas)),
+        // The account comes before the memory.
+        ("5f5f6001650100000000005f6112345af1", 1000, .Some(.TooDear)),
+        ("5f5f6001650100000000005f6112345af1", 9000, .Some(.TooFar { is_huge: false })),
+        ("611234ff", 5500, .Some(.TooDear)),
+        ("30ff", 5000, .Some(.OutOfGas)),
+        // One code of 49153 bytes
+        ("61c0015f5ff0", 40_000, .Some(.FirstCodeTooLong { size: 0xc001, most: 0xc000 })),
+        ("61c0005f5ff0", 40_000, .Some(.OutOfGas)),
+    ]
+    for (code, gas, want) in all { assert fault_of(code, gas) == want }
+
+    assert fault_in_static("5f5f55", 100_000) == .Some(.Static { is_early: true })
+    assert fault_in_static("5f5f55", 100) == .Some(.Static { is_early: true })
+    assert fault_in_static("5f5f5ff0", 100_000) == .Some(.Static { is_early: true })
+    assert fault_in_static("5f5f5ff0", 100) == .Some(.OutOfGas)
+    assert fault_in_static("5fff", 100_000) == .Some(.Static { is_early: true })
+    assert fault_in_static("5f5f5f5f60015f5af1", 100_000) == .Some(.Static { is_early: true })
+    assert fault_in_static("5f5f5d", 100_000) == .Some(.Static { is_early: false })
+    assert fault_in_static("5f5fa0", 100_000) == .Some(.Static { is_early: false })
+    assert fault_in_static("5f5fa0", 300) == .Some(.OutOfGas)
+}
+
+test "the reasons in Amsterdam" {
+    let all: Vec<(str, u64, Option<Fault>)> = [
+        ("4b00", 1000, .None),
+        // The byte behind it says which words it means.
+        ("5fe65b", 1000, .Some(.BadOperand { op: 0xe6, operand: 0x5b })),
+        ("5f5fe75b", 1000, .Some(.BadOperand { op: 0xe7, operand: 0x5b })),
+        ("5f5fe852", 1000, .Some(.BadOperand { op: 0xe8, operand: 0x52 })),
+        ("5fe680", 1000, .Some(.Underflow { have: 1, need: 17 })),
+        ("5f5fe780", 1000, .Some(.Underflow { have: 2, need: 18 })),
+        ("5f5fe88e", 1000, .Some(.Underflow { have: 2, need: 3 })),
+        ("e680", 1000, .Some(.Underflow { have: 0, need: 1 })),
+        ("5fe680", 4, .Some(.OutOfGas)),
+        ("5fec", 1000, .Some(.Unknown { op: 0xec })),
+        ("5f5f5f5f5f6112345af1", 2900, .Some(.TooDear)),
+        // Ether for somebody new needs gas for that account.
+        ("5f5f5f5f60016112345af1", 100_000, .Some(.TooDear)),
+        ("611234ff", 7500, .Some(.TooDear)),
+        ("611234ff", 9000, .Some(.OutOfGas)),
+        ("6001610fff55", 50_000, .Some(.OutOfGas)),
+        ("620200015f5ff0", 100_000, .Some(.FirstCodeTooLong { size: 0x2_0001, most: 0x2_0000 })),
+        ("5f5f5ff0", 100_000, .Some(.OutOfGas)),
+    ]
+    for (code, gas, want) in all { assert fault_of(code, gas, .Amsterdam) == want }
+}
+
+/// What a creation with this code comes to. If `is_taken`, somebody is at the new address already.
+priv fn creation(code: str, gas: u64, fork: Fork, is_taken: bool = false) -> Ending {
+    let env = bench_env()
+    env.fork = fork
+    let all = held("", 9)
+    if is_taken { all.push(Held { address: created_address(PERSON, 8), nonce: 1, balance: ZERO, code: [], slots: [] }) }
+    let codes: Vec<Code> = [Code.empty()]
+    let w = world_of(.Asked, mut codes, all)
+    let m = Machine.new()
+    let message = Message { caller: PERSON, to: .None, value: ZERO, input: unhex(code), gas, state_gas: if fork == .Osaka { 0 } else { 1000 } }
+    provide { NoCurves } { m.execute(mut codes, env, mut w, move message) { v, c, want => give(mut v, mut c, all, want) } ?? failed() }
+}
+
+test "the reasons for which nothing is created" {
+    let all: Vec<(str, u64, Fork, Option<Fault>)> = [
+        // Ten bytes cost 2000, and 8 were paid before that.
+        ("600a5ff3", 2008, .Osaka, .None),
+        ("600a5ff3", 2007, .Osaka, .Some(.CodeTooDear)),
+        ("60ef5f5360015ff3", 100_000, .Osaka, .Some(.BadCode)),
+        ("60ef5f5360015ff3", 20, .Osaka, .Some(.BadCode)),
+        ("6160015ff3", 10_000_000, .Osaka, .Some(.CodeTooLong { size: 0x6001, most: 0x6000 })),
+        ("6160015ff3", 1_000_000, .Osaka, .Some(.CodeTooDear)),
+        ("5f5ffd", 100_000, .Osaka, .Some(.Reverted)),
+        ("fe", 100_000, .Osaka, .Some(.Unknown { op: 0xfe })),
+        ("5f5ffd", 300_000, .Amsterdam, .Some(.Reverted)),
+        ("600a5ff3", 300_000, .Amsterdam, .None),
+        ("600a5ff3", 185_000, .Amsterdam, .Some(.CodeTooDear)),
+        ("60ef5f5360015ff3", 300_000, .Amsterdam, .Some(.BadCode)),
+        // There the length comes first.
+        ("620100015ff3", 300_000, .Amsterdam, .Some(.CodeTooLong { size: 0x1_0001, most: 0x1_0000 })),
+        // Not even the new account can be paid for, so nothing runs.
+        ("", 100_000, .Amsterdam, .Some(.OutOfGas)),
+    ]
+    for (code, gas, fork, want) in all {
+        let it = creation(code, gas, fork)
+        assert it.fault == want && it.is_ok == want.is_none()
+    }
+    for fork in [Fork.Osaka, .Amsterdam] {
+        let it = creation("", 300_000, fork, true)
+        assert it.fault == .Some(.Taken) && !it.is_ok && it.gas == 0
+    }
+}
+
+/// Native libraries that like nothing
+priv layer Refusing: Curves {
+    fn run(_number: u64, _input: [u8]) -> Answer { .Refused }
+    fn is_stopped() -> bool { false }
+}
+
+priv fn fault_of_builtin(number: u64, input: Vec<u8>, gas: u64) -> Option<Fault> {
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+    let m = Machine.new()
+    let message = Message { caller: PERSON, to: .Some(small(number)), value: ZERO, input: input.clone(), gas }
+    let ending = provide { Refusing } { m.execute(mut codes, bench_env(), mut w, move message, nobody) ?? failed() }
+    ending.fault
+}
+
+/// Bytes that are all 0 but for one
+priv fn with_byte(size: u64, at: u64, byte: u8) -> Vec<u8> {
+    let out = Vec.zeroed_u8(size)
+    out[at] = byte
+    out
+}
+
+test "the reasons of precompiled contracts" {
+    let gas: u64 = 1_000_000
+    let all: Vec<(u64, Vec<u8>, u64, Option<Fault>)> = [
+        (4, [1], 18, .None),
+        (1, [], 2999, .Some(.OutOfGas)), (2, [], 59, .Some(.OutOfGas)), (3, [], 599, .Some(.OutOfGas)), (4, [1], 17, .Some(.OutOfGas)),
+        (5, [], 499, .Some(.OutOfGas)), (6, [], 149, .Some(.OutOfGas)), (7, [], 5999, .Some(.OutOfGas)), (8, [], 44_999, .Some(.OutOfGas)),
+        (9, Vec.zeroed_u8(213), 0, .None), (9, with_byte(213, 3, 5), 4, .Some(.OutOfGas)), (0x100, [], 6899, .Some(.OutOfGas)),
+        // A base of 1025 bytes, with enough gas and without
+        (5, with_byte(96, 30, 4), 10_000_000, .None),
+        (5, { let it = with_byte(96, 30, 4); it[31] = 1; it }, 10_000_000, .Some(.Builtin { number: 5, about: .Value })),
+        (5, { let it = with_byte(96, 30, 4); it[31] = 1; it }, 1000, .Some(.OutOfGas)),
+        // The point (1, 0), and a number with all bits
+        (6, with_byte(128, 31, 1), gas, .Some(.Builtin { number: 6, about: .Value })),
+        (6, Vec.filled(128, 255), gas, .Some(.Builtin { number: 6, about: .Prime })),
+        (7, with_byte(96, 31, 1), gas, .Some(.Builtin { number: 7, about: .Value })),
+        (8, Vec.zeroed_u8(191), gas, .Some(.Builtin { number: 8, about: .Length })),
+        (8, with_byte(192, 31, 1), gas, .Some(.Builtin { number: 8, about: .Value })),
+        (9, Vec.zeroed_u8(212), gas, .Some(.Builtin { number: 9, about: .Length })),
+        (9, with_byte(213, 212, 2), gas, .Some(.Builtin { number: 9, about: .Flag })),
+        (10, Vec.zeroed_u8(192), 49_999, .Some(.OutOfGas)),
+        (10, Vec.zeroed_u8(191), gas, .Some(.Builtin { number: 10, about: .Length })),
+        (10, Vec.zeroed_u8(192), gas, .Some(.Builtin { number: 10, about: .Hash })),
+        (11, Vec.zeroed_u8(256), 374, .Some(.OutOfGas)),
+        (11, Vec.zeroed_u8(255), gas, .Some(.Builtin { number: 11, about: .Length })),
+        (11, with_byte(256, 64, 1), gas, .Some(.Builtin { number: 11, about: .Range })),
+        (11, with_byte(256, 80, 0x1b), gas, .Some(.Builtin { number: 11, about: .Prime })),
+        (11, with_byte(256, 127, 1), gas, .Some(.Builtin { number: 11, about: .Value })),
+        // The number behind each point may be anything.
+        (12, with_byte(320, 128, 255), gas, .Some(.Builtin { number: 12, about: .Value })),
+        (12, with_byte(320, 160, 255), gas, .Some(.Builtin { number: 12, about: .Range })),
+        (12, [], gas, .Some(.Builtin { number: 12, about: .Length })),
+        (15, Vec.zeroed_u8(385), gas, .Some(.Builtin { number: 15, about: .Length })),
+        (17, Vec.zeroed_u8(256), gas, .Some(.Builtin { number: 17, about: .Length })),
+    ]
+    for (number, input, gas, want) in move all { assert fault_of_builtin(number, input, gas) == want }
+}
+
+/// What a call or a creation comes to that ends before it starts
+priv fn start_of(op: u8, value: u64, nonce: u64, depth: u64) -> Option<Ending> {
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+    w.next_transaction()
+    let me = w.find(HOME)
+    w.accounts[me].nonce = nonce
+    let m = Machine.new()
+    for _ in 0..depth {
+        let f = unreachable_frame()
+        f.me = me
+        m.frames.push(move f)
+    }
+    let is_creation = op == 0xf0
+    m.frames[depth - 1].ask = Ask { op, value: small(value), to: if is_creation { NOT_HERE } else { me }, gas: 77, ..Ask.none() }
+    provide { NoCurves } { m.start(mut codes, bench_env(), mut w) }
+}
+
+test "the reasons for which a call or a creation doesn't start" {
+    for (op, value, nonce, depth, want) in [
+        (0xf1u8, 1u64, 0u64, 1u64, Fault.TooPoor), (0xf1, 0, 0, 1025, .Depth), (0xf1, 1, 0, 1025, .Depth), (0xf0, 1, 0, 1, .TooPoor),
+        (0xf0, 0, 0, 1025, .Depth), (0xf0, 0, std.u64.MAX, 1, .NonceIsMax), (0xf0, 1, std.u64.MAX, 1, .TooPoor),
+    ] {
+        let ending = start_of(op, value, nonce, depth) ?? failed()
+        assert ending.fault == .Some(want) && !ending.is_ok
+        // A call gives its gas back. A creation hasn't taken any yet.
+        assert ending.gas == if op == 0xf1 { 77 } else { 0 }
+    }
+}

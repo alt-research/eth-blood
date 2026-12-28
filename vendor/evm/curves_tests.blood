@@ -1,0 +1,125 @@
+/// The EVM's side of the contracts on curves: prices, what becomes of each answer, and what happens if nobody knows it
+namespace evm
+
+/// Two points of bn254 that are opposites, and one of the twist
+priv const BN_G: str = "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+priv const BN_MINUS_G: str = "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+priv const BN_H: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+
+/// A stand-in for the native library. It gives back the contract's number and the input's length, or refuses an input that
+/// starts with 1.
+priv layer Echo: Curves {
+    fn run(number: u64, input: [u8]) -> Answer {
+        if input.len() > 0 && input[0] == 1 { return .Refused }
+        .Output { bytes: [number.to_u8(), (input.len() >> 8).to_u8(), (input.len() & 0xff).to_u8()] }
+    }
+    fn is_stopped() -> bool { false }
+}
+
+/// Whether a contract takes just this much gas
+priv fn costs(number: u64, input: [u8], gas: u64) -> bool needs { Curves } {
+    let m = Machine.new()
+    let much = m.run_builtin(number, input, gas + 1000)
+    let exact = m.run_builtin(number, input, gas)
+    if !much.is_ok || much.gas != 1000 || !exact.is_ok || exact.gas != 0 || exact.output != much.output { return false }
+    if gas == 0 { return m.missing == 0 }
+    let less = m.run_builtin(number, input, gas - 1)
+    !less.is_ok && less.gas == 0 && less.output.is_empty() && m.missing == 0
+}
+
+test "the pairing on bn254: price, answers and failures" {
+    provide { NoCurves } {
+        let one = std.slice.to_vec(ONE.to_be_bytes())
+        let zero = std.slice.to_vec(ZERO.to_be_bytes())
+        let pair = unhex("$BN_G$BN_H")
+        let both = unhex("$BN_G$BN_H$BN_MINUS_G$BN_H")
+        let m = Machine.new()
+        assert m.run_builtin(8, [], 45_000).output == one && costs(8, [], 45_000)
+        assert m.run_builtin(8, pair, 79_000).output == zero && costs(8, pair, 79_000)
+        assert m.run_builtin(8, both, 113_000).output == one && costs(8, both, 113_000)
+        // A wrong length, a point off the curve, and one coordinate that isn't below the prime take all of the gas.
+        let off = pair.clone()
+        off[63] = 3
+        let large = pair.clone()
+        large[0] = 0xff
+        for input in [std.slice.to_vec(both[0..191]), std.slice.to_vec(both[0..193]), move off, move large] {
+            let ending = m.run_builtin(8, input, 1_000_000)
+            assert !ending.is_ok && ending.gas == 0 && ending.output.is_empty()
+        }
+        assert m.missing == 0
+    }
+}
+
+test "the prices of the contracts of a native library" {
+    provide { Echo } {
+        let input: Vec<u8> = Vec.zeroed_u8(1000)
+        assert costs(10, input[0..192], 50_000)
+        assert costs(11, input[0..256], 375)
+        assert costs(12, input[0..160], 12_000) && costs(12, input[0..320], 22_776)
+        assert costs(13, input[0..512], 600)
+        assert costs(14, input[0..288], 22_500) && costs(14, input[0..576], 45_000) && costs(14, input[0..864], 62_302)
+        assert costs(15, input[0..384], 70_300) && costs(15, input[0..768], 102_900)
+        assert costs(16, input[0..64], 5500)
+        assert costs(17, input[0..128], 23_800)
+        // Only whole items count.
+        assert costs(12, [], 0) && costs(12, input[0..159], 0) && costs(12, input[0..319], 12_000)
+        assert costs(14, input[0..287], 0) && costs(15, [], 37_700) && costs(15, input[0..383], 37_700)
+    }
+}
+
+/// The hash was made from the tables in the text of EIP-2537, by another program.
+test "the prices of sums of 0 to 199 points" {
+    let all: Vec<u8> = []
+    for number in [12u64, 14] {
+        let size: u64 = if number == 12 { 160 } else { 288 }
+        for count in 0u64..200 { all.push_u64_be(curve_cost(number, count * size)) }
+    }
+    assert std.slice.eq(std.crypto.sha256(all), unhex("bbd1dcd5338cb8919c7771726d61928da5fbb45a2c839c79663ea7564693133a"))
+}
+
+test "a native library's answers reach the caller" {
+    provide { Echo } {
+        let m = Machine.new()
+        for number in 10u64..18 {
+            let ending = m.run_builtin(number, [0; 259], 1_000_000)
+            assert ending.is_ok && ending.output == [number.to_u8(), 1, 3]
+            let refused = m.run_builtin(number, [1; 259], 1_000_000)
+            assert !refused.is_ok && refused.gas == 0 && refused.output.is_empty()
+        }
+        assert m.missing == 0
+    }
+}
+
+/// Calls the contract whose number is in the first byte of the input, and stores 2 more than what CALL says in slot 0.
+priv const CALLS_ONE: str = "5f5f5f5f5f5f3560f81c62030d40f16002015f5500"
+
+/// What is in slot 0 after a call to a contract, and which contracts are missing then
+priv fn after_call(number: u64) -> (uint.U256, u64) needs { Curves } {
+    let codes: Vec<Code> = [Code.empty(), Code.new(unhex(CALLS_ONE))]
+    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+    let at = w.find(small(0xc0de))
+    w.accounts[at].code = 1
+    let m = Machine.new()
+    let ending = m.execute(mut codes, bench_env(), mut w, Message {
+        caller: ONE, to: .Some(small(0xc0de)), value: ZERO, input: [number.to_u8()], gas: 1_000_000,
+    }, nobody) ?? failed()
+    assert ending.is_ok
+    let slot = w.find_slot(at, ZERO)
+    (w.slots[slot].value, m.missing)
+}
+
+test "a contract that nobody knows is named, and only that" {
+    for number in 1u64..18 {
+        let is_known = number < 10
+        provide { NoCurves } {
+            let (value, missing) = after_call(number)
+            assert missing == if is_known { 0 } else { 1 << number }
+            // BLAKE2 fails without an input. The others that are known don't.
+            assert value == small(if is_known && number != 9 { 3 } else { 2 })
+        }
+        provide { Echo } {
+            let (value, missing) = after_call(number)
+            assert missing == 0 && value == small(if number == 9 { 2 } else { 3 })
+        }
+    }
+}
