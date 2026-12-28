@@ -3,11 +3,20 @@
 /// If the node at a place has the hash that the one above names, then all below it is right too, by the rule in `stock.blood`. So only
 /// ways to something wrong are followed. The right node comes from others. What it doesn't lead to goes, and it is written itself when
 /// all below it is right.
+///
+/// Most of the time goes into finding out what is on the disk. Other tasks can do that, any number of them at the same time. No two
+/// places that are looked at have anything below them in common, and what is written meanwhile belongs to other places.
 namespace snap
 
-/// Something that has to be at a place, or a code
+/// Something that has to be at a place, or a code. `here` is the number of what is at the place now, or 0 if nothing is.
 @derive(Copy)
-struct Want { owner: Option<uint.U256>, place: mpt.Place, hash: uint.U256, is_code: bool, above: u64 }
+struct Want { owner: Option<uint.U256>, place: mpt.Place, hash: uint.U256, is_code: bool, above: u64, here: u64 }
+
+/// Places and codes to look at. Another task can do that.
+pub struct Peek { priv wants: Vec<Want>, priv round: u64 }
+
+/// Whether each of them is right, and the node that is there instead
+pub struct Peeked { priv peek: Peek, priv found: Vec<(bool, Option<Vec<u8>>)> }
 
 /// A right node, while something below it is still wrong
 priv struct Open { owner: Option<uint.U256>, place: mpt.Place, hash: uint.U256, bytes: Vec<u8>, missing: u64, above: u64 }
@@ -19,6 +28,12 @@ struct Heal {
     missing: Vec<Want>
     /// How many others are being asked for now
     asked: u64
+    /// How many `Peek`s others have, also of the rounds before this one
+    out: u64
+    /// How many states have been wanted
+    round: u64
+    /// What is where a right node is missing. It is right by itself, but belongs to another state.
+    here: std.Map<u64, Vec<u8>>
     open: std.Map<u64, Open>
     last_id: u64
     draft: Draft
@@ -33,11 +48,13 @@ struct Heal {
 priv const MOST_SPARE: u64 = 0x400_0000
 /// How much is looked for ahead
 priv const MOST_MISSING: u64 = 8192
+/// How many places another task looks at in one go
+priv const PEEKED_AT_ONCE: u64 = 128
 
 fn Heal.new() -> Heal {
     Heal {
-        left: [], missing: [], asked: 0, open: std.Map.new(), last_id: 0, draft: Draft.new(), spare: std.Map.new(), spare_size: 0,
-        given: 0,
+        left: [], missing: [], asked: 0, out: 0, round: 0, here: std.Map.new(), open: std.Map.new(), last_id: 0, draft: Draft.new(),
+        spare: std.Map.new(), spare_size: 0, given: 0,
     }
 }
 
@@ -52,34 +69,61 @@ fn Heal.start(mut h: Heal, root: uint.U256) {
         h.spare_size += 100 + it.bytes.len()
         h.spare.insert(it.hash, it.bytes.clone())
     }
-    h.left = [Want { owner: .None, place: TOP, hash: root, is_code: false, above: 0 }]
+    h.left = [Want { owner: .None, place: TOP, hash: root, is_code: false, above: 0, here: 0 }]
     h.missing = []
     h.asked = 0
+    h.round += 1
+    h.here = std.Map.new()
 }
 
 /// Whether all of the state is right
-fn Heal.is_done(h: Heal) -> bool { h.left.is_empty() && h.missing.is_empty() && h.asked == 0 }
+fn Heal.is_done(h: Heal) -> bool { h.left.is_empty() && h.missing.is_empty() && h.asked == 0 && h.out == 0 }
 
-/// Looks for some of what is wanted, and says whether that was of any use.
-fn Heal.look(mut h: Heal, most: u64) -> bool needs { Stock } fails { Trouble } {
-    let count: u64 = 0
-    while count < most && h.missing.len() < MOST_MISSING {
-        let .Some(it) = h.left.try_pop() else { break }
-        count += 1
-        if it.is_code {
-            if Stock.has_code(it.hash)? { h.close(it.above) } else { h.missing.push(it) }
-            continue
-        }
-        if Stock.node(it.owner, it.place)? is .Some(bytes) && evm.keccak(bytes) == it.hash {
+/// Something for another task to look at, if there is anything now. All of `tasks` should get some of it.
+fn Heal.next_peek(mut h: Heal, tasks: u64) -> Option<Peek> {
+    if h.left.is_empty() || h.missing.len() >= MOST_MISSING { return .None }
+    let count = std.num.min(h.left.len() / tasks + 1, PEEKED_AT_ONCE)
+    let wants: Vec<Want> = []
+    while wants.len() < count && h.left.try_pop() is .Some(it) { wants.push(it) }
+    h.out += 1
+    .Some(Peek { wants, round: h.round })
+}
+
+/// Another task can do this.
+pub fn Peek.look(move p: Peek) -> Peeked needs { Stock } fails { Trouble } {
+    let found: Vec<(bool, Option<Vec<u8>>)> = []
+    for it in p.wants {
+        if it.is_code { found.push((Stock.has_code(it.hash)?, .None)); continue }
+        let node = Stock.node(it.owner, it.place)?
+        let is_right = if node is .Some(bytes) { evm.keccak(bytes) == it.hash } else { false }
+        found.push((is_right, if is_right { .None } else { move node }))
+    }
+    Peeked { peek: move p, found: move found }
+}
+
+/// Takes what another task has found.
+fn Heal.take_peeked(mut h: Heal, move p: Peeked) needs { Stock } fails { Trouble } {
+    h.out -= 1
+    if p.peek.round != h.round { return }
+    let Peeked { peek, found } = move p
+    let i: u64 = 0
+    for (is_right, node) in move found {
+        let it = peek.wants[i]
+        i += 1
+        if is_right {
             h.close(it.above)
-        } else if h.spare.get_cloned(it.hash) is .Some(bytes) {
-            h.open_node(it, bytes)?
+        } else if !it.is_code && h.spare.get_cloned(it.hash) is .Some(bytes) {
+            h.open_node(it, bytes, node)?
         } else {
+            if move node is .Some(bytes) {
+                h.last_id += 1
+                it.here = h.last_id
+                h.here.insert(it.here, move bytes)
+            }
             h.missing.push(it)
         }
     }
     h.draft.write()?
-    count > 0
 }
 
 /// Up to so many nodes to ask one other node for, or codes. Each has to come back to `take` or `give_back`.
@@ -110,52 +154,60 @@ fn Heal.take(mut h: Heal, it: Want, bytes: Vec<u8>) needs { Stock } fails { Trou
         h.close(it.above)
         return
     }
-    h.open_node(it, bytes)?
+    h.open_node(it, bytes, h.here.remove(it.here))?
     h.draft.write_if_long()?
 }
 
-/// Whether something belongs to one of these keys, that is a node or a leaf of the shape
-priv fn touches(s: mpt.Shape, from: uint.U256, to: uint.U256) -> bool {
-    s.named.any({ it => it.place.key.le(to) && it.place.last().ge(from) }) || s.leaves.any({ it => it.key.le(to) && it.key.ge(from) })
-}
+/// Whether there are nodes with hashes of their own that lead to one of these keys
+priv fn leads_to(s: mpt.Shape, from: uint.U256, to: uint.U256) -> bool { s.named.any({ it => it.place.key.le(to) && it.place.last().ge(from) }) }
 
 priv fn shape_of(place: mpt.Place, bytes: [u8]) -> mpt.Shape fails { Trouble } {
     mpt.read_shape(place, bytes) ?? fail Trouble { why: "a node of the state's tries isn't one" }
 }
 
-/// Makes room for a right node, and wants what is below it.
-priv fn Heal.open_node(mut h: Heal, it: Want, bytes: Vec<u8>) needs { Stock } fails { Trouble } {
+/// Makes room for a right node, and wants what is below it. `own` is what is there now. By the rule, everything below that is here and
+/// fits it. So what both have in common can stay, and nothing is there that it doesn't know of. Without it there may be anything.
+priv fn Heal.open_node(mut h: Heal, it: Want, bytes: Vec<u8>, own: Option<Vec<u8>>) needs { Stock } fails { Trouble } {
     let (owner, place) = (it.owner, it.place)
     let shape = shape_of(place, bytes)?
-    // What is here now is right by itself. So whatever it has in common with the new one can stay as it is.
-    let old: Option<mpt.Shape> = if Stock.node(owner, place)? is .Some(own) { .Some(shape_of(place, own)?) } else { .None }
-    h.draft.add(.NoNode { owner, place })
+    let old: Option<mpt.Shape> = if own is .Some(it) { .Some(shape_of(place, it)?) } else { .None }
+    if old is .Some(_) { h.draft.add(.NoNode { owner, place }) }
     for (from, to) in shape.gaps(place) {
-        if old is .Some(o) && !touches(o, from, to) { continue }
-        h.draft.clear(owner, from, to)?
+        if old is .Some(o) && !leads_to(o, from, to) {
+            for leaf in o.leaves { if leaf.key.ge(from) && leaf.key.le(to) { h.draft.clear_leaf(owner, leaf)? } }
+        } else {
+            h.draft.clear(owner, from, to)?
+        }
     }
-    for at in shape.bare { h.draft.add(.NoNode { owner, place: at }) }
+    for at in shape.bare { if old is .Some(o) && !leads_to(o, at.key, at.last()) { continue } else { h.draft.add(.NoNode { owner, place: at }) } }
     let wants: Vec<Want> = []
     for leaf in shape.leaves {
+        let was: Option<state.Record> = .None
         if old is .Some(o) {
-            if o.leaves.any({ one => one.key == leaf.key && one.value == leaf.value }) { continue }
-            if touches(o, leaf.place.key, leaf.place.last()) { h.draft.clear_nodes(owner, leaf.place.key, leaf.place.last())? }
+            if leads_to(o, leaf.place.key, leaf.place.last()) { h.draft.clear_nodes(owner, leaf.place.key, leaf.place.last())? }
+            if o.leaves.find({ one => one.key == leaf.key }) is .Some(one) {
+                if one.value == leaf.value { continue }
+                if owner is .None { was = .Some(read_account(one.value)?) }
+            }
         } else {
             h.draft.clear_nodes(owner, leaf.place.key, leaf.place.last())?
         }
         h.draft.add(.Leaf { owner, key: leaf.key, value: leaf.value.clone() })
         if owner is .Some(_) { continue }
         let r = read_account(leaf.value)?
-        if r.root == mpt.EMPTY_ROOT {
+        let (has_slots, has_code) = if was is .Some(w) { (w.root == r.root, w.code == r.code) } else { (false, false) }
+        if !has_slots && r.root == mpt.EMPTY_ROOT {
             h.draft.clear(.Some(leaf.key), uint.U256.ZERO, uint.U256.MAX)?
-        } else {
-            wants.push(Want { owner: .Some(leaf.key), place: TOP, hash: r.root, is_code: false, above: 0 })
+        } else if !has_slots {
+            wants.push(Want { owner: .Some(leaf.key), place: TOP, hash: r.root, is_code: false, above: 0, here: 0 })
         }
-        if r.code != state.NO_CODE { wants.push(Want { owner: .None, place: TOP, hash: r.code, is_code: true, above: 0 }) }
+        if !has_code && r.code != state.NO_CODE {
+            wants.push(Want { owner: .None, place: TOP, hash: r.code, is_code: true, above: 0, here: 0 })
+        }
     }
     for one in shape.named {
         if old is .Some(o) && o.named.any({ was => was == one }) { continue }
-        wants.push(Want { owner, place: one.place, hash: one.hash, is_code: false, above: 0 })
+        wants.push(Want { owner, place: one.place, hash: one.hash, is_code: false, above: 0, here: 0 })
     }
     if wants.is_empty() {
         h.draft.add(.Node { owner, place, bytes: bytes.clone() })
@@ -169,6 +221,12 @@ priv fn Heal.open_node(mut h: Heal, it: Want, bytes: Vec<u8>) needs { Stock } fa
         h.left.push(want)
     }
     h.open.insert(h.last_id, Open { owner, place, hash: it.hash, bytes: bytes.clone(), missing: wants.len(), above: it.above })
+}
+
+/// Takes out a leaf that belonged to a node, and the slots of its account.
+priv fn Draft.clear_leaf(mut d: Draft, owner: Option<uint.U256>, leaf: mpt.LeafAt) needs { Stock } fails { Trouble } {
+    if owner is .None && read_account(leaf.value)?.root != mpt.EMPTY_ROOT { d.clear(.Some(leaf.key), uint.U256.ZERO, uint.U256.MAX)? }
+    d.add(.NoLeaf { owner, key: leaf.key })
 }
 
 /// One thing less is wrong below this node, and so on up.

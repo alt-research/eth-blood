@@ -52,8 +52,6 @@ pub struct Sync {
 
 /// How many nodes one question asks for, and codes
 priv const NODES_AT_ONCE: u64 = 384
-/// How many places are looked at in one step
-priv const LOOKED_AT_ONCE: u64 = 1024
 /// How many runs may wait for the disk, or be on their way there
 priv const MOST_RUNS: u64 = 2
 /// If everything waits for one answer and it hasn't come after so many milliseconds, somebody else is asked as well.
@@ -140,10 +138,6 @@ pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble,
         }
         .Heal => {
             let .Some(target) = s.target else { return false }
-            if s.heal.look(LOOKED_AT_ONCE)? {
-                s.moved = now
-                return true
-            }
             if !s.heal.is_done() { return false }
             s.look = Look.new(target.root, s.secret)
             s.go_to(.Look, now)?
@@ -161,17 +155,18 @@ priv fn Sync.go_to(mut s: Sync, phase: Phase, now: u64) needs { Stock } fails { 
 }
 
 /// Work that another task can do beside the sync: `run` does it, and what comes of it goes to `Sync.take_done`.
-pub enum Job { Put(Run), Read(Glance) }
+pub enum Job { Put(Run), Peek(Peek), Read(Glance) }
 
-pub enum Done { IsIn, Seen(Seen), Trouble(str), Wrong(str) }
+pub enum Done { IsIn, Peeked(Peeked), Seen(Seen), Trouble(str), Wrong(str) }
 
-pub fn Job.run(j: Job) -> Done needs { Stock } {
+pub fn Job.run(move j: Job) -> Done needs { Stock } {
     try {
-        match j {
+        match move j {
             .Put(run) => {
                 Stock.add(run)?
                 Done.IsIn
             }
+            .Peek(it) => Done.Peeked(Peek.look(move it)?)
             .Read(it) => Done.Seen(it.read()?)
         }
     } catch { Trouble { why } => Done.Trouble(why), Wrong { why } => Done.Wrong(why) }
@@ -179,32 +174,36 @@ pub fn Job.run(j: Job) -> Done needs { Stock } {
 
 /// The next job, if there is one now. Of the runs for the disk only one is given out at a time, since they have to go there in order.
 pub fn Sync.next_job(mut s: Sync) -> Option<Job> {
+    if s.phase == .Heal && s.heal.out < s.helpers && s.heal.next_peek(s.helpers) is .Some(it) { return .Some(.Peek(move it)) }
     if s.phase == .Look && s.look.out < s.helpers && s.look.next() is .Some(it) { return .Some(.Read(move it)) }
     if s.is_run_out || s.build.ready.is_empty() { return .None }
     s.is_run_out = true
     .Some(.Put(s.build.ready.remove(0) ?? return .None))
 }
 
-pub fn Sync.take_done(mut s: Sync, move it: Done, now: u64) fails { Trouble, Wrong } {
+pub fn Sync.take_done(mut s: Sync, move it: Done, now: u64) needs { Stock } fails { Trouble, Wrong } {
     s.moved = now
     match move it {
         .IsIn => s.is_run_out = false
+        .Peeked(it) => s.heal.take_peeked(move it)?
         .Seen(seen) => if s.look.take(move seen)? { s.phase = .Over }
         .Trouble(why) => fail Trouble { why }
         .Wrong(why) => fail Wrong { why }
     }
 }
 
-/// Does jobs until there are no more, or until one goes wrong, as a task of its own.
-pub fn do_jobs(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { Stock } {
+/// Does jobs until there are no more, or until one goes wrong, as a task of its own. After each of them it calls `ring`.
+pub fn do_jobs(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, ring: || -> ()) needs { Stock } {
     loop {
         let job = jobs.recv() ?? break
-        if done.send(job.run()) is .Err(_) { break }
+        if done.send(Job.run(move job)) is .Err(_) { break }
+        ring()
     }
 }
 
 /// Hands jobs to such tasks, and takes what they have done. The channel for jobs has to have room for one more than there are helpers.
-pub fn Sync.pass_jobs(mut s: Sync, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, now: u64) fails { Trouble, Wrong } {
+pub fn Sync.pass_jobs(mut s: Sync, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, now: u64)
+    needs { Stock } fails { Trouble, Wrong } {
     while move done.try_recv() is .Ok(it) { s.take_done(move it, now)? }
     while s.next_job() is .Some(job) { if jobs.try_send(move job) is .Err(_) { fail Trouble { why: "nobody does the jobs any more" } } }
 }
