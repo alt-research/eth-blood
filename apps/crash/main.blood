@@ -1,0 +1,140 @@
+/// `crash write FOLDER SEED`: goes on with the blocks of this seed, and prints the number of each that is on the disk.
+/// `crash check FOLDER SEED NUMBER`: opens the store again. It has to have the state after block NUMBER or a later one.
+namespace crash
+
+@overflow(wrap)
+fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+fn small(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+fn hash_of(number: u64) -> uint.U256 { small(0x1_0000_0000 + number) }
+
+/// What block `number` does to a world
+fn do_block(mut w: evm.World, seed: u64, number: u64) {
+    let at_random = seed * 1_000_003 + number
+    for _ in 0..1 + next(mut at_random) % 120 {
+        let at = w.find(small(1000 + next(mut at_random) % 3000))
+        w.set_balance(at, small(1 + next(mut at_random)))
+        w.set_nonce(at, w.accounts[at].nonce + 1)
+        for _ in 0..next(mut at_random) % 8 {
+            let slot = w.find_slot(at, small(next(mut at_random) % 200))
+            w.set_slot(slot, if next(mut at_random) % 3 == 0 { uint.U256.ZERO } else { small(next(mut at_random)) })
+        }
+    }
+    w.settle()
+}
+
+/// The bytes of a header that says no more than the store wants to know
+fn header(parent: uint.U256, root: uint.U256, number: u64) -> Vec<u8> {
+    let fields: Vec<u8> = []
+    evm.push_word(mut fields, parent)
+    evm.push_word(mut fields, uint.U256.ZERO)
+    evm.push_bytes(mut fields, evm.address_bytes(uint.U256.ZERO))
+    evm.push_word(mut fields, root)
+    for _ in 0..2 { evm.push_word(mut fields, uint.U256.ZERO) }
+    evm.push_bytes(mut fields, Vec.zeroed_u8(256))
+    evm.push_number(mut fields, uint.U256.ZERO)
+    evm.push_number(mut fields, small(number))
+    for _ in 0..4 { evm.push_number(mut fields, uint.U256.ZERO) }
+    evm.push_word(mut fields, uint.U256.ZERO)
+    evm.push_bytes(mut fields, Vec.zeroed_u8(8))
+    evm.push_number(mut fields, uint.U256.ZERO)
+    evm.push_word(mut fields, uint.U256.ZERO)
+    for _ in 0..2 { evm.push_number(mut fields, uint.U256.ZERO) }
+    for _ in 0..2 { evm.push_word(mut fields, uint.U256.ZERO) }
+    evm.as_list(fields)
+}
+
+/// Small tables, so that the store writes and joins them all the time
+const TIGHT: kv.Config = kv.Config {
+    memtable_bytes: 262_144, l0_trigger: 2, l1_max_bytes: 1_048_576, level_ratio: 4, target_file_bytes: 262_144,
+}
+
+fn root_of(w: evm.World) -> uint.U256 {
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    evm.state_root(codes, w)
+}
+
+/// The world after the blocks up to `number`
+fn world_after(seed: u64, number: u64) -> evm.World {
+    let w = evm.World.new(std.crypto.SipKey.from_bytes([1; 16]))
+    for i in 0..number + 1 { do_block(mut w, seed, i) }
+    w
+}
+
+fn write(dir: str, seed: u64) needs { std.sys.Fs, std.sys.Stdio }
+    fails { kv.Error, store.Broken, store.OtherRoot, state.NotLoaded, std.sys.IoError } {
+    let s = store.Store.open(dir, TIGHT)?
+    defer s.close_quiet()
+    let number = if s.is_new() { 0 } else { s.head().number + 1 }
+    let world = if number == 0 { evm.World.new(std.crypto.SipKey.from_bytes([1; 16])) } else { world_after(seed, number - 1) }
+    loop {
+        do_block(mut world, seed, number)
+        let root = root_of(world)
+        let part = state.Part.new([3; 32])
+        let changes = loop {
+            let w = part.start()
+            do_block(mut w, seed, number)
+            let is_wrong = false
+            for want in part.unloaded(w) {
+                if want.slot is .Some(key) {
+                    if part.give_slot(want.address, key, s.slot(want.address, key)?) { is_wrong = true }
+                } else if part.give_account(want.address, s.account(want.address)?, []) {
+                    is_wrong = true
+                }
+            }
+            if !is_wrong { break part.changes(w)? }
+        }
+        let own = header(if number == 0 { uint.U256.ZERO } else { hash_of(number - 1) }, root, number)
+        s.put(move changes, store.Next { hash: hash_of(number), number, root, header: own.clone(), block: move own })?
+        std.sys.Stdio.write_out("$number\n")?
+        // Now and then the last blocks are taken back and put on again.
+        if number % 9 == 8 {
+            for _ in 0..3 { s.back()? }
+            for i in 0..3 { s.again(hash_of(number - 2 + i))? }
+        }
+        number += 1
+    }
+}
+
+/// Gives what is wrong, or nothing if all is right.
+fn check(dir: str, seed: u64, number: u64) -> Option<str> needs { std.sys.Fs, std.sys.Stdio }
+    fails { kv.Error, store.Broken, std.sys.IoError } {
+    let s = store.Store.open(dir, TIGHT)?
+    defer s.close_quiet()
+    if s.is_new() { return if number > 0 { .Some("no state") } else { .None } }
+    let head = s.head()
+    // Three blocks at most were taken back on purpose.
+    if head.number + 3 < number { return .Some("block ${head.number}, though $number was there") }
+    if root_of(world_after(seed, head.number)) != head.root { return .Some("the root isn't that of block ${head.number}") }
+    if s.examine()? is .Some(what) { return .Some(what.clone()) }
+    std.sys.Stdio.write_out("sound: block ${head.number}, put aside ${s.put_aside}\n")?
+    .None
+}
+
+fn decimal(s: str) -> u64 {
+    let x: u64 = 0
+    for c in std.bytes.of_str(s) { x = 10 * x + (c - 0x30).to_u64() }
+    x
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process }
+    fails { kv.Error, store.Broken, store.OtherRoot, state.NotLoaded, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "write" { write(args[1], decimal(args[2]))?; return 0 }
+    if args.len() == 4 && args[0] == "check" {
+        if check(args[1], decimal(args[2]), decimal(args[3]))? is .Some(what) {
+            std.sys.Stdio.write_out("BAD $what\n")?
+            return 1
+        }
+        return 0
+    }
+    std.sys.Stdio.write_out("usage: crash write FOLDER SEED | crash check FOLDER SEED NUMBER\n")?
+    2
+}
