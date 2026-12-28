@@ -11,6 +11,8 @@ pub struct Attributes {
     /// The gas limit to go to, as far as one block may
     pub gas_limit: u64
     pub extra: Vec<u8>
+    /// The number of its slot, which counts only since Amsterdam
+    pub slot: u64 = 0
 }
 
 pub struct Built {
@@ -74,6 +76,10 @@ pub fn encode_header(h: evm.Header) -> Vec<u8> {
     evm.push_number(mut out, uint.U256.from_u64(h.excess_blob_gas))
     evm.push_word(mut out, h.beacon_root)
     evm.push_word(mut out, h.requests_hash)
+    if h.access_list_hash is .Some(hash) && h.slot is .Some(slot) {
+        evm.push_word(mut out, hash)
+        evm.push_number(mut out, uint.U256.from_u64(slot))
+    }
     evm.as_list(out)
 }
 
@@ -96,17 +102,17 @@ priv fn next_gas_limit(parent: u64, goal: u64) -> u64 {
 /// A transaction that went into the block, by its place in the list, with what it offered for a unit of gas
 priv struct Taken { place: u64, max_fee: uint.U256, max_tip: uint.U256 }
 
-/// Runs a block with as many of these transactions as may go into it and have room. `taken` gets those that did.
+/// Runs a block with as many of these transactions as may go into it and have room, but `most` at most. `taken` gets those that did.
 priv fn fill_block(
     mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, header: evm.Header,
-    withdrawals: Vec<evm.Withdrawal>, transactions: Vec<Vec<u8>>, room: u64, mut taken: Vec<Taken>,
+    withdrawals: Vec<evm.Withdrawal>, transactions: Vec<Vec<u8>>, room: u64, most: u64, mut taken: Vec<Taken>,
     recovering: |uint.U256, bool, uint.U256, uint.U256| -> Option<uint.U256>, read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
 ) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, evm.Halted, Invalid, NotChecked } {
     let run = Run.begin(mut m, mut codes, mut w, rules, header, read)?
     let bytes: u64 = 0
     for i in 0..transactions.len() {
         // There can be many more than have room, and to find out who sent one takes long.
-        if run.is_full() { break }
+        if run.is_full() || taken.len() == most { break }
         let size = size_in_block(transactions[i])
         if bytes + size > room { continue }
         let tx = try { evm.read_transaction_by(transactions[i], recovering)? } catch { _ => continue }
@@ -116,7 +122,7 @@ priv fn fill_block(
             leave(mut w)
             continue
         }
-        run.take(mut w, tx, kind_of(transactions[i]), move done)
+        run.take(codes, mut w, tx, kind_of(transactions[i]), move done)
         taken.push(Taken { place: i, max_fee: tx.max_fee, max_tip: tx.max_tip })
         bytes += size
     }
@@ -154,22 +160,37 @@ pub fn Chain.build_by(
         timestamp: attributes.timestamp, extra: attributes.extra.clone(), random: attributes.random,
         nonce: uint.U256.ZERO, base_fee, withdrawals_root: uint.U256.ZERO, blob_gas_used: 0, excess_blob_gas: excess,
         beacon_root: attributes.beacon_root, requests_hash: uint.U256.ZERO, hash: uint.U256.ZERO,
+        access_list_hash: if schedule.fork == .Osaka { .None } else { .Some(uint.U256.ZERO) },
+        slot: if schedule.fork == .Osaka { .None } else { .Some(attributes.slot) },
     }
 
     let room = room_for_transactions(header, attributes.withdrawals)
-    let w = c.new_world()
-    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    let changes = state.Changes { accounts: [], codes: [] }
     let taken: Vec<Taken> = []
-    let out = try {
-        fill_block(mut c.machine, mut codes, mut w, rules, header, attributes.withdrawals, transactions, room, mut taken, recovering) {
-            mut v, mut own, want => s.give(mut v, mut own, want)?
-        }?
-    } catch {
-        evm.NotGiven { want } => fail NotChecked.State { want }
-        evm.Halted { } => fail NotChecked.Stopped
-        e => fail e
+    let most = std.u64.MAX
+    let out = loop {
+        let w = c.new_world()
+        let codes: Vec<evm.Code> = [evm.Code.empty()]
+        taken.clear()
+        let out = try {
+            fill_block(mut c.machine, mut codes, mut w, rules, header, attributes.withdrawals, transactions, room, most, mut taken, recovering) {
+                mut v, mut own, want => s.give(mut v, mut own, want)?
+            }?
+        } catch {
+            evm.NotGiven { want } => fail NotChecked.State { want }
+            evm.Halted { } => fail NotChecked.Stopped
+            e => fail e
+        }
+        // Transactions pay more for each account and slot than the access list needs of the block's gas, but withdrawals and the
+        // protocol's calls pay nothing. So only a block with hardly any gas can get a list that is too long.
+        let count = if out.accesses is .Some(it) { it.count } else { 0 }
+        if count <= evm.access_list.most_items(header.gas_limit) {
+            changes = state.changes_of(w, codes)
+            break move out
+        }
+        if taken.is_empty() { fail Invalid { why: .AccessListTooLong } }
+        most = taken.len() / 2
     }
-    let changes = state.changes_of(w, codes)
 
     let sent: Vec<Vec<u8>> = []
     let items: Vec<u8> = []
@@ -202,6 +223,7 @@ pub fn Chain.build_by(
     header.bloom = out.bloom.clone()
     header.gas_used = out.gas_used
     header.blob_gas_used = out.blob_gas_used
+    if out.accesses is .Some(it) { header.access_list_hash = .Some(evm.keccak(it.bytes)) }
     let block = encode_header(header)
     header.hash = evm.keccak(block)
     block.append_copy(evm.as_list(items))

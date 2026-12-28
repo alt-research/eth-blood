@@ -1,0 +1,73 @@
+/// Tests of transactions alone: whether one can be valid at all, and what it costs before anything runs
+namespace ethtest
+
+/// The names for bytes that are no transaction. The tests of transactions name the field, which the client doesn't tell.
+priv fn refused_fields() -> Refused {
+    let names: Vec<str> = []
+    for field in ["SIGNATURE_R", "SIGNATURE_S", "DATA", "GASLIMIT", "NONCE", "TO", "HEADER", "VALUE"] {
+        names.push("TransactionException.RLP_INVALID_$field")
+    }
+    for field in ["GASLIMIT", "GASPRICE", "VALUE", "NONCE", "R", "S", "V", "DATA_SIZE", "NONCE_SIZE"] {
+        names.push("TransactionException.RLP_LEADING_ZEROS_$field")
+    }
+    let others = [
+        "RLP_TOO_FEW_ELEMENTS", "RLP_TOO_MANY_ELEMENTS", "RLP_ERROR_EOF", "RLP_ERROR_SIZE", "RLP_ERROR_SIZE_LEADING_ZEROS",
+        "NONCE_OVERFLOW", "VALUE_OVERFLOW", "ADDRESS_TOO_SHORT", "ADDRESS_TOO_LONG", "TYPE_NOT_SUPPORTED",
+        "TYPE_4_INVALID_AUTHORIZATION_FORMAT", "TYPE_4_INVALID_AUTHORITY_SIGNATURE",
+    ]
+    for name in others { names.push("TransactionException.$name") }
+    Refused { says: "NotRlp", names: move names }
+}
+
+/// Runs such a test for each of its forks. There is no block and no state, so whatever a transaction could ask of them is there.
+fn run_transaction(it: std.json.Cursor, mut notes: Vec<str>) -> Verdict needs { evm.Curves } fails { std.json.Bad, BadTest } {
+    let forks = it.field("result")?
+    let many: u64 = 0
+    while forks.next_field()? is .Some(fork) {
+        let name = fork.key_str()?
+        let .Some(network) = load_network(it, name)? else { continue }
+        many += 1
+        if judge_transaction(it, fork.value, network.phases[0].schedule, mut notes)? is .Some(what) { return .Failed("$name: $what") }
+    }
+    if many == 0 { .Skipped("a transaction of other forks") } else { .Passed }
+}
+
+priv fn judge_transaction(it: std.json.Cursor, want: std.json.Cursor, schedule: evm.Schedule, mut notes: Vec<str>) -> Option<str>
+    needs { evm.Curves } fails { std.json.Bad, BadTest } {
+    let expected = want.opt_str("exception")?
+    let raw = bytes_at(it, "txbytes")?
+    let refused: Option<Refused> = .None
+    try {
+        let tx = evm.read_transaction(raw)?
+        let env = evm.Env {
+            chain_id: 1, coinbase: uint.U256.ZERO, gas_limit: std.u64.MAX / 2, number: 1, timestamp: 1, random: uint.U256.ZERO,
+            base_fee: uint.U256.ZERO, blob_base_fee: uint.U256.ZERO, blob_limit: 1000, block_hashes: [], blobs: [], fork: schedule.fork,
+        }
+        let w = evm.World.whole(std.crypto.SipKey.from_bytes([0x5a; 16]))
+        let sender = w.find(tx.sender)
+        w.set_nonce(sender, tx.nonce)
+        w.set_balance(sender, uint.U256.MAX)
+        w.settle()
+        w.next_transaction()
+        let codes: Vec<evm.Code> = [evm.Code.empty()]
+        let m = evm.Machine.new()
+        match m.transact(mut codes, mut env, evm.Used { }, mut w, tx, evm.nobody)? {
+            .Err(why) => { refused = .Some(refused_transaction(why)) }
+            .Ok(_) => if expected is .None {
+                let gas = number_at(want, "intrinsicGas")?
+                let mine = evm.base_costs(tx, schedule.fork).0
+                if mine != gas { return .Some("it costs $mine before anything runs, not $gas") }
+                if tx.sender != word_at(want, "sender")? { return .Some("it is from ${hex(tx.sender)}") }
+                if evm.keccak(raw) != word_at(want, "hash")? { return .Some("it has another hash") }
+            }
+        }
+    } catch {
+        evm.NotRlp { } => { refused = .Some(refused_fields()) }
+        evm.BadSignature { } => { refused = .Some(refused_signature()) }
+        evm.NotGiven { want } => return .Some("nobody gave $want")
+        evm.Halted { } => return .Some("somebody has stopped the run")
+        _ => ?
+    }
+    if refused is .Some(why) { notes.push("refused: ${why.says}") }
+    compare(expected, refused)
+}

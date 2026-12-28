@@ -5,13 +5,12 @@
 #
 # FIXTURES is the folder `fixtures` of a release of the execution-specs, and MAINNET one with blocks of the main network
 # and their witnesses, as `ethtest` reads them. It checks and builds everything, and then runs the tests of states, of
-# blocks, and with payloads for Osaka, BPO1 and BPO2
+# blocks, with payloads, and of transactions alone for all forks from Osaka to Amsterdam
 #
 #   - all of them on the EVM alone,
 #   - all of them through the client's import, with the database's files in memory,
 #   - a part of them with these files on the disk,
-#   - those of Osaka with choices of the head and with payloads through the Engine API, and the change to Amsterdam,
-#   - those of Amsterdam in parts, without running any transaction,
+#   - those with choices of the head, and those with payloads for the rules of Osaka and of Amsterdam, through the Engine API,
 #   - how much one value takes from the disk, on a state of a million slots that isn't in memory,
 #   - chains with branches, given to the program in a random order, with kills and changed files on the way,
 #
@@ -19,7 +18,7 @@
 # does the order of the chains. PART=K/N chooses another part and SEED=N another order, THREADS says how many run at once
 # (16), and OUT where programs and results go (out/check). With RATTLE=PROGRAM, eth-rattle's client, there are new chains too.
 set -eu
-[ $# -ge 1 ] || { sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,19s/^# \{0,1\}//p' "$0"; exit 2; }
 fixtures=$1
 mainnet=${2:-}
 cd "$(dirname "$0")/.."
@@ -57,10 +56,11 @@ for app in ethtest enginetest ethblood bigstate; do step "build-$app" blood buil
 [ -z "$failed" ] || { wait $checking || true; exit 1; }
 
 folders=
-for form in state_tests blockchain_tests blockchain_tests_engine blockchain_tests_sync; do
+for form in state_tests blockchain_tests blockchain_tests_engine blockchain_tests_sync transaction_tests; do
     for fork in osaka bpo1 bpo2 osakatobpo1attime15k bpo1tobpo2attime15k; do
         [ ! -d "$fixtures/$form/for_$fork" ] || folders="$folders $fixtures/$form/for_$fork"
     done
+    for folder in "$fixtures/$form"/for_*amsterdam*; do [ ! -d "$folder" ] || folders="$folders $folder"; done
 done
 [ -n "$folders" ] || { echo "no tests in $fixtures" >&2; exit 2; }
 commit=$(git rev-parse HEAD 2> /dev/null || cat .commit 2> /dev/null || date +%j)
@@ -71,10 +71,9 @@ SEED=${SEED:-$((some % 100000))}
 step evm "$out/ethtest" --through evm --threads "$threads" $folders
 step client "$out/ethtest" --through client --threads "$threads" $folders
 step disk "$out/ethtest" --through disk --part "$PART" --threads "$threads" --dir "$out" $folders
-step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for_osaka"
-step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka"
-step engine-amsterdam "$out/enginetest" "$fixtures/blockchain_tests_engine/for_bpo2toamsterdamattime15k"
-step amsterdam "$out/ethtest" --through parts --threads "$threads" "$fixtures/blockchain_tests_engine/for_amsterdam"
+step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for_osaka" "$fixtures"/blockchain_tests_engine_reorg/for_*amsterdam*
+step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka" "$fixtures/blockchain_tests_engine/for_amsterdam/amsterdam" \
+    "$fixtures"/blockchain_tests_engine/for_*amsterdam*15k
 step disk-reads python3 -I tools/disk-reads.py "$out/bigstate" --folder "$out"
 chains() { python3 -I tools/random-chains.py "$@" --kills 4 --damage 5 --at-once "$(((threads + 1) / 2))" --folder "$out/chains"; }
 rm -rf "$out/chains"

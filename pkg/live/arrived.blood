@@ -4,7 +4,7 @@ namespace live
 /// Reads a transaction and finds out who sent it. What takes longer comes later, when it's clear that the sender could pay for it: the proofs
 /// of its blobs, and who has signed its authorizations.
 fn read_new(
-    sent_bytes: [u8], network: rpc.Network, gas_limit: u64, signers: std.sync.Shared<senders.Table>, mut found: senders.Found,
+    sent_bytes: [u8], network: rpc.Network, fork: evm.Fork, gas_limit: u64, signers: std.sync.Shared<senders.Table>, mut found: senders.Found,
 ) -> Waiting fails { rpc.Refused } {
     if sent_bytes.is_empty() { fail no("typed transaction too short") }
     let blobs: Vec<Blob> = []
@@ -29,17 +29,26 @@ fn read_new(
     if sent.max_fee.lt(tip) {
         fail no("max priority fee per gas higher than max fee per gas: maxPriorityFeePerGas: $tip, maxFeePerGas: ${sent.max_fee}")
     }
-    if sent.gas > rpc.TRANSACTION_GAS { fail no("transaction gas limit too high (cap: ${rpc.TRANSACTION_GAS}, tx: ${sent.gas})") }
+    // Since Amsterdam only what comes before the first step has that limit, since gas for new state may come on top.
+    if fork == .Osaka && sent.gas > rpc.TRANSACTION_GAS { fail no("transaction gas limit too high (cap: ${rpc.TRANSACTION_GAS}, tx: ${sent.gas})") }
     if sent.gas > gas_limit { fail no("exceeds block gas limit") }
-    if sent.to is .None && sent.input.len() > 49152 { fail no("max initcode size exceeded: code size ${sent.input.len()}, limit 49152") }
+    // Since Amsterdam the limit is 131,072, and no transaction that comes here is longer.
+    if fork == .Osaka && sent.to is .None && sent.input.len() > 49152 { fail no("max initcode size exceeded: code size ${sent.input.len()}, limit 49152") }
     if sent.nonce == std.u64.MAX { fail no("nonce has max value") }
     if sent.authorizations is .Some(list) {
         if list.is_empty() { fail no("set code tx must have at least one authorization tuple") }
         if sent.to is .None { fail no("a transaction with authorizations can't create a contract") }
     }
-    let (base, floor) = evm.base_costs(for_costs(sent, sender), .Osaka)
-    if sent.gas < base { fail never("intrinsic gas too low: gas ${sent.gas}, minimum needed $base") }
+    let tx = for_costs(sent, sender)
+    let (base, floor) = evm.base_costs(tx, fork)
+    if sent.gas < base {
+        let why = "intrinsic gas too low: gas ${sent.gas}, minimum needed $base"
+        // Around the change of a fork, whoever sent it may go by the other rules.
+        let (other, _) = evm.base_costs(tx, if fork == .Osaka { .Amsterdam } else { .Osaka })
+        fail if sent.gas < other { never(why) } else { no(why) }
+    }
     if sent.gas < floor { fail no("insufficient gas for floor data gas cost: gas ${sent.gas}, minimum needed $floor") }
+    if base > rpc.TRANSACTION_GAS || floor > rpc.TRANSACTION_GAS { fail no("a transaction may not cost more than ${rpc.TRANSACTION_GAS} gas before it runs") }
     let max_blob_fee = sent.max_blob_fee ?? uint.U256.ZERO
     if raw[0] == 3 {
         if sent.to is .None { fail no("a transaction with blobs can't create a contract") }

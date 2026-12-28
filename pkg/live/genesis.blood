@@ -82,7 +82,6 @@ pub fn read_network(config: std.json.Value) -> rpc.Network fails { BadGenesis } 
         if it.1 == rpc.NEVER { continue }
         n.blobs.push(rpc.Blobs { from: it.1, schedule: schedule_in(config, it.0)? ?? it.2 })
     }
-    // Amsterdam changes nothing about blobs, unless the file says so.
     if n.amsterdam != rpc.NEVER && schedule_in(config, "amsterdam")? is .Some(schedule) {
         n.blobs.push(rpc.Blobs { from: n.amsterdam, schedule })
     }
@@ -92,6 +91,14 @@ pub fn read_network(config: std.json.Value) -> rpc.Network fails { BadGenesis } 
         n.blobs.push(rpc.Blobs { from, schedule: schedule_in(config, name)? ?? fail bad("no blobSchedule for $name") })
     }
     n.blobs.sort_by { x, y => x.from.cmp(y.from) }
+    if n.amsterdam != rpc.NEVER {
+        // It changes nothing about blobs, unless the file says so. But all blocks from then on have its other rules.
+        let schedule = n.schedule_at(n.amsterdam) ?? fail bad("no blobSchedule for Amsterdam")
+        let later: Vec<rpc.Blobs> = [rpc.Blobs { from: n.amsterdam, schedule }]
+        for it in n.blobs { if it.from > n.amsterdam { later.push(it) } }
+        n.blobs.retain { it => it.from < n.amsterdam }
+        for it in later { n.blobs.push(rpc.Blobs { from: it.from, schedule: evm.Schedule { fork: .Amsterdam, ..it.schedule } }) }
+    }
     for name in OLD_FORKS {
         let block = u64_in(config, "${name}Block", rpc.NEVER)?
         if block != rpc.NEVER { n.old_forks.push(block) }
@@ -159,11 +166,12 @@ priv fn root_of(changes: state.Changes) -> uint.U256 {
     accounts.finish()
 }
 
-/// Reads such a file. Only a network that begins with Osaka can be run from its first block on, since the EVM has no rules before.
+/// Reads such a file. Only a network that begins with Osaka or Amsterdam can be run from its first block on, since the EVM has no rules
+/// before.
 pub fn read_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fails { BadGenesis } {
     let (network, first) = read_any_genesis(text, secret)?
     let time = (rpc.read_header(first.header) ?? fail bad("the first header isn't one")).timestamp
-    if network.fork_at(time) != .Osaka { fail bad("this client can only run networks that begin with Osaka") }
+    if network.fork_at(time) < .Osaka { fail bad("this client can only run networks that begin with Osaka or Amsterdam") }
     if network.schedule_at(time) is .None { fail bad("no blobSchedule for the first block") }
     (move network, move first)
 }
@@ -176,6 +184,7 @@ pub fn read_any_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fa
     let timestamp = u64_in(v, "timestamp", 0)?
     // Older headers are shorter.
     let (is_shanghai, is_cancun, is_prague) = (timestamp >= network.shanghai, timestamp >= network.cancun, timestamp >= network.prague)
+    let is_amsterdam = network.fork_at(timestamp) == .Amsterdam
     let is_london = is_shanghai || u64_in(config, "londonBlock", rpc.NEVER)? == 0
     let codes: Vec<evm.Code> = [evm.Code.empty()]
     let world = read_accounts(member_in(v, "alloc") ?? fail bad("no alloc"), mut codes, secret)?
@@ -196,7 +205,8 @@ pub fn read_any_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fa
         excess_blob_gas: if is_cancun { .Some(u64_in(v, "excessBlobGas", 0)?) } else { .None },
         beacon_root: if is_cancun { .Some(number_in(v, "parentBeaconBlockRoot")? ?? uint.U256.ZERO) } else { .None },
         requests_hash: if is_prague { .Some(rpc.hash_requests([])) } else { .None },
-        access_list_hash: .None, slot: .None,
+        access_list_hash: if is_amsterdam { .Some(evm.access_list.AccessList { accounts: [] }.hash()) } else { .None },
+        slot: if is_amsterdam { .Some(u64_in(v, "slotNumber", 0)?) } else { .None },
     }
     (move network, First { number, header: header.encode(), world: move world, codes: move codes, has_empty })
 }
@@ -218,7 +228,23 @@ test "blobs in a genesis file with Amsterdam" {
     for (time, plain, own) in [(9u64, 9u64, 9u64), (14, 15, 15), (15, 15, 4), (20, 21, 21), (30, 3, 3)] {
         assert (n.schedule_at(time) ?? evm.OSAKA).most == plain && (m.schedule_at(time) ?? evm.OSAKA).most == own
     }
-    assert n.fork_at(14) == .Osaka && n.fork_at(15) == .Amsterdam && !n.builds_amsterdam
+    assert n.fork_at(14) == .Osaka && n.fork_at(15) == .Amsterdam
+    for (time, fork) in [(14u64, evm.Fork.Osaka), (15, .Amsterdam), (20, .Amsterdam), (30, .Amsterdam)] {
+        assert (n.schedule_at(time) ?? evm.OSAKA).fork == fork && (m.schedule_at(time) ?? evm.OSAKA).fork == fork
+    }
+}
+
+test "the first block of a network that begins with Amsterdam" {
+    let times = "\"shanghaiTime\":0,\"cancunTime\":0,\"pragueTime\":0,\"osakaTime\":0,\"amsterdamTime\":9"
+    let text = "{\"config\":{\"chainId\":5,$times,\"blobSchedule\":{\"osaka\":{\"target\":6,\"max\":9,\"baseFeeUpdateFraction\":5007716}}},\"alloc\":{},\"gasLimit\":\"0x3938700\",\"timestamp\":\"TIME\"SLOT}"
+    // Geth takes the slot 0 if the file has none, and the hash of a list without accounts.
+    let empty = "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"
+    for (time, slot, wanted) in [("0x8", ",\"slotNumber\":\"0x7\"", Option<u64>.None), ("0x9", ",\"slotNumber\":\"0x7\"", .Some(7)), ("0x9", "", .Some(0))] {
+        let (_, first) = read_genesis(std.bytes.of_str(text.replace("TIME", time).replace("SLOT", slot)), [1; 32])?
+        let header = rpc.read_header(first.header)?
+        assert header.slot == wanted && (header.access_list_hash is .Some(_)) == (wanted is .Some(_))
+        if header.access_list_hash is .Some(hash) { assert rpc.word(hash) == empty }
+    }
 }
 
 test "the first block of a network from before all forks" {

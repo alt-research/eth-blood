@@ -18,6 +18,9 @@ priv fn number_in(v: std.json.Value, key: str) -> uint.U256 fails { Stop } {
 
 priv fn small_in(v: std.json.Value, key: str) -> u64 fails { Stop } { number_in(v, key)?.to_u64_checked() ?? fail broken(key) }
 
+/// The same for what only newer forks have
+fn has(v: std.json.Value, key: str) -> bool { rpc.member(v, key) is .Some(it) && !it.is_null() }
+
 /// The first block's header, from the names that the tests give to its fields
 priv fn read_first_header(v: std.json.Value) -> rpc.Header fails { Stop } {
     rpc.Header {
@@ -30,23 +33,25 @@ priv fn read_first_header(v: std.json.Value) -> rpc.Header fails { Stop } {
         nonce: small_in(v, "nonce")?, base_fee: .Some(number_in(v, "baseFeePerGas")?),
         withdrawals_root: .Some(number_in(v, "withdrawalsRoot")?), blob_gas_used: .Some(small_in(v, "blobGasUsed")?),
         excess_blob_gas: .Some(small_in(v, "excessBlobGas")?), beacon_root: .Some(number_in(v, "parentBeaconBlockRoot")?),
-        requests_hash: .Some(number_in(v, "requestsHash")?), access_list_hash: .None, slot: .None,
+        requests_hash: .Some(number_in(v, "requestsHash")?),
+        access_list_hash: if has(v, "blockAccessListHash") { .Some(number_in(v, "blockAccessListHash")?) } else { .None },
+        slot: if has(v, "slotNumber") { .Some(small_in(v, "slotNumber")?) } else { .None },
     }
 }
 
+/// The rules of a fork. The tests of Amsterdam have two more by names of their own, which only bring other numbers of blobs.
 priv fn schedule_of(fork: str, config: std.json.Value) -> Option<evm.Schedule> fails { Stop } {
     let known = match fork {
         "Osaka" => evm.OSAKA
         "BPO1" => evm.BPO1
-        // Amsterdam has the numbers of the fork before it.
-        "BPO2" | "Amsterdam" => evm.BPO2
+        "BPO2" => evm.BPO2
+        "Amsterdam" | "AmsterdamBPOIncrease" | "AmsterdamBPODecrease" => evm.AMSTERDAM
         _ => return .None
     }
-    // The tests may bring numbers of their own.
     if rpc.member(config, "blobSchedule") is .Some(all) && rpc.member(all, fork) is .Some(it) {
-        return .Some(evm.Schedule {
-            target: small_in(it, "target")?, most: small_in(it, "max")?, fraction: small_in(it, "baseFeeUpdateFraction")?,
-        })
+        known.target = small_in(it, "target")?
+        known.most = small_in(it, "max")?
+        known.fraction = small_in(it, "baseFeeUpdateFraction")?
     }
     .Some(known)
 }
@@ -56,14 +61,17 @@ fn network_of(name: str, config: std.json.Value) -> Option<rpc.Network> fails { 
     let n = rpc.Network { chain_id: small_in(config, "chainid")?, blobs: [] }
     let parts = name.split("AtTime")
     let forks = parts[0].split("To")
-    // A node can't begin with a block of Amsterdam, but it can come to that fork.
-    if forks.len() != parts.len() || forks.len() > 2 || forks[0] == "Amsterdam" { return .None }
-    n.blobs.push(rpc.Blobs { from: 0, schedule: schedule_of(forks[0], config)? ?? return .None })
-    if forks.len() == 2 {
-        if !parts[1].ends_with("k") { return .None }
-        let from = std.num.parse_u64(parts[1][..parts[1].len() - 1]) ?? return .None
-        n.blobs.push(rpc.Blobs { from: from * 1000, schedule: schedule_of(forks[1], config)? ?? return .None })
-        if forks[1] == "Amsterdam" { n.amsterdam = from * 1000 }
+    if forks.len() != parts.len() || forks.len() > 2 { return .None }
+    let from: u64 = 0
+    for i in 0..forks.len() {
+        if i == 1 {
+            if !parts[1].ends_with("k") { return .None }
+            from = (std.num.parse_u64(parts[1][..parts[1].len() - 1]) ?? return .None) * 1000
+        }
+        // "AmsterdamToBPOIncreaseAtTime15k" leaves out the name of the fork that only gets other numbers.
+        let fork = if i == 1 && forks[0] == "Amsterdam" { "Amsterdam${forks[1]}" } else { forks[i].clone() }
+        n.blobs.push(rpc.Blobs { from, schedule: schedule_of(fork, config)? ?? return .None })
+        if fork.starts_with("Amsterdam") && n.amsterdam == rpc.NEVER { n.amsterdam = from }
     }
     .Some(move n)
 }
@@ -185,6 +193,9 @@ fn run_row(it: std.json.Cursor, node: std.sync.Shared<std.sync.Mutex<live.Node>>
             more ?? break
         }
         let version = field(entry, "newPayloadVersion")?.as_str() ?? fail broken("newPayloadVersion")
+        let choose_head = if (entry.opt_field("forkchoiceUpdatedVersion") ?? fail broken("forkchoiceUpdatedVersion")) is .Some(v) {
+            "engine_forkchoiceUpdatedV${v.as_str() ?? "?"}"
+        } else { "engine_forkchoiceUpdatedV3" }
         let params = field(entry, "params")?
         let hash = field(params.index(0) ?? fail broken("params"), "blockHash")?.as_str() ?? fail broken("blockHash")
         let v = ask(.Engine, "engine_newPayloadV$version", raw_of(params)?)?
@@ -197,10 +208,6 @@ fn run_row(it: std.json.Cursor, node: std.sync.Shared<std.sync.Mutex<live.Node>>
         if code_of(v) != 0 { fail failed("the payload gives error ${code_of(v)}: ${message_of(v)}") }
         let status = v.get("result") ?? fail failed("no status")
         let says = text_at(status, "status")
-        if says == "SYNCING" && version == "5" {
-            check_unchecked(hash, last)?
-            fail skipped("the client can't run a block of Amsterdam")
-        }
         if says == "SYNCING" {
             let why = std.sync.Shared.with_mutex(node) { mut n => n.last_unchecked() }
             fail if why.is_empty() { failed("the payload is SYNCING") } else { skipped(why) }
@@ -213,15 +220,14 @@ fn run_row(it: std.json.Cursor, node: std.sync.Shared<std.sync.Mutex<live.Node>>
         if is_wrong {
             if latest != last && latest != "null" { fail failed("latestValidHash is $latest, but the last valid block is $last") }
             // An invalid block can't become the head.
-            let update = ask(.Engine, "engine_forkchoiceUpdatedV3", "[${choice(hash)},null]")?
+            let update = ask(.Engine, choose_head, "[${choice(hash)},null]")?
             let result = update.get("result") ?? fail failed("no answer to the choice of an invalid head")
             let second = text_at(result.get("payloadStatus") ?? fail failed("no payloadStatus"), "status")
-            // Where the payload named another hash than the block's, the client has never heard of that hash. It also keeps
-            // no block of Amsterdam.
-            if second != "INVALID" && !(second == "SYNCING" && (latest == "null" || version == "5")) { fail failed("an invalid block as the head is $second") }
+            // Where the payload named another hash than the block's, the client has never heard of that hash.
+            if second != "INVALID" && !(second == "SYNCING" && latest == "null") { fail failed("an invalid block as the head is $second") }
         } else {
             if latest != hash { fail failed("latestValidHash of a valid block is $latest") }
-            let update = ask(.Engine, "engine_forkchoiceUpdatedV3", "[${choice(hash)},null]")?
+            let update = ask(.Engine, choose_head, "[${choice(hash)},null]")?
             let result = update.get("result") ?? fail failed("forkchoiceUpdated fails: ${message_of(update)}")
             let second = result.get("payloadStatus") ?? fail failed("no payloadStatus")
             if text_at(second, "status") != "VALID" || text_at(second, "latestValidHash") != hash { fail failed("a valid block can't become the head") }
@@ -231,20 +237,6 @@ fn run_row(it: std.json.Cursor, node: std.sync.Shared<std.sync.Mutex<live.Node>>
     }
     if last != (field(it, "lastblockhash")?.as_str() ?? "") && more is .None { fail failed("the last block is $last") }
     if (it.opt_field("postState") ?? fail broken("postState")) is .Some(accounts) { check_state(accounts)? }
-}
-
-/// A block of Amsterdam that isn't checked can't become the head, and none is built on the last one that is valid.
-priv fn check_unchecked(hash: str, last: str) needs { rpc.Chain, rpc.Desk, rpc.Runner, rpc.Caller } fails { Stop } {
-    let zero = rpc.word(uint.U256.ZERO)
-    let far = "{\"timestamp\":\"0xffffffff\",\"prevRandao\":\"$zero\",\"suggestedFeeRecipient\":\"${zero[..42]}\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$zero\",\"slotNumber\":\"0x1\",\"targetGasLimit\":\"0x1\"}"
-    for (head, wanted) in [(hash.clone(), "SYNCING"), (last.clone(), "VALID")] {
-        let result = ask(.Engine, "engine_forkchoiceUpdatedV4", "[${choice(head)},$far,null]")?
-        let it = result.get("result") ?? fail failed("forkchoiceUpdatedV4 fails: ${message_of(result)}")
-        let status = text_at(it.get("payloadStatus") ?? fail failed("no payloadStatus"), "status")
-        if status != wanted { fail failed("the head is $status, not $wanted") }
-        if text_at(it, "payloadId") != "null" { fail failed("a block of Amsterdam is being built") }
-    }
-    if hash_of("latest")? != last { fail failed("a block that isn't checked has moved the head") }
 }
 
 fn choice(head: str) -> str {

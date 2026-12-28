@@ -2,48 +2,53 @@
 /// step, but keeps nothing, and compares a root that is wrong if only a part of the state is there.
 namespace chain
 
-const SYSTEM: uint.U256 = uint.U256.from_limbs([0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff, 0xffff_ffff, 0])
-const SYSTEM_GAS: u64 = 30_000_000
 const BEACON_ROOTS: uint.U256 = uint.U256.from_limbs([0xb8bb_8522_d0be_ac02, 0xd732_807e_f131_9fb7, 0x000f_3df6, 0])
 const HISTORY: uint.U256 = uint.U256.from_limbs([0x335b_1753_2000_2935, 0x27f1_c53a_10cb_7a02, 0x0000_f908, 0])
 const WITHDRAWAL_QUEUE: uint.U256 = uint.U256.from_limbs([0xd835_79a6_4c00_7002, 0xef48_0eb5_5e80_d19a, 0x0961, 0])
 const CONSOLIDATION_QUEUE: uint.U256 = uint.U256.from_limbs([0x8b00_f3a5_9000_7251, 0xc7ce_4886_42fb_579f, 0xbbdd, 0])
+/// Two more since Amsterdam (EIP-8282)
+const BUILDER_DEPOSITS: uint.U256 = uint.U256.from_limbs([0x0a8c_7589_300d_8282, 0x6984_e372_5691_fa54, 0xbff4, 0])
+const BUILDER_EXITS: uint.U256 = uint.U256.from_limbs([0x3bc6_5613_800e_8282, 0x7850_5ad4_8f8c_cb09, 0x64d6, 0])
 const BLOB_GAS: u64 = 0x2_0000
 const GWEI: u64 = 1_000_000_000
 
 /// What a block came to
 pub struct Outcome {
+    /// What the header has to say. Since Amsterdam, that is the larger one of two sums.
     pub gas_used: u64
     pub blob_gas_used: u64
     /// The bytes of each receipt, as the block's trie holds them
     pub receipts: Vec<Vec<u8>>
     pub bloom: Vec<u8>
-    /// What the contracts ask of the beacon chain: deposits, withdrawals, and consolidations, without their numbers
+    /// What the contracts ask of the beacon chain: deposits, withdrawals, consolidations, and since Amsterdam what builders ask
+    /// for, without their numbers
     pub requests: Vec<Vec<u8>>
+    /// Since Amsterdam, all that the block has looked at and changed (EIP-7928)
+    pub accesses: Option<Accesses>
 }
+
+/// A block's access list as the header names it, and how many accounts and slots it has
+pub struct Accesses { pub bytes: Vec<u8>, pub count: u64 }
 
 /// A block on its way
 pub struct Run {
     priv env: evm.Env
     priv used: evm.Used
+    /// What the senders have paid for so far. A receipt has this sum. In Osaka, it is what the block counts too.
+    priv paid: u64
     priv receipts: Vec<Vec<u8>>
     priv logs: Vec<evm.Log>
 }
 
-/// The protocol's own call of a contract. It costs nobody anything.
+/// The protocol's own call of a contract. It costs nobody anything. `part` is the part of the block that it belongs to.
 priv fn call_system(
-    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, mut env: evm.Env, to: uint.U256, move input: Vec<u8>,
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, mut env: evm.Env, part: u32, to: uint.U256, move input: Vec<u8>,
     read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
 ) -> evm.Ending needs { evm.Curves } fails { E, evm.NotGiven, evm.Halted, NotChecked } {
     m.missing = 0
-    env.origin = SYSTEM
-    env.gas_price = env.base_fee
-    env.blobs = []
-    let ending = m.execute(mut codes, env, mut w, evm.Message {
-        caller: SYSTEM, to: .Some(to), value: uint.U256.ZERO, input: move input, gas: SYSTEM_GAS,
-    }, read)?
+    let ending = m.call_system(mut codes, mut env, mut w, to, move input, read)?
     no_unknown(m)?
-    w.settle()
+    w.note(codes, part)
     w.next_transaction()
     ending
 }
@@ -54,7 +59,7 @@ pub fn env_of(rules: evm.Chain, header: evm.Header) -> Option<evm.Env> {
     .Some(evm.Env {
         chain_id: rules.chain_id, coinbase: header.coinbase, gas_limit: header.gas_limit, number: header.number,
         timestamp: header.timestamp, random: header.random, base_fee: header.base_fee, blob_base_fee: price,
-        blob_limit: rules.schedule.most, block_hashes: rules.hashes.clone(), blobs: [],
+        blob_limit: rules.schedule.most, block_hashes: rules.hashes.clone(), blobs: [], fork: rules.schedule.fork, slot: header.slot ?? 0,
     })
 }
 
@@ -64,10 +69,11 @@ pub fn Run.begin(
     read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
 ) -> Run needs { evm.Curves } fails { E, evm.NotGiven, evm.Halted, Invalid, NotChecked } {
     let .Some(env) = env_of(rules, header) else { fail Invalid { why: .ExcessBlobGas } }
+    if env.fork != .Osaka { w.start_notes() }
     // Two contracts learn of the blocks before (EIP-4788, EIP-2935).
-    let _ = call_system(mut m, mut codes, mut w, mut env, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()), read)?
-    let _ = call_system(mut m, mut codes, mut w, mut env, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()), read)?
-    Run { env: move env, used: evm.Used { }, receipts: [], logs: [] }
+    let _ = call_system(mut m, mut codes, mut w, mut env, 0, BEACON_ROOTS, std.slice.to_vec(header.beacon_root.to_be_bytes()), read)?
+    let _ = call_system(mut m, mut codes, mut w, mut env, 0, HISTORY, std.slice.to_vec(header.parent_hash.to_be_bytes()), read)?
+    Run { env: move env, used: evm.Used { }, paid: 0, receipts: [], logs: [] }
 }
 
 /// The number of a transaction's type, by its first byte
@@ -90,7 +96,16 @@ pub fn Run.try_one(
 }
 
 /// Whether the block hasn't enough gas left for any transaction
-pub fn Run.is_full(r: Run) -> bool { r.used.gas + 21000 > r.env.gas_limit }
+pub fn Run.is_full(r: Run) -> bool { r.used.block_gas() + (if r.env.fork == .Osaka { 21000u64 } else { 12000 }) > r.env.gas_limit }
+
+/// The number of the part of the block that comes next. 0 is what happens before the first transaction.
+priv fn Run.part(r: Run) -> u32 { r.receipts.len().to_u32() + 1 }
+
+/// Ends the part of the block that has just run.
+pub fn Run.next(r: Run, mut w: evm.World, codes: Vec<evm.Code>) {
+    w.note(codes, r.part())
+    w.next_transaction()
+}
 
 /// Undoes a transaction that has run and that the block doesn't get.
 pub fn leave(mut w: evm.World) {
@@ -99,8 +114,8 @@ pub fn leave(mut w: evm.World) {
 }
 
 /// Puts a transaction that has run into the block.
-pub fn Run.take(mut r: Run, mut w: evm.World, tx: evm.Transaction, kind: u8, move done: Done) {
-    w.next_transaction()
+pub fn Run.take(mut r: Run, codes: Vec<evm.Code>, mut w: evm.World, tx: evm.Transaction, kind: u8, move done: Done) {
+    r.next(mut w, codes)
     let Done { receipt, logs } = move done
     r.add(tx, kind, receipt, move logs)
 }
@@ -124,16 +139,20 @@ fn Run.has_room(r: Run, tx: evm.Transaction) -> bool {
 
 /// Writes down what a transaction came to.
 fn Run.add(mut r: Run, tx: evm.Transaction, kind: u8, receipt: evm.Receipt, move logs: Vec<evm.Log>) {
-    r.put(kind, receipt.is_ok, receipt.gas_used, if tx.blobs is .Some(blobs) { blobs.hashes.len() } else { 0 }, move logs)
+    let blob_gas = if tx.blobs is .Some(blobs) { BLOB_GAS * blobs.hashes.len() } else { 0 }
+    r.put(kind, receipt.is_ok, receipt.gas_used, evm.Used { gas: receipt.block_gas, blob_gas, state_gas: receipt.state_gas }, move logs)
 }
 
-/// Adds the receipt of something that ran beside this, such as a call that nobody signed.
-pub fn Run.put(mut r: Run, kind: u8, is_ok: bool, gas_used: u64, many_blobs: u64, move logs: Vec<evm.Log>) {
-    r.used.gas += gas_used
-    r.used.blob_gas += BLOB_GAS * many_blobs
+/// Adds the receipt of something that ran beside this, such as a call that nobody signed. `gas_used` is what somebody pays for, and
+/// `counted` what the block counts.
+pub fn Run.put(mut r: Run, kind: u8, is_ok: bool, gas_used: u64, counted: evm.Used, move logs: Vec<evm.Log>) {
+    r.paid += gas_used
+    r.used.gas += counted.gas
+    r.used.blob_gas += counted.blob_gas
+    r.used.state_gas += counted.state_gas
     let fields: Vec<u8> = []
     evm.push_number(mut fields, if is_ok { uint.U256.ONE } else { uint.U256.ZERO })
-    evm.push_number(mut fields, uint.U256.from_u64(r.used.gas))
+    evm.push_number(mut fields, uint.U256.from_u64(r.paid))
     evm.push_bytes(mut fields, evm.bloom_of(logs))
     fields.append_copy(evm.encode_logs(logs))
     let bytes: Vec<u8> = if kind == 0 { [] } else { [kind] }
@@ -147,12 +166,12 @@ pub fn Run.many_logs(r: Run) -> u64 { r.logs.len() }
 
 /// What a contract asks of the beacon chain. The block isn't valid if the contract isn't there or fails.
 priv fn ask_queue(
-    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, mut env: evm.Env, queue: uint.U256,
+    mut m: evm.Machine, mut codes: Vec<evm.Code>, mut w: evm.World, mut env: evm.Env, part: u32, queue: uint.U256,
     read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
 ) -> Vec<u8> needs { evm.Curves } fails { E, evm.NotGiven, evm.Halted, Invalid, NotChecked } {
     let at = w.get(mut codes, queue, read)?
     if w.accounts[at].code == 0 { fail Invalid { why: .SystemCall } }
-    let ending = call_system(mut m, mut codes, mut w, mut env, queue, [], read)?
+    let ending = call_system(mut m, mut codes, mut w, mut env, part, queue, [], read)?
     if !ending.is_ok { fail Invalid { why: .SystemCall } }
     std.mem.take(mut ending.output)
 }
@@ -164,16 +183,25 @@ pub fn Run.end(
 ) -> Outcome needs { evm.Curves } fails { E, evm.NotGiven, evm.Halted, Invalid, NotChecked } {
     for it in withdrawals {
         let at = w.get(mut codes, it.address, read)?
+        w.touch(at)
         w.add_balance(at, uint.U256.from_u64(it.amount).wrapping_mul(uint.U256.from_u64(GWEI)))
     }
     w.settle()
+    r.next(mut w, codes)
     let deposits = try { evm.deposits_in(r.logs)? } catch { why => fail Invalid { why } }
     let requests: Vec<Vec<u8>> = [move deposits]
-    requests.push(ask_queue(mut m, mut codes, mut w, mut r.env, WITHDRAWAL_QUEUE, read)?)
-    requests.push(ask_queue(mut m, mut codes, mut w, mut r.env, CONSOLIDATION_QUEUE, read)?)
+    let queues: Vec<uint.U256> = [WITHDRAWAL_QUEUE, CONSOLIDATION_QUEUE]
+    if r.env.fork != .Osaka { queues.append_copy([BUILDER_DEPOSITS, BUILDER_EXITS]) }
+    // All of this is in the block's last part, the withdrawals too.
+    for queue in queues { requests.push(ask_queue(mut m, mut codes, mut w, mut r.env, r.part(), queue, read)?) }
+    let accesses: Option<Accesses> = .None
+    if r.env.fork != .Osaka {
+        let list = try { w.take_notes().list()? } catch { evm.access_list.BadNotes { } => fail NotChecked.Notes }
+        accesses = .Some(Accesses { bytes: list.encode(), count: list.count() })
+    }
     Outcome {
-        gas_used: r.used.gas, blob_gas_used: r.used.blob_gas, receipts: r.receipts.clone(), bloom: evm.bloom_of(r.logs),
-        requests: move requests,
+        gas_used: r.used.block_gas(), blob_gas_used: r.used.blob_gas, receipts: r.receipts.clone(), bloom: evm.bloom_of(r.logs),
+        requests: move requests, accesses: move accesses,
     }
 }
 
@@ -229,7 +257,7 @@ fn run_block(
         no_unknown(m)?
         h.show(i + 1, if done is .Ok(it) { it.receipt.gas_used } else { 0 }, w, codes, old)
         match move done {
-            .Ok(it) => run.take(mut w, block.transactions[i], kind_of(raw.transactions[i]), move it)
+            .Ok(it) => run.take(codes, mut w, block.transactions[i], kind_of(raw.transactions[i]), move it)
             .Err(why) => fail Invalid { why: .Transaction { why } }
         }
     }
@@ -243,6 +271,10 @@ fn run_block(
 /// itself, as `read` may not fail in something that needs `Tasks`.)
 fn compare(header: evm.Header, raw: Raw, move ran: Uncompared) -> Outcome needs { std.tasks.Tasks } fails { Invalid } {
     let Uncompared { out } = move ran
+    if out.accesses is .Some(it) {
+        if it.count > evm.access_list.most_items(header.gas_limit) { fail Invalid { why: .AccessListTooLong } }
+        if header.access_list_hash != .Some(evm.keccak(it.bytes)) { fail Invalid { why: .AccessList } }
+    }
     if header.gas_used != out.gas_used { fail Invalid { why: .GasUsed } }
     if header.blob_gas_used != out.blob_gas_used { fail Invalid { why: .BlobGasUsed } }
     if header.transactions_root != roots.root_with_tasks(raw.transactions) { fail Invalid { why: .TransactionsRoot } }

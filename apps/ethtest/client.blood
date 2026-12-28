@@ -88,27 +88,32 @@ enum Import {
 @derive(Copy)
 struct Ahead { helpers: u64, shake: u64 }
 
-/// Reads the block with a table of signers, as the client does, and imports it.
-priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>, signers: senders.Table, ahead: Ahead) -> Import
-    needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } {
+/// A new one each time, so that it knows only what is in the database
+priv fn new_chain(network: Network, ahead: Ahead) -> chain.Chain {
     let blobs = [chain.Blobs { from: it.from, schedule: it.schedule } for it in network.phases]
-    // A new one each time, so that it knows only what is in the database
     let c = chain.Chain.new(chain.Network { chain_id: network.chain_id, blobs }, [7; 32])
     c.helpers = ahead.helpers
     c.shake = ahead.shake
+    c
+}
+
+/// Reads the block with a table of signers, as the client does, and imports it.
+priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>, signers: senders.Table, ahead: Ahead) -> Import
+    needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } {
+    let c = new_chain(network, ahead)
     try {
         .Valid(c.put_ready(mut s, chain.read_by(raw.clone(), { signed, is_odd, r, s => signers.recover(signed, is_odd, r, s) })?)?)
     } catch {
         chain.Invalid { why } => .Refused(refused_block(why))
         evm.TooLong { } => .Refused(refused_size())
-        evm.NotRlp { } => .Refused(refused_bytes())
+        evm.NotRlp { } => .Refused(refused_block_bytes(raw))
         evm.BadSignature { } => .Refused(refused_signature())
         chain.NotChecked.Contracts { missing } => .NotChecked(missing_name(missing))
         chain.NotChecked.Fork => .Fault("it says that it doesn't know the fork")
         // Not imported, which is right only if the test wants that.
         chain.NotChecked.Parent => .Refused(refused_parent())
         chain.NotChecked.State { want } => .Fault("it says that nobody gave it $want")
-        chain.NotChecked.Stopped => .Fault("it says that somebody has stopped it")
+        chain.NotChecked.Stopped | chain.NotChecked.Notes => .Fault("it says that somebody has stopped it")
         store.Broken { what } => .Fault("the database is broken: $what")
         store.OtherRoot { root } => .Fault("the database comes to the root ${hex(root)}")
         why => .Fault("the database fails: $why")
@@ -148,6 +153,37 @@ priv fn try_other_root(
     if what is .Some(text) { return .Some("the same block with another state root $text") }
     if look(mut s, head.hash, head.state_root) is .Some(text) { return .Some("after a block with a wrong state root, $text") }
     .None
+}
+
+/// Builds a valid block again out of its transactions and what its header says of it before it runs, while the database has the state
+/// before it. Every byte has to be the same, and its list of accesses too. Gives what is wrong.
+priv fn build_again(network: Network, mut s: store.Store, step: Step, signers: senders.Table) -> Option<str>
+    needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } {
+    try {
+        let block = evm.read_block_with(step.block) { _ => [] }?
+        let transactions: Vec<Vec<u8>> = []
+        for item in evm.read_items(step.block, evm.read_list(step.block)?[1])? {
+            transactions.push(std.slice.to_vec(step.block[(if item.is_list { item.start } else { item.from })..item.to]))
+        }
+        let h: view evm.Header = block.header
+        let c = new_chain(network, Ahead { helpers: 0, shake: 0 })
+        let built = c.build_by(mut s, h.parent_hash, chain.Attributes {
+            timestamp: h.timestamp, random: h.random, coinbase: h.coinbase, beacon_root: h.beacon_root, withdrawals: block.withdrawals.clone(),
+            gas_limit: h.gas_limit, extra: h.extra.clone(), slot: h.slot ?? 0,
+        }, transactions, { signed, is_odd, r, s => signers.recover(signed, is_odd, r, s) })?
+        if !built.left_out.is_empty() {
+            // The builder keeps a few bytes free, so not all go into a block of the largest size.
+            return if step.block.len() > 8_388_608 - 1024 { .None } else { .Some("transactions are left out: ${built.left_out}") }
+        }
+        if built.block != step.block { return .Some("it has other bytes") }
+        let list: Option<Vec<u8>> = if built.outcome.accesses is .Some(it) { .Some(it.bytes.clone()) } else { .None }
+        if step.accesses is .Some(_) && list != step.accesses { return .Some("it has another list of accesses") }
+        .None
+    } catch {
+        chain.Invalid { why } => .Some("it isn't valid: $why")
+        evm.NotRlp { } => .Some("it can't be read")
+        _ => .Some("the builder can't do it")
+    }
 }
 
 /// Makes a new database with a first state. Gives what is wrong.
@@ -283,6 +319,7 @@ fn run_client(dir: str, ahead: Ahead, it: std.json.Cursor, c: Case, mut notes: V
             let other_reason: Option<str> = .None
             if step.expected is .None
                 && try_other_root(c.network, mut s, step.block, signers, parent, ahead, mut other_reason) is .Some(what) { return .Some(what) }
+            if step.expected is .None && build_again(c.network, mut s, step, signers) is .Some(what) { return .Some("the same block, built here: $what") }
             let out = import_block(c.network, mut s, step.block, signers, ahead)
             let kept: Option<str> = if out is .Valid(header) {
                 if other_reason is .Some(_) { other_reason.clone() } else { look_at_block(mut s, step.block, header) }
@@ -299,6 +336,7 @@ fn run_client(dir: str, ahead: Ahead, it: std.json.Cursor, c: Case, mut notes: V
         match out {
             .Valid(header) => {
                 note_outcome(mut notes, at, Outcome.Valid(header.clone()))
+                if check_list(step, header) is .Some(what) { return .Failed("block $at: $what") }
                 parent = header.clone()
             }
             .Refused(why) => {

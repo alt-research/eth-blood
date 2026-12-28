@@ -40,11 +40,13 @@ Public port, without a token:
 - `web3_`: `clientVersion`, `sha3`
 - `debug_`: `getRawBlock`, `getRawHeader`, `getRawReceipts`, `getRawTransaction`, `traceBlock`, `traceBlockByHash`, `traceBlockByNumber`, `traceCall`, `traceTransaction`
 
-The newest version of each is for Amsterdam, which this client can't run yet ([AMSTERDAM.md](AMSTERDAM.md)):
+The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 
-- `engine_newPayloadV5` says `INVALID` for what is certainly wrong before a run, and otherwise `SYNCING`. It never says `VALID`. A block that was refused isn't remembered, so it is `SYNCING` as the head, and so are those that come after it.
-- `engine_forkchoiceUpdatedV4` gives no `payloadId`, since no block of Amsterdam can be built. It checks `custodyColumns`, and nothing uses them.
-- `engine_getPayloadBodiesBy…V2` always has null as `blockAccessList`.
+- `engine_newPayloadV5` checks a block like the versions before. The list that comes with it only counts by its hash, which the header has: the client makes the list itself, and says `INVALID` if the bytes differ.
+- `engine_forkchoiceUpdatedV4` starts blocks for the slot and towards the gas limit that the consensus client names. It checks `custodyColumns`, and nothing uses them.
+- `engine_getPayloadV6` has the slot and the list.
+- `engine_getPayloadBodiesBy…V2` always has null as `blockAccessList`, since the store doesn't keep the lists yet.
+- What runs a message, such as `eth_call`, ends with an error in blocks of Amsterdam so far.
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
 Not there: `eth_config`, `eth_capabilities`, filters and subscriptions, `txpool_*`, `testing_*`, WebSocket.

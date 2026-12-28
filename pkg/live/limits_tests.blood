@@ -120,6 +120,52 @@ priv fn a_sent(sender: u64, size: u64) -> Vec<u8> {
     out
 }
 
+/// A transaction with this much gas and as many zeros as input, which somebody has signed that nobody knows
+priv fn a_new(gas: u64, to: Option<uint.U256>, zeros: u64) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for it in [1337u64, 0, 0, 1000, gas] { evm.push_number(mut list, uint.U256.from_u64(it)) }
+    if to is .Some(address) { evm.push_bytes(mut list, evm.address_bytes(address)) } else { list.push(0x80) }
+    evm.push_number(mut list, uint.U256.ZERO)
+    evm.push_bytes(mut list, Vec.zeroed_u8(zeros))
+    list.push(0xc0)
+    for it in [0u64, 1, 1] { evm.push_number(mut list, uint.U256.from_u64(it)) }
+    let out: Vec<u8> = [2]
+    out.append_copy(evm.as_list(list))
+    out
+}
+
+test "what a new transaction needs, by the rules of Osaka and of Amsterdam" {
+    let network = rpc.Network { chain_id: 1337, osaka: 0, amsterdam: 100, blobs: [] }
+    let signers = std.sync.Shared.new(senders.Table.new([3; 32]))
+    defer std.sync.Shared.release(move signers)
+    let to: Option<uint.U256> = .Some(uint.U256.from_u64(0xee))
+    let most = rpc.TRANSACTION_GAS
+    for (gas, whom, zeros, osaka, amsterdam) in [
+        // The base costs, 21,000 before and 15,000 since. What is too little for both is wrong for good.
+        (21000u64, to, 0u64, "", ""), (20999, to, 0, "intrinsic", ""), (15000, to, 0, "intrinsic", ""), (14999, to, 0, "wrong intrinsic", "wrong intrinsic"),
+        // A creation has 53,000 before, and 24,000 since.
+        (53000, .None, 0, "", ""), (24000, .None, 0, "intrinsic", ""), (23999, .None, 0, "wrong intrinsic", "wrong intrinsic"),
+        // The least for 1,000 zeros: 10,000 more before, and 64,000 since
+        (31000, to, 1000, "", "insufficient"), (30999, to, 1000, "insufficient", "insufficient"), (79000, to, 1000, "", ""),
+        // Gas for state comes on top of the old limit, but not what a transaction costs before it runs.
+        (most, to, 0, "", ""), (most + 1, to, 0, "transaction gas limit", ""), (60_000_001, to, 0, "transaction gas limit", "exceeds block"),
+        (30_000_000, to, 100_000, "transaction gas limit", ""), (30_000_000, .None, 130_000, "transaction gas limit", ""),
+        // The longest code for a creation
+        (most, .None, 49152, "", ""), (most, .None, 49153, "max initcode", ""), (most, .None, 130_000, "max initcode", ""),
+        (most, .None, 131_072, "oversized", "oversized"),
+    ] {
+        for fork in [evm.Fork.Osaka, .Amsterdam] {
+            let wanted = if fork == .Osaka { osaka.clone() } else { amsterdam.clone() }
+            let raw = a_new(gas, whom, zeros)
+            let found = senders.Found.new()
+            let said = try { let _ = read_new(raw, network, fork, 60_000_000, signers, mut found)?; "" } catch {
+                rpc.Refused { why, is_wrong, .. } => if is_wrong { "wrong $why" } else { why.clone() }
+            }
+            if wanted.is_empty() { assert said == "" } else { assert said.starts_with(wanted) }
+        }
+    }
+}
+
 test "a block that is made here has at most 8 MiB" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, evm.NoCurves } {
         let (rich, sent): (str, Vec<Vec<u8>>) = ("", [])
