@@ -91,6 +91,10 @@ It can't tell:
 
 Blocks before the change in tests of a change of forks run on the EVM.
 
+The change itself also goes through the real node: `enginetest` sends the 195 tests from BPO2 to Amsterdam as payloads. A bad block of Amsterdam may be `INVALID` or `SYNCING`, a good one only `SYNCING`, and neither may become the head. 20 pass, since all their bad blocks are refused, 0 fail, and 175 are skipped since they need a run.
+
+To see whether the tests notice mistakes, 104 faults were put one by one into `pkg/access_list`, `pkg/amsterdam` and the Amsterdam part of `pkg/rpc`: a limit off by one, a check left out, a wrong order. At first the tests of the packages missed 16 of them. Each now has a test that notices it.
+
 | Form, tests@v21.0.3 for Amsterdam | Passed | Failed | Skipped, only valid blocks | Skipped, needs a run |
 |---|---:|---:|---:|---:|
 | State tests | 1,035 | 0 | 15,872 | 0 |

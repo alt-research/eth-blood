@@ -10,7 +10,7 @@
 #   - all of them on the EVM alone,
 #   - all of them through the client's import, with the database's files in memory,
 #   - a part of them with these files on the disk,
-#   - those of Osaka with choices of the head and with payloads through the Engine API,
+#   - those of Osaka with choices of the head and with payloads through the Engine API, and the change to Amsterdam,
 #   - and those of Amsterdam in parts, without running any transaction,
 #
 # and a part of the mainnet blocks. Which part it is depends on the commit, so that over time all have their turn. PART=K/N
@@ -70,6 +70,7 @@ step client "$out/ethtest" --through client --threads "$threads" $folders
 step disk "$out/ethtest" --through disk --part "$PART" --threads "$threads" --dir "$out" $folders
 step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for_osaka"
 step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka"
+step engine-amsterdam "$out/enginetest" "$fixtures/blockchain_tests_engine/for_bpo2toamsterdamattime15k"
 step amsterdam "$out/ethtest" --through parts --threads "$threads" "$fixtures/blockchain_tests_engine/for_amsterdam"
 [ -z "$mainnet" ] || step mainnet "$out/ethtest" --part "$PART" --threads "$threads" "$mainnet"
 wait $checking || failed="$failed check"
