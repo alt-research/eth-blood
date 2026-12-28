@@ -1,0 +1,128 @@
+/// Bodies and receipts of blocks whose headers are here: right answers, cut ones, and all that isn't one
+namespace net
+
+priv struct Shown { facts: Vec<Facts>, bodies: Vec<Vec<u8>>, lists: Vec<Vec<u8>>, chain: Memory }
+
+/// Some blocks with at least two transactions each
+priv fn some_old(seed: u64) -> Shown fails { wire.Bad } {
+    let chain = some_chain(seed, 40, 6)?
+    let s = Shown { facts: [], bodies: [], lists: [], chain: Memory.new(1, MemoryBlock.new(chain.blocks[0].header, chain.blocks[0].body, [])?) }
+    for it in chain.blocks {
+        if it.receipts.len() < 2 { continue }
+        s.facts.push(it.facts)
+        s.bodies.push(it.body.clone())
+        let list: Vec<u8> = []
+        for one in it.receipts { list.append_copy(one) }
+        s.lists.push(wire.as_list(list))
+    }
+    s.chain = move chain
+    s
+}
+
+priv fn is_bad(q: Question, version: u64, items: Vec<Vec<u8>>, is_cut: bool) -> bool {
+    let body = wire.Answer { id: 1, is_cut, items: items.clone() }.encode(version >= 70 && q is .OldReceipts { .. })
+    try {
+        let _ = read_reply(q, version, body)?
+        false
+    } catch { wire.Bad { .. } => true }
+}
+
+priv fn some_of(all: Vec<Vec<u8>>, which: [u64]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in which { out.push(all[i].clone()) }
+    out
+}
+
+/// The first receipts of a list, and those after them
+priv fn split(list: [u8], count: u64) -> (Vec<u8>, Vec<u8>) fails { wire.Bad } {
+    let (l, first): (wire.List, Vec<u8>) = (wire.List.open(list)?, [])
+    for _ in 0..count { first.push_bytes(l.raw()?) }
+    (wire.as_list(first), wire.as_list(l.rest()))
+}
+
+test "old bodies belong to their blocks, or the node that sent them has to go" {
+    let s = some_old(21)?
+    let q = Question.OldBodies(s.facts[0..5].to_vec())
+    let answer = wire.Answer { id: 1, is_cut: false, items: some_of(s.bodies, [0, 2, 3]) }.encode(false)
+    let .OldBodies(got) = read_reply(q, 72, answer)? else { assert false }
+    assert got.len() == 4 && got[1] is .None
+    assert got[0] == .Some(s.bodies[0].clone()) && got[2] == .Some(s.bodies[2].clone()) && got[3] == .Some(s.bodies[3].clone())
+    assert !is_bad(q, 72, [], false)
+    // Another order, one twice, one that nobody asked for, and more than asked for
+    assert is_bad(q, 72, some_of(s.bodies, [2, 0]), false) && is_bad(q, 72, some_of(s.bodies, [1, 1]), false)
+    assert is_bad(q, 72, some_of(s.bodies, [0, 6]), false) && is_bad(q, 72, some_of(s.bodies, [0, 1, 2, 3, 4, 5]), false)
+    for k in 0..s.bodies[1].len() {
+        let changed = s.bodies[1].clone()
+        changed[k] ^= 1
+        assert is_bad(q, 72, [move changed], false)
+    }
+}
+
+test "old receipts, as the store has them" {
+    let s = some_old(22)?
+    let q = Question.OldReceipts { blocks: s.facts[0..5].to_vec(), part: Part { } }
+    for version in [69u64, 70, 72] {
+        let answer = wire.Answer { id: 1, is_cut: false, items: some_of(s.lists, [0, 3]) }.encode(version >= 70)
+        let .OldReceipts { lists, part } = read_reply(q, version, answer)? else { assert false }
+        assert lists.len() == 4 && lists[1] is .None && lists[2] is .None && part is .None
+        let last = lists[3].clone() ?? []
+        let l = wire.List.open(last)?
+        let at: u64 = 0
+        let all: Vec<Vec<u8>> = []
+        while !l.is_done() {
+            // Those with a kind are strings there.
+            all.push(if l.is_list_next() { std.slice.to_vec(l.raw()?) } else { std.slice.to_vec(l.string(0x1_0000)?) })
+            at += 1
+        }
+        assert at == s.chain.blocks[s.facts[3].number].receipts.len() && ordered_root(all) == s.facts[3].receipts
+        assert !is_bad(q, version, [], false)
+        assert is_bad(q, version, some_of(s.lists, [2, 0]), false) && is_bad(q, version, some_of(s.lists, [1, 1]), false)
+        assert is_bad(q, version, some_of(s.lists, [6]), false) && is_bad(q, version, some_of(s.lists, [0, 1, 2, 3, 4, 5]), false)
+    }
+    for k in 0..s.lists[1].len() {
+        let changed = s.lists[1].clone()
+        changed[k] ^= 1
+        assert is_bad(q, 72, [move changed], false)
+    }
+}
+
+test "the receipts of one block in several answers" {
+    let s = some_old(23)?
+    let i = s.facts.find_index({ it => s.chain.blocks[it.number].receipts.len() == 6 }).get()?
+    let blocks: Vec<Facts> = [s.facts[i], s.facts[i + 1], s.facts[i + 2]]
+    let (a, rest) = split(s.lists[i], 2)?
+    let (b, c) = split(rest, 3)?
+    let q = Question.OldReceipts { blocks: blocks.clone(), part: Part { } }
+    let .OldReceipts { lists, part } = read_reply(q, 70, wire.Answer { id: 1, is_cut: true, items: [a.clone()] }.encode(true))? else { assert false }
+    let .Some(part) = move part else { assert false }
+    assert lists.is_empty() && part.count == 2
+    assert encode_question(q, 5, 70) == wire.GetByHash { id: 5, first: 0, hashes: hashes_of(blocks) }.encode(true)
+    let q = Question.OldReceipts { blocks: blocks.clone(), part: move part }
+    assert encode_question(q, 5, 70) == wire.GetByHash { id: 5, first: 2, hashes: hashes_of(blocks) }.encode(true)
+    let .OldReceipts { lists, part } = read_reply(q, 70, wire.Answer { id: 1, is_cut: true, items: [b.clone()] }.encode(true))? else { assert false }
+    let .Some(part) = move part else { assert false }
+    assert lists.is_empty() && part.count == 5
+    let q = Question.OldReceipts { blocks: blocks.clone(), part: move part }
+    // The rest, the whole next block, and the start of the one after that
+    let (d, _) = split(s.lists[i + 2], 1)?
+    let items: Vec<Vec<u8>> = [c.clone(), s.lists[i + 1].clone(), move d]
+    let .OldReceipts { lists, part } = read_reply(q, 70, wire.Answer { id: 1, is_cut: true, items: move items }.encode(true))? else { assert false }
+    let .Some(part) = move part else { assert false }
+    assert lists.len() == 2 && part.count == 1
+    let whole = Question.OldReceipts { blocks: blocks.clone(), part: Part { } }
+    let answer = wire.Answer { id: 1, is_cut: false, items: [s.lists[i].clone()] }.encode(true)
+    let .OldReceipts { lists: at_once, .. } = read_reply(whole, 70, answer)? else { assert false }
+    assert lists[0] == at_once[0]
+    // The same receipts again, some left out, a cut without anything new, and one after the last block
+    assert is_bad(q, 70, [s.lists[i].clone()], false) && is_bad(q, 70, [[0xc0]], false) && is_bad(q, 70, [[0xc0]], true)
+    let all: Vec<Vec<u8>> = [c.clone(), s.lists[i + 1].clone(), s.lists[i + 2].clone(), a.clone()]
+    assert is_bad(q, 70, all, true)
+    // More than fit into the block's gas: too many, or too long
+    let many: Vec<u8> = []
+    for _ in 0..most_transactions(blocks[0].gas) + 1 { many.push(0xc0) }
+    assert is_bad(whole, 70, [wire.as_list(many)], true)
+    let long: Vec<u8> = []
+    let filled: Vec<u8> = Vec.filled(most_receipt_bytes(blocks[0].gas), 1u8)
+    wire.push_string(mut long, filled)
+    assert is_bad(whole, 70, [wire.as_list(long)], true)
+}

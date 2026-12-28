@@ -10,6 +10,9 @@ pub enum Question {
     Bodies { hashes: Vec<[u8; 32]>, gas: Vec<u64> },
     /// `first` is how many of the first block's receipts are here already.
     Receipts { hashes: Vec<[u8; 32]>, first: u64 },
+    /// The bodies of blocks with these headers, and their receipts, of which some of the first block can be here already
+    OldBodies(Vec<Facts>),
+    OldReceipts { blocks: Vec<Facts>, part: Part },
     Pooled(Vec<[u8; 32]>),
     /// The blobs of these transactions, in cells. Only version 72 has it.
     Cells(Vec<Half>),
@@ -29,6 +32,10 @@ pub enum Reply {
     Bodies { bodies: Vec<Vec<u8>>, roots: Vec<Roots> },
     /// Nothing. Compare with `are_receipts_of`.
     Receipts { lists: Vec<Vec<u8>>, is_cut: bool },
+    /// Each belongs to the header of its block. Those that are missing are `.None`, but at the end they are left out.
+    OldBodies(Vec<Option<Vec<u8>>>),
+    /// The same, each as a list with the bloom filters. `part` is of the block after those, and only its size has been checked.
+    OldReceipts { lists: Vec<Option<Vec<u8>>>, part: Option<Part> },
     /// All were asked for, and are in the same order. `lacking` says how many blobs each of them lacks. From version 72 on that is all
     /// blobs.
     Pooled { all: Vec<Vec<u8>>, heard: Vec<wire.Announced>, lacking: Vec<u64> },
@@ -52,7 +59,8 @@ pub enum Reply {
 
 pub fn Question.protocol(q: Question) -> wire.Protocol {
     match q {
-        .Headers(_) => .Eth, .Bodies { .. } => .Eth, .Receipts { .. } => .Eth, .Pooled(_) => .Eth, .Cells(_) => .Eth,
+        .Headers(_) => .Eth, .Bodies { .. } => .Eth, .Receipts { .. } => .Eth, .OldBodies(_) => .Eth,
+        .OldReceipts { .. } => .Eth, .Pooled(_) => .Eth, .Cells(_) => .Eth,
         .Accounts { .. } => .Snap, .Slots { .. } => .Snap, .Codes(_) => .Snap, .Nodes { .. } => .Snap,
     }
 }
@@ -61,6 +69,7 @@ pub fn Question.protocol(q: Question) -> wire.Protocol {
 priv fn message_of(q: Question) -> u64 {
     match q {
         .Headers(_) => wire.GET_HEADERS, .Bodies { .. } => wire.GET_BODIES, .Receipts { .. } => wire.GET_RECEIPTS,
+        .OldBodies(_) => wire.GET_BODIES, .OldReceipts { .. } => wire.GET_RECEIPTS,
         .Pooled(_) => wire.GET_POOLED, .Cells(_) => wire.GET_CELLS, .Accounts { .. } => wire.GET_ACCOUNTS, .Slots { .. } => wire.GET_SLOTS,
         .Codes(_) => wire.GET_CODES, .Nodes { .. } => wire.GET_NODES,
     }
@@ -73,6 +82,8 @@ pub fn encode_question(q: Question, id: u64, version: u64) -> Vec<u8> {
         },
         .Bodies { hashes, .. } => wire.GetByHash { id, first: 0, hashes: hashes.clone() }.encode(false),
         .Receipts { hashes, first } => wire.GetByHash { id, first, hashes: hashes.clone() }.encode(version >= 70),
+        .OldBodies(blocks) => wire.GetByHash { id, first: 0, hashes: hashes_of(blocks) }.encode(false),
+        .OldReceipts { blocks, part } => wire.GetByHash { id, first: part.count, hashes: hashes_of(blocks) }.encode(version >= 70),
         .Pooled(hashes) => wire.GetByHash { id, first: 0, hashes: hashes.clone() }.encode(false),
         .Cells(halves) => {
             let hashes: Vec<[u8; 32]> = []
@@ -86,6 +97,12 @@ pub fn encode_question(q: Question, id: u64, version: u64) -> Vec<u8> {
         .Codes(hashes) => wire.GetCodes { id, hashes: hashes.clone(), size: MOST_ANSWER }.encode(),
         .Nodes { root, paths, .. } => wire.GetNodes { id, root, paths: paths.clone(), size: MOST_ANSWER }.encode(),
     }
+}
+
+priv fn hashes_of(blocks: Vec<Facts>) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for it in blocks { out.push(it.hash) }
+    out
 }
 
 /// Reads and checks an answer to a question.
@@ -104,6 +121,11 @@ pub fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.B
         .Receipts { hashes, .. } => {
             let answer = wire.Answer.decode(body, version >= 70, hashes.len())?
             Reply.Receipts { lists: answer.items, is_cut: answer.is_cut }
+        },
+        .OldBodies(blocks) => read_old_bodies(blocks, wire.Answer.decode(body, false, blocks.len())?.items)?,
+        .OldReceipts { blocks, part } => {
+            let answer = wire.Answer.decode(body, version >= 70, blocks.len())?
+            read_old_receipts(blocks, part, answer.items, answer.is_cut)?
         },
         .Pooled(hashes) => {
             let answer = wire.Answer.decode(body, false, hashes.len())?
