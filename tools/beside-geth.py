@@ -107,6 +107,11 @@ def piece(dice, deep):
         gas = dice.choice([0, 700, 3000, 21000, 100_000, 2**60])
         size = dice.choice([0, 32, 96, 128, 160, 192, 213, 288, small(dice)])
         after = dice.choice([b"\x50", b"\x50\x3d" + push(0) * 2 + b"\x3e", push(dice.randrange(12)) + b"\x55"])
+        if dice.random() < 0.2:
+            # Much input out of the middle of a memory that has more, and all of that is filled with the code from different places
+            size = dice.choice([1024, 1025, 1344, 1536, 3000])
+            fill = b"".join(p(at, dice.randrange(40), 200) + b"\x39" for at in range(0, 3400, 200))
+            return fill + p(gas, some_address(dice), *value, dice.randrange(300), size, small(dice), dice.choice([0, 64, 2000])) + bytes([op]) + after
         return p(gas, some_address(dice), *value, small(dice), size, small(dice), dice.choice([0, 32, 64])) + bytes([op]) + after
     if what < 94 and deep < 2:
         start = first_code(dice, deep + 1)
@@ -279,12 +284,22 @@ def without(v, way):
     return [without(x, way[1:]) if i == way[0] else x for i, x in enumerate(v)]
 
 
+def much_input(v):
+    """How many calls within others are in a trace with more than 1 KiB of input, which ethblood reads in their caller's memory"""
+    if isinstance(v, list):
+        return sum(map(much_input, v))
+    if not isinstance(v, dict):
+        return 0
+    inner = v.get("calls", [])
+    return sum(len(it.get("input", "")) > 2050 and it.get("type") not in ("CREATE", "CREATE2") for it in inner) + much_input(inner) + much_input(v.get("result"))
+
+
 class Questions:
     def __init__(self, blood, geth, shown, folder):
         self.blood, self.geth, self.shown, self.folder = blood, geth, shown, folder
         self.counts = collections.defaultdict(collections.Counter)
         self.printed = collections.Counter()
-        self.nobody = self.endless = 0
+        self.nobody = self.endless = self.much = 0
 
     def both(self, method, *params):
         """The answers of both, of what kind they are, and what is different"""
@@ -317,6 +332,7 @@ class Questions:
     def ask(self, what, method, *params):
         a, b, kind, found = self.both(method, *params)
         self.counts[what][kind] += 1
+        self.much += much_input(b.get("result")) if b else 0
         if found:
             self.printed[what, kind] += 1
             with open(self.folder + "/different.jsonl", "a") as f:
@@ -360,6 +376,7 @@ class Questions:
             c = self.counts[what]
             bad += c["different"]
             print("  %-44s %6d the same, %5d the same error, %4d errors in other words, %4d different" % (what, c["same"], c["same error"], c["other words"], c["different"]))
+        print("  %d calls in these traces have more than 1 KiB of input" % self.much)
         print("  %d access lists never settle; only the first two of them went to Geth" % self.endless)
         print("  %d entries of Geth for accounts that don't exist were left out" % self.nobody)
         return bad

@@ -208,8 +208,8 @@ def free_port():
 
 
 class Client:
-    def __init__(self, program, folder, genesis=GENESIS):
-        self.program, self.folder, self.genesis = program, folder, genesis
+    def __init__(self, program, folder, genesis=None):
+        self.program, self.folder, self.genesis = program, folder, genesis or GENESIS
         self.start()
 
     def start(self):

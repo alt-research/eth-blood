@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Who waits for a slow disk: slow-disk.py PROGRAM [--delay MS] [--calls fsync,fdatasync] [--blocks 60] [--slots 0] [--most MS]
+"""Who waits for a slow disk: slow-disk.py PROGRAM [--delay MS] [--calls fsync,fdatasync] [--blocks 60] [--slots 0] [--most MS] [--slowest N]
 
 One client builds blocks. Another one gets them, and each of the named calls in it is held back for so long, as a busy disk does. Prints
 how long newPayload and forkchoiceUpdated took, how long others waited for answers meanwhile, and what the client asked of the disk. With
---most, it fails if anybody waited longer. --slots N lets each block write about N new slots.
+--most, it fails if anybody waited longer. --slots N lets each block write about N new slots. --slowest N says for the N slowest answers to
+the consensus client which files were written and synced meanwhile, and how much of the time was neither.
 
 It needs Linux and a C compiler: a small library is loaded before the C library and stands before its calls. strace can hold calls back too,
 but it stopped the whole program now and then, for up to 230 ms, and so blamed the client for waits that it doesn't have."""
@@ -102,6 +103,28 @@ def shown(times):
     return "half under %.1f ms, longest %.1f ms" % (times[len(times) // 2], times[-1])
 
 
+def covered(spans, begun, end):
+    """How much of a time is covered by spans that may lie over each other"""
+    total, at = 0, begun
+    for a, b in sorted(spans):
+        a, b = max(a, at), min(b, end)
+        if b > a:
+            total, at = total + b - a, b
+    return total
+
+
+def show_slowest(spans, calls, many):
+    steps = [(t[i + 1] - t[i], name, n, t[i], t[i + 1]) for n, t in enumerate(spans) for i, name in enumerate(("newPayload", "forkchoiceUpdated"))]
+    for took, name, n, begun, end in sorted(steps, reverse=True)[:many]:
+        inside = [c for c in calls if c[0] < end and c[0] + c[1] > begun]
+        parts = collections.defaultdict(list)
+        for at, long, call, file in inside:
+            parts["%s of %s" % (call, file)].append((at, at + long))
+        said = ["%s %.0f ms (%d)" % (what, 1000 * covered(those, begun, end), len(those)) for what, those in sorted(parts.items(), key=lambda x: -covered(x[1], begun, end))]
+        rest = took - covered([(at, at + long) for at, long, _, _ in inside], begun, end)
+        print("  %s of block %d: %.0f ms, of them %s, none of these %.0f ms" % (name, n + 1, 1000 * took, ", ".join(said[:6]) or "no call", 1000 * rest))
+
+
 def main():
     p = argparse.ArgumentParser(usage=__doc__)
     p.add_argument("program")
@@ -110,6 +133,7 @@ def main():
     p.add_argument("--blocks", type=int, default=60)
     p.add_argument("--slots", type=int, default=0)
     p.add_argument("--most", type=float)
+    p.add_argument("--slowest", type=int, default=0)
     a = p.parse_args()
     if not set(a.calls.split(",")) <= set(HELD):
         p.error("--calls takes only " + ", ".join(HELD))
@@ -156,16 +180,18 @@ def main():
         times = {"newPayload": given, "forkchoiceUpdated": chosen} | {name: it.took for name, it in askers.items()}
         for name, took in times.items():
             print("  %-18s %s" % (name, shown(took)))
-        calls = collections.defaultdict(list)
+        calls, all_calls = collections.defaultdict(list), []
         for line in open(log):
             begun, took, call, file = line.rstrip("\n").split(" ", 3)
             begun = float(begun)
+            all_calls.append((begun, float(took), call, re.sub(r"[0-9a-f]+(?=\.)", "N", os.path.relpath(file, folder + "/node/data"))))
             if begun < spans[0][0]:
                 continue
             step = next(("newPayload" if begun < t[1] else "forkchoiceUpdated" for t in spans if t[0] <= begun <= t[2]), "between")
             calls[step, call, re.sub(r"[0-9a-f]+(?=\.)", "N", os.path.relpath(file, folder + "/node/data"))].append(float(took))
         for (step, call, file), took in sorted(calls.items()):
             print("  %-18s %4d %s %s, %s" % (step, len(took), call, file, shown(took)))
+        show_slowest(spans, all_calls, a.slowest)
         longest = 1000 * max(max(t) for t in times.values())
         if a.most is not None and longest > a.most:
             sys.exit("somebody waited %.0f ms, more than %.0f" % (longest, a.most))
