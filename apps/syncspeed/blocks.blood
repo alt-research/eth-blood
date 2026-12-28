@@ -1,0 +1,128 @@
+/// The other node gets a block now and then, so the state that it serves changes while the sync runs, as on a real network.
+namespace syncspeed
+
+/// How the state changes: so many blocks a second, each with so many slots and so many accounts without slots
+@derive(Copy)
+struct Pace { blocks: u64, slots: u64, accounts: u64 }
+
+const STILL: Pace = Pace { blocks: 0, slots: 0, accounts: 0 }
+
+/// All states since the start, the newest last, and how many nodes the blocks have changed in all
+struct Moves { roots: Vec<uint.U256>, nodes: u64, longest: u64, is_slow: bool, is_over: bool, why: str }
+
+/// Slots of one account in a row, as a transaction changes them
+priv const SLOTS_AT_ONCE: u64 = 12
+/// The accounts with the most slots are `bigstate`'s first ones. It gives them these addresses.
+priv const FIRST: uint.U256 = uint.U256.from_u64(0xb1).shl(152)
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    std.hash.mix64(d.state)
+}
+
+priv fn Dice.key(mut d: Dice) -> uint.U256 { uint.U256.from_limbs([d.next(), d.next(), d.next(), d.next()]) }
+
+/// The first row from a random key on
+priv fn any_row(mut s: store.Store, root: uint.U256, owner: Option<uint.U256>, mut d: Dice) -> Option<(uint.U256, Vec<u8>)>
+    needs { std.sys.Fs } fails { kv.Error } {
+    let row = s.row(root, owner, d.key(), uint.U256.MAX, 0)? ?? return .None
+    if row.leaves.is_empty() { .None } else { .Some((row.leaves[0].0, row.leaves[0].1.clone())) }
+}
+
+/// What a block changes: slots of accounts, where those with more slots come as much more often, and accounts anywhere
+priv fn changes(mut s: store.Store, p: Pace, mut d: Dice) -> state.Changes needs { std.sys.Fs } fails { kv.Error, evm.NotRlp } {
+    let out = state.Changes { accounts: [], codes: [] }
+    let root = s.head().root
+    let done: std.Map<uint.U256, bool> = std.Map.new()
+    let left = p.slots
+    while left > 0 {
+        let first: u64 = 1 << d.next() % 18
+        let account = state.account_key(FIRST.wrapping_add(uint.U256.from_u64(first - 1 + d.next() % first)))
+        left -= std.num.min(left, SLOTS_AT_ONCE)
+        if done.contains(account) { continue }
+        done.insert(account, true)
+        let own = s.row(root, .None, account, account, 0)? ?? continue
+        if own.leaves.is_empty() || own.leaves[0].0 != account { continue }
+        let before = state.read_record(own.leaves[0].1)?
+        if before.root == mpt.EMPTY_ROOT { continue }
+        let slots: std.BTreeMap<uint.U256, state.SlotChange> = std.BTreeMap.new()
+        for i in 0..SLOTS_AT_ONCE {
+            // A few are new ones, and a few go.
+            if d.next() % 9 == 0 {
+                let key = d.key()
+                slots.insert(key, state.SlotChange { key, before: uint.U256.ZERO, after: uint.U256.from_u64(d.next() | 1) })
+                continue
+            }
+            let Some((key, value)) = any_row(mut s, root, .Some(account), mut d)? else { continue }
+            let after = if d.next() % 16 == 0 { uint.U256.ZERO } else { uint.U256.from_u64(d.next() | 1) }
+            slots.insert(key, state.SlotChange { key, before: state.read_value(value)?, after })
+        }
+        let after = before
+        after.nonce += 1
+        out.accounts.push(state.AccountChange { key: account, before: .Some(before), after: .Some(after), slots: slots.entries_cloned().map { it => it.1 } })
+    }
+    for _ in 0..p.accounts {
+        let Some((key, value)) = any_row(mut s, root, .None, mut d)? else { continue }
+        if done.contains(key) { continue }
+        done.insert(key, true)
+        let before = state.read_record(value)?
+        let after = before
+        after.balance = after.balance.wrapping_add(uint.U256.ONE)
+        after.nonce += 1
+        out.accounts.push(state.AccountChange { key, before: .Some(before), after: .Some(after), slots: [] })
+    }
+    out
+}
+
+/// One more block. Says how many nodes it has changed.
+priv fn go_on(mut s: store.Store, p: Pace, mut d: Dice, number: u64) -> u64
+    needs { std.sys.Fs } fails { kv.Error, evm.NotRlp, store.Broken, store.OtherRoot, state.Unfit, mpt.BadNode, Wrong } {
+    let c = changes(mut s, p, mut d)?
+    let trie = mpt.Trie.new(s.head().root)
+    let nodes: Vec<state.NodeChanges> = []
+    let root = c.apply(mut trie, mut nodes) { owner, m => s.node(owner, m.place)? ?? fail Wrong { why: "a node of the source is missing" } }?
+    s.put(move c, store.Next { hash: d.key(), number, root, header: [], block: [], receipts: [] })?
+    s.remember(STATES)
+    let count: u64 = 0
+    for it in nodes { count += it.nodes.len() }
+    count
+}
+
+/// Nodes keep the states after so many blocks.
+const STATES: u64 = 128
+
+/// Makes blocks until it is over, as a task of its own. After the fill they come as slowly as on a real network, so the fill can have
+/// as many of them as one that takes hours, and the healing has to do as much as after such a one.
+fn make_blocks(s: std.sync.Shared<std.sync.Mutex<store.Store>>, p: Pace, moves: std.sync.Shared<std.sync.Mutex<Moves>>) needs { std.sys.Fs, std.sys.Clock } {
+    let d = Dice { state: 5 }
+    let (next, number) = (now(), 1u64)
+    while !moves.with_mutex({ m => m.is_over }) {
+        if now() < next {
+            std.sys.Clock.sleep(std.time.nanos(1_000_000))
+            continue
+        }
+        let start = now()
+        number += 1
+        let is_slow = moves.with_mutex { m => m.is_slow }
+        next += if is_slow { 12_000_000_000 } else { 1_000_000_000 / p.blocks }
+        let why = try {
+            let (count, root) = std.sync.Shared.with_mutex(s) { mut it => (go_on(mut it, p, mut d, number)?, it.head().root) }
+            moves.with_mutex { mut m =>
+                m.nodes += count
+                m.roots.push(root)
+                m.longest = std.num.max(m.longest, now() - start)
+            }
+            ""
+        } catch { Wrong { why } => why, store.OtherRoot { .. } => "the source comes to another root", _ => "the source fails" }
+        // The others need the source too.
+        next = std.num.max(next, now() + (now() - start))
+        if why != "" {
+            moves.with_mutex { mut m => m.why = why.clone() }
+            return
+        }
+    }
+}

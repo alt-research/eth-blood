@@ -1,7 +1,8 @@
 /// `syncspeed flow SOURCE` does the same until everything has come, and writes nothing.
 ///
 /// `syncspeed sync SOURCE TARGET` takes the state of the folder SOURCE into the new folder TARGET, without a network, and says how
-/// long each step takes. So many tasks answer and check.
+/// long each step takes. So many tasks answer and check. With BLOCKS, SLOTS and ACCOUNTS, the source gets so many blocks a second
+/// meanwhile, each with so many changed slots and accounts, so give it a copy.
 namespace syncspeed
 
 struct Wrong { why: str }
@@ -58,7 +59,7 @@ priv fn answer(orders: std.sync.Channel<snap.Order>, answers: std.sync.Channel<A
     }
 }
 
-priv fn sync(source: str, target: str, tasks: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+priv fn sync(source: str, target: str, tasks: u64, pace: Pace) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { kv.Error, store.Broken, snap.Trouble, snap.Wrong, wire.Bad, Wrong } {
     std.sys.Fs.make_dir_all(target) ?? fail Wrong { why: "$target can't be made" }
     let from = store.Store.open("$source/state", store.settings())?
@@ -70,7 +71,7 @@ priv fn sync(source: str, target: str, tasks: u64) needs { std.sys.Fs, std.sys.S
     let shared = std.sync.Shared.new_mutex(move from)
     let times = std.sync.Shared.new_mutex(Times.new())
     let why = try {
-        provide { net.Chain.Source(shared), snap.Stock.Timed(f, times) } { go(root, times, tasks, false)? }
+        provide { net.Chain.Source(shared), snap.Stock.Timed(f, times) } { go(shared, root, pace, times, tasks, false)? }
         ""
     } catch { snap.Trouble { why } | snap.Wrong { why } => why }
     f.close_quiet()
@@ -89,7 +90,7 @@ priv fn flow(source: str, tasks: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys
     let shared = std.sync.Shared.new_mutex(move from)
     let times = std.sync.Shared.new_mutex(Times.new())
     let why = try {
-        provide { net.Chain.Source(shared), snap.Stock.Nowhere(times) } { go(root, times, tasks, true)? }
+        provide { net.Chain.Source(shared), snap.Stock.Nowhere(times) } { go(shared, root, STILL, times, tasks, true)? }
         ""
     } catch { snap.Trouble { why } | snap.Wrong { why } => why }
     std.sync.Shared.release_mutex_with(move shared) { move it => it.close_quiet() }
@@ -97,13 +98,16 @@ priv fn flow(source: str, tasks: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys
     if why != "" { fail Wrong { why } }
 }
 
-priv fn go(root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, tasks: u64, is_flow: bool)
-    needs { net.Chain, snap.Stock, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { snap.Trouble, snap.Wrong } {
+priv fn go(
+    source: std.sync.Shared<std.sync.Mutex<store.Store>>, root: uint.U256, pace: Pace, times: std.sync.Shared<std.sync.Mutex<Times>>,
+    tasks: u64, is_flow: bool,
+) needs { net.Chain, snap.Stock, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { snap.Trouble, snap.Wrong } {
     let orders = std.sync.Channel.unbounded<snap.Order>()
     let answers = std.sync.Channel.unbounded<Answer>()
     let jobs = std.sync.Channel.new<snap.Job>(tasks + 1)
     let done = std.sync.Channel.unbounded<snap.Done>()
     let spent = std.sync.Shared.new_mutex(Beside { serving: 0, checking: 0, answers: 0, bytes: 0 })
+    let moves = std.sync.Shared.new_mutex(Moves { roots: [root], nodes: 0, longest: 0, is_slow: false, is_over: pace.blocks == 0, why: "" })
     let why = ""
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -113,7 +117,10 @@ priv fn go(root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, tasks
             let other: std.tasks.Task<(), std.tasks.NoError> = fork { snap.do_jobs(jobs, done) }
             all.push_linear(move other)
         }
-        why = try { watch(root, times, orders, answers, jobs, done, tasks, spent, is_flow)?; "" } catch { snap.Trouble { why } | snap.Wrong { why } => why }
+        let blocks: std.tasks.Task<(), std.tasks.NoError> = fork { make_blocks(source, pace, moves) }
+        all.push_linear(move blocks)
+        why = try { watch(moves, times, orders, answers, jobs, done, tasks, spent, is_flow)?; "" } catch { snap.Trouble { why } | snap.Wrong { why } => why }
+        moves.with_mutex { mut it => it.is_over = true }
         orders.close()
         jobs.close()
         for one in move all { std.tasks.Task.join_ok(move one) }
@@ -123,18 +130,28 @@ priv fn go(root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, tasks
     jobs.release()
     done.release()
     let _ = std.sync.Shared.release_mutex(move spent)
+    let _ = std.sync.Shared.release_mutex(move moves)
     if why != "" { fail snap.Trouble { why } }
 }
 
+/// Aims at the state that a client would want now, as `peers` does: some blocks behind the head, and another one when it gets old.
+priv fn aim(mut s: snap.Sync, moves: std.sync.Shared<std.sync.Mutex<Moves>>) fails { snap.Trouble } {
+    let (head, why) = moves.with_mutex { m => (m.roots.len() - 1, m.why.clone()) }
+    if why != "" { fail snap.Trouble { why } }
+    if !s.can_move() { return }
+    if s.target() is .Some(it) && head - it.number <= snap.MOST_BEHIND { return }
+    let number = head - std.num.min(head, snap.BEHIND)
+    s.aim(snap.Target { number, hash: uint.U256.from_u64(number + 1), root: moves.with_mutex { m => m.roots[number] } })
+}
+
 priv fn watch(
-    root: uint.U256, times: std.sync.Shared<std.sync.Mutex<Times>>, orders: std.sync.Channel<snap.Order>, answers: std.sync.Channel<Answer>,
+    moves: std.sync.Shared<std.sync.Mutex<Moves>>, times: std.sync.Shared<std.sync.Mutex<Times>>, orders: std.sync.Channel<snap.Order>, answers: std.sync.Channel<Answer>,
     jobs: std.sync.Channel<snap.Job>, done: std.sync.Channel<snap.Done>, tasks: u64, spent: std.sync.Shared<std.sync.Mutex<Beside>>,
     is_flow: bool,
 ) needs { snap.Stock, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { snap.Trouble, snap.Wrong } {
     let s = snap.Sync.open([7; 48])?
     s.helpers = tasks
     for conn in 1..NODES + 1 { s.join(conn) }
-    s.aim(snap.Target { number: 1, hash: uint.U256.ONE, root })
     let o = Own { asking: 0, taking: 0, working: 0, waiting: 0, rounds: 0 }
     let phase = s.phase()
     let (start, begun) = (now(), now())
@@ -144,13 +161,14 @@ priv fn watch(
     loop {
         o.rounds += 1
         let t0 = now()
+        aim(mut s, moves)?
         for it in move s.ask(t0 / 1_000_000) { let _ = orders.try_send(move it) }
         let t1 = now()
         o.asking += t1 - t0
         let has_any = false
         while move answers.try_recv() is .Ok(it) {
             let Answer { id, reply } = move it
-            if reply is .NoState { fail snap.Trouble { why: "the source doesn't have its own state" } }
+            if reply is .NoState && moves.with_mutex({ m => m.roots.len() == 1 }) { fail snap.Trouble { why: "the source doesn't have its own state" } }
             s.take(id, move reply, t1 / 1_000_000)?
             has_any = true
         }
@@ -171,12 +189,18 @@ priv fn watch(
             let speed = (n.accounts + n.slots - values) * 1_000_000 / ((now() - said) / 1000 + 1)
             values = n.accounts + n.slots
             said = now()
-            say("${seconds(now() - start)}: $phase, ${seconds(all)}, ${n.accounts} accounts, ${n.slots} slots, $speed a second, ${n.codes} codes, own memory ${field("/proc/self/status", "RssAnon:") / 1000} MB, at most with files ${field("/proc/self/status", "VmHWM:") / 1000} MB, ${(field("/proc/self/io", "write_bytes:") - written) / 1_000_000} MB written")
+            say("${seconds(now() - start)}: $phase, ${seconds(all)}, ${n.accounts} accounts, ${n.slots} slots, $speed a second, ${n.codes} codes, own memory ${field("/proc/self/status", "RssAnon:") / 1000} MB, at most with files ${field("/proc/self/status", "VmHWM:") / 1000} MB, ${(field("/proc/self/io", "write_bytes:") - written) / 1_000_000} MB written, ${n.healed} healed")
         }
+        if s.phase() != .Clear && s.phase() != .Fill { moves.with_mutex { mut m => m.is_slow = true } }
         if is_over {
             let b = spent.with_mutex { mut it => std.mem.replace(mut it, Beside { serving: 0, checking: 0, answers: 0, bytes: 0 }) }
             say("    ${b.answers} answers with ${b.bytes / 1_000_000} MB; in other tasks: serving ${seconds(b.serving)}, checking ${seconds(b.checking)}")
             say("    in the one task: asking ${seconds(o.asking)}, taking ${seconds(o.taking)}, working ${seconds(o.working)}, waiting ${seconds(o.waiting)}, ${o.rounds} rounds")
+            moves.with_mutex { m =>
+                if m.roots.len() > 1 {
+                    say("    at block ${m.roots.len() - 1}, with ${m.nodes / (m.roots.len() - 1)} changed nodes in each, the longest took ${m.longest / 1_000_000} ms")
+                }
+            }
             times.with_mutex { mut it =>
                 it.say()
                 it = Times.new()
@@ -219,12 +243,19 @@ priv fn build(count: u64, each: u64) needs { std.sys.Stdio, std.sys.Clock } {
 
 priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { kv.Error, store.Broken, snap.Trouble, snap.Wrong, wire.Bad, Wrong } {
-    if args.len() < 3 { fail Wrong { why: "usage: syncspeed sync SOURCE TARGET [TASKS], or flow SOURCE [TASKS], or build N EACH" } }
+    if args.len() < 2 {
+        fail Wrong { why: "usage: syncspeed sync SOURCE TARGET [TASKS [BLOCKS SLOTS ACCOUNTS]], or flow SOURCE [TASKS], or build N EACH" }
+    }
+    let numbers: Vec<u64> = []
+    for it in args { numbers.push(std.num.parse_u64(it) ?? 0) }
     match args[0] {
-        "build" => build(std.num.parse_u64(args[1]) ?? fail Wrong { why: "how many?" }, std.num.parse_u64(args[2]) ?? 4)
-        "flow" => flow(args[1], if args.len() > 2 { std.num.parse_u64(args[2]) ?? 12 } else { 12 })?
-        "sync" => sync(args[1], args[2], if args.len() > 3 { std.num.parse_u64(args[3]) ?? 12 } else { 12 })?
-        it => fail Wrong { why: "what is $it?" }
+        "build" if args.len() == 3 => build(numbers[1], numbers[2])
+        "flow" => flow(args[1], if args.len() > 2 { numbers[2] } else { 12 })?
+        "sync" if args.len() >= 3 => {
+            let pace = if args.len() == 7 { Pace { blocks: numbers[4], slots: numbers[5], accounts: numbers[6] } } else { STILL }
+            sync(args[1], args[2], if args.len() > 3 { numbers[3] } else { 12 }, pace)?
+        }
+        _ => fail Wrong { why: "that isn't enough, or not known" }
     }
 }
 
