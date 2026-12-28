@@ -269,7 +269,7 @@ What came of it:
 
 ### go-ethereum's own tests
 
-`tools/devp2p.sh` runs go-ethereum's test program for devp2p against a client, in containers without a network, on a chain of 600 blocks that begins with Osaka. The same tests ran against eth-rattle 0.3.0 and Geth 1.17.12, on 28 December 2026.
+`tools/devp2p.sh` runs go-ethereum's test program for devp2p against a client, in containers without a network, on a chain of 600 blocks that begins with Osaka. The same tests ran against eth-rattle 0.3.0 and Geth 1.17.12, on 28 December 2026. Those of discovery ran while the client spoke v4 and v5 at one port.
 
 | Tests | This client | eth-rattle 0.3.0 | Geth 1.17.12 |
 |---|---|---|---|
