@@ -1,0 +1,131 @@
+/// The headers from the head that the consensus client has named down to some hundred blocks before it. Each is there because the one
+/// after it names its hash. So whatever this says about a block follows from the consensus client's word alone, and no other node has
+/// to be believed.
+namespace snap
+
+/// The wanted state is this many blocks behind the head, so that the head may change its mind about the last ones.
+pub const BEHIND: u64 = 64
+/// Others have the states of the last 128 blocks. A few of these are left as a margin, since they may be ahead of this node.
+pub const MOST_BEHIND: u64 = 112
+/// Blocks can ask for the hashes of so many before them.
+pub const ANCESTORS: u64 = 256
+/// More than these aren't asked for at the start.
+priv const DEEP: u64 = BEHIND + ANCESTORS + 1
+
+priv struct Mark { facts: net.Facts, header: Vec<u8> }
+
+pub struct Trail {
+    /// What the consensus client has named last
+    priv goal: Option<[u8; 32]>
+    /// By number. Each is the parent of the next one, and the last one is a head that was named.
+    priv known: std.BTreeMap<u64, Mark>
+    /// Headers from a newer head down, that don't reach the known ones yet. The highest comes first.
+    priv fresh: Vec<Mark>
+}
+
+pub fn Trail.new() -> Trail { Trail { goal: .None, known: std.BTreeMap.new(), fresh: [] } }
+
+/// The consensus client has named another head.
+pub fn Trail.aim(mut t: Trail, head: [u8; 32]) { t.goal = .Some(head) }
+
+priv fn Trail.head(t: Trail) -> Option<net.Facts> {
+    if t.known.last_key_value_cloned() is .Some((_, mark)) { .Some(mark.facts) } else { .None }
+}
+
+/// Whether all headers from the named head on are here
+pub fn Trail.is_whole(t: Trail) -> bool {
+    let .Some(head) = t.head() else { return false }
+    t.fresh.is_empty() && t.goal == .Some(head.hash)
+}
+
+/// The question for the next headers, if some are missing
+pub fn Trail.next(t: Trail) -> Option<net.Question> {
+    if t.is_whole() { return .None }
+    let count = t.fresh.len()
+    let from = if count > 0 { t.fresh[count - 1].facts.parent } else { t.goal ?? return .None }
+    let limit = DEEP - std.num.min(count, DEEP - 1)
+    // Usually only one or two are new.
+    if count == 0 && !t.known.is_empty() { limit = 8 }
+    .Some(.Headers(wire.GetHeaders { id: 0, start: .Hash(from), limit, skip: 0, is_reverse: true }))
+}
+
+/// Nobody has the next headers. So they may be before a head that isn't wanted any more.
+pub fn Trail.miss(mut t: Trail) { t.fresh = [] }
+
+/// Takes headers that answer the last question, each the parent of the one before. Says whether any of them was of use.
+pub fn Trail.take(mut t: Trail, headers: Vec<Vec<u8>>) -> bool {
+    let is_useful = false
+    for header in headers {
+        let facts = net.read_facts(header) ?? break
+        let count = t.fresh.len()
+        // The question may have been for a head that isn't wanted any more.
+        let wanted = if count > 0 { t.fresh[count - 1].facts.parent } else { t.goal ?? break }
+        if facts.hash != wanted || count > 0 && facts.number + 1 != t.fresh[count - 1].facts.number { break }
+        if t.known.get_cloned(facts.number) is .Some(mark) && mark.facts.hash == facts.hash {
+            t.join(facts.number)
+            return true
+        }
+        t.fresh.push(Mark { facts, header: header.clone() })
+        is_useful = true
+        if facts.number == 0 || t.fresh.len() >= DEEP {
+            // Nothing that was known is part of this chain, or it is too far back to matter.
+            t.known = std.BTreeMap.new()
+            t.join(0)
+            return true
+        }
+    }
+    is_useful
+}
+
+/// Puts the new headers onto the known one with this number, and drops those after it.
+priv fn Trail.join(mut t: Trail, number: u64) {
+    while t.known.last_key_value_cloned() is .Some((last, _)) {
+        if last <= number { break }
+        let _ = t.known.remove(last)
+    }
+    for mark in move std.mem.take(mut t.fresh) { t.known.insert(mark.facts.number, move mark) }
+}
+
+/// Lets go of all headers that a state after the block `oldest` doesn't need, nor any later one.
+pub fn Trail.forget(mut t: Trail, oldest: u64) {
+    while t.known.first_key_value_cloned() is .Some((first, _)) {
+        if first + ANCESTORS >= oldest { return }
+        let _ = t.known.remove(first)
+    }
+}
+
+/// The number of the head
+pub fn Trail.number(t: Trail) -> Option<u64> { if t.head() is .Some(facts) { .Some(facts.number) } else { .None } }
+
+/// The state to want now: that after the block some way behind the head. Nothing if the chain is too short for that.
+pub fn Trail.pivot(t: Trail) -> Option<Target> {
+    let .Some(head) = t.head() else { return .None }
+    if head.number <= BEHIND { return .None }
+    let .Some(mark) = t.known.get_cloned(head.number - BEHIND) else { return .None }
+    .Some(Target {
+        number: mark.facts.number, hash: uint.U256.from_be_bytes(mark.facts.hash), root: uint.U256.from_be_bytes(mark.facts.state),
+    })
+}
+
+/// Whether a state is still worth asking for: its block is in the chain, and others still have it.
+pub fn Trail.is_good(t: Trail, it: Target) -> bool {
+    let .Some(head) = t.head() else { return false }
+    let .Some(mark) = t.known.get_cloned(it.number) else { return false }
+    mark.facts.hash == it.hash.to_be_bytes() && head.number - it.number <= MOST_BEHIND
+}
+
+/// The time of the block after this one. Rules of older forks than the client knows can't be needed from there on.
+pub fn Trail.time_after(t: Trail, it: Target) -> Option<u64> {
+    if t.known.get_cloned(it.number + 1) is .Some(mark) { .Some(mark.facts.time) } else { .None }
+}
+
+/// The headers that the client needs to run the blocks after this one: of the block itself and those before it, the oldest first.
+/// Nothing if some of them aren't here
+pub fn Trail.ancestors(t: Trail, it: Target) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    for number in it.number - std.num.min(it.number, ANCESTORS)..it.number + 1 {
+        let mark = t.known.get_cloned(number) ?? return .None
+        out.push(mark.header)
+    }
+    .Some(move out)
+}

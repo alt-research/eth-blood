@@ -1,0 +1,141 @@
+/// Headers from a head down, with new heads, other branches, and answers that don't fit
+namespace snap
+
+priv fn header_after(parent: [u8; 32], number: u64, branch: u64) -> Vec<u8> {
+    let h: Vec<u8> = []
+    wire.push_string(mut h, parent)
+    wire.push_string(mut h, [1; 32])
+    wire.push_string(mut h, [1; 20])
+    wire.push_string(mut h, uint.U256.from_u64(number * 100 + branch).to_be_bytes())
+    for _ in 4..6 { wire.push_string(mut h, [2; 32]) }
+    let bloom: [u8; 256] = [0; 256]
+    wire.push_string(mut h, bloom)
+    for n in [0u64, number, 45_000_000, 21_000, 1_700_000_000 + 12 * number] { wire.push_number(mut h, n) }
+    wire.push_string(mut h, [])
+    wire.push_string(mut h, [2; 32])
+    wire.push_string(mut h, [0; 8])
+    wire.as_list(h)
+}
+
+/// Makes a chain longer, up to this number.
+priv fn grow(mut chain: Vec<Vec<u8>>, last: u64, branch: u64) {
+    while chain.len() <= last {
+        let count = chain.len()
+        let parent: [u8; 32] = if count == 0 { [0; 32] } else { std.crypto.keccak256(chain[count - 1]) }
+        chain.push(header_after(parent, count, branch))
+    }
+}
+
+/// What a node with this chain answers, but no more than so many
+priv fn headers_for(chain: Vec<Vec<u8>>, q: net.Question, most: u64) -> Vec<Vec<u8>> {
+    let .Headers(g) = q else { return [] }
+    let .Hash(hash) = g.start else { return [] }
+    let out: Vec<Vec<u8>> = []
+    let at = chain.find_index({ it => std.crypto.keccak256(it) == hash }) ?? return []
+    for i in 0..std.num.min(g.limit, most) {
+        if i > at { break }
+        out.push(chain[at - i].clone())
+    }
+    out
+}
+
+/// Asks until all is there, and says how often that took.
+priv fn complete(mut t: Trail, chain: Vec<Vec<u8>>, most: u64) -> u64 {
+    let count: u64 = 0
+    while t.next() is .Some(q) {
+        count += 1
+        if !t.take(headers_for(chain, q, most)) || count > 1000 { return 1000 }
+    }
+    count
+}
+
+priv fn hash_in(chain: Vec<Vec<u8>>, number: u64) -> [u8; 32] { std.crypto.keccak256(chain[number]) }
+
+test "a trail from a head, and on to newer ones" {
+    let chain: Vec<Vec<u8>> = []
+    grow(mut chain, 1200, 0)
+    let t = Trail.new()
+    assert t.next() is .None && t.pivot() is .None
+    t.aim(hash_in(chain, 1000))
+    assert complete(mut t, chain, 100) == 4
+    let pivot = t.pivot().get()?
+    assert pivot.number == 1000 - BEHIND && pivot.hash.to_be_bytes() == hash_in(chain, pivot.number)
+    assert pivot.root == uint.U256.from_u64(pivot.number * 100)
+    let all = t.ancestors(pivot).get()?
+    assert all.len() == ANCESTORS + 1 && all[0] == chain[pivot.number - ANCESTORS] && all[ANCESTORS] == chain[pivot.number]
+    assert t.time_after(pivot) == .Some(1_700_000_000 + 12 * (pivot.number + 1))
+
+    // One block later, and then some
+    t.aim(hash_in(chain, 1001))
+    assert complete(mut t, chain, 100) == 1 && t.number() == .Some(1001)
+    t.aim(hash_in(chain, 1030))
+    assert complete(mut t, chain, 100) == 2 && t.number() == .Some(1030) && t.is_good(pivot)
+    t.aim(hash_in(chain, pivot.number + MOST_BEHIND))
+    let _ = complete(mut t, chain, 100)
+    assert t.is_good(pivot)
+    t.aim(hash_in(chain, pivot.number + MOST_BEHIND + 1))
+    let _ = complete(mut t, chain, 100)
+    assert !t.is_good(pivot)
+    let newer = t.pivot().get()?
+    assert t.is_good(newer)
+    t.forget(newer.number)
+    assert t.ancestors(newer) is .Some(_) && t.known.len() == BEHIND + ANCESTORS + 1
+}
+
+test "another branch, and an older head" {
+    let chain: Vec<Vec<u8>> = []
+    grow(mut chain, 980, 0)
+    let other = chain.clone()
+    grow(mut chain, 1000, 0)
+    grow(mut other, 1005, 1)
+    let t = Trail.new()
+    t.aim(hash_in(chain, 1000))
+    let _ = complete(mut t, chain, 1000)
+    let pivot = t.pivot().get()?
+    t.aim(hash_in(other, 1005))
+    assert complete(mut t, other, 1000) < 1000
+    // The two part after the wanted block, so that one is still good.
+    assert t.is_good(pivot) && t.number() == .Some(1005) && t.known.get_cloned(990).get()?.header == other[990]
+    t.aim(hash_in(other, 985))
+    let _ = complete(mut t, other, 1000)
+    assert t.number() == .Some(985) && t.is_good(pivot)
+    // And now they part long before it.
+    let third: Vec<Vec<u8>> = []
+    grow(mut third, 10, 0)
+    grow(mut third, 1000, 2)
+    t.aim(hash_in(third, 1000))
+    assert complete(mut t, third, 1000) < 1000
+    assert !t.is_good(pivot) && t.known.len() == DEEP
+}
+
+test "short chains, and answers that don't fit" {
+    let chain: Vec<Vec<u8>> = []
+    grow(mut chain, 100, 0)
+    let t = Trail.new()
+    t.aim(hash_in(chain, BEHIND))
+    let _ = complete(mut t, chain, 1000)
+    assert t.is_whole() && t.pivot() is .None
+    t.aim(hash_in(chain, 100))
+    let _ = complete(mut t, chain, 1000)
+    let pivot = t.pivot().get()?
+    assert pivot.number == 36 && t.ancestors(pivot).get()?.len() == 37
+
+    let other: Vec<Vec<u8>> = []
+    grow(mut other, 100, 1)
+    let t = Trail.new()
+    t.aim(hash_in(chain, 90))
+    assert !t.take([]) && !t.take([other[90].clone()]) && !t.take([chain[89].clone()]) && !t.take([[0xc0]])
+    // The right one, and then a jump
+    assert t.take([chain[90].clone(), chain[88].clone()]) && t.fresh.len() == 1
+    // A newer head in the middle of that: what is under way is finished first.
+    t.aim(hash_in(chain, 95))
+    assert complete(mut t, chain, 1000) < 10 && t.number() == .Some(95) && t.is_whole()
+
+    // Nobody has what is before a head that isn't wanted any more.
+    t.aim(hash_in(other, 100))
+    assert t.take([other[100].clone()]) && !t.is_whole()
+    t.aim(hash_in(chain, 97))
+    assert complete(mut t, chain, 1000) == 1000
+    t.miss()
+    assert complete(mut t, chain, 1000) < 10 && t.number() == .Some(97)
+}
