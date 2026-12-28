@@ -165,7 +165,7 @@ There is one exception. A list of slots without a proof says that it is whole. G
 
 **Meanwhile** the store has a mark of its own, which a kill doesn't take away. With it, no block runs, the pool is empty, questions about the state get an error, and other nodes get no states. `--sync blocks` refuses such a folder.
 
-**Afterwards** the pivot is the oldest block here. Of the 256 blocks before it the headers are here, which the opcode `BLOCKHASH` needs, and more if the finalized block is older than those. Bodies and receipts of older blocks aren't fetched. Nobody can go back behind the pivot, and a choice of an older block as head changes nothing, as the Engine API allows.
+**Afterwards** the pivot is the oldest block here. Of the 256 blocks before it the headers are here, which the opcode `BLOCKHASH` needs, and more if the finalized block is older than those. Everything else before the pivot comes [after that](#blocks-from-before-that-state). Nobody can go back behind the pivot, and a choice of an older block as head changes nothing, as the Engine API allows.
 
 **`snap/2`** (EIP-8189), which comes with Amsterdam, gives the access lists of blocks instead of nodes of tries. Then healing would change: these lists bring the leaves to one state, and the nodes on the changed ways are made again from what is below them. The other phases stay.
 
@@ -191,8 +191,27 @@ The same with 90 million values, and with 8 GB of memory for the source and the 
 What it doesn't do yet:
 
 - A state of mainnet's size was never tried. The largest one so far is in [How fast a large state comes](#how-fast-a-large-state-comes).
-- It doesn't fetch old blocks and receipts.
 - If the whole network has fewer than 65 blocks since Osaka, it waits.
+
+### Blocks from before that state
+
+After such a sync, the client has no block from before the pivot. A consensus client that keeps no payloads asks for them with `engine_getPayloadBodiesByHash` and `ByRange`, and other nodes ask for bodies and receipts. So `pkg/past` fetches them, from the pivot back, while the client already follows the chain.
+
+**How far back.** As far as consensus clients have to serve blocks to each other: 33,024 epochs, or 14,299 once the finalized block is after Gloas, or what `--history` says. The store decides that (`store.oldest_wanted`), and drops what is older by the same number, so the two can't work against each other.
+
+**What is checked.** Nothing has to be believed, and no block runs again:
+
+- The first block that was run names the hash of the one before it, and so on. So each header is right or it isn't, and at the end block 1 has to lead to the network's first block.
+- The body has to give the header's roots of transactions, ommers and withdrawals, and the receipts its root of receipts. `net.Question.OldBodies` and `OldReceipts` have the headers' facts in them, so a wrong answer ends the connection before anybody else sees it. A block whose header names nothing but empty lists is never asked for.
+- **The requests** of a block (EIP-7685) can't be checked, since `eth` doesn't carry them. Only their hash in the header is known to be right.
+
+**In stretches.** The blocks go in stretches of up to 2,048 numbers, each of which is one file of the store. A stretch is there as a whole or not at all, and only right below the lowest block that is here. So there is never a gap, and `earliest`, which other nodes hear, moves only when a stretch is safe on the disk. Up to four are under way at once, each with a task that writes. After a kill only those begin anew.
+
+**Whom it asks.** Only nodes that say they have the block (EIP-7642), with two questions for each and 32 in all, each for about 1 MiB by the length of the last blocks. At most 64 MiB are here or on the way. If the receipts of one block don't fit into an answer, the same node is asked for the rest (EIP-7975), for at most 64 parts. A node that gives nothing rests for 10 seconds, and after three times in a row the connection ends. One that lies has to go at once, as everywhere.
+
+**New blocks go first.** While a block after the head is missing, nobody is asked for old ones, and before each block the tasks that write wait until the consensus client has its answer.
+
+**How others do it.** Geth fetches headers from the head down, links them, and keeps them in the database (its skeleton). Then bodies and receipts come from the oldest wanted block up, beside the state, and its sync ends when all are here. eth-rattle also gets them before the state counts, back to `--history`. Nethermind has the state first, and then goes from the pivot back to a barrier, bodies and receipts each on their own, with a list that says which numbers are here. Reth runs all blocks from the first one on, or takes a copy of a database, and has nothing to fetch later. This client does it like Nethermind, so that it follows the chain as soon as it can. But bodies and receipts of a block come together, and whole stretches take the place of the list: a hole can't be there, so nobody has to look for one.
 
 ### Who goes first
 
@@ -280,9 +299,8 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 
 ## What the client still needs
 
-1. **Old blocks and receipts** for those who want them.
-2. **Access lists** for `eth/71`, once Amsterdam is there.
-3. **Parts of blobs** in the pool, so that `eth/72` saves what it is made for.
+1. **Access lists** for `eth/71`, once Amsterdam is there.
+2. **Parts of blobs** in the pool, so that `eth/72` saves what it is made for.
 
 ## Tests
 
@@ -394,4 +412,4 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 
 The [specifications of devp2p](https://github.com/ethereum/devp2p), the EIPs named above, go-ethereum, and eth-rattle's own network code. No code was copied, except for the binding of libsecp256k1 and discovery v5, which are from our consensus client.
 
-For the sync by snapshots: go-ethereum has the pivot 64 blocks behind the head, many ranges side by side, pieces for large contracts, nodes that are made from the leaves as they pass (its stack tries), healing from the root down, and questions that fit how fast a node answers. Reth collects rows and gives them to its database sorted. Nethermind showed how to keep several nodes busy, and what to do with those that have nothing. One strict order for all that comes, with one mark, that a node is there only if all below it is right, and the last look at everything are from this client's own design.
+For the sync by snapshots: go-ethereum has the pivot 64 blocks behind the head, many ranges side by side, pieces for large contracts, nodes that are made from the leaves as they pass (its stack tries), healing from the root down, and questions that fit how fast a node answers. Reth collects rows and gives them to its database sorted. Nethermind showed how to keep several nodes busy, what to do with those that have nothing, and that old blocks can wait until the state is here. One strict order for all that comes, with one mark, that a node is there only if all below it is right, and the last look at everything are from this client's own design.
