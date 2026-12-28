@@ -75,7 +75,7 @@ The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode,
 
 Deliberate differences and limits:
 
-- Transactions of a block can be traced if the state before it is here: the last 128 blocks. For `eth_simulateV1` the new state roots need the nodes of the tries, so it works on the last 3 blocks, or 128 with other nodes, and older ones get "missing trie node". The one example of execution-apis that fails is of that kind.
+- Transactions of a block can be traced if the state before it is here: the last 128 blocks. For `eth_simulateV1` the new state roots need the nodes of the tries, so it works on the last 3 blocks, or 128 with other nodes, and older ones get "missing trie node".
 - Traces need the rules of Osaka, as does all in this client.
 - If a call changes the number of its block to a later one, `BLOCKHASH` still gives the hash of the block that the call names. In Geth it is 0 then.
 - If the changes replace a precompiled contract or move it, all methods follow that. In Geth, `eth_estimateGas` and `eth_createAccessList` ignore it, and `eth_call` doesn't.
@@ -126,8 +126,10 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 | Age of a token, either way | 60 s |
 | Gas of a call | 50 million |
 | Blocks that a call, balance, slot or proof may lie before the head | 128 |
+| Time for the work on a request, or on a whole batch | 20 s |
+| Requests of the public port that take long and run at once | half of the processors, at most 8 |
 | Slots in one proof | 1,024 |
-| Blocks and logs for `eth_getLogs` | 20,000 and 100,000 |
+| Blocks for `eth_getLogs`, and bytes of the answer if it is for more than one block | 20,000 and 32 MiB |
 | Blocks in `eth_feeHistory`, and of bodies in one answer | 1,024 |
 | Hashes in `engine_getBlobs` | 128 |
 | Transactions that wait, and those of one account | 4,096 and 64 |
@@ -152,7 +154,9 @@ The gate looks at the head of a request before its body is read. It wants the pa
 
 ## Who waits for whom
 
-Each port answers up to four requests at once, and each connection one after the other. At the engine's port, `newPayload`, `forkchoiceUpdated` and `getPayload` wait for each other, in the order in which they get their turn. `getBlobs` and everything else overtakes them.
+Each connection gets its answers one after the other. The two ports have tasks of their own: 8 at the engine's, and one for each connection at the public one. At the engine's port, `newPayload`, `forkchoiceUpdated` and `getPayload` wait for each other, in the order in which they get their turn. `getBlobs` and everything else overtakes them.
+
+A request of the public port that takes longer than 50 ms, or that asks for a run of the EVM or for a proof, needs one of a few places (`pkg/rpc_server/waits.blood`). While others have them it waits, and its task sleeps. So a small question finds a task at once, whatever the others ask. The places aren't given in the order of arrival. Whatever goes through many blocks or receipts looks between them whether its caller is still there and whether its time is over: -32002 "request timed out". A single run of the EVM isn't stopped in between, since its gas is limited.
 
 One thing at a time happens to the node, so it is behind one lock. In front of it is what callers ask for most, behind a lock of its own that is held for a moment only (`pkg/live/front.blood`): the head, the last blocks that lead to it (at most 128, and 64 MB) with their receipts and the places of their transactions, and the pool. Whatever these can answer waits for no block. That is the block number, blocks, headers, receipts, transactions, logs, gas prices, `eth_syncing` and `getBlobs`. Whoever holds the lock in front never asks for the node's.
 
@@ -183,7 +187,7 @@ other work the second time. In turns on the laptop, five runs of 10 s each, bloc
 A block takes 2.0 to 2.1 ms with all three on the laptop, and 7.9 to 8.6 ms on the server.
 
 - ethblood keeps 3 of these, or 128 if other nodes can connect to it, since the protocol asks for those.
-- A state up to 128 blocks before a kept one comes from it and from what the blocks since then have changed. The nodes of the tries aren't among that. So a proof for such a block moves the state back and forward again, under the node's lock.
+- A state up to 128 blocks before a kept one comes from it and from what the blocks since then have changed. The nodes of the tries aren't among that. For a proof, those that differ are made in memory, and their root has to be the block's.
 - Beyond that, the answer is an error, as with Geth. If a read fails, that is an error too, never a zero.
 
 The ideas come from others: Geth finds a state by its root and lets readers of an old layer start again, Reth reads in one transaction of its database, and Nethermind lends out snapshots until the last reader has given them back.
@@ -194,7 +198,7 @@ A block that arrives is read, and its signatures are checked on all cores, befor
 
 - A call that ends with an error other than a revert runs a second time, watched, so that the answer can say why. With 50 million gas of cheap opcodes that takes up to 2 s on a laptop, where the first run takes 0.07 s.
 - Reads and blocks wait for each single step of the housekeeping. With 400 blocks in a row that write about 2,200 new slots each, on a server with 128 snapshots, one `eth_getBalance` of 100 took longer than 12 ms, one of 1,000 longer than 27 ms, and the longest one 2.2 s. On a laptop with 3 snapshots the longest one took 0.4 s. With usual blocks nobody noticed it.
-- The search for blocks and transactions that aren't among the last ones, or nowhere at all, waits for the node. So does a proof for a block before the kept ones: 0.3 s for one that lies 127 blocks back.
+- The search for transactions that aren't among the last blocks, or nowhere at all, waits for the node.
 - The trusted setup is there 2.6 s after the start. Until then, a block with a point evaluation and a transaction with blobs wait for it. The proofs of six blobs take 0.03 s then.
 - Only networks that begin with Osaka. A genesis file with a later start of Osaka is refused.
 - A block on an old parent moves the state back to it, however far that is, at about 4.5 ms for each block on a laptop. 1,200 blocks back and forward again work. -38006 for reorganizations that are too deep isn't used.
