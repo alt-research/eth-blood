@@ -75,16 +75,17 @@ priv struct Hand {
     asked: u64
     rests_until: u64
     lacked: u64
-    /// Some of the receipts of the block with this number, of which this node has to give the rest
-    part: Option<(u64, net.Part)>
-    /// How many parts of that one have come
-    parts: u64
+    /// Blocks of whose receipts this node has given only the first ones
+    begun: Vec<Begun>
 }
+
+/// The first receipts of the block with this number, and in how many answers they came
+priv struct Begun { number: u64, part: net.Part, answers: u64 }
 
 priv enum Asked { Headers, Side { side: Side, numbers: Vec<u64> } }
 
-/// `goes_on` if it is for the rest of a block's receipts
-priv struct Ticket { id: u64, conn: u64, asked: Asked, goes_on: bool }
+/// `answers` is how many have come before, if this is for the rest of a block's receipts.
+priv struct Ticket { id: u64, conn: u64, asked: Asked, answers: u64 }
 
 /// How the blocks are kept: how many stretches may be under way, how many blocks each has, and how many bytes may be here or on the way
 @derive(Copy)
@@ -151,7 +152,7 @@ pub fn Past.know(mut p: Past, others: Vec<Other>) {
         if p.hands.find_index({ h => h.other.conn == it.conn }) is .Some(i) {
             p.hands[i].other = it
         } else {
-            p.hands.push(Hand { other: it, asked: 0, rests_until: 0, lacked: 0, part: .None, parts: 0 })
+            p.hands.push(Hand { other: it, asked: 0, rests_until: 0, lacked: 0, begun: [] })
         }
     }
     let gone: Vec<u64> = []
@@ -192,16 +193,17 @@ pub fn Past.ask(mut p: Past, wanted: u64, now: u64) -> Vec<Order> {
             let start = wire.Start.Hash(hash)
             let limit = std.num.min(HEADERS_AT_ONCE, number + 1 - begin_of(number, p.frame.size))
             let question = net.Question.Headers(wire.GetHeaders { id: 0, start, limit, skip: 0, is_reverse: true })
-            out.push(p.order(i, move question, Asked.Headers, false))
+            out.push(p.order(i, move question, Asked.Headers, 0))
         }
     }
     // A cut answer goes on where it began.
     for i in 0..p.hands.len() {
-        let has_part = p.hands[i].part is .Some(_)
-        if !has_part || p.hands[i].asked >= ASKED_OF_ONE { continue }
-        let .Some((number, part)) = move std.mem.replace(mut p.hands[i].part, .None) else { continue }
-        let facts = p.facts_of(number) ?? continue
-        out.push(p.order(i, net.Question.OldReceipts { blocks: [facts], part: move part }, Asked.Side { side: .Receipts, numbers: [number] }, true))
+        while p.hands[i].asked < ASKED_OF_ONE && !p.hands[i].begun.is_empty() {
+            let Begun { number, part, answers } = p.hands[i].begun.remove(0) ?? break
+            let facts = p.facts_of(number) ?? continue
+            let question = net.Question.OldReceipts { blocks: [facts], part: move part }
+            out.push(p.order(i, move question, Asked.Side { side: .Receipts, numbers: [number] }, answers))
+        }
     }
     while p.ask_side(mut out, now) { }
     out
@@ -239,17 +241,17 @@ priv fn Past.ask_side(mut p: Past, mut out: Vec<Order>, now: u64) -> bool {
             .Body => net.Question.OldBodies(move blocks)
             .Receipts => net.Question.OldReceipts { blocks: move blocks, part: net.Part { } }
         }
-        out.push(p.order(i, move question, Asked.Side { side, numbers: move numbers }, false))
+        out.push(p.order(i, move question, Asked.Side { side, numbers: move numbers }, 0))
         return true
     }
     false
 }
 
-priv fn Past.order(mut p: Past, i: u64, move question: net.Question, move asked: Asked, goes_on: bool) -> Order {
+priv fn Past.order(mut p: Past, i: u64, move question: net.Question, move asked: Asked, answers: u64) -> Order {
     p.last_id += 1
     p.hands[i].asked += 1
     let conn = p.hands[i].other.conn
-    p.tickets.push(Ticket { id: p.last_id, conn, asked: move asked, goes_on })
+    p.tickets.push(Ticket { id: p.last_id, conn, asked: move asked, answers })
     Order { conn, id: p.last_id, question: move question }
 }
 
@@ -320,6 +322,8 @@ priv fn Past.free(mut p: Past, number: u64, k: u64, conn: u64) {
 pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64) fails { NoAttic } {
     let .Some(t) = move p.end_ticket(id) else { return }
     let given: u64 = 0
+    // The block of which the rest is still to come from there
+    let keeps: Option<u64> = .None
     match move reply {
         .Headers(headers) => {
             for it in headers { p.take_header(it)? }
@@ -332,12 +336,11 @@ pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64) fails { 
                 let .Side { numbers, .. } = t.asked else { return }
                 if lists.len() < numbers.len() && p.hands.find_index({ h => h.other.conn == t.conn }) is .Some(i) {
                     given += 1
-                    let is_first = !t.goes_on
-                    // Two answers can't both be cut in the middle here. The later one begins anew.
-                    if p.hands[i].part is .None && (is_first || p.hands[i].parts < MOST_PARTS) {
-                        p.hands[i].parts = if is_first { 1 } else { p.hands[i].parts + 1 }
-                        p.hands[i].part = .Some((numbers[lists.len()], move it))
-                    } else if !is_first {
+                    let number = numbers[lists.len()]
+                    if t.answers < MOST_PARTS {
+                        keeps = .Some(number)
+                        p.hands[i].begun.push(Begun { number, part: move it, answers: t.answers + 1 })
+                    } else {
                         p.useless.push(t.conn)
                     }
                 }
@@ -345,9 +348,7 @@ pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64) fails { 
         }
         _ => {}
     }
-    let keeps: Option<u64> = .None
     if p.hands.find_index({ h => h.other.conn == t.conn }) is .Some(i) {
-        if p.hands[i].part is .Some(it) { keeps = .Some(it.0) }
         if given > 0 {
             p.hands[i].lacked = 0
         } else {
