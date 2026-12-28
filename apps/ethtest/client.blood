@@ -28,6 +28,26 @@ priv fn look(mut s: store.Store, hash: uint.U256, root: uint.U256) -> Option<str
     .None
 }
 
+/// What is wrong with a block that has to be in the database, with its header and its receipts
+priv fn look_at_block(mut s: store.Store, block: Vec<u8>, header: evm.Header) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if s.block(header.hash)? != .Some(block.clone()) { return .Some("the database doesn't have the block's bytes") }
+        if evm.keccak(s.header(header.hash)? ?? []) != header.hash { return .Some("the database has another header") }
+        if s.hash_at(header.number)? != .Some(header.hash) { return .Some("the database doesn't find the block by its number") }
+        let list = s.receipts(header.hash)? ?? []
+        let receipts: Vec<Vec<u8>> = []
+        for item in evm.read_list(list)? {
+            receipts.push(std.slice.to_vec(list[(if item.is_list { item.start } else { item.from })..item.to]))
+        }
+        if evm.ordered_root(receipts) != header.receipts_root { return .Some("the database has other receipts") }
+        .None
+    } catch {
+        store.Broken { what } => .Some("the database is broken: $what")
+        evm.NotRlp { } => .Some("the receipts in the database can't be read")
+        why => .Some("the database can't be read: $why")
+    }
+}
+
 /// Compares the state in the database with the one that the test wants, account by account.
 priv fn compare_stored(mut s: store.Store, codes: Vec<evm.Code>, wanted: evm.World) -> Option<str> needs { std.sys.Fs } {
     try {
@@ -80,6 +100,32 @@ priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>) -> Impo
         store.OtherRoot { root } => .Fault("the database comes to the root ${hex(root)}")
         why => .Fault("the database fails: $why")
     }
+}
+
+/// The same block with one bit of its state root turned. Nothing can be read there, or nothing comes back.
+priv fn with_other_root(block: Vec<u8>) -> Option<Vec<u8>> {
+    try {
+        let header = evm.read_list(block)?[0]
+        let root = evm.read_items(block, header)?[3]
+        let out = block.clone()
+        out[root.to - 1] = out[root.to - 1] ^ 1
+        .Some(move out)
+    } catch { evm.NotRlp { } => .None }
+}
+
+/// No official test has a block with nothing wrong but its state root. So a client that never compares it would pass them
+/// all. This gives it such a block before each valid one, and says what is wrong if it isn't refused for that.
+priv fn try_other_root(network: Network, mut s: store.Store, block: Vec<u8>, head: evm.Header) -> Option<str> needs { std.sys.Fs } {
+    let other = with_other_root(block) ?? return .Some("a valid block can't be read")
+    let what: Option<str> = match import_block(network, mut s, other) {
+        .Valid(_) => .Some("is taken")
+        .Refused(why) => if why.names.contains("BlockException.INVALID_STATE_ROOT") { .None } else { .Some("is refused as ${why.says}") }
+        .NotChecked(_) => .None
+        .Fault(why) => .Some("gives this: $why")
+    }
+    if what is .Some(text) { return .Some("the same block with another state root $text") }
+    if look(mut s, head.hash, head.state_root) is .Some(text) { return .Some("after a block with a wrong state root, $text") }
+    .None
 }
 
 /// Makes a new database with a first state. Gives what is wrong.
@@ -149,7 +195,7 @@ fn transact_stored(
             // Until it is written, the root is that of the state before.
             ran.root = root
             if ran.missing != 0 { return .None }
-            s.put(part.changes(after)?, store.Next { hash: next_hash, number: 1, root: wanted, header: next.clone(), block: [] })?
+            s.put(part.changes(after)?, store.Next { hash: next_hash, number: 1, root: wanted, header: next.clone(), block: [], receipts: [] })?
             ran.root = wanted
             .None
         } catch {
@@ -210,10 +256,10 @@ fn run_client(dir: str, it: std.json.Cursor, c: Case, mut notes: Vec<str>) -> Ve
         let result: Option<Import> = .None
         let fault = with_store(dir) { mut s =>
             if look(mut s, parent.hash, parent.state_root) is .Some(what) { return .Some(what) }
+            if step.expected is .None && try_other_root(c.network, mut s, step.block, parent) is .Some(what) { return .Some(what) }
             let out = import_block(c.network, mut s, step.block)
             let kept: Option<str> = if out is .Valid(header) {
-                let stored = try { s.block(header.hash)? } catch { why => return .Some("the database can't be read: $why") }
-                if stored == .Some(step.block.clone()) { .None } else { .Some("the database doesn't have the block's bytes") }
+                look_at_block(mut s, step.block, header)
             } else {
                 // Whatever isn't valid may leave nothing behind.
                 look(mut s, parent.hash, parent.state_root)
