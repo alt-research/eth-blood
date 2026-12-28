@@ -87,14 +87,14 @@ Three things that follow from it for us:
 
 ## For the import: load all state by the list
 
-Before Amsterdam, the import doesn't know what a transaction will look at. It runs until something is missing, loads that, and runs again: about 1,060 runs for a real block ([STATUS.md](STATUS.md)). With all state known beforehand the same blocks took a sixth of the time.
+Before Amsterdam, the import doesn't know what a transaction will look at. It reads one thing after the other, when the EVM asks for it: about 2,400 reads for a real block ([STATUS.md](STATUS.md)).
 
-A list names all of it. So `pkg/chain` can load every account and slot in the list at once, sorted by key and by several threads, and then run each transaction once. The lists of the official tests, and all rules for them, are in place for that.
+A list names all of it. So `pkg/chain` can load every account and slot in the list at once, sorted by key and by several threads, before the first transaction runs. The lists of the official tests, and all rules for them, are in place for that.
 
 One rule makes this safe: **the list of a payload is only a claim until the block has run.** It may decide what is loaded early. It never decides what counts as read, or as empty:
 
 - What the list names and the database lacks is loaded as "isn't there" by asking the database, never because the list has nothing about it.
-- What a run asks for and the list doesn't name stays "not loaded", as today. Then the import loads it and goes on, and the comparison at the end refuses the block. Or it refuses at once, but only if the EVM can tell what it has looked at by the rules from what it has only prepared.
+- What a run asks for and the list doesn't name is read when the EVM asks for it, as today, and the block goes on, and the comparison at the end refuses the block. Or it refuses at once, but only if the EVM can tell what it has looked at by the rules from what it has only prepared.
 - The list that is compared at the end comes from what the EVM has noted, not from what was loaded.
 - The limit of one item for 2,000 gas is checked before anything is loaded. So a list can't make the client read more than about 30,000 things for a block with 60 million gas.
 - Codes: a list can name many more accounts with long codes than the block can run. Their codes should be loaded when they are first needed, or up to a limit.

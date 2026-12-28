@@ -112,11 +112,10 @@ Such a block can end in four ways:
 | Word | What it says |
 |---|---|
 | `passed` | The client says that the block is valid |
-| `matches` | All comes out as in the header, also the state root, but the client asked for something that the witness lacks and that may have mattered. So it doesn't call the block valid |
 | `failed` | Something comes out otherwise, or the client refuses the block |
 | `skipped` | It calls a contract that the EVM lacks, or is of another fork |
 
-All 147 blocks at hand, from 26,687,119 on, are `matches` and none is `passed`. The EVM looks for more than it reads, and a witness lacks what was never read. Before one of them can be called valid, the EVM has to tell what it has read from what it has only looked for.
+All 147 blocks at hand, from 26,687,119 on, are `passed`. The client reads just what the witness has, and if the witness lacks something it says so.
 
 ## Random blocks, against another client
 

@@ -88,7 +88,6 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 | Age of a token, either way | 60 s |
 | Gas of a call | 50 million |
 | Blocks that a call, balance, slot or proof may lie before the head | 128 |
-| Runs, and their gas, for one request | 1,000 and 2 billion |
 | Slots in one proof | 1,024 |
 | Blocks and logs for `eth_getLogs` | 20,000 and 100,000 |
 | Blocks in `eth_feeHistory`, and of bodies in one answer | 1,024 |

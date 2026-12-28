@@ -14,16 +14,17 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 | Import of blocks | All official tests of blocks for Osaka, BPO1 and BPO2 (tests@v21.0.3) on a database in memory: 17,867 passed, 0 failed, 0 skipped. After each test the whole database was compared with tries made anew, and the head went back to the first block and on again |
 | Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes. In 9 tests with a block of the largest size a transaction is left out, since the builder keeps a few bytes free |
 | Reorganizations | In the same tests a block without transactions is put beside each valid block, and then the block itself |
-| Real blocks of the main network, each with a witness and no state | 147 blocks from 26,687,119 on. All 147 come out as their headers say, with the root of the state. Yet none counts as valid: the EVM looks for accounts that it doesn't read, a witness lacks those, and nobody can tell the two apart yet |
+| State that the EVM asks for while it runs | Works, in `vendor/evm`. The same 17,867 official tests ran in both ways, with everything there from the start and with a world that starts empty and gets one thing at a time (`apps/reads`): 20,929 blocks, 25,011 transactions, 301,005 reads. After each transaction gas, result, logs, changes, and the warm accounts and slots are the same, and so is the state's root after each block. All 13 opcodes that read state have waited: SELFDESTRUCT 69,966 times, CALL 27,186, SSTORE 24,769, DELEGATECALL 4,384, CALLCODE 3,226, STATICCALL 2,993, SLOAD 2,560, CREATE 1,998, EXTCODESIZE 1,327, CREATE2 1,285, BALANCE 643, EXTCODECOPY 411, EXTCODEHASH 209 |
+| Somebody who doesn't give what is asked for | 101,550 more runs of these blocks, with a reader that fails or gives nothing at some point, or with none: an error each time, never a result |
+| Real blocks of the main network, each with a witness and no state | 147 of 147 are valid, from 26,687,119 on. With one node or code of the witness taken away, 40 times for each block: 5,874 times the client says which one is missing, 6 times the block is valid without it, and never anything else |
 | The same 147 blocks, one after the other through the database, which gets the parts of the state from the witnesses (`apps/replay`) | All 147 come to the root that their headers say. Going back isn't possible there, since no witness has the nodes for it |
-| Speed | Bad for real blocks: 396 ms on average for 16 of them on a laptop (462 ms before the last changes, measured in turns), and more than a second on a busy server. A transaction runs again for each thing that it finds only on its way, with all its precompiled contracts: about 1,060 runs for a block. If all state is known before the clock starts, the same 16 take 64 ms. That is a hint of what is left without the repeats, not a result: the run beforehand also makes the codes ready |
-| Reading state that wasn't loaded | Noticed. With that rule taken out, 6,319 of the same tests fail |
+| Speed | 59 ms on average for 16 real blocks through the import and the database, on a laptop, with 30 million gas and 2,442 reads each. Before the EVM asked by itself it was 285 ms, measured in turns. Earlier numbers here (462 and 396 ms) had the start of the library for blobs in them, 1.7 s once, which a client does before its first block |
 
 ### Next
 
-1. State that the EVM asks for while it runs, instead of running again
-2. The client (`pkg/live`) should open its store with `store.settings()`, call `Store.rest` when it has answered, and import with `read_with_tasks` and `put_ready`. The settings without `rest` would make single blocks wait longer
-3. Speed of everything else
+1. Speed: reads before they are asked for, several tasks for the tries
+2. Import of Amsterdam's blocks, once the EVM has them ([AMSTERDAM.md](AMSTERDAM.md))
+3. Pruning: changes, blocks and receipts stay forever so far
 
 ### Not tested
 
@@ -101,7 +102,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 |---|---|
 | State tests, tests of blocks, tests with payloads of the Engine API | Works, on the EVM alone and through the import and the database. Osaka, BPO1 and BPO2 of tests@v21.0.3: 50,476 passed, 0 failed, 0 skipped, in each of the three ways (`evm`, `client`, `disk`) |
 | The same through the Engine API (`apps/enginetest`) | The 83 with choices of the head and the 1,329 with payloads for the rules of Osaka: all passed |
-| Blocks of the main network with witnesses | 147 of 147 come out as their headers say. None counts as valid. What is missing for that: the EVM has to tell what it has read from what it has only looked for, since a witness lacks the latter |
+| Blocks of the main network with witnesses | 147 of 147 are valid |
 | Random blocks, against eth-rattle | 352,880 random blocks and 360,000 changed official tests: both clients say the same of each |
 | Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed |
 | Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 9 of 9, `eels/consume-rlp` for five of the EIPs 301 of 301. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |

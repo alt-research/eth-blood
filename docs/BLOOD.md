@@ -52,3 +52,4 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **`all { .. }` can't take an outer value with it.** Its arms can't `move` one or change one. Put it into a `Shared<Mutex<Option<T>>>`, and take it out there.
 - **A block after a call can't stand in the head of `if`, `while` or `for`**: `if o.look { d => d.x }` needs parentheses, `if (o.look { d => d.x })`.
 - **`kv.KvDb.scan_at` can't stop early**, and there is no `scan_each_while` for a snapshot. `pkg/store/ranges.blood` first asks the present state how far a part goes.
+- **An error that a closure's type leaves open (`fails E`) can't be caught**, only handed on with `?`, not even beside other types that are named in the `catch`. So `fn f(read: |u64| -> () fails E) -> bool { try { read(1)?; true } catch { _ => false } }` is refused. Do without `E` if the function has to catch, or let the closure give back a `Result`.
