@@ -171,6 +171,9 @@ All numbers are in [`limits.blood`](../pkg/net/limits.blood), each with its reas
 | An answer | 2 MiB, then it ends. Never above 10 MiB |
 | Bytes that a node doesn't take | No new answer above 1 MiB, and the end after 20 seconds |
 | Transactions that this node wants | 16,384, and 4,096 of one node |
+| Hashes of transactions that a node announces | 4,096 in one message. Each counts as 128 unasked bytes more, so about 12,500 a second |
+| Transactions in a body | The gas of its block, which the header says, divided by 12,000. That is the least that any transaction adds, from Amsterdam on; before, it was more. They are counted before anything else is done with them |
+| The shortest withdrawal in a body | 25 bytes |
 | Transactions that can't be right | The third one ends the connection. Whoever sends mostly refused ones has to pause |
 | Headers on the way to a wanted block | 100,000, and 64 MiB of bodies that wait |
 | Packets of discovery v4 | 64 a second from one address or a /64 of IPv6, 2,000 from all |
@@ -183,6 +186,8 @@ More rules that aren't numbers. Most are from faults that audits of eth-rattle h
 - This node believes its own address only if nodes in three different networks see it there.
 - Addresses of private networks, of this machine and for special uses are never called because somebody else named them.
 - The length of an unpacked message is checked before it is unpacked.
+- The task with the sockets does no work that grows with what others have sent before. One message of 4,096 hashes takes it 0.6 ms on a laptop, whether 4,096 or 16,384 transactions are wanted. Until 28 December it went through all of them for each hash, which took up to 234 ms.
+- A body of 10 MB in 469 KB of snappy, with 5 million items of 2 bytes, took 3.9 s and 0.9 GB. Now it is refused after as many items as its block has gas for.
 - Names of other clients are cleaned before they get into news.
 
 ## Secrets

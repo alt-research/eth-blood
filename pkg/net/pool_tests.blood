@@ -47,3 +47,60 @@ test "all transactions arrive, also those with blobs, those from before and thos
         assert p.a.wants.is_empty() && p.b.wants.is_empty()
     }
 }
+
+/// How many nanoseconds a node needs for one message of 4096 hashes that it wants already, among so many others
+priv fn time_of_announced(wanted: u64) -> u64
+    needs { Chain, keys.Curve, std.sys.Random, std.sys.Clock } fails { std.NotFound, wire.Bad } {
+    let (n, p) = ready_node(2)?
+    let all: Vec<wire.Announced> = []
+    for i in 0..wanted {
+        let it = wire.Announced { kind: 2, size: 200, hash: std.crypto.keccak256(std.bytes.of_str("$i")) }
+        n.wants.insert(Id { bytes: it.hash }, Want { sources: [Source { conn: 99, kind: 2, size: 200 }] })
+        if i >= wanted - wire.MOST_ANNOUNCED { all.push(it) }
+    }
+    let body = wire.encode_announced(all)
+    let start = std.sys.Clock.now()
+    n.take_announced(0, body)?
+    let time = std.sys.Clock.now() - start
+    assert n.wants.len() == wanted && p.conn == 1
+    for it in all { assert n.wants.get_view(Id { bytes: it.hash }).get()?.sources.len() == 2 }
+    time
+}
+
+test "a node that announces the same transactions again and again has to wait" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(36, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            let all: Vec<wire.Announced> = []
+            for i in 0..wire.MOST_ANNOUNCED { all.push(wire.Announced { kind: 2, size: 200, hash: std.crypto.keccak256(std.bytes.of_str("$i")) }) }
+            let count: u64 = 0
+            while !n.peers[0].is_paused(n.now) && count < 200 {
+                p.link.send(16 + wire.ANNOUNCED, wire.encode_announced(all))?
+                p.swap(mut n)?
+                count += 1
+            }
+            // With the bytes alone it would be 114.
+            assert count > 10 && count < 30
+            // A second later it may go on, with a few more.
+            p.wait(mut n, 1000)?
+            assert !n.peers[0].is_paused(n.now) && n.ready().len() == 1
+        }
+    }
+}
+
+test "a message about wanted transactions takes no longer if there are many of them" {
+    provide { testcurve.Slow, std.sys.Clock.Live, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(35, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (few, many) = (std.u64.MAX, std.u64.MAX)
+            for _ in 0..5 {
+                few = std.num.min(few, time_of_announced(wire.MOST_ANNOUNCED)?)
+                many = std.num.min(many, time_of_announced(MOST_WANTED)?)
+            }
+            assert many < 4 * few
+        }
+    }
+}

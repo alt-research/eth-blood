@@ -7,6 +7,8 @@ pub struct Facts {
     pub hash: [u8; 32]
     pub parent: [u8; 32]
     pub number: u64
+    /// The gas that all of its transactions have used
+    pub gas: u64
     /// Seconds since 1970
     pub time: u64
     pub state: [u8; 32]
@@ -31,11 +33,12 @@ pub fn read_facts(header: [u8]) -> Facts fails { wire.Bad } {
     let _ = l.exactly(256)?
     l.skip()?
     let number = l.number()?
-    for _ in 9..11 { l.skip()? }
+    l.skip()?
+    let gas = l.number()?
     let time = l.number()?
     for _ in 12..16 { if !l.is_done() { l.skip()? } }
     let withdrawals: Option<[u8; 32]> = if l.is_done() { .None } else { .Some(l.hash()?) }
-    Facts { hash: std.crypto.keccak256(header), parent, number, time, state, ommers, transactions, receipts, withdrawals }
+    Facts { hash: std.crypto.keccak256(header), parent, number, gas, time, state, ommers, transactions, receipts, withdrawals }
 }
 
 /// Fails unless the headers are a chain, each the parent of the one before, from the block `from` on.
@@ -57,17 +60,63 @@ priv fn ordered_root(items: Vec<Vec<u8>>) -> [u8; 32] { evm.ordered_root(items).
 
 /// What a header has to say about a body
 @derive(Copy, Eq)
-pub struct Roots { transactions: [u8; 32], ommers: [u8; 32], withdrawals: Option<[u8; 32]> }
+pub struct Roots { transactions: [u8; 32], ommers: [u8; 32], withdrawals: Option<[u8; 32]>, count: u64 }
 
-pub fn roots_of_body(body: [u8]) -> Roots fails { wire.Bad } {
+/// What the cheapest transaction of any fork up to Amsterdam adds to its block's gas: that fork's base cost (EIP-2780). It was 21,000
+/// before. Until London up to half of the gas could come back, but to get that much back takes a transaction of 26,000 or more.
+const CHEAPEST: u64 = 12_000
+/// The shortest withdrawal has a byte each for the list, its number, its validator and its amount, and 21 for its address.
+priv const LEAST_WITHDRAWAL: u64 = 25
+
+/// The most transactions that a block may have which has used so much gas
+pub fn most_transactions(gas: u64) -> u64 { gas / CHEAPEST }
+
+/// The body of a block with at most so many transactions, or nothing if it has more. The items are counted before anything else is done
+/// with them, since whoever makes up a body can put millions of tiny ones into a short message.
+pub fn roots_of_body(body: [u8], most: u64) -> Option<Roots> fails { wire.Bad } {
     let l = wire.List.open(body)?
     let transactions: Vec<Vec<u8>> = []
     let inner = l.list()?
+    let (rest, count) = (inner, 0u64)
+    while !rest.is_done() {
+        if count == most { return .None }
+        rest.skip()?
+        count += 1
+    }
     while !inner.is_done() { transactions.push(wire.transaction_of(inner.raw()?)?) }
     let ommers = std.crypto.keccak256(l.raw()?)
-    let withdrawals: Option<[u8; 32]> = if l.is_done() { .None } else { .Some(ordered_root(l.raws(wire.MOST_LISTED)?)) }
+    let withdrawals: Option<[u8; 32]> = .None
+    if !l.is_done() {
+        let all: Vec<Vec<u8>> = []
+        let inner = l.list()?
+        while !inner.is_done() {
+            if all.len() == wire.MOST_LISTED { fail wire.Bad { why: "too many items" } }
+            let one = inner.raw()?
+            if one.len() < LEAST_WITHDRAWAL { fail wire.Bad { why: "too short a withdrawal" } }
+            all.push(std.slice.to_vec(one))
+        }
+        withdrawals = .Some(ordered_root(all))
+    }
     l.close()?
-    Roots { transactions: ordered_root(transactions), ommers, withdrawals }
+    .Some(Roots { transactions: ordered_root(transactions), ommers, withdrawals, count })
+}
+
+/// The roots of bodies that are said to be those of some of the blocks which have used so much gas each, in the same order. From the first
+/// one on that has too many transactions for that, all have roots that no block has.
+fn roots_of_bodies(bodies: Vec<Vec<u8>>, gas: Vec<u64>) -> Vec<Roots> fails { wire.Bad } {
+    let out: Vec<Roots> = Vec.filled(bodies.len(), Roots { transactions: [0; 32], ommers: [0; 32], withdrawals: .None, count: 0 })
+    let at: u64 = 0
+    for i in 0..bodies.len() {
+        let most: u64 = 0
+        for k in at..gas.len() { most = std.num.max(most, most_transactions(gas[k])) }
+        let it = roots_of_body(bodies[i], most)? ?? break
+        // It belongs to none of the blocks before the first one that has gas for it.
+        while at < gas.len() && most_transactions(gas[at]) < it.count { at += 1 }
+        if at == gas.len() { break }
+        at += 1
+        out[i] = it
+    }
+    out
 }
 
 /// Whether a body with these roots is that of the block with this header
@@ -140,6 +189,7 @@ pub fn short_receipt(receipt: [u8]) -> Vec<u8> fails { wire.Bad } {
 pub fn are_receipts_of(facts: Facts, receipts: [u8]) -> bool {
     try {
         let l = wire.List.open(receipts)?
+        let _ = l.count(most_transactions(facts.gas))?
         let all: Vec<Vec<u8>> = []
         while !l.is_done() { all.push(full_receipt(l.raw()?)?) }
         ordered_root(all) == facts.receipts
