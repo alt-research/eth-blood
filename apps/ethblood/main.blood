@@ -1,5 +1,9 @@
 /// `ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N]
-/// [--address A.B.C.D]`
+/// [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,NODE,..] [--bootnodes NODE,NODE,..]
+/// [--discovery on]`
+///
+/// The last five are for other nodes. Without them, the client listens for those at 127.0.0.1, at any free port, and calls
+/// nobody. `--address` is where both ports for requests are, 127.0.0.1 without it.
 namespace ethblood
 
 struct Settings {
@@ -11,12 +15,17 @@ struct Settings {
     gas_limit: u64 = 60_000_000
     /// Where both ports listen
     address: u32 = 0x7f00_0001
+    listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    outside: Option<std.sys.IpAddr> = .None
+    peers: Vec<wire.Neighbor> = []
+    bootnodes: Vec<wire.Neighbor> = []
+    is_finding: bool = false
 }
 
 /// The client can't start.
 struct NoStart { why: str }
 
-const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--address A.B.C.D]"
+const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on]"
 
 priv fn number_of(name: str, text: str, most: u64) -> u64 fails { NoStart } {
     let n = std.num.parse_u64(text) ?? fail NoStart { why: "$name isn't a number: $text" }
@@ -37,6 +46,15 @@ priv fn address_of(text: str) -> Option<u32> {
     if count == 4 { .Some(out.to_u32()) } else { .None }
 }
 
+priv fn nodes_of(name: str, text: str) -> Vec<wire.Neighbor> fails { NoStart } {
+    let out: Vec<wire.Neighbor> = []
+    for it in std.text.split(text, ",") {
+        if it.is_empty() { continue }
+        out.push(wire.Neighbor.parse(it) ?? fail NoStart { why: "$name has something else than nodes like enode://KEY@ADDRESS:PORT: $it" })
+    }
+    out
+}
+
 fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
     let s = Settings { }
     let i: u64 = 0
@@ -52,6 +70,17 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
             "--port" => s.port = number_of(name, value, 65535)?.to_u16()
             "--address" => s.address = address_of(value) ?? fail NoStart { why: "$value isn't an address" }
             "--gas-limit" => s.gas_limit = number_of(name, value, std.u64.MAX)?
+            "--listen" => s.listen = std.sys.SocketAddr.parse(value) ?? fail NoStart { why: "$name isn't an address with a port: $value" }
+            "--public" => s.outside = .Some(std.sys.IpAddr.parse(value) ?? fail NoStart { why: "$name isn't an address: $value" })
+            "--peers" => s.peers = nodes_of(name, value)?
+            "--bootnodes" => {
+                s.bootnodes = nodes_of(name, value)?
+                s.is_finding = true
+            }
+            "--discovery" => {
+                if value != "on" && value != "off" { fail NoStart { why: "$name has to be on or off" } }
+                s.is_finding = value == "on"
+            }
             _ => fail NoStart { why: "unknown setting $name\n$USAGE" }
         }
         i += 2
@@ -77,14 +106,58 @@ priv fn load_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fai
     out
 }
 
+/// How many tasks work for other nodes
+const WORKERS: u64 = 3
+
+/// Answers requests at both ports. What the consensus client says there reaches other nodes through the office.
+priv fn answer(s: Settings, key: [u8; 32], office: peers.Office)
+    needs { rpc.Chain, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, std.tasks.Cancelled } {
+    provide { peers.Among(office), rpc.Desk.Live } {
+        let engine = rpc_server.Port.engine(s.engine_port, key)
+        let public_port = rpc_server.Port.public(s.port)
+        engine.address = s.address
+        public_port.address = s.address
+        let _ = all { rpc_server.serve(engine)?, rpc_server.serve(public_port)? }
+    }
+}
+
+/// Runs everything until something fails. Says what.
+priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16])
+    needs {
+        rpc.Chain, net.Callers, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        std.tasks.Tasks,
+    } fails { NoStart } {
+    let plan = peers.Plan {
+        folder: s.folder.clone(), listen: s.listen, outside: s.outside, named: s.peers.clone(), first: s.bootnodes.clone(),
+        is_finding: s.is_finding, client: rpc.CLIENT,
+    }
+    let office = peers.Office.open(seed) ?? fail NoStart { why: "the chain can't be read" }
+    defer peers.Office.close(move office)
+    let host = try { office.open_host(plan)? } catch { peers.NoStart { why } => fail NoStart { why } }
+    // A task can take something with it only out of such a box.
+    let box = std.sync.Shared.new_mutex<Option<net.Host>>(.Some(move host))
+    defer std.sync.Shared.release_mutex(move box)
+    let failed = try {
+        let _ = all { answer(s, key, office)?, office.run(plan, box, WORKERS)?, office.follow() }
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => "a port can't be used: $path $kind"
+        peers.NoStart { why } => why
+        _ => "a port can't be served"
+    }
+    if !failed.is_empty() { fail NoStart { why: failed } }
+}
+
 priv fn start(args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck }
-    fails { NoStart } {
+    needs {
+        std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck,
+        net.Callers, keys.Curve,
+    } fails { NoStart } {
     let s = read_settings(args)?
     // This loads the trusted setup, so that no block has to wait for it.
     if !precompiles.are_ready() { fail NoStart { why: "the native libraries for KZG and BLS12-381 don't answer as they should" } }
     let key = load_key(s.secret)?
-    let random = std.sys.Random.bytes(32) ?? fail NoStart { why: "no random numbers" }
+    let random = std.sys.Random.bytes(48) ?? fail NoStart { why: "no random numbers" }
     let secret: [u8; 32] = [0; 32]
     for i in 0..32 { secret[i] = random[i] }
     let text = std.sys.Fs.read(s.genesis) ?? fail NoStart { why: "${s.genesis} can't be read" }
@@ -97,25 +170,20 @@ priv fn start(args: Vec<str>)
     }
     std.sys.Stdio.eprintln("${rpc.CLIENT}: engine on port ${s.engine_port}, everyone else on port ${s.port}")
     let shared = std.sync.Shared.new_mutex(move node)
-    let engine = rpc_server.Port.engine(s.engine_port, key)
-    let public_port = rpc_server.Port.public(s.port)
-    engine.address = s.address
-    public_port.address = s.address
-    let failed = provide { live.NodeChain(shared), rpc.Desk.Live } {
-        try {
-            all { rpc_server.serve(engine)?, rpc_server.serve(public_port)? }
-            ""
-        } catch {
-            std.sys.IoError { path, kind } => "a port can't be used: $path $kind"
-            _ => "a port can't be served"
-        }
+    let seed: [u8; 16] = [0; 16]
+    for i in 0..16 { seed[i] = random[32 + i] }
+    let failed = provide { live.NodeChain(shared) } {
+        try { run(s, key, seed)?; "" } catch { NoStart { why } => why }
     }
     std.sync.Shared.release_mutex_with(move shared) { move n => n.close() }
     if !failed.is_empty() { fail NoStart { why: failed } }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, precompiles.Native(), blob_proofs.Ckzg() } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, precompiles.Native(), blob_proofs.Ckzg(), std.os.Libc,
+        secp256k1.Native, curve.Native, net.Callers.Live,
+    } {
         try { start(std.os.args())?; 0 } catch {
             NoStart { why } => {
                 std.sys.Stdio.eprintln("ethblood: $why")

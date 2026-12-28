@@ -1,0 +1,225 @@
+/// What the client knows of its own chain without asking it. The chain has one lock, and a block may hold it for long. So
+/// whatever other nodes ask most is here, behind a lock that nobody holds for long.
+namespace peers
+
+/// How many of the last blocks are here, and how many bytes they may have
+priv const MOST_RECENT: u64 = 128
+priv const MOST_RECENT_BYTES: u64 = 0x400_0000
+/// How many blocks may wait here for the ones before them, and how many bytes they may have
+priv const MOST_HELD: u64 = 64
+priv const MOST_HELD_BYTES: u64 = 0x400_0000
+/// How many invalid blocks are remembered
+priv const MOST_BAD: u64 = 256
+/// How many hashes of the chain up to the head are here
+priv const MOST_LINE: u64 = 1024
+/// For how long nobody is asked for a transaction that this client didn't want, or that was in a block. In milliseconds
+priv const SEEN_TIME: u64 = 60_000
+priv const MOST_SEEN: u64 = 32_768
+/// After this time a block is wanted again that no node had
+priv const WANT_AGAIN: u64 = 2000
+
+priv struct Recent { facts: net.Facts, header: Vec<u8>, body: Vec<u8>, receipts: Option<Vec<Vec<u8>>> }
+
+/// A block from the consensus client whose parent isn't here
+priv struct Held { hash: [u8; 32], parent: [u8; 32], number: u64, block: Vec<u8> }
+
+priv struct Bad { hash: [u8; 32], latest_valid: Option<uint.U256> }
+
+/// The head as other nodes hear of it
+@derive(Copy)
+priv struct Tip { hash: [u8; 32], number: u64, time: u64 }
+
+pub struct Desk {
+    priv network: u64
+    priv first_block: [u8; 32]
+    priv forks: wire.Forks
+    priv tip: Tip
+    /// The newest comes last.
+    priv recent: Vec<Recent>
+    /// Hashes by number for the last blocks, right for the head `line_of`
+    priv line: std.Map<u64, [u8; 32]>
+    priv line_of: [u8; 32]
+    priv pool: std.SecureMap<net.Id, wire.Announced>
+    /// Transactions to do without, and until when
+    priv seen: std.SecureMap<net.Id, u64>
+    /// Transactions that a user sent, for the other nodes
+    priv fresh: Vec<wire.Announced>
+    /// What the consensus client has named and this client doesn't have
+    priv goal: Option<rpc.Named>
+    /// Its number, if anybody has said it
+    priv goal_number: u64
+    /// Where the head was then
+    priv from: u64
+    /// The block to fetch for it
+    priv want: Option<[u8; 32]>
+    priv is_new_want: bool
+    /// When to want it again
+    priv again: Option<u64>
+    /// That block may be here now.
+    priv has_come: bool
+    priv held: Vec<Held>
+    priv bad: Vec<Bad>
+    /// What the chain said about the last block of another node that was invalid
+    priv last_bad: Option<uint.U256>
+    /// The head has moved, and `line` and `pool` haven't yet.
+    priv is_moved: bool
+    priv nodes: rpc.Nodes
+    /// Milliseconds from any moment on
+    priv now: u64
+}
+
+/// 32 bytes that are a number for one half of the client, and bytes for the other
+fn bytes_of(hash: uint.U256) -> [u8; 32] { hash.to_be_bytes() }
+
+fn word_of(hash: [u8; 32]) -> uint.U256 { uint.U256.from_be_bytes(hash) }
+
+/// The times at which the forks of a network begin, in order
+fn times_of(network: rpc.Network) -> Vec<u64> {
+    let all: Vec<u64> = [network.shanghai, network.cancun, network.prague, network.osaka, network.amsterdam]
+    for it in network.blobs { all.push(it.from) }
+    all.sort()
+    all.retain { it => it != rpc.NEVER }
+    all
+}
+
+/// `secret` is random, so that others can't slow down the maps.
+fn Desk.new(network: rpc.Network, first: net.Facts, tip: net.Facts, secret: [u8; 16]) -> Desk {
+    let key = std.crypto.SipKey.from_bytes(secret)
+    Desk {
+        network: network.chain_id, first_block: first.hash, forks: wire.Forks.new(first.hash, first.time, [], times_of(network)),
+        tip: tip_of(tip), recent: [], line: std.Map.new(), line_of: [0; 32], pool: std.SecureMap.with_key(key),
+        seen: std.SecureMap.with_key(key), fresh: [], goal: .None, goal_number: 0, from: 0, want: .None, is_new_want: false,
+        again: .None, has_come: false, held: [], bad: [], last_bad: .None, is_moved: true,
+        nodes: rpc.Nodes { own: .None, others: [] }, now: 0,
+    }
+}
+
+priv fn tip_of(f: net.Facts) -> Tip { Tip { hash: f.hash, number: f.number, time: f.time } }
+
+fn Desk.status(d: Desk) -> wire.Status {
+    wire.Status {
+        network: d.network, first_block: d.first_block, fork: d.forks.id(d.tip.number, d.tip.time),
+        range: wire.Range { earliest: 0, latest: d.tip.number, hash: d.tip.hash },
+    }
+}
+
+fn Desk.find(d: Desk, hash: [u8; 32]) -> Option<u64> { d.recent.find_index { it => it.facts.hash == hash } }
+
+/// Keeps a block that was run.
+fn Desk.keep(mut d: Desk, facts: net.Facts, header: [u8], body: [u8]) {
+    d.held.retain { it => it.hash != facts.hash }
+    if d.find(facts.hash) is .Some(_) { return }
+    d.recent.push(Recent { facts, header: std.slice.to_vec(header), body: std.slice.to_vec(body), receipts: .None })
+    let size: u64 = 0
+    for it in d.recent { size += it.header.len() + it.body.len() }
+    while d.recent.len() > 1 && (d.recent.len() > MOST_RECENT || size > MOST_RECENT_BYTES) {
+        let old = d.recent.remove(0) ?? break
+        size -= old.header.len() + old.body.len()
+    }
+}
+
+/// Keeps a block for the time when those before it are here.
+fn Desk.hold(mut d: Desk, facts: net.Facts, block: [u8]) {
+    if d.held.any({ it => it.hash == facts.hash }) { return }
+    d.held.push(Held { hash: facts.hash, parent: facts.parent, number: facts.number, block: std.slice.to_vec(block) })
+    let size: u64 = 0
+    for it in d.held { size += it.block.len() }
+    while d.held.len() > 1 && (d.held.len() > MOST_HELD || size > MOST_HELD_BYTES) {
+        let old = d.held.remove(0) ?? break
+        size -= old.block.len()
+    }
+}
+
+/// The blocks that wait and lead to this one, the lowest first, and the block before them. If the block itself doesn't
+/// wait here, that is the block.
+fn Desk.path(d: Desk, head: [u8; 32]) -> (Vec<[u8; 32]>, [u8; 32]) {
+    let all: Vec<[u8; 32]> = []
+    let at = head
+    while all.len() < d.held.len() {
+        let i = d.held.find_index { it => it.hash == at } ?? break
+        all.push(at)
+        at = d.held[i].parent
+    }
+    all.reverse()
+    (all, at)
+}
+
+/// The last valid block before one that is known to be invalid
+fn Desk.bad_of(d: Desk, hash: [u8; 32]) -> Option<Option<uint.U256>> {
+    for it in d.bad { if it.hash == hash { return .Some(it.latest_valid) } }
+    .None
+}
+
+/// Remembers that a block is invalid, and so all that wait after it.
+fn Desk.condemn(mut d: Desk, hash: [u8; 32], latest_valid: Option<uint.U256>) {
+    let next: Option<[u8; 32]> = .Some(hash)
+    while next is .Some(one) {
+        if d.bad_of(one) is .None {
+            if d.bad.len() == MOST_BAD { let _ = d.bad.remove(0) ?? Bad { hash, latest_valid } }
+            d.bad.push(Bad { hash: one, latest_valid })
+        }
+        d.held.retain { it => it.hash != one }
+        next = .None
+        for it in d.held { if d.bad_of(it.parent) is .Some(_) { next = .Some(it.hash) } }
+    }
+    if d.goal is .Some(goal) && d.bad_of(bytes_of(goal.head)) is .Some(_) { d.drop_goal() }
+}
+
+fn Desk.drop_goal(mut d: Desk) {
+    d.goal = .None
+    d.want = .None
+    d.again = .None
+    d.has_come = false
+}
+
+/// Goes for a head that isn't here.
+fn Desk.aim(mut d: Desk, named: rpc.Named) {
+    if d.goal is .None { d.from = d.tip.number }
+    let head = bytes_of(named.head)
+    let (path, missing) = d.path(head)
+    d.goal_number = 0
+    if !path.is_empty() { for it in d.held { if it.hash == head { d.goal_number = it.number } } }
+    d.goal = .Some(named)
+    if d.want != .Some(missing) {
+        d.want = .Some(missing)
+        d.is_new_want = true
+        d.again = .None
+    }
+}
+
+/// Notes a new head.
+fn Desk.moved(mut d: Desk, tip: Tip) {
+    if tip.hash == d.tip.hash { return }
+    d.tip = tip
+    d.is_moved = true
+}
+
+fn Desk.hash_at(d: Desk, number: u64) -> Option<[u8; 32]> {
+    if d.line_of != d.tip.hash { return .None }
+    d.line.lookup(number)
+}
+
+/// Does without a transaction for a while.
+fn Desk.forgo(mut d: Desk, hash: [u8; 32]) {
+    if d.seen.len() >= MOST_SEEN {
+        let now = d.now
+        d.seen.retain { _, until => until > now }
+        if d.seen.len() >= MOST_SEEN { d.seen.clear() }
+    }
+    d.seen.insert(net.Id { bytes: hash }, d.now + SEEN_TIME)
+}
+
+/// Whether the pool wants to see a transaction. While blocks are missing, nobody can say which are of use.
+fn Desk.lacks(d: Desk, hash: [u8; 32]) -> bool {
+    let id = net.Id { bytes: hash }
+    if d.goal is .Some(_) || d.pool.contains(id) { return false }
+    let until = d.seen.get_cloned(id)
+    (until ?? 0) <= d.now
+}
+
+/// How far the client is, if it isn't where the consensus client wants it
+fn Desk.progress(d: Desk) -> Option<rpc.Progress> {
+    if d.goal is .None { return .None }
+    let at = d.tip.number
+    .Some(rpc.Progress { from: std.num.min(d.from, at), at, to: std.num.max(d.goal_number, at) })
+}

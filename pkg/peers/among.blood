@@ -1,0 +1,163 @@
+/// The two sides of the same chain: how the server sees it while other nodes help, and how other nodes see it
+namespace peers
+
+/// The chain for the server. Whatever changes it goes before all that other nodes want.
+pub layer Among(o: Office): rpc.Chain needs { rpc.Chain } {
+    fn network() -> rpc.Network { rpc.Chain.network() }
+    fn heads() -> rpc.Heads { rpc.Chain.heads() }
+    fn progress() -> Option<rpc.Progress> { o.at_desk { d => d.progress() } }
+    fn peers() -> u64 { o.at_desk { d => d.nodes.others.len() } }
+    fn nodes() -> rpc.Nodes { o.at_desk { d => copy_nodes(d.nodes) } }
+    fn known(hash: uint.U256) -> rpc.Known fails { rpc.Unavailable } { o.known(hash)? }
+    fn block(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } { rpc.Chain.block(hash)? }
+    fn header(hash: uint.U256) -> Option<Vec<u8>> fails { rpc.Unavailable } { rpc.Chain.header(hash)? }
+    fn hash_at(number: u64) -> Option<uint.U256> fails { rpc.Unavailable } { rpc.Chain.hash_at(number)? }
+    fn receipts(hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { rpc.Unavailable } { rpc.Chain.receipts(hash)? }
+    fn find(transaction: uint.U256) -> Option<rpc.Found> fails { rpc.Unavailable } { rpc.Chain.find(transaction)? }
+    fn import(block: [u8]) -> rpc.Imported fails { rpc.Unavailable } { o.hurry() { o.take_given(block)? }? }
+    fn set_heads(heads: rpc.Heads) fails { rpc.Unavailable } { o.hurry() { o.choose(heads)? }? }
+    fn seek(named: rpc.Named) -> bool fails { rpc.Unavailable } { o.hurry() { o.seek(named)? }? }
+    fn account(at: uint.U256, address: uint.U256) -> Option<rpc.Account> fails { rpc.Unavailable } { rpc.Chain.account(at, address)? }
+    fn slot(at: uint.U256, address: uint.U256, key: uint.U256) -> uint.U256 fails { rpc.Unavailable } {
+        rpc.Chain.slot(at, address, key)?
+    }
+    fn code(at: uint.U256, address: uint.U256) -> Vec<u8> fails { rpc.Unavailable } { rpc.Chain.code(at, address)? }
+    fn prove(at: uint.U256, address: uint.U256, keys: Vec<uint.U256>) -> rpc.Proof fails { rpc.Unavailable } {
+        rpc.Chain.prove(at, address, keys)?
+    }
+    fn call(at: uint.U256, message: rpc.Call) -> rpc.Outcome fails { rpc.Unavailable, rpc.Refused } { rpc.Chain.call(at, message)? }
+    fn estimate(at: uint.U256, message: rpc.Call) -> rpc.Estimate fails { rpc.Unavailable, rpc.Refused } {
+        rpc.Chain.estimate(at, message)?
+    }
+    fn build(parent: uint.U256, attributes: rpc.Attributes) -> rpc.Built fails { rpc.Unavailable } {
+        o.hurry() { rpc.Chain.build(parent, attributes)? }?
+    }
+    fn send(transaction: [u8]) -> uint.U256 fails { rpc.Unavailable, rpc.Refused } {
+        let hash = rpc.Chain.send(transaction)?
+        if net.announce(transaction) is .Some(it) {
+            o.at_desk { d =>
+                d.pool.insert(net.Id { bytes: it.hash }, it)
+                if d.fresh.len() < MOST_SEEN { d.fresh.push(it) }
+            }
+        }
+        hash
+    }
+    fn waiting(hash: uint.U256) -> Option<Vec<u8>> { rpc.Chain.waiting(hash) }
+    fn whole(hash: uint.U256) -> Option<Vec<u8>> { rpc.Chain.whole(hash) }
+    fn waits() -> Vec<rpc.Waits> { rpc.Chain.waits() }
+    fn next_nonce(address: uint.U256) -> Option<u64> { rpc.Chain.next_nonce(address) }
+    fn blobs(hashes: Vec<uint.U256>) -> Vec<Option<rpc.BlobAndProofs>> { rpc.Chain.blobs(hashes) }
+}
+
+priv fn copy_nodes(n: rpc.Nodes) -> rpc.Nodes {
+    let out = rpc.Nodes { own: .None, others: [] }
+    if n.own is .Some(it) {
+        out.own = .Some(rpc.OwnNode {
+            public: it.public.clone(), name: it.name.clone(), record: it.record.clone(), ip: it.ip.clone(), port: it.port,
+            discovery: it.discovery,
+        })
+    }
+    for it in n.others {
+        out.others.push(rpc.OtherNode {
+            public: it.public.clone(), client: it.client.clone(), name: it.name.clone(), address: it.address.clone(),
+            protocols: it.protocols.clone(), is_inbound: it.is_inbound, is_static: it.is_static,
+        })
+    }
+    out
+}
+
+/// The chain for other nodes. The first five never wait for it, since the task that has the sockets asks them. This has to
+/// see the chain itself, not the one of `Among`.
+pub layer Served(o: Office): net.Chain needs { rpc.Chain, std.sys.Stdio } {
+    fn status() -> wire.Status { o.at_desk { d => d.status() } }
+    fn accepts(fork: wire.ForkId) -> bool { o.at_desk { d => d.forks.accepts(d.tip.number, d.tip.time, fork) } }
+    fn pending(most: u64) -> Vec<wire.Announced> {
+        o.at_desk { d =>
+            let out: Vec<wire.Announced> = []
+            for it in d.pool.values_view() { if out.len() < most { out.push(it) } }
+            out
+        }
+    }
+    fn lacks(it: wire.Announced) -> bool { o.at_desk { d => d.lacks(it.hash) } }
+
+    fn hash_at(number: u64) -> Option<[u8; 32]> {
+        let (near, last) = o.at_desk { d => (d.hash_at(number), d.tip.number) }
+        if near is .Some(_) || number > last { return near }
+        try {
+            let found = o.read { _ => rpc.Chain.hash_at(number)? }?
+            if found is .Some(hash) { .Some(bytes_of(hash)) } else { .None }
+        } catch { rpc.Unavailable { .. } => .None }
+    }
+    fn header(hash: [u8; 32]) -> Option<Vec<u8>> {
+        let near: Option<Vec<u8>> = o.at_desk { d => if d.find(hash) is .Some(i) { .Some(d.recent[i].header.clone()) } else { .None } }
+        if near is .Some(_) { return near }
+        try { o.read { _ => rpc.Chain.header(word_of(hash))? }? } catch { rpc.Unavailable { .. } => .None }
+    }
+    fn body(hash: [u8; 32]) -> Option<Vec<u8>> {
+        let near: Option<Vec<u8>> = o.at_desk { d => if d.find(hash) is .Some(i) { .Some(d.recent[i].body.clone()) } else { .None } }
+        if near is .Some(_) { return near }
+        try {
+            let found = o.read { _ => rpc.Chain.block(word_of(hash))? }?
+            let .Some(block) = found else { return .None }
+            let (_, _, body) = split(block)?
+            .Some(body)
+        } catch {
+            rpc.Unavailable { .. } => .None
+            wire.Bad { .. } => .None
+        }
+    }
+    fn receipts(hash: [u8; 32]) -> Option<Vec<Vec<u8>>> {
+        let near: Option<Vec<Vec<u8>>> = o.at_desk { d =>
+            let i = d.find(hash) ?? return .None
+            if d.recent[i].receipts is .Some(it) { .Some(it.clone()) } else { .None }
+        }
+        if near is .Some(_) { return near }
+        let short: Vec<Vec<u8>> = []
+        try {
+            let found = o.read { _ => rpc.Chain.receipts(word_of(hash))? }?
+            let .Some(all) = found else { return .None }
+            for it in all { short.push(net.short_receipt(it)?) }
+        } catch {
+            rpc.Unavailable { .. } => return .None
+            wire.Bad { .. } => return .None
+        }
+        o.at_desk { d => if d.find(hash) is .Some(i) { d.recent[i].receipts = .Some(short.clone()) } }
+        .Some(short)
+    }
+
+    fn add_block(block: Vec<u8>) -> net.Added { o.add_fetched(block) }
+    fn has(hash: [u8; 32]) -> bool {
+        if (o.at_desk { d => d.find(hash).is_some() }) { return true }
+        try { o.read { _ => rpc.Chain.known(word_of(hash))? }? is .Valid } catch { rpc.Unavailable { .. } => false }
+    }
+
+    fn pooled(hash: [u8; 32]) -> Option<Vec<u8>> {
+        if !(o.at_desk { d => d.pool.contains(net.Id { bytes: hash }) }) { return .None }
+        o.read { _ => rpc.Chain.whole(word_of(hash)) }
+    }
+    fn offer(transaction: Vec<u8>) -> net.Offered {
+        let .Some(it) = net.announce(transaction) else { return .Bad }
+        let id = net.Id { bytes: it.hash }
+        let (is_here, is_wanted) = o.at_desk { d => (d.pool.contains(id), d.lacks(it.hash)) }
+        if is_here { return .Known }
+        if !is_wanted { return .Refused }
+        o.give_way()
+        try {
+            let _ = rpc.Chain.send(transaction)?
+            o.at_desk { d => d.pool.insert(id, it) }
+            .New
+        } catch {
+            rpc.Refused { is_wrong, .. } => {
+                o.at_desk { d => d.forgo(it.hash) }
+                if is_wrong { .Bad } else { .Refused }
+            }
+            rpc.Unavailable { .. } => .Refused
+        }
+    }
+
+    /// Parts of states aren't served yet.
+    fn row(_root: [u8; 32], _account: Option<[u8; 32]>, _from: [u8; 32], _to: [u8; 32], _most: u64) -> Option<net.Row> { .None }
+    fn way(_root: [u8; 32], _account: Option<[u8; 32]>, _key: [u8; 32]) -> Vec<Vec<u8>> { [] }
+    fn node(_root: [u8; 32], _account: Option<[u8; 32]>, _way: [u8]) -> Option<Vec<u8>> { .None }
+    fn code(_hash: [u8; 32]) -> Option<Vec<u8>> { .None }
+}

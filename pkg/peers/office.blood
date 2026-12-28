@@ -1,0 +1,299 @@
+/// Who changes the chain, and in which order: the consensus client goes before other nodes, always.
+namespace peers
+
+/// What the parts of the client share that have to do with other nodes
+pub struct Office {
+    priv desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    /// Whoever moves the head to a goal has this, so that no older goal can take the place of a newer one.
+    priv turn: std.sync.Shared<std.sync.Mutex<u64>>
+    /// Whoever reads the chain for other nodes has this. So a block waits for one such read at most.
+    priv quiet: std.sync.Shared<std.sync.Mutex<u64>>
+    /// How many requests of the consensus client want the chain
+    priv urgent: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Wakes up the task of `follow`.
+    priv bell: std.sync.Shared<std.sync.Semaphore>
+    /// Nobody ever gives this one free, so it only makes a task wait.
+    priv never: std.sync.Shared<std.sync.Semaphore>
+}
+
+pub struct NoStart { pub why: str }
+
+priv fn facts_of(hash: uint.U256) -> net.Facts needs { rpc.Chain } fails { NoStart, rpc.Unavailable } {
+    let header = rpc.Chain.header(hash)? ?? fail NoStart { why: "a header is missing" }
+    net.read_facts(header) ?? fail NoStart { why: "a header can't be read" }
+}
+
+/// `secret` is 16 random bytes.
+pub fn Office.open(secret: [u8; 16]) -> Office needs { rpc.Chain } fails { NoStart } {
+    let desk = try {
+        let first = rpc.Chain.hash_at(0)? ?? fail NoStart { why: "the chain has no first block" }
+        Desk.new(rpc.Chain.network(), facts_of(first)?, facts_of(rpc.Chain.heads().head.hash)?, secret)
+    } catch {
+        rpc.Unavailable { why } => fail NoStart { why }
+        it => fail it
+    }
+    Office {
+        desk: std.sync.Shared.new_mutex(move desk), turn: std.sync.Shared.new_mutex<u64>(0),
+        quiet: std.sync.Shared.new_mutex<u64>(0), urgent: std.sync.Shared.new_atomic<u64>(0),
+        bell: std.sync.Shared.new(std.sync.Semaphore.new(0)), never: std.sync.Shared.new(std.sync.Semaphore.new(0)),
+    }
+}
+
+pub fn Office.close(move o: Office) {
+    let Office { desk, turn, quiet, urgent, bell, never } = move o
+    std.sync.Shared.release_mutex(move desk)
+    std.sync.Shared.release_mutex(move turn)
+    std.sync.Shared.release_mutex(move quiet)
+    std.sync.Shared.release_atomic(move urgent)
+    std.sync.Shared.release(move bell)
+    std.sync.Shared.release(move never)
+}
+
+/// Uses the desk. Nothing in there may wait for anything.
+fn Office.at_desk<T>(o: Office, use: (mut Desk) -> T from { use }) -> T { o.desk.with_mutex(use) }
+
+/// Does something for the consensus client. Others wait meanwhile.
+fn Office.hurry<T>(o: Office, run: || -> T fails E) -> T fails E {
+    let _ = o.urgent.with { a => a.fetch_add(1, .AcqRel) }
+    defer { let _ = o.urgent.with { a => a.fetch_sub(1, .AcqRel) } }
+    run()?
+}
+
+/// Lets the consensus client go first, for two seconds at most.
+fn Office.give_way(o: Office) {
+    for _ in 0..2000 {
+        if (o.urgent.with { a => a.load(.Acquire) }) == 0 { return }
+        o.rest(std.time.millis(1))
+    }
+}
+
+/// Waits.
+fn Office.rest(o: Office, time: std.time.Duration) { o.never.with { s => { let _ = s.acquire_timeout(1, time) } } }
+
+fn Office.ring(o: Office) { o.bell.with { s => s.release(1) } }
+
+/// Reads something from the chain for another node: one at a time, and never before the consensus client.
+fn Office.read<T>(o: Office, look: |mut u64| -> T fails E) -> T fails E {
+    o.give_way()
+    std.sync.Shared.with_mutex(o.quiet, look)?
+}
+
+/// The parts of a block's bytes: what its header says, the header, and the rest as other nodes get it
+fn split(block: [u8]) -> (net.Facts, Vec<u8>, Vec<u8>) fails { wire.Bad } {
+    let l = wire.List.open(block)?
+    let header = std.slice.to_vec(l.raw()?)
+    (net.read_facts(header)?, header, wire.as_list(l.rest()))
+}
+
+/// A block from the consensus client. If the ones before it are missing, it waits here for them.
+fn Office.take_given(o: Office, block: [u8]) -> rpc.Imported needs { rpc.Chain } fails { rpc.Unavailable } {
+    let (facts, header, body) = split(block) ?? return rpc.Chain.import(block)?
+    let is_bad = o.at_desk { d =>
+        let bad = d.bad_of(facts.parent)
+        if bad is .Some(latest_valid) { d.condemn(facts.hash, latest_valid) }
+        bad
+    }
+    if is_bad is .Some(latest_valid) { return .Invalid { latest_valid, why: "a block before it is invalid" } }
+    let out = rpc.Chain.import(block)?
+    if out is .Valid {
+        let is_wanted = o.at_desk { d =>
+            d.keep(facts, header, body)
+            if d.want == .Some(facts.hash) { d.has_come = true }
+            d.has_come
+        }
+        if is_wanted { o.ring() }
+    }
+    if out is .NotChecked(_) && !(rpc.Chain.known(word_of(facts.parent))? is .Valid) { o.at_desk { d => d.hold(facts, block) } }
+    out
+}
+
+/// Runs the blocks that wait and lead to this one, if the first of them can run now.
+priv fn Office.run_held(o: Office, head: uint.U256) needs { rpc.Chain } fails { rpc.Unavailable } {
+    let (path, before) = o.at_desk { d => d.path(bytes_of(head)) }
+    if path.is_empty() || !(rpc.Chain.known(word_of(before))? is .Valid) { return }
+    for hash in path {
+        let found: Option<Vec<u8>> = o.at_desk { d =>
+            let i = d.held.find_index { it => it.hash == hash } ?? return .None
+            .Some(d.held[i].block.clone())
+        }
+        let .Some(block) = found else { return }
+        let (facts, header, body) = split(block) ?? return
+        match rpc.Chain.import(block)? {
+            .Valid => o.at_desk { d => d.keep(facts, header, body) }
+            .Invalid { latest_valid, .. } => {
+                o.at_desk { d => d.condemn(hash, latest_valid) }
+                return
+            }
+            .NotChecked(_) | .Kept => return
+        }
+    }
+}
+
+/// The consensus client has named a head that isn't here. Says whether it is known now, one way or the other.
+fn Office.seek(o: Office, named: rpc.Named) -> bool needs { rpc.Chain } fails { rpc.Unavailable } {
+    let hash = bytes_of(named.head)
+    if (o.at_desk { d => d.bad_of(hash).is_some() }) { return true }
+    o.run_held(named.head)?
+    if (o.at_desk { d => d.bad_of(hash).is_some() }) { return true }
+    if !(rpc.Chain.known(named.head)? is .Unknown) { return true }
+    o.at_desk { d => d.aim(named) }
+    false
+}
+
+/// What the chain knows of a block, with the invalid ones that it hasn't seen itself
+fn Office.known(o: Office, hash: uint.U256) -> rpc.Known needs { rpc.Chain } fails { rpc.Unavailable } {
+    if (o.at_desk { d => d.bad_of(bytes_of(hash)) }) is .Some(latest_valid) { return .Invalid(latest_valid) }
+    rpc.Chain.known(hash)?
+}
+
+/// Moves the head, with the turn in hand.
+priv fn Office.move_head(o: Office, heads: rpc.Heads) needs { rpc.Chain } fails { rpc.Unavailable } {
+    let hash = bytes_of(heads.head.hash)
+    let time: Option<u64> = o.at_desk { d => if d.find(hash) is .Some(i) { .Some(d.recent[i].facts.time) } else { .None } }
+    if time is .None && rpc.Chain.header(heads.head.hash)? is .Some(header) {
+        time = .Some((net.read_facts(header) ?? fail rpc.Unavailable { why: "a header can't be read" }).time)
+    }
+    rpc.Chain.set_heads(heads)?
+    o.at_desk { d => d.moved(Tip { hash, number: heads.head.number, time: time ?? 0 }) }
+    o.ring()
+}
+
+/// The consensus client has chosen a head that is here, so whatever it wanted before doesn't count.
+fn Office.choose(o: Office, heads: rpc.Heads) needs { rpc.Chain } fails { rpc.Unavailable } {
+    o.turn.with_mutex { _ =>
+        o.at_desk { d => d.drop_goal() }
+        o.move_head(heads)?
+    }
+}
+
+/// A block that this node has fetched. It is the next one after a block that is here.
+fn Office.add_fetched(o: Office, block: [u8]) -> net.Added needs { rpc.Chain, std.sys.Stdio } {
+    let (facts, header, body) = split(block) ?? return .Bad
+    if (o.at_desk { d => d.bad_of(facts.parent) }) is .Some(latest_valid) {
+        o.at_desk { d =>
+            d.condemn(facts.hash, latest_valid)
+            d.last_bad = latest_valid
+        }
+        return .Bad
+    }
+    o.give_way()
+    try {
+        match rpc.Chain.import(block)? {
+            .Valid => {
+                let is_wanted = o.at_desk { d =>
+                    d.keep(facts, header, body)
+                    if d.want == .Some(facts.hash) { d.has_come = true }
+                    d.has_come
+                }
+                o.step_ahead(facts)?
+                if is_wanted { o.ring() }
+                .Fine
+            }
+            .Kept => .Fine
+            .Invalid { latest_valid, why } => {
+                std.sys.Stdio.eprintln("block ${facts.number} ${rpc.word(word_of(facts.hash))} is invalid: $why")
+                o.at_desk { d =>
+                    d.condemn(facts.hash, latest_valid)
+                    d.last_bad = latest_valid
+                }
+                .Bad
+            }
+            .NotChecked(why) => {
+                std.sys.Stdio.eprintln("block ${facts.number} ${rpc.word(word_of(facts.hash))} isn't checked: $why")
+                o.at_desk { d => d.drop_goal() }
+                .NotChecked
+            }
+        }
+    } catch {
+        rpc.Unavailable { why } => {
+            std.sys.Stdio.eprintln("block ${facts.number} can't be added: $why")
+            .NotChecked
+        }
+    }
+}
+
+/// On the way to a goal, the head goes along with every block that comes right after it. So what users ask about the head
+/// stays near the state on the disk, and other nodes hear how far this one is.
+priv fn Office.step_ahead(o: Office, facts: net.Facts) needs { rpc.Chain } fails { rpc.Unavailable } {
+    o.turn.with_mutex { _ =>
+        let is_next = o.at_desk { d => d.goal is .Some(_) && d.tip.hash == facts.parent }
+        if !is_next { return }
+        let old = rpc.Chain.heads()
+        o.move_head(rpc.Heads {
+            head: rpc.Place { hash: word_of(facts.hash), number: facts.number }, safe: old.safe, finalized: old.finalized,
+        })?
+    }
+}
+
+/// The wanted block may be here. Then those that wait for it can run, and the head can move to where the consensus client
+/// wanted it.
+priv fn Office.arrive(o: Office) needs { rpc.Chain } fails { rpc.Unavailable, jsonrpc.RpcError } {
+    let has_come = o.at_desk { d => std.mem.replace(mut d.has_come, false) }
+    if !has_come { return }
+    let .Some(goal) = (o.at_desk { d => d.goal }) else { return }
+    o.run_held(goal.head)?
+    o.turn.with_mutex { _ =>
+        if (o.at_desk { d => d.goal }) != .Some(goal) { return }
+        let (status, heads) = rpc.weigh(goal)?
+        if status is .Syncing {
+            o.at_desk { d => d.aim(goal) }
+            return
+        }
+        o.at_desk { d => d.drop_goal() }
+        if heads is .Some(new) { o.move_head(new)? }
+    }
+}
+
+/// Brings the hashes of the last blocks and the transactions up to the head.
+priv fn Office.refresh(o: Office) needs { rpc.Chain } fails { rpc.Unavailable } {
+    let (is_moved, tip) = o.at_desk { d => (std.mem.replace(mut d.is_moved, false), d.tip) }
+    if !is_moved { return }
+    let new: Vec<(u64, [u8; 32])> = []
+    let (at, number) = (tip.hash, tip.number)
+    while new.len() < MOST_LINE {
+        if (o.at_desk { d => d.line.lookup(number) }) == .Some(at) { break }
+        new.push((number, at))
+        if number == 0 { break }
+        let parent: Option<[u8; 32]> = o.at_desk { d => if d.find(at) is .Some(i) { .Some(d.recent[i].facts.parent) } else { .None } }
+        if parent is .None {
+            let found = o.read { _ => rpc.Chain.header(word_of(at))? }?
+            let header = found ?? break
+            parent = .Some((net.read_facts(header) ?? break).parent)
+        }
+        at = parent ?? break
+        number -= 1
+    }
+    let waits = rpc.Chain.waits()
+    o.at_desk { d =>
+        if d.tip.hash != tip.hash { return }
+        for it in new { let _ = d.line.put(it.0, it.1) }
+        d.line.retain { number, _ => number <= tip.number && number + MOST_LINE > tip.number }
+        d.line_of = tip.hash
+        let gone = d.pool.keys()
+        d.pool.clear()
+        for it in waits {
+            let hash = bytes_of(it.hash)
+            d.pool.insert(net.Id { bytes: hash }, wire.Announced { kind: it.kind, size: it.size, hash })
+        }
+        for id in gone { if !d.pool.contains(id) { d.forgo(id.bytes) } }
+    }
+}
+
+/// Follows the consensus client's choices whose blocks had to come from other nodes first, until the tasks around it are
+/// cancelled. This has to see the chain itself, not the one of `Among`.
+pub fn Office.follow(o: Office) needs { rpc.Chain, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        let _ = o.bell.with { s => s.acquire_timeout(1, std.time.millis(200)) }
+        while (o.bell.with { s => s.try_acquire_one() }) {}
+        try {
+            o.arrive()?
+            o.refresh()?
+        } catch {
+            rpc.Unavailable { why } => std.sys.Stdio.eprintln("the head can't move: $why")
+            jsonrpc.RpcError { message, .. } => {
+                std.sys.Stdio.eprintln("the head can't move to where the consensus client wants it: $message")
+                o.at_desk { d => d.drop_goal() }
+            }
+        }
+    }
+}
