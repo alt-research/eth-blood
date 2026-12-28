@@ -30,18 +30,22 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 
 ## Crypto: precompiled contracts on curves
 
-All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work.
+All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work and how fast they are.
 
 | What | State |
 |---|---|
-| Official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3) | 32,531 passed, 0 failed, 0 skipped, on the EVM alone and again through the import with its database. Before this work 3,541 of them weren't checked |
+| Official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3): states, blocks and payloads | 50,417 passed, 0 failed, 0 skipped, on the EVM alone and again through the import with its database. Before this work 3,541 of the states and blocks weren't checked |
+| The same payloads and those with choices of the head, through the Engine API (`enginetest`) | 17,969 passed, 0 failed, 0 skipped |
 | 8, bn254 pairing | 14 of 14 cases of Geth |
 | 10, KZG point evaluation | 122 of 122 cases of `verify_kzg_proof` (consensus-specs v1.6.1) |
 | 11 to 17, BLS12-381 | 473 of 473 cases in the files of EIP-2537 |
+| Comparison with eth-rattle | 180,000 random inputs, 20,000 for each contract, about a third of them damaged on purpose: the same output and gas for all |
 
 Each case with an output ran with just enough gas, with less and with more. `contracts check` does that.
 
-Not done: nobody has audited `pkg/bn254`, and no fuzzing against other implementations ran.
+All of this passes with programs built with and without `--lto full`, but for the comparison with eth-rattle, which ran with it only.
+
+Not done: nobody has audited `pkg/bn254`. eth-rattle's contracts and these share some ideas for bn254, though no code, so a mistake in such an idea could be in both. The official tests are the check against that.
 
 ## Engine API and JSON-RPC
 

@@ -15,10 +15,12 @@ tools/get_blst.sh
 tools/get_ckzg.sh
 tools/get_secp256k1.sh
 export LIBRARY_PATH="$PWD/.native/ckzg:$PWD/.native/blst:$PWD/.native/secp256k1"
-blood build ethblood.main -o ethblood
+blood build ethblood.main --lto full -o ethblood
 ```
 
-`blood check` needs none of them. [docs/CRYPTO.md](docs/CRYPTO.md) says what they are for. [docs/RPC.md](docs/RPC.md) says how to start the client and what a consensus client can do with it.
+`--lto full` takes a minute or so more, and on Linux it needs `ld.lld`. Without it the program works too, but small functions of one package aren't put into the code of another, and the bn254 pairing takes up to 1.9 times as long.
+
+`blood check` needs none of the libraries. [docs/CRYPTO.md](docs/CRYPTO.md) says what they are for. [docs/RPC.md](docs/RPC.md) says how to start the client and what a consensus client can do with it.
 
 ## License
 

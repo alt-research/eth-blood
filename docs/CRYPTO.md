@@ -51,11 +51,42 @@ Predicates of blst return a C `int`, and any value but 0 is yes. Functions that 
 
 Nothing in it takes constant time, as it never sees a secret.
 
+## Speed
+
+One thread of a Xeon at 2.2 GHz, both programs with link-time optimization (`--lto full` here), overflow checks and the same processor settings, in turns, the best of three rounds. eth-rattle, our other client, has code of its own for all of these, and here `cargo` built it.
+
+| Contract | Case | Gas | Here | Mgas/s | eth-rattle |
+|---|---|---|---|---|---|
+| 8, bn254 pairing | 1 pair | 79,000 | 0.71 ms | 112 | 0.90 ms |
+| | 10 pairs | 385,000 | 2.51 ms | 153 | 2.81 ms |
+| | 400 pairs | 13,645,000 | 73.6 ms | 185 | 84.2 ms |
+| 10, point evaluation | a proof | 50,000 | 1.85 ms | 27 | 1.78 ms |
+| 11, G1 addition | | 375 | 5.4 µs | 69 | 4.7 µs |
+| 12, G1 sum | 1 point | 12,000 | 0.23 ms | 53 | 0.20 ms |
+| | 128 points | 797,184 | 11.9 ms | 67 | 14.7 ms |
+| | 2,690 points | 16,753,320 | 212 ms | 79 | 238 ms |
+| 13, G2 addition | | 600 | 8.4 µs | 72 | 9.6 µs |
+| 14, G2 sum | 1 point | 22,500 | 0.49 ms | 46 | 0.49 ms |
+| | 128 points | 1,509,120 | 21.8 ms | 69 | 31.4 ms |
+| | 1,420 points | 16,741,800 | 190 ms | 88 | 288 ms |
+| 15, pairing | 1 pair | 70,300 | 1.04 ms | 68 | 1.68 ms |
+| | 10 pairs | 363,700 | 4.68 ms | 78 | 5.24 ms |
+| | 400 pairs | 13,077,700 | 164 ms | 80 | 160 ms |
+| 16, a number to G1 | | 5,500 | 58 µs | 95 | 75 µs |
+| 17, two numbers to G2 | | 23,800 | 208 µs | 114 | 423 µs |
+
+The dearest block for its gas holds nothing but point evaluations. With 60 million gas it takes 2.2 s on one thread, a fifth of a slot, and nearly all of that is in c-kzg-4844. No other contract gets above 1.4 s.
+
+Without `--lto full` the bn254 pairing takes 1.6 to 1.9 times as long.
+
+`contracts speed NUMBER FILE...` measures this.
+
 ## Tests
 
 - `blood test` checks laws: that pairings are bilinear and not always 1, the order of the groups, sums of 1 to 140 points against additions one by one, and each kind of bad input at each place.
 - 38 faults were put into the code on purpose. The tests notice 33. The other five can't change any answer: a pair whose first point is at infinity gives 1 even if it isn't left out (one fault in each package), and at the end of the bn254 loop each of the comparisons is enough alone.
 - `contracts check NUMBER FILE...` runs official vector files with exact gas.
 - `ethtest` runs the official tests of states and blocks.
+- `contracts answer NUMBER FILE...` says what a contract makes of any inputs. 180,000 of them went to eth-rattle's contracts as well: sums and pairings of random multiples of the generators, half of the pairings with the product 1, points outside the groups, factors around the order, and inputs with changed bits, numbers around p, exchanged or missing parts. All answers were the same. The script that made them isn't in this repository.
 
 [STATUS.md](STATUS.md) has the numbers.

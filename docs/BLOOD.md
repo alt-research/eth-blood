@@ -43,3 +43,7 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **A layer can't change its own `let`.** State that changes goes into a `Shared<Mutex<..>>` or an atomic value that the layer gets.
 - **`std.sys.Net` doesn't say who has opened a connection.** `accept_nonblocking` gives only the descriptor. `std.os.peer_addr` knows it, but needs `std.os.Libc` from the program and has only IPv4. The simulated network has nothing for it. `net.Callers` stands between.
 - **No AES by itself.** The standard library has it only inside of AES-GCM, so `pkg/keys` has its own for counter mode.
+- **Without `--lto full`, small functions of another package aren't inlined**, also with `--opt 3`. Ten pairs of the bn254 pairing take 4.5 ms without it and 2.5 ms with it.
+- **There is no safe way to give C a list of pointers.** An `extern service` takes slices and structs. For a C function with `const T *const points[]` a few lines of C have to make the list, as in `pkg/bls12/sums.c`.
+- **`blood bench` runs no function with `needs`**, also if the service has a default. `provide` the service inside the benchmark.
+- **A package whose tests provide a layer that stands on C code** needs `ffi: Ffi { symbols: [] }`, although it declares no C function itself.
