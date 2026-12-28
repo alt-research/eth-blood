@@ -24,3 +24,22 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **A reactor with one route hands on every request**, whatever its path and method. With `b.add(.Post, "/", 1)` alone, `PUT /x` arrives in `App.handle` as if it were `POST /`. Look at both yourself.
 - **`pkg/jsonrpc`'s `Server` takes a pure handler**, so its methods can't use a service. Its parser and its errors are fine without it.
 - **A package that provides a layer on another one's C code needs `ffi: Ffi { symbols: [] }`**, though it has no C code itself.
+- **A closure parameter is also gone after a loop with `fork`**, though the task doesn't use it. The compiler refuses the call with "reading from an uninitialized or already-moved slot". Make what the closure does a service.
+
+  ```
+  fn run(x: std.sync.Shared<std.sync.Atomic<u64>>, go_on: (u64) -> bool) needs { std.tasks.Tasks } {
+      scope {
+          let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+          for _ in 0..2 {
+              let task: std.tasks.Task<(), std.tasks.NoError> = fork { count(x) }
+              tasks.push_linear(move task)
+          }
+          while go_on(1) { }       // refused here
+          for task in move tasks { std.tasks.Task.join_ok(move task) }
+      }
+  }
+  ```
+- **`a && f(all[0] ?? [])` is refused** with "borrowed register defined by a non-borrowing op", if `all` is a `Vec<Option<Vec<u8>>>`. Without `a &&` it is fine. `all[0] is .Some(it) && f(it)` works.
+- **A layer can't change its own `let`.** State that changes goes into a `Shared<Mutex<..>>` or an atomic value that the layer gets.
+- **`std.sys.Net` doesn't say who has opened a connection.** `accept_nonblocking` gives only the descriptor. `std.os.peer_addr` knows it, but needs `std.os.Libc` from the program and has only IPv4. The simulated network has nothing for it. `net.Callers` stands between.
+- **No AES by itself.** The standard library has it only inside of AES-GCM, so `pkg/keys` has its own for counter mode.

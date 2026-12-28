@@ -85,3 +85,26 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 - The Engine API itself: this runner makes blocks out of the payloads. `apps/enginetest` runs tests through the API
 - Forks before Osaka, and Amsterdam
+
+## Other nodes
+
+Everything for the network between nodes is there but the connection with the client: `apps/ethblood` doesn't use it yet. [NET.md](NET.md) says how it works, with its limits.
+
+| What | State |
+|---|---|
+| RLPx, discovery v4 with node records, fork identifiers, `eth/69` to `eth/71`, `snap/1` | Works between nodes of this client: in memory, on a simulated network with faults, and over 127.0.0.1 |
+| Beside eth-rattle 0.3.0 on 127.0.0.1, with go-ethereum's private chain of 600 blocks (`tools/net_beside_others.py`) | 14 checks passed, 0 failed: blocks, receipts, whole states, transactions with blobs and discovery, in both directions |
+| Tests of the packages `keys`, `wire`, `net` and `curve` | 64 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
+| Hostile nodes | Tests for bad starts, floods, silence, false answers and random changes. All limits are in one file |
+| Secrets | libsecp256k1 does the work with the key. AES has no branches or places that depend on secrets in its source, but nobody has looked at the machine code |
+
+### Next
+
+1. A chain behind `net.Chain`, on `live.Node` and the store
+2. go-ethereum's test program for devp2p, by itself or in hive
+3. A driver for the sync by snapshots, and discovery v5
+
+### Not tested
+
+- A public network, and other clients than eth-rattle
+- `eth/69` and `eth/70` with another client, IPv6 with real sockets, speed, and long runs
