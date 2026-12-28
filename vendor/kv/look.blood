@@ -12,11 +12,12 @@ namespace kv
 @derive(Copy)
 struct FileRow { priv min_be: u64, priv max_be: u64, priv slot: u32, priv at: u32, priv min_len: u32, priv max_len: u32 }
 
-/// A file as lookups need it. What tasks can share is outside of the lock: the open file, and the index in memory. The map isn't, and a
-/// lookup holds it for the filter and the index, but not while it reads from the disk.
+/// A file as lookups need it. What tasks can share is outside of the locks: the open file, and the index in memory. A map isn't, and a
+/// lookup holds one for the filter and the index, but not while it reads from the disk. All lookups pass the few files of the first
+/// levels, so there are more maps of these.
 struct LookTable {
     priv id: u32,
-    priv map: std.sync.Mutex<TableBacking>,
+    priv maps: Vec<std.sync.Mutex<TableBacking>>,
     priv fd: Option<std.os.Fd>,
     priv meta: TableMeta,
     priv prefixes: Vec<u64>,
@@ -108,17 +109,40 @@ pub linear struct Look { priv files: Option<std.sync.Shared<Files>>, priv seq: u
 
 /// The file `t`, which is open, with this map. `bytes` are the same ones in a map that somebody has read already, so that this one here
 /// doesn't have to be read for the index in memory.
-fn LookTable.new(move t: OpenTable, meta: TableMeta, bytes: [u8], move map: TableBacking) -> LookTable needs { std.sys.Fs } {
+fn LookTable.new(move t: OpenTable, meta: TableMeta, bytes: [u8], move maps: Vec<TableBacking>) -> LookTable needs { std.sys.Fs } {
     let OpenTable { id, backing, idx_prefixes: _p, idx_pfx: _x, .. } = move t
     let TableBacking { map: none, fd, .. } = move backing
     let _ = (try none.close()).ok()
     let (prefix, prefixes) = build_index_from_slice(bytes, meta)
-    LookTable { id, map: std.sync.Mutex.new(move map), fd: move fd, meta, prefixes, prefix }
+    let locks: Vec<std.sync.Mutex<TableBacking>> = Vec.new_linear<std.sync.Mutex<TableBacking>>()
+    for map in move maps { locks.push_linear(std.sync.Mutex.new(move map)) }
+    LookTable { id, maps: move locks, fd: move fd, meta, prefixes, prefix }
+}
+
+/// How many maps a file of this level has for lookups. With 5,000 files in the last level, the system couldn't give each of them more.
+fn maps_of_level(level: u8) -> u64 { if level <= 2u8 { 8u64 } else if level == 3u8 { 2u64 } else { 1u64 } }
+
+fn close_maps(move maps: Vec<TableBacking>) needs { std.sys.Fs } { for m in move maps { let _ = (try backing_close(move m)).ok() } }
+
+/// How often a lookup asks for a map before it goes to sleep. Whoever has one needs it for less than a microsecond, unless the disk has to
+/// bring a page of it, and to sleep and be woken up takes much longer.
+priv const MAP_TRIES: u64 = 400u64
+
+/// Lends one of the maps. The first one is the first to be asked for, since a lone reader is quicker if he always takes the same.
+fn LookTable.with_map<R>(t: LookTable, turn: u64, run: |mut TableBacking| -> R) -> R {
+    let all: [std.sync.Mutex<TableBacking>] = t.maps.view_linear()
+    let at: u64 = 0u64
+    for i: u64 in 0u64..MAP_TRIES {
+        if !all[at].is_locked() { if all[at].try_with(run) is .Some(out) { return out } }
+        at = (turn + i) % all.len
+        if i >= all.len { for j: u64 in 0u64..16u64 { let _ = std.u64.black_box(j) } }
+    }
+    std.sync.Mutex.with(all[at], run)
 }
 
 priv fn LookTable.close(move t: LookTable) needs { std.sys.Fs } {
-    let LookTable { map, fd, .. } = move t
-    let _ = (try backing_close(std.sync.Mutex.into_inner(move map))).ok()
+    let LookTable { maps, fd, .. } = move t
+    for m in move maps { let _ = (try backing_close(std.sync.Mutex.into_inner(move m))).ok() }
     kv_fd_close_quiet(move fd)
 }
 
@@ -150,10 +174,10 @@ priv fn LookTable.find_next(t: LookTable, b: TableBacking, bi: u64, key: [u8], m
 }
 
 /// A lookup, which takes one read from the file. Only if versions of a key go over the end of a block, it may take more.
-priv fn LookTable.get(t: LookTable, key: [u8], hash: u64, seq: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
+priv fn LookTable.get(t: LookTable, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
     needs { std.sys.Fs } fails { Error } {
     if t.meta.block_count == 0u32 { return HIT_MISSING }
-    let found: std.Result<Option<(u64, bool, u64, u64)>, Error> = std.sync.Mutex.with(t.map) { mut m => try t.find(m.map.view_of(), key, hash) }
+    let found: std.Result<Option<(u64, bool, u64, u64)>, Error> = t.with_map(turn) { mut m => try t.find(m.map.view_of(), key, hash) }
     let place: Option<(u64, bool, u64, u64)> = match found { .Ok(value) => value, .Err(error) => fail error }
     let .Some((bi, begins, off, len)) = place else { return HIT_MISSING }
     let .Some(fd) = t.fd else { fail Error.Io }
@@ -168,7 +192,7 @@ priv fn LookTable.get(t: LookTable, key: [u8], hash: u64, seq: u64, mut b: LookB
             block_get_packed_into(b.block.view_range(0u64, n), key, seq, mut out)?
         }
         if hit != HIT_MISSING || !begins || !t.meta.has_split_key { return hit }
-        let next: std.Result<Option<(u64, u64)>, Error> = std.sync.Mutex.with(t.map) { mut m => try t.find_next(m, bi, key, mut b.block) }
+        let next: std.Result<Option<(u64, u64)>, Error> = t.with_map(turn) { mut m => try t.find_next(m, bi, key, mut b.block) }
         match next {
             .Ok(.Some((o, l))) => { bi += 1u64; off = o; len = l }
             .Ok(.None) => return HIT_MISSING
@@ -289,10 +313,10 @@ fn Files.ends_before(f: Files, r: FileRow, key: [u8], key_be: u64) -> bool {
 }
 
 /// Looks into the file of one row, and says as a packed hit what is there.
-priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: u64, seq: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
+priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
     needs { std.sys.Fs } fails { Error } {
     let hit: std.Result<u64, Error> = std.sync.Shared.with(f.tables[r.slot.to_u64()]) { t =>
-        try t.get(key, hash, seq, mut b, mut out)
+        try t.get(key, hash, seq, turn, mut b, mut out)
     }
     match hit {
         .Ok(value) => value
@@ -318,7 +342,7 @@ priv fn Files.read_blob(f: Files, ptr: BlobPtr, mut scratch: std.bytes.Bytes, mu
 }
 
 /// The newest value of a key that isn't newer than `seq`. It comes into `out`. False if there is none.
-fn Files.get(f: Files, key: [u8], seq: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+fn Files.get(f: Files, key: [u8], seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     let hash: u64 = key_hash(key)
     let key_be: u64 = key_prefix_be(key)
     // In level 0 each file may have any key, and the last one is the newest.
@@ -327,7 +351,7 @@ fn Files.get(f: Files, key: [u8], seq: u64, mut b: LookBuffers, mut out: std.byt
         i -= 1u64
         let r: FileRow = f.rows[i]
         if f.begins_after(r, key, key_be) || f.ends_before(r, key, key_be) { continue }
-        let kind: u64 = f.probe(r, key, hash, seq, mut b, mut out)? & 255u64
+        let kind: u64 = f.probe(r, key, hash, seq, turn, mut b, mut out)? & 255u64
         if kind != HIT_MISSING { return f.settle(kind, mut b, mut out)? }
     }
     for l: u64 in 1u64..NUM_LEVELS {
@@ -338,7 +362,7 @@ fn Files.get(f: Files, key: [u8], seq: u64, mut b: LookBuffers, mut out: std.byt
             if f.ends_before(f.rows[mid], key, key_be) { lo = mid + 1u64 } else { hi = mid }
         }
         if lo == f.ends[l] || f.begins_after(f.rows[lo], key, key_be) { continue }
-        let kind: u64 = f.probe(f.rows[lo], key, hash, seq, mut b, mut out)? & 255u64
+        let kind: u64 = f.probe(f.rows[lo], key, hash, seq, turn, mut b, mut out)? & 255u64
         if kind != HIT_MISSING { return f.settle(kind, mut b, mut out)? }
     }
     out.clear()
@@ -358,11 +382,11 @@ fn Files.get_once(f: Files, key: [u8], seq: u64, turn: u64, mut out: std.bytes.B
 priv fn Files.get_with(f: Files, spare: Spare, key: [u8], seq: u64, turn: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     for i: u64 in 0u64..FIRST_PLACES + SPARE_PLACES {
         let at: u64 = if i < FIRST_PLACES { i } else { (turn + i) % SPARE_PLACES }
-        let found: Option<bool> = std.sync.Mutex.try_with(spare.places[at]) { mut b => f.get(key, seq, mut b, mut out)? }
+        let found: Option<bool> = std.sync.Mutex.try_with(spare.places[at]) { mut b => f.get(key, seq, turn, mut b, mut out)? }
         if found is .Some(value) { return value }
     }
     let b: LookBuffers = LookBuffers.new()
-    f.get(key, seq, mut b, mut out)?
+    f.get(key, seq, turn, mut b, mut out)?
 }
 
 /// Searches the files, if the key wasn't in memory. True if there is a value, which is in `out` then.
@@ -434,7 +458,7 @@ priv fn Files.start(f: Files, mut c: RowCursor, from: [u8], to: [u8]) needs { st
         let r: FileRow = f.rows[c.row]
         if !f.begins_before(r, to, to_be) { return }
         let sought: std.Result<(), Error> = std.sync.Shared.with(f.tables[r.slot.to_u64()]) { t =>
-            std.sync.Mutex.with(t.map) { mut m => try table_iter_seek_parts(mut c.it, m, t.meta, from) }
+            t.with_map(0u64) { mut m => try table_iter_seek_parts(mut c.it, m, t.meta, from) }
         }
         if sought is .Err(error) { fail error }
         if c.it.valid() { return }
@@ -445,7 +469,7 @@ priv fn Files.start(f: Files, mut c: RowCursor, from: [u8], to: [u8]) needs { st
 priv fn Files.next_row(f: Files, mut c: RowCursor, from: [u8], to: [u8]) needs { std.sys.Fs } fails { Error } {
     let slot: u64 = f.rows[c.row].slot.to_u64()
     let gone: std.Result<(), Error> = std.sync.Shared.with(f.tables[slot]) { t =>
-        std.sync.Mutex.with(t.map) { mut m => try table_iter_next_parts(mut c.it, m, t.meta) }
+        t.with_map(0u64) { mut m => try table_iter_next_parts(mut c.it, m, t.meta) }
     }
     if gone is .Err(error) { fail error }
     if c.it.valid() { return }

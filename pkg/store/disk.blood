@@ -26,7 +26,8 @@ linear struct Kept { id: u64, head: Head, snap: kv.Snapshot }
 
 /// The database, and the last states in it, the newest last
 pub linear struct Database {
-    priv db: kv.KvDb
+    /// Just one. A lock moves what it guards out of its place and back, and the database itself is 1,400 bytes. A vector is 24.
+    priv db: Vec<kv.KvDb>
     priv past: Vec<Kept>
     /// The number of the next one
     priv next: u64
@@ -73,8 +74,10 @@ fn Disk.new(move db: kv.KvDb, room: u64, secret: Option<u64>) -> Disk {
         tables: std.sync.Shared.new_mutex(0), merges: std.sync.Shared.new_mutex(0), list: std.sync.Shared.new_mutex(0),
         log: std.sync.Shared.new_mutex(kv.LogFile.none()), written: std.sync.Shared.new(std.sync.Semaphore.new(0)),
     }
+    let place = Vec.new_linear<kv.KvDb>()
+    place.push_linear(move db)
     Disk { inside: std.sync.Shared.new_mutex(Database {
-        db: move db, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, room, has_keeper: false, ahead: Ahead { secret }, work: move work,
+        db: move place, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, room, has_keeper: false, ahead: Ahead { secret }, work: move work,
     }) }
 }
 
@@ -85,8 +88,8 @@ fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
     std.sync.Shared.release_mutex_with(move inside) { move it =>
         let Database { db, past, work, .. } = move it
         Work.release(move work)
-        for one in move past { let_go(mut db, move one) }
-        try { db.close()? } catch { e => fault = .Some(e) }
+        for one in move past { let_go(mut db[0], move one) }
+        for it in move db { try { it.close()? } catch { e => fault = .Some(e) } }
     }
     if fault is .Some(e) { fail e }
 }
@@ -96,8 +99,8 @@ fn Disk.close_quiet(move d: Disk) needs { std.sys.Fs } {
     std.sync.Shared.release_mutex_with(move inside) { move it =>
         let Database { db, past, work, .. } = move it
         Work.release(move work)
-        for one in move past { let_go(mut db, move one) }
-        db.close_quiet()
+        for one in move past { let_go(mut db[0], move one) }
+        for it in move db { it.close_quiet() }
     }
 }
 
@@ -105,10 +108,27 @@ fn Disk.get(d: Disk, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { 
 
 fn Disk.contains(d: Disk, key: [u8]) -> bool needs { std.sys.Fs } fails { kv.Error } { read(d.inside, key)? is .Some(_) }
 
+/// How often a reader asks for the lock before going to sleep. Other readers have it for less than a microsecond, and to sleep and be
+/// woken up takes much longer. Once one task sleeps, the lock sends all that come after it to sleep too.
+priv const LOCK_TRIES: u64 = 400
+
+/// The same as `with_mutex`, but more patient. What `run` gives may be a `Result`, but it can't fail itself.
+priv fn soon<R: ?Discard>(states: std.sync.Shared<std.sync.Mutex<Database>>, run: |mut Database| -> R) -> R {
+    let got: Option<R> = std.sync.Shared.with(states) { lock =>
+        for _ in 0..LOCK_TRIES {
+            if !lock.is_locked() { if move lock.try_with(run) is .Some(out) { return .Some(move out) } }
+            for i in 0..16 { let _ = std.u64.black_box(i) }
+        }
+        .None
+    }
+    if move got is .Some(out) { return out }
+    std.sync.Shared.with_mutex(states, run)
+}
+
 /// What the database has for a key. The lock is taken only for a look into memory, so that many tasks can read at the same time.
 fn read(states: std.sync.Shared<std.sync.Mutex<Database>>, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
     let out = std.bytes.Bytes.new()
-    let begun = std.sync.Shared.with_mutex(states) { mut i => i.db.look(key, mut out)? }
+    let begun = (move soon(states, { mut i => try i.db[0].look(key, mut out) }))?
     if !begun.finish(key, mut out)? { return .None }
     .Some(out.into_vec())
 }
@@ -116,10 +136,12 @@ fn read(states: std.sync.Shared<std.sync.Mutex<Database>>, key: [u8]) -> Option<
 /// The same in a kept state
 fn read_kept(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
     let out = std.bytes.Bytes.new()
-    let begun = std.sync.Shared.with_mutex(states) { mut i =>
-        let at = i.place_of(id) ?? fail kv.Error.Usage
-        i.db.look_at(key, i.past.view_linear()[at].snap, mut out)?
-    }
+    let begun = (move soon(states, { mut i =>
+        match i.place_of(id) {
+            .Some(at) => try i.db[0].look_at(key, i.past.view_linear()[at].snap, mut out)
+            .None => std.Result<kv.Look, kv.Error>.Err { error: .Usage }
+        }
+    }))?
     if !begun.finish(key, mut out)? { return .None }
     .Some(out.into_vec())
 }
@@ -143,11 +165,11 @@ enum Need { Nothing, Table, Merge, Pause { ns: u64 } }
 
 /// What has to happen before the next batch
 priv fn Database.need(i: Database) -> Need {
-    let (used, aside) = i.db.fill()
+    let (used, aside) = i.db[0].fill()
     if !i.has_keeper { return if used > i.room / 4 * 3 { .Table } else { .Nothing } }
     // The keeper is late, or there was more in one table's time than fits.
     if used >= 2 * i.room || used >= i.room && aside == 0 { return .Table }
-    let files = i.db.waiting_files()
+    let files = i.db[0].waiting_files()
     if files >= TOO_MANY_FILES { return .Merge }
     let delay = 0
     if used > i.room { delay = (used - i.room) * LONGEST_DELAY / i.room }
@@ -171,14 +193,14 @@ fn make_room(states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.
 
 /// Begins a new log. What was in memory until now can go to a file then. None if there is nothing.
 priv fn begin_log(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Option<kv.FlushJob> needs { std.sys.Fs } fails { kv.Error } {
-    let .Some(log) = std.sync.Shared.with_mutex(states, { mut i => i.db.begin_flush()? }) else { return .None }
+    let .Some(log) = std.sync.Shared.with_mutex(states, { mut i => i.db[0].begin_flush()? }) else { return .None }
     log.make()
     // More batches may have come meanwhile that weren't synced. Each time fewer do, and what is left in the end is synced with the lock.
     for _ in 0..LOG_TURNS {
-        if !std.sync.Shared.with_mutex(states, { mut i => i.db.is_behind(mut log, LOG_REST) }) { break }
+        if !std.sync.Shared.with_mutex(states, { mut i => i.db[0].is_behind(mut log, LOG_REST) }) { break }
         log.make()
     }
-    .Some(std.sync.Shared.with_mutex(states) { mut i => i.db.put_aside(move log)? })
+    .Some(std.sync.Shared.with_mutex(states) { mut i => i.db[0].put_aside(move log)? })
 }
 
 /// Writes the table in memory to a file. If somebody else does so already, this waits until that is over, and does the rest.
@@ -198,7 +220,7 @@ priv fn merge(states: std.sync.Shared<std.sync.Mutex<Database>>) -> bool needs {
     let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
     defer Work.release(move work)
     std.sync.Shared.with_mutex(work.merges) { mut _n =>
-        let .Some(job) = std.sync.Shared.with_mutex(states, { mut i => i.db.begin_merge()? }) else { return false }
+        let .Some(job) = std.sync.Shared.with_mutex(states, { mut i => i.db[0].begin_merge()? }) else { return false }
         change(states, work, kv.MergeJob.run(move job))?
         true
     }
@@ -212,9 +234,9 @@ priv fn change(states: std.sync.Shared<std.sync.Mutex<Database>>, work: Work, mo
 
 /// The same for whoever holds the lock of the list already, but without the last step
 fn bring_in(states: std.sync.Shared<std.sync.Mutex<Database>>, mut c: kv.Change) needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex(states) { mut i => i.db.stage(mut c) }
+    std.sync.Shared.with_mutex(states) { mut i => i.db[0].stage(mut c) }
     c.commit()
-    std.sync.Shared.with_mutex(states) { mut i => i.db.install(mut c) }
+    std.sync.Shared.with_mutex(states) { mut i => i.db[0].install(mut c) }
 }
 
 /// Says that somebody calls `rest_tables` and `rest_merges` all the time from now on, or doesn't anymore. Then whoever writes doesn't
@@ -224,7 +246,7 @@ pub fn set_keeper(states: std.sync.Shared<std.sync.Mutex<Database>>, is_here: bo
 /// Writes the table in memory to a file if it is full enough for that. In a calm moment that is sooner.
 pub fn rest_tables(states: std.sync.Shared<std.sync.Mutex<Database>>, is_calm: bool) needs { std.sys.Fs } fails { Broken } {
     let is_due = std.sync.Shared.with_mutex(states) { mut i =>
-        let (used, aside) = i.db.fill()
+        let (used, aside) = i.db[0].fill()
         aside > 0 || used >= i.room / (if is_calm { CALM_PART } else { BUSY_PART })
     }
     if is_due { write_table(states) ?? fail Broken { what: .Disk } }
@@ -248,8 +270,8 @@ fn Disk.compact_step(d: Disk) -> bool needs { std.sys.Fs } fails { kv.Error } { 
 /// Merges all files into as few as there can be, and holds the lock as long.
 fn Disk.compact(d: Disk) needs { std.sys.Fs } fails { kv.Error } {
     std.sync.Shared.with_mutex(d.inside) { mut i =>
-        i.db.compact()?
-        i.db.remap_tables()?
+        i.db[0].compact()?
+        i.db[0].remap_tables()?
     }
 }
 
@@ -272,9 +294,9 @@ priv fn Database.remember(mut i: Database, head: Head, most: u64) {
         if is_again && is_held { i.held = .Some(i.next) }
         let is_over = is_again || left > most && !is_held
         if !is_again { left -= 1 }
-        if is_over && !i.pins.contains(it.id) { let_go(mut i.db, move it) } else { i.past.push_linear(move it) }
+        if is_over && !i.pins.contains(it.id) { let_go(mut i.db[0], move it) } else { i.past.push_linear(move it) }
     }
-    i.past.push_linear(Kept { id: i.next, head, snap: i.db.snapshot() })
+    i.past.push_linear(Kept { id: i.next, head, snap: i.db[0].snapshot() })
     i.next += 1
 }
 
