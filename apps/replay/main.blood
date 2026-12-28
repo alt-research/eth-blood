@@ -1,15 +1,18 @@
 /// `replay FOLDER FILE...` takes blocks that follow one another through the import and a database in FOLDER, which must
 /// not have one yet. The database gets the parts of the state that the witnesses have, each before its block. So this
 /// shows whether blocks come out as they should, and how long they take, but not how fast a disk with all of the state is.
+/// HELPERS=N says how many tasks run transactions ahead, instead of as many as the client itself would take. In the end it goes all
+/// the way back and on again, unless BACK=no.
 namespace replay
 
 /// How long the import of each block took, in tenths of a millisecond
-struct Times { all: Vec<u64>, gas: u64, reads: u64, back: u64 }
+struct Times { all: Vec<u64>, gas: u64, reads: u64, back: u64, early: chain.Early, ended: u64 }
 
-fn follow(mut s: store.Store, paths: Vec<str>, mut times: Times) -> str
+fn follow(mut s: store.Store, paths: Vec<str>, helpers: u64, is_back: bool, mut times: Times) -> str
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, evm.Curves }
     fails { std.sys.IoError, std.json.Bad, kv.Error, store.Broken, store.OtherRoot, mpt.BadNode, evm.NotRlp } {
     let c = chain.Chain.new(chain.mainnet(), [7; 32])
+    c.helpers = helpers
     let first = uint.U256.ZERO
     let problem = ""
     for path in paths {
@@ -24,7 +27,10 @@ fn follow(mut s: store.Store, paths: Vec<str>, mut times: Times) -> str
         let is_longer = false
         for h in it.headers { if s.hash_at(h.number)? is .None { s.fill_hash(h.number, h.hash)?; is_longer = true } }
         // The old one doesn't know the new hashes.
-        if is_longer { c = chain.Chain.new(chain.mainnet(), [7; 32]) }
+        if is_longer {
+            c = chain.Chain.new(chain.mainnet(), [7; 32])
+            c.helpers = helpers
+        }
         let w = it.witness()
         w.fill(mut s)?
 
@@ -43,10 +49,12 @@ fn follow(mut s: store.Store, paths: Vec<str>, mut times: Times) -> str
         times.all.push(time)
         times.gas += header.gas_used
         times.reads += c.waits
+        add(mut times.early, c.early)
+        if c.early.is_off { times.ended += 1 }
         std.sys.Stdio.write_out("${header.number} ${header.gas_used} gas, ${c.waits} reads, ${time / 10}.${time % 10} ms\n")?
         s.rest()?
     }
-    if problem.is_empty() && !times.all.is_empty() {
+    if is_back && problem.is_empty() && !times.all.is_empty() {
         // Back and on again, which has to give all roots once more. To take something out of a trie, a node may be needed
         // that no witness had, so this ends somewhere on the way.
         let last = s.head().hash
@@ -70,7 +78,7 @@ fn say(times: Times) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let middle = all[n / 2]
     let late = all[n * 95 / 100]
     std.sys.Stdio.write_out(
-        "$n blocks as their headers say, then ${times.back} back and on again. Import: mean ${mean / 10}.${mean % 10} ms, half under ${middle / 10}.${middle % 10} ms, 95 of 100 under ${late / 10}.${late % 10} ms, ${times.gas / (sum * 100 + 1)} million gas a second, ${times.reads / n} reads a block\n",
+        "$n blocks as their headers say, then ${times.back} back and on again. Import: mean ${mean / 10}.${mean % 10} ms, half under ${middle / 10}.${middle % 10} ms, 95 of 100 under ${late / 10}.${late % 10} ms, ${times.gas / (sum * 100 + 1)} million gas a second, ${times.reads / n} reads a block\n${says(times.early, times.gas, times.ended)}\n",
     )?
 }
 
@@ -78,14 +86,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Proc
     let args = std.os.args()
     if args.len() < 2 { std.sys.Stdio.eprintln("usage: replay FOLDER FILE..., or replay --alone FILE..., or replay --only-read FILE..."); return 2 }
     let paths = args.slice(1, args.len())
-    let times = Times { all: [], gas: 0, reads: 0, back: 0 }
+    let times = Times { all: [], gas: 0, reads: 0, back: 0, early: chain.Early { }, ended: 0 }
     provide { std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native() } {
         // This loads the setup for blobs, which takes a second or two and belongs to no block.
         if !precompiles.are_ready() { std.sys.Stdio.eprintln("the contracts don't work"); return 1 }
-        if args[0] == "--alone" || args[0] == "--only-read" { return each_alone(paths, args[0] == "--only-read") }
+        let own = std.sys.Env.var("HELPERS") ?? ""
+        let helpers = std.num.parse_u64(own) ?? chain.most_helpers()
+        if args[0] == "--alone" || args[0] == "--only-read" { return each_alone(paths, helpers, args[0] == "--only-read") }
         try {
             let s = store.Store.open(args[0], store.settings())?
-            let problem = try { follow(mut s, paths, mut times)? } catch { e => { s.close_quiet(); fail e } }
+            let problem = try { follow(mut s, paths, helpers, (std.sys.Env.var("BACK") ?? "") != "no", mut times)? } catch { e => { s.close_quiet(); fail e } }
             s.close()?
             if !problem.is_empty() { std.sys.Stdio.eprintln(problem); return 1 }
             say(times)?

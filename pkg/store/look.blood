@@ -1,0 +1,117 @@
+/// Reads the state that is here for several tasks at once, while nobody writes. Each read takes the lock of the database for a moment.
+namespace store
+
+/// ReadyCodes that were in use lately, ready to run, and of each whether `evm.looks_at_itself` is false
+pub struct ReadyCodes { priv all: Map<uint.U256, (evm.Code, bool)> = Map.new(), priv size: u64 = 0 }
+
+/// How many bytes of codes stay in memory
+const MOST_CODES: u64 = 0x1000_0000
+
+fn code_in(codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, hash: uint.U256) -> Option<(evm.Code, bool)> {
+    std.sync.Shared.with_mutex(codes) { mut c => c.all.get_cloned(hash) }
+}
+
+/// Makes a code ready and keeps it, if these bytes have this hash.
+fn keep_code(codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, hash: uint.U256, move bytes: Vec<u8>) -> Option<(evm.Code, bool)> {
+    let is_modest = !evm.looks_at_itself(bytes)
+    let code = evm.Code.new(move bytes)
+    if code.hash != hash { return .None }
+    let copy = code.clone()
+    std.sync.Shared.with_mutex(codes) { mut c =>
+        if c.size > MOST_CODES { c = ReadyCodes { } }
+        // Another task may have brought the same one.
+        if c.all.contains(hash) { return }
+        c.size += copy.len
+        c.all.insert(hash, (move copy, is_modest))
+    }
+    .Some((move code, is_modest))
+}
+
+/// The codes for the layer `Now`, which lets go of them itself
+pub fn Store.ready_codes(s: Store) -> std.sync.Shared<std.sync.Mutex<ReadyCodes>> { std.sync.Shared.share(s.codes) }
+
+fn drop_codes(move codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>) { std.sync.Shared.release_mutex(move codes) }
+
+/// How much of its state a store has
+@derive(Copy, Eq, Show)
+pub enum Extent {
+    /// What it lacks isn't there.
+    Whole
+    /// What it lacks may only be unknown (`Store.start_at`). The state has this root.
+    Parts { root: uint.U256 }
+    /// `Store.is_filling`
+    Nothing
+}
+
+pub fn Store.extent(s: Store) -> Extent {
+    if s.is_filling { return .Nothing }
+    if s.is_whole { .Whole } else { .Parts { root: s.head.root } }
+}
+
+/// The state after the head of a store, of which this gets `states`, `ready_codes` and `extent`. The store mustn't change as long as
+/// somebody reads here.
+///
+/// If something is wrong with the database, this never says that there is nothing, but that it doesn't know. Then whoever runs the
+/// block asks the store itself, which says what is wrong.
+pub layer Now(
+    move states: std.sync.Shared<std.sync.Mutex<Database>>, move codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, extent: Extent,
+): state.Source needs { std.sys.Fs } {
+    defer let_go_of(move states)
+    defer drop_codes(move codes)
+
+    fn look(want: evm.Want) -> state.Found {
+        try { find(states, codes, extent, want)? } catch { Broken { .. } | evm.NotRlp { } | mpt.BadNode { } => state.Found.Unknown }
+    }
+
+    fn node(owner: Option<uint.U256>, what: mpt.Missing) -> Option<Vec<u8>> {
+        if extent is .Nothing { return .None }
+        try { read_any(states, node_key(owner, what.place))? } catch { Broken { .. } => .None }
+    }
+}
+
+/// Whether a trie of this store surely doesn't have a key that isn't in the flat tables
+priv fn is_sure(
+    states: std.sync.Shared<std.sync.Mutex<Database>>, owner: Option<uint.U256>, root: uint.U256, key: uint.U256,
+) -> bool needs { std.sys.Fs } fails { Broken, mpt.BadNode } {
+    let is_there = is_in(root, key) { m =>
+        let bytes = read_any(states, node_key(owner, m.place))? ?? fail Broken { what: .Node }
+        if evm.keccak(bytes) != m.hash { fail Broken { what: .Node } }
+        bytes
+    }?
+    !is_there
+}
+
+priv fn record_of(states: std.sync.Shared<std.sync.Mutex<Database>>, extent: Extent, key: uint.U256) -> Option<state.Record>
+    needs { std.sys.Fs } fails { Broken, evm.NotRlp, mpt.BadNode } {
+    if read_any(states, account_key(key))? is .Some(it) { return .Some(state.read_record(it)?) }
+    if extent is .Parts(root) && !is_sure(states, .None, root, key)? { fail Broken { what: .Account } }
+    .None
+}
+
+priv fn find(
+    states: std.sync.Shared<std.sync.Mutex<Database>>, codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, extent: Extent, want: evm.Want,
+) -> state.Found needs { std.sys.Fs } fails { Broken, evm.NotRlp, mpt.BadNode } {
+    if extent is .Nothing { return .Unknown }
+    match want {
+        .Account { address } => {
+            let record = record_of(states, extent, state.account_key(address))?
+            .Account(if record is .Some(r) { .Some(r.for_evm()) } else { .None })
+        }
+        .Slot { address, key } => {
+            let account = state.account_key(address)
+            let slot = state.slot_key(key)
+            if read_any(states, slot_key(account, slot))? is .Some(it) { return .Slot(state.read_value(it)?) }
+            if extent is .Parts(_) {
+                if record_of(states, extent, account)? is .Some(r) && !is_sure(states, .Some(account), r.root, slot)? { fail Broken { what: .Slot } }
+            }
+            .Slot(uint.U256.ZERO)
+        }
+        .Code { hash, .. } => {
+            if code_in(codes, hash) is .Some((code, is_modest)) { return .Code { code, is_modest } }
+            if hash == state.NO_CODE { return .Unknown }
+            let bytes = read_any(states, code_key(hash))? ?? return .Unknown
+            let (code, is_modest) = keep_code(codes, hash, move bytes) ?? return .Unknown
+            .Code { code: move code, is_modest }
+        }
+    }
+}

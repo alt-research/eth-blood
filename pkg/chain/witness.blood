@@ -62,12 +62,6 @@ priv fn Witness.code(w: Witness, hash: uint.U256) -> Option<evm.Code> {
     if w.code_at.get_view(Hash { word: hash }) is .Some(at) { .Some(w.codes[at].clone()) } else { .None }
 }
 
-/// The node with this hash
-priv fn Witness.find(w: Witness, hash: uint.U256) -> [u8] fails { NotInWitness } {
-    let .Some(at) = w.at.get_view(Hash { word: hash }) else { fail NotInWitness { hash } }
-    w.items[at].view_of()
-}
-
 /// Puts all that the witness has of the state after the store's head into the store, which isn't whole (`Store.fill`).
 pub fn Witness.fill(w: Witness, mut s: store.Store) needs { std.sys.Fs } fails { kv.Error, mpt.BadNode, evm.NotRlp } {
     let accounts = mpt.walk(s.head().root) { hash => w.get(hash) }?
@@ -89,20 +83,22 @@ pub fn Witness.get(w: Witness, hash: uint.U256) -> Option<Vec<u8>> {
     if w.at.get_view(Hash { word: hash }) is .Some(at) { .Some(w.items[at].clone()) } else { .None }
 }
 
-impl state.Nodes for Witness {
-    fn node(from: Witness, owner: Option<uint.U256>, what: mpt.Missing) -> Option<Vec<u8>> {
-        try { .Some(from.find(what.hash)?.to_vec()) } catch { NotInWitness { .. } => .None }
-    }
+/// Why something can't be read
+priv enum Gap {
+    NotHere { hash: uint.U256 }
+    /// A node with the right hash that isn't one: the parent's root was never that of a state.
+    NoState
 }
 
 /// The value of a key in the trie with this root, or nothing if it isn't there. It is a part of a node of the witness.
-priv fn Witness.value(w: Witness, root: uint.U256, key: uint.U256) -> Option<Vec<u8>> fails { NotInWitness, mpt.BadNode } {
+priv fn Witness.value(w: Witness, root: uint.U256, key: uint.U256) -> Option<Vec<u8>> fails { Gap } {
     if root == mpt.EMPTY_ROOT { return .None }
     let hash = root
     let depth: u64 = 0
     loop {
-        let bytes = w.find(hash)?
-        match mpt.step(bytes, key, depth)? {
+        let .Some(at) = w.at.get_view(Hash { word: hash }) else { fail Gap.NotHere { hash } }
+        let bytes: [u8] = w.items[at].view_of()
+        match try { mpt.step(bytes, key, depth)? } catch { mpt.BadNode { } => fail Gap.NoState } {
             .Next { hash: next, depth: more } => { hash = next; depth = more }
             .Found { from, to } => return .Some(std.slice.to_vec(bytes[from..to]))
             .Nothing => return .None
@@ -110,110 +106,102 @@ priv fn Witness.value(w: Witness, root: uint.U256, key: uint.U256) -> Option<Vec
     }
 }
 
-priv fn Witness.record(w: Witness, root: uint.U256, address: uint.U256) -> Option<state.Record>
-    fails { NotInWitness, mpt.BadNode, evm.NotRlp } {
+priv fn Witness.record(w: Witness, root: uint.U256, address: uint.U256) -> Option<state.Record> fails { Gap } {
     let .Some(found) = w.value(root, state.account_key(address))? else { return .None }
-    .Some(state.read_record(found)?)
+    try { .Some(state.read_record(found)?) } catch { evm.NotRlp { } => fail Gap.NoState }
 }
 
 /// What the state with this root has, if the witness knows it
-priv fn Witness.look(w: Witness, root: uint.U256, want: evm.Want) -> Found fails { NotInWitness, mpt.BadNode, evm.NotRlp } {
+priv fn Witness.look(w: Witness, root: uint.U256, want: evm.Want) -> state.Found fails { Gap } {
     match want {
         .Account { address } => .Account(if w.record(root, address)? is .Some(r) { .Some(r.for_evm()) } else { .None })
         .Slot { address, key } => {
             let own = if w.record(root, address)? is .Some(r) { r.root } else { mpt.EMPTY_ROOT }
-            .Slot(if w.value(own, state.slot_key(key))? is .Some(it) { state.read_value(it)? } else { uint.U256.ZERO })
+            let .Some(it) = w.value(own, state.slot_key(key))? else { return .Slot(uint.U256.ZERO) }
+            .Slot(try { state.read_value(it)? } catch { evm.NotRlp { } => fail Gap.NoState })
         }
         .Code { hash, .. } => {
-            let .Some(at) = w.code_at.get_view(Hash { word: hash }) else { fail NotInWitness { hash } }
+            let .Some(at) = w.code_at.get_view(Hash { word: hash }) else { fail Gap.NotHere { hash } }
             .Code { code: w.codes[at].clone(), is_modest: w.modest[at] }
         }
     }
 }
 
+/// The state with this root, as a witness has it
+priv layer FromWitness(move w: std.sync.Shared<Witness>, root: uint.U256): state.Source {
+    defer drop_share(move w)
+
+    fn look(want: evm.Want) -> state.Found {
+        std.sync.Shared.with(w) { it => try { it.look(root, want)? } catch { _ => state.Found.Unknown } }
+    }
+
+    fn node(_owner: Option<uint.U256>, what: mpt.Missing) -> Option<Vec<u8>> { std.sync.Shared.with(w) { it => it.get(what.hash) } }
+}
+
+priv fn drop_share(move w: std.sync.Shared<Witness>) { std.sync.Shared.release(move w) }
+
 /// Checks a block. `parent` is the header before it, and `hashes` has those of up to 256 blocks before it, the parent's
 /// first.
 pub fn Chain.check_alone(
-    mut c: Chain, bytes: [u8], parent: evm.Header, hashes: Vec<uint.U256>, w: Witness,
+    mut c: Chain, bytes: [u8], parent: evm.Header, hashes: Vec<uint.U256>, move w: Witness,
 ) -> evm.Header
     needs { evm.Curves, std.tasks.Tasks }
     fails { Invalid, NotChecked, NotInWitness, evm.TooLong, evm.NotRlp, evm.BadSignature } {
-    c.check_ready(read(std.slice.to_vec(bytes))?, parent, hashes, w)?
+    c.check_ready(read(std.slice.to_vec(bytes))?, parent, hashes, move w)?
 }
 
 /// The same with a block that was read before
 pub fn Chain.check_ready(
-    mut c: Chain, move ready: Ready, parent: evm.Header, hashes: Vec<uint.U256>, w: Witness,
-) -> evm.Header needs { evm.Curves, std.tasks.Tasks } fails { Invalid, NotChecked, NotInWitness, evm.NotRlp } {
+    mut c: Chain, move ready: Ready, parent: evm.Header, hashes: Vec<uint.U256>, move w: Witness,
+) -> evm.Header needs { evm.Curves, std.tasks.Tasks } fails { Invalid, NotChecked, NotInWitness } {
     let Ready { block, raw, .. } = move ready
     let header: view evm.Header = block.header
     let .Some(schedule) = c.network.schedule_at(header.timestamp) else { fail NotChecked.Fork }
     if evm.header_problem(schedule, parent, header) is .Some(why) { fail Invalid { why } }
     let rules = evm.Chain { chain_id: c.network.chain_id, schedule, hashes: hashes.clone() }
+    let all = std.sync.Shared.new(move w)
+    defer drop_share(move all)
+    let other = std.sync.Shared.share(all)
     let root = parent.state_root
-    let world = c.new_world()
-    let codes: Vec<evm.Code> = [evm.Code.empty()]
-    let secret: [u8; 16] = [0; 16]
-    for i in 0..16 { secret[i] = c.secret[16 + i] }
-    c.early = Early { }
-    let env = env_of(rules, header)
-    let helpers = c.helpers
-    let shake = c.shake
-    let turns = new_turns(block.transactions.len())
-    defer drop_turns(move turns)
-    let guesses = new_guesses(std.crypto.SipKey.from_bytes(secret))
-    defer drop_guesses(move guesses)
-    let signals = Signals.new(block.transactions.len(), c.patience)
-    let ends = new_ends()
-    defer let_go(move ends)
-    try {
-        let ran = scope {
-            let helping = fork {
-                std.tasks.parallel_for(helpers) { _ =>
-                    run_early(turns, guesses, signals, ends, helpers, env, block.transactions, secret, shake) { want =>
-                        try { w.look(root, want)? } catch {
-                            NotInWitness { .. } | mpt.BadNode { } | evm.NotRlp { } => Found.Unknown
-                        }
-                    }
-                }
-            }
-            defer {
-                signals.end(ends, helpers)
-                helping.join_ok()
-            }
-            run_block(mut c.machine, mut codes, mut world, rules, block, raw, mut c.early, { i =>
-                if helpers == 0 { return .None }
-                pause(shake, 16 * i + 15)
-                take_turn(turns, signals, ends, helpers, i)
-            }, { left, took => signals.has_taken(left, took) }, { at, gas, v, own, old =>
-                if helpers == 0 || signals.is_off.load(.Relaxed) { return }
-                let then = std.perf.now_ns()
-                let new = evm.writes_of(if at == 0 { v.changed(own) } else { v.changed_by_transaction(own) })
-                let gone = if old is .Some(it) { it.writes() } else { evm.Writes { accounts: [], slots: [] } }
-                // Other runs have small numbers.
-                if show(guesses, at, std.u64.MAX, gone, new) { signals.tell() }
-                if at > 0 { signals.has_run(gas, then) }
-            }) { mut v, mut own, want =>
-                if helpers > 0 && known(guesses, want) is .Some(it) { put(mut v, mut own, want, it); return }
-                put(mut v, mut own, want, w.look(root, want)?)
-            }?
-        }
-        let _ = compare(header, raw, move ran)?
-        c.early.burnt = signals.burnt.load(.SeqCst)
-        c.early.is_off = signals.is_off.load(.SeqCst)
-        c.waits = waits_of(c.machine)
-        let changes = state.changes_of(world, codes)
-        let nodes: Vec<state.NodeChanges> = []
-        let quick: Option<uint.U256> = if helpers > 0 { changes.apply_with_tasks(root, mut nodes, w) } else { .None }
-        let accounts = mpt.Trie.new(root)
-        let after = quick ?? changes.apply(mut accounts, mut nodes) { _, m => w.find(m.hash)?.to_vec() }?
-        if after != header.state_root { fail Invalid { why: .StateRoot } }
-    } catch {
-        // A node with the right hash that isn't one: the parent's root was never that of a state.
-        mpt.BadNode { } => fail Invalid { why: .StateRoot }
-        state.Unfit { } => fail Invalid { why: .StateRoot }
+    try { provide { FromWitness(move other, root) } { c.check_in(rules, block, raw, root, all)? } } catch {
+        Gap.NotHere { hash } => fail NotInWitness { hash }
+        Gap.NoState | mpt.BadNode { } | state.Unfit { } => fail Invalid { why: .StateRoot }
         evm.NotGiven { want } => fail NotChecked.State { want }
         e => fail e
     }
     block.header.clone()
+}
+
+/// Runs the block in the state with this root, and compares the root that it comes to.
+priv fn Chain.check_in(
+    mut c: Chain, rules: evm.Chain, block: evm.Block, raw: Raw, root: uint.U256, w: std.sync.Shared<Witness>,
+) needs { evm.Curves, std.tasks.Tasks, state.Source } fails { Gap, Invalid, NotChecked, evm.NotGiven, mpt.BadNode, state.Unfit } {
+    let world = c.new_world()
+    let codes: Vec<evm.Code> = [evm.Code.empty()]
+    c.early = Early { }
+    let ran = with_helpers(c.team(rules, block)) { h =>
+        scope {
+            let helping = fork { h.work(block.transactions) }
+            defer {
+                h.end()
+                helping.join_ok()
+            }
+            run_block(mut c.machine, mut codes, mut world, rules, block, raw, h, mut c.early) { mut v, mut own, want =>
+                if h.has_given(mut v, mut own, want) { return }
+                let found: Result<state.Found, Gap> = std.sync.Shared.with(w) { it => try it.look(root, want) }
+                put(mut v, mut own, want, found?)
+            }?
+        }
+    }?
+    let _ = compare(block.header, raw, move ran)?
+    c.waits = waits_of(c.machine)
+    let changes = state.changes_of(world, codes)
+    let nodes: Vec<state.NodeChanges> = []
+    let known: Option<mpt.Parts> = .None
+    let quick: Option<uint.U256> = if c.helpers > 0 { changes.apply_with_tasks(root, mut known, mut nodes) } else { .None }
+    let accounts = mpt.Trie.new(root)
+    let after = quick ?? changes.apply(mut accounts, mut nodes) { _, m =>
+        std.sync.Shared.with(w) { it => it.get(m.hash) } ?? fail Gap.NotHere { hash: m.hash }
+    }?
+    if after != block.header.state_root { fail Invalid { why: .StateRoot } }
 }

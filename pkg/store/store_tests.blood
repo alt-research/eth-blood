@@ -80,12 +80,33 @@ priv fn hash_of(number: u64) -> uint.U256 { small(0x1_0000 + number) }
 /// Puts block `number` on the store, and does the same in the model.
 priv fn step(mut s: Store, mut model: Model, number: u64, seed: u64)
     needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, evm.NotGiven } {
+    let next = next_of(mut model, number, seed)?
+    let changes = changes_of_block(mut s, seed)?
+    s.put(move changes, next)?
+}
+
+/// The same with the tries made on several cores
+priv fn step_with_tasks(mut s: Store, mut model: Model, number: u64, seed: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, Broken, OtherRoot, evm.NotGiven } {
+    let next = next_of(mut model, number, seed)?
+    let changes = changes_of_block(mut s, seed)?
+    s.put_with_tasks(move changes, next)?
+}
+
+/// Does the block in the model, and gives what the store gets to know of it.
+priv fn next_of(mut model: Model, number: u64, seed: u64) -> Next fails { evm.NotGiven } {
     do_block(mut model.world, mut model.codes, seed, evm.nobody)?
     let root = evm.state_root(model.codes, model.world)
     if model.roots.len() == number { model.roots.push(root) }
     let own = header(if number == 0 { uint.U256.ZERO } else { hash_of(number - 1) }, root, number)
-    let changes = changes_of_block(mut s, seed)?
-    s.put(move changes, Next { hash: hash_of(number), number, root, header: own.clone(), block: move own, receipts: [0xc0] })?
+    Next { hash: hash_of(number), number, root, header: own.clone(), block: move own, receipts: [0xc0] }
+}
+
+/// All that is in a database
+priv fn all_of(s: Store) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } fails { kv.Error } {
+    let all: Vec<(Vec<u8>, Vec<u8>)> = []
+    s.db.each([]) { key, value => all.push((std.slice.to_vec(key), std.slice.to_vec(value))) }?
+    all
 }
 
 priv const TIGHT: kv.Config = kv.Config {
@@ -326,16 +347,16 @@ test "a wrong database isn't the block's fault" {
     for table in [0x41u8, 0x53, 0x61, 0x73] {
         let broken: u64 = 0
         // With the last three, a key goes and a wrong node stands beside it.
-        for n in 0u64..240 {
+        for n in 0u64..480 {
             let which = n % 60
-            let last = [76u64, 86, 89, 100][n / 60]
-            provide { std.sys.MemFs } {
+            let last = [76u64, 86, 89, 100][n / 60 % 4]
+            provide { std.sys.MemFs, std.tasks.PoolTasks } {
                 let model = new_model()
                 let s = Store.open("/db", kv.Config { })?
                 defer s.close_quiet()
                 for i in 0..5 { step(mut s, mut model, i, 71 + i)? }
                 // Opened again, so that no node is left in memory
-                s.trie = mpt.Trie.new(s.head.root)
+                s.forget_tries()
                 let changes = changes_of_block(mut s, last)?
                 let right = s.root_after(changes_of_block(mut s, last)?)?
                 if !spoil(mut s, table, which)? { continue }
@@ -343,7 +364,7 @@ test "a wrong database isn't the block's fault" {
                 // Building a block, nobody knows the right root. So it has to be that one, or an error.
                 assert try { s.root_after(move changes)? == right } catch { Broken { .. } => true, e => fail e }
                 // Some blocks don't come near what is wrong.
-                try { step(mut s, mut model, 5, last)? } catch {
+                try { if n < 240 { step(mut s, mut model, 5, last)? } else { step_with_tasks(mut s, mut model, 5, last)? } } catch {
                     Broken { .. } => { broken += 1; assert s.head() == before }
                     OtherRoot { root } => { let _ = root; assert false }
                     e => fail e
@@ -352,5 +373,111 @@ test "a wrong database isn't the block's fault" {
         }
         // The blocks here write slots without reading them, so a wrong one is just gone afterwards.
         assert broken > 0 || table == 0x73
+    }
+}
+
+test "several tasks read what the store reads" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let model = new_model()
+        let s = Store.open("/db", TIGHT)?
+        defer s.close_quiet()
+        for i in 0..12 {
+            step(mut s, mut model, i, seed + 1000 * i)?
+            let codes = codes_in(s)?
+            assert compare_reads(mut s, codes)? is .Ok((_, 0))
+        }
+        for _ in 0..5 {
+            s.back()?
+            assert compare_reads(mut s, [])? is .Ok((_, 0))
+        }
+    }
+}
+
+test "several tasks know no more of a store than it does itself" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let model = new_model()
+        let full = Store.open("/full", kv.Config { })?
+        defer full.close_quiet()
+        for i in 0..9 { step(mut full, mut model, i, 61 + i)? }
+        let nodes: Map<uint.U256, Vec<u8>> = Map.new()
+        for table in [[0x41u8], [0x53u8]] {
+            full.db.each(table) { _, bytes => let _ = nodes.insert(evm.keccak(bytes), std.slice.to_vec(bytes)) }?
+        }
+        let all_codes = codes_in(full)?
+        assert !all_codes.is_empty()
+        let head = full.head()
+        let part = Store.open("/part", kv.Config { })?
+        defer part.close_quiet()
+        part.start_at(head, full.header(head.hash)? ?? [])?
+        assert compare_reads(mut part, all_codes)? is .Ok((0, _))
+        let accounts = mpt.walk(head.root) { hash => nodes.get_cloned(hash) }?
+        part.fill(.None, accounts)?
+        // Now it knows who isn't there, but not the slots of who is.
+        assert compare_reads(mut part, all_codes)? is .Ok((some, others)) && some > 14 && others > 0
+        let codes: Vec<state.NewCode> = []
+        for it in accounts {
+            let .Leaf { key, value } = it else { continue }
+            let r = state.read_record(value)?
+            part.fill(.Some(key), mpt.walk(r.root) { hash => nodes.get_cloned(hash) }?)?
+            if r.code != state.NO_CODE { codes.push(state.NewCode { hash: r.code, bytes: full.code(r.code)? }) }
+        }
+        part.fill_codes(codes)?
+        assert compare_reads(mut part, [])? is .Ok((_, 0))
+        // One entry after the other is wrong, or gone.
+        let (known, unknown) = (0u64, 0u64)
+        for table in [0x41u8, 0x53, 0x61, 0x73, 0x63] {
+            let entries: Vec<(Vec<u8>, Vec<u8>)> = []
+            part.db.each([table]) { key, value => entries.push((std.slice.to_vec(key), std.slice.to_vec(value))) }?
+            for i in 0..entries.len() {
+                let (key, value) = entries[i]
+                // The third one is a right entry of another place.
+                for other in [value[0..value.len() - 1], value[0..0], entries[(i + 1) % entries.len()].1[..]] {
+                    part.db.put(key, other)?
+                    part.codes_forgotten()
+                    match compare_reads(mut part, [codes[i % codes.len()].hash])? {
+                        .Ok((a, b)) => { known += a; unknown += b }
+                        .Err(what) => { assert "table $table, entry $i: $what" == "" }
+                    }
+                }
+                part.db.put(key, value)?
+            }
+        }
+        assert known > 0 && unknown > 0
+        part.codes_forgotten()
+        assert compare_reads(mut part, all_codes)? is .Ok(_)
+    }
+}
+
+test "the tries made on several cores are the same" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (first, second) = (new_model(), new_model())
+        let a = Store.open("/a", TIGHT)?
+        defer a.close_quiet()
+        let b = Store.open("/b", TIGHT)?
+        defer b.close_quiet()
+        let quick: u64 = 0
+        for i in 0..40 {
+            step(mut a, mut first, i, seed + 1000 * i)?
+            // Now and then the other way, and a way back and on again, so that both kinds of tries in memory begin anew
+            if i % 7 == 5 { step(mut b, mut second, i, seed + 1000 * i)? } else { step_with_tasks(mut b, mut second, i, seed + 1000 * i)? }
+            if b.parts is .Some(_) { quick += 1 }
+            if i % 9 == 8 {
+                b.back()?
+                b.back()?
+                for at in i - 1..i + 1 { b.again(hash_of(at))? }
+            }
+            assert a.head() == b.head() && all_of(a)? == all_of(b)?
+        }
+        // In the first few blocks, there may be too few accounts for the root to be a branch.
+        assert quick > 10 && (b.examine()? ?? "") == ""
+        // A wrong root changes nothing.
+        let before = all_of(b)?
+        let next = Next { hash: hash_of(40), number: 40, root: small(1), header: [], block: [], receipts: [] }
+        let changes = changes_of_block(mut b, 7)?
+        assert try { b.put_with_tasks(move changes, next)?; false } catch { OtherRoot { .. } => true, it => fail it }
+        assert all_of(b)? == before
+        step_with_tasks(mut b, mut second, 40, seed + 5)?
+        step_with_tasks(mut b, mut second, 41, seed + 6)?
+        assert (b.examine()? ?? "") == ""
     }
 }

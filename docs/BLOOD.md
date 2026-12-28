@@ -74,6 +74,22 @@ Version 0.0.25. Each of these is something that the compiler has said.
   pub trait Reader { fn read(from: Self, i: u64) }
   fn each<R: Reader + std.Shareable>(n: u64, from: R) needs { std.tasks.Tasks } { std.tasks.parallel_for(n) { i => from.read(i) } }
   ```
+- **A function that calls its callback inside of a `scope` can't get one that fails**, although it is accepted itself. Only the call is refused, with "this `fail` raises a type the signature does not name". Also if the callback is only handed on there. So the `scope` has to stand where the closure is written, as `pkg/chain/helped.blood` shows.
+
+  ```
+  fn one() -> u64 { 1 }
+  fn both(read: |u64| -> u64 fails E) -> u64 needs { std.tasks.Tasks } fails { E } {
+      scope {
+          let task = fork { one() }
+          defer { let _ = task.join_ok() }
+          read(3)?
+      }
+  }
+  struct Odd { n: u64 }
+  fn even(n: u64) -> u64 fails { Odd } { if n % 2 == 1 { fail Odd { n } } else { n } }
+  fn f() -> u64 needs { std.tasks.Tasks } fails { Odd } { both { n => even(n)? }? }     // refused here
+  ```
+- **`Shared.with` hands on no failure**, unlike `Shared.with_mutex`. Let the closure give back a `Result` whose type stands at the `let`.
 - **Locks and atomic values in a `Vec` need detours**, since they are linear: `Vec.new_linear()`, `push_linear`, and `let all: [std.sync.Mutex<T>] = v.view_linear()` before `all[i].with { .. }`. In the end each has to be taken out by hand.
 - **There is no lock for many readers and one writer** in the standard library.
 - **`std.SecureMap` gives a place only to text and bytes.** `with_value_mut` changes a value at its place, but only `index_of_str_opt` and `index_of_slice_opt` find one. With another type of key, a value has to be taken out and put back, or the map holds places in a list of one's own, as in `pkg/live/pool.blood`.

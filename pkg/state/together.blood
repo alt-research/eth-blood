@@ -2,16 +2,12 @@
 /// accounts.
 namespace state
 
-/// Where the nodes of tries come from. Several tasks may ask at the same time. Without an answer, the work is done again by
-/// `Changes.apply`, whose caller finds out what is wrong.
-pub trait Nodes { fn node(from: Self, owner: Option<uint.U256>, what: mpt.Missing) -> Option<Vec<u8>> }
-
 priv struct NoNode { }
 
 /// The root of an account's slots after the changes, and what the database has to change
-priv fn new_slots<N: Nodes>(it: AccountChange, from: N) -> Option<(uint.U256, Vec<mpt.Written>)> {
+priv fn new_slots(it: AccountChange) -> Option<(uint.U256, Vec<mpt.Written>)> needs { Source } {
     let slots = mpt.Trie.new(if it.before is .Some(r) { r.root } else { mpt.EMPTY_ROOT })
-    try { change_slots(mut slots, it.slots) { m => from.node(.Some(it.key), m) ?? fail NoNode { } }? } catch {
+    try { change_slots(mut slots, it.slots) { m => Source.node(.Some(it.key), m) ?? fail NoNode { } }? } catch {
         NoNode { } | mpt.BadNode { } => return .None
     }
     let root = slots.seal()
@@ -19,17 +15,20 @@ priv fn new_slots<N: Nodes>(it: AccountChange, from: N) -> Option<(uint.U256, Ve
 }
 
 /// Does what `Changes.apply` does, or gives nothing if it can't. Then nothing has happened, but for some roots of slots in
-/// the changes.
-pub fn Changes.apply_with_tasks<N: Nodes + std.Shareable>(
-    mut c: Changes, root: uint.U256, mut nodes: Vec<NodeChanges>, from: N,
-) -> Option<uint.U256> needs { std.tasks.Tasks } {
+/// the changes, and `Changes.apply` finds out what is wrong.
+///
+/// `known` is what is in memory of the trie of accounts, if anything is. Afterwards it is that of the trie after the changes.
+pub fn Changes.apply_with_tasks(
+    mut c: Changes, root: uint.U256, mut known: Option<mpt.Parts>, mut nodes: Vec<NodeChanges>,
+) -> Option<uint.U256> needs { std.tasks.Tasks, Source } {
+    let before = std.mem.replace(mut known, .None)
     let todo: Vec<u64> = []
     for i in 0..c.accounts.len() { if !c.accounts[i].slots.is_empty() { todo.push(i) } }
     // The largest first, so that nobody is left with it at the end
     todo.sort_by { a, b => c.accounts[b].slots.len().cmp(c.accounts[a].slots.len()) }
     let new = {
         let accounts: view Vec<AccountChange> = c.accounts
-        std.tasks.par_map_dynamic(todo, 1) { i => new_slots(accounts[i], from) }
+        std.tasks.par_map_dynamic(todo, 1) { i => new_slots(accounts[i]) }
     }
     let out: Vec<NodeChanges> = []
     for i in 0..todo.len() {
@@ -48,12 +47,14 @@ pub fn Changes.apply_with_tasks<N: Nodes + std.Shareable>(
         if it.slots.is_empty() && it.after is .None && it.before is .Some(r) && r.root != mpt.EMPTY_ROOT { return .None }
     }
 
-    let parts = mpt.Parts.new(root) { m => from.node(.None, m) } ?? return .None
+    let parts = if move before is .Some(it) { move it } else {
+        mpt.Parts.new(root) { m => Source.node(.None, m) } ?? return .None
+    }
     let is_bad = std.sync.Atomic.new(false)
     let accounts: view Vec<AccountChange> = c.accounts
     std.tasks.par_for_chunks_mut(mut parts.all, 1) { i, mut own =>
         try {
-            change_records(mut own[0], accounts, .Some(i)) { m => from.node(.None, m) ?? fail NoNode { } }?
+            change_records(mut own[0], accounts, .Some(i)) { m => Source.node(.None, m) ?? fail NoNode { } }?
             let _ = own[0].seal()
         } catch { NoNode { } | mpt.BadNode { } => is_bad.store(true, .Relaxed) }
     }
@@ -61,5 +62,6 @@ pub fn Changes.apply_with_tasks<N: Nodes + std.Shareable>(
     let .Some((after, written)) = parts.join() else { return .None }
     for it in move out { nodes.push(move it) }
     nodes.push(NodeChanges { owner: .None, nodes: move written })
+    known = .Some(move parts)
     .Some(after)
 }

@@ -1,0 +1,123 @@
+/// What several tasks read against what the store itself says
+namespace store
+
+priv fn word(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+/// What the store says of something, or `.Unknown` if it says that it is broken
+priv fn told(mut s: Store, want: evm.Want) -> state.Found needs { std.sys.Fs } fails { kv.Error } {
+    try {
+        match want {
+            .Account { address } => .Account(if s.account(address)? is .Some(r) { .Some(r.for_evm()) } else { .None })
+            .Slot { address, key } => .Slot(s.slot(address, key)?)
+            .Code { hash, .. } => {
+                let bytes = s.code(hash)?
+                if evm.keccak(bytes) != hash { return .Unknown }
+                .Code { is_modest: !evm.looks_at_itself(bytes), code: evm.Code.new(move bytes) }
+            }
+        }
+    } catch {
+        Broken { .. } => state.Found.Unknown
+        e => fail e
+    }
+}
+
+priv fn same(a: state.Found, b: state.Found) -> bool {
+    match a {
+        .Account(x) => b is .Account(y) && x == y
+        .Slot(x) => b is .Slot(y) && x == y
+        .Code { code: x, is_modest: p } => b is .Code { code: y, is_modest: q } && x.hash == y.hash && p == q && std.slice.eq(x.view(), y.view())
+        .Unknown => b is .Unknown
+    }
+}
+
+/// Asks four tasks and the store for all that the blocks of the other tests touch, and for some that nobody has. Gives how much was
+/// known and how much wasn't, or what was different.
+fn compare_reads(mut s: Store, codes: Vec<uint.U256>) -> Result<(u64, u64), str> needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error } {
+    let wants: Vec<evm.Want> = []
+    for a in 1000u64..1014 {
+        wants.push(.Account { address: word(a) })
+        for k in 0u64..22 { wants.push(.Slot { address: word(a), key: word(k) }) }
+    }
+    for hash in codes { wants.push(.Code { address: word(1000), hash }) }
+    // The tasks first, so that no code is there already
+    let found = provide { Now(s.states(), s.ready_codes(), s.extent()) } {
+        std.tasks.par_map_dynamic(wants, 1) { want => state.Source.look(want) }
+    }
+    let (known, unknown) = (0u64, 0u64)
+    for i in 0..wants.len() {
+        let right = told(mut s, wants[i])?
+        if !same(found[i], right) { return .Err("${wants[i]}") }
+        if right is .Unknown { unknown += 1 } else { known += 1 }
+    }
+    .Ok((known, unknown))
+}
+
+/// The hashes of all codes in a store
+fn codes_in(s: Store) -> Vec<uint.U256> needs { std.sys.Fs } fails { kv.Error } {
+    let all: Vec<uint.U256> = []
+    s.db.each([0x63]) { key, _ =>
+        let hash: [u8; 32] = [0; 32]
+        for i in 0..32 { hash[i] = key[i + 1] }
+        all.push(uint.U256.from_be_bytes(hash))
+    }?
+    all
+}
+
+/// Empties the memory of ready codes, as if the store had been opened again.
+fn Store.codes_forgotten(s: Store) { std.sync.Shared.with_mutex(s.codes) { mut c => c = ReadyCodes { } } }
+
+/// A disk that gives nothing anymore once `is_dead` says so
+priv layer Dying(is_dead: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.Option.None }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if std.sync.Shared.with(is_dead, { it => it.load(.SeqCst) }) { fail std.sys.io(std.sys.IoKind.Other { code: 5 }, "table") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "what the disk doesn't give is unknown, and never nothing or 0" {
+    let is_dead = std.sync.Shared.new(std.sync.Atomic.new(false))
+    defer std.sync.Shared.release(move is_dead)
+    let wants: Vec<evm.Want> = []
+    for a in 1000u64..1014 {
+        wants.push(.Account { address: word(a) })
+        for k in 0u64..22 { wants.push(.Slot { address: word(a), key: word(k) }) }
+    }
+    provide { std.sys.MemFs } {
+        provide { Dying(is_dead) } {
+            {
+                let s = Store.open("/db", kv.Config { })?
+                defer s.close_quiet()
+                let model = new_model()
+                for i in 0..12 { step(mut s, mut model, i, 91 + i)? }
+                s.db.flush()?
+            }
+            // Opened anew, it has nothing of these in memory.
+            let s = Store.open("/db", kv.Config { })?
+            defer s.close_quiet()
+            std.sync.Shared.with(is_dead) { it => it.store(true, .SeqCst) }
+            let said = provide { Now(s.states(), s.ready_codes(), s.extent()) } { [state.Source.look(want) for want in wants] }
+            std.sync.Shared.with(is_dead) { it => it.store(false, .SeqCst) }
+            let (accounts, slots) = (0u64, 0u64)
+            for i in 0..wants.len() {
+                let right = told(mut s, wants[i])?
+                // Of some that aren't there, the filters in memory say so.
+                assert !(right is .Unknown) && (said[i] is .Unknown || same(said[i], right))
+                if said[i] is .Unknown { if right is .Account(_) { accounts += 1 } else { slots += 1 } }
+            }
+            assert accounts > 10 && slots > 50
+            // While a state is on its way from other nodes, nobody can say anything of it.
+            provide { Now(s.states(), s.ready_codes(), Extent.Nothing) } {
+                for want in wants { assert state.Source.look(want) is .Unknown }
+                let has_node = false
+                let _ = try { is_in(s.head().root, state.account_key(word(1000))) { m =>
+                    let bytes = state.Source.node(.None, m) ?? fail Broken { what: .Node }
+                    has_node = true
+                    bytes
+                }? } catch { Broken { .. } | mpt.BadNode { } => false }
+                assert !has_node
+            }
+        }
+    }
+}

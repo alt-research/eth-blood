@@ -29,9 +29,6 @@ const FILLING: u64 = 102
 /// Beyond this many nodes the trie in memory starts again from its root. A node takes 200 bytes and what its value takes.
 const MOST_NODES: u64 = 0x40_0000
 
-/// How many bytes of codes stay in memory
-const MOST_CODES: u64 = 0x1000_0000
-
 /// Settings for a client. A block that was put is on the disk, as far as the disk says so. Call `rest` between blocks. The store does
 /// the merging of files by itself, step by step.
 ///
@@ -62,12 +59,11 @@ pub fn small_tables(bytes: u64) -> kv.Config {
 
 pub linear struct Store {
     priv db: Disk
-    /// What is known of the trie of accounts
+    /// What is known of the trie of accounts, in one piece or in parts, whichever the last block used
     priv trie: mpt.Trie
+    priv parts: Option<mpt.Parts>
     priv head: Head
-    /// Codes that were in use lately, ready to run
-    priv codes: Map<uint.U256, evm.Code>
-    priv codes_size: u64
+    priv codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>
     /// How many bytes of a batch that hadn't got to the disk in whole `open` has put aside. If there are any, the state
     /// may be that of the block before the last.
     pub put_aside: u64
@@ -102,19 +98,22 @@ pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fai
     let cut_off = db.stats().wal_torn_bytes
     let first = try { db.get(oldest_key())? } catch { it => { db.close_quiet(); fail it } }
     Store {
-        db: Disk.new(move db, room), trie: mpt.Trie.new(head.root), head, codes: Map.new(), codes_size: 0, put_aside, cut_off,
+        db: Disk.new(move db, room), trie: mpt.Trie.new(head.root), parts: .None, head,
+        codes: std.sync.Shared.new_mutex(ReadyCodes { }), put_aside, cut_off,
         is_whole: version == VERSION, is_filling: version == FILLING,
         oldest: if first is .Some(it) && it.len() == 8 { std.bytes.load_u64_be(it, 0) } else { 0 },
     }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } fails { kv.Error } {
-    let Store { db, .. } = move s
+    let Store { db, codes, .. } = move s
+    std.sync.Shared.release_mutex(move codes)
     db.close()?
 }
 
 pub fn Store.close_quiet(move s: Store) needs { std.sys.Fs } {
-    let Store { db, .. } = move s
+    let Store { db, codes, .. } = move s
+    std.sync.Shared.release_mutex(move codes)
     db.close_quiet()
 }
 
@@ -182,16 +181,9 @@ pub fn Store.code(mut s: Store, hash: uint.U256) -> Vec<u8> needs { std.sys.Fs }
 
 /// The same, ready to run
 pub fn Store.ready_code(mut s: Store, hash: uint.U256) -> evm.Code needs { std.sys.Fs } fails { kv.Error, Broken } {
-    if s.codes.get_cloned(hash) is .Some(code) { return code }
-    let code = evm.Code.new(s.code(hash)?)
-    if code.hash != hash { fail Broken { what: .Code } }
-    if s.codes_size > MOST_CODES {
-        s.codes = Map.new()
-        s.codes_size = 0
-    }
-    s.codes_size += code.len
-    let _ = s.codes.insert(hash, code.clone())
-    code
+    if code_in(s.codes, hash) is .Some((code, _)) { return move code }
+    let (code, _) = keep_code(s.codes, hash, s.code(hash)?) ?? fail Broken { what: .Code }
+    move code
 }
 
 /// Keeps the state that is here now readable, besides those before it, at most so many in all.
@@ -277,11 +269,37 @@ pub fn Store.root_after(mut s: Store, move changes: state.Changes) -> uint.U256
 /// written.
 pub fn Store.put(mut s: Store, move changes: state.Changes, next: Next)
     needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
+    s.move_to(move changes, Head { hash: next.hash, number: next.number, root: next.root }, next.batch(), true)?
+}
+
+/// The same with the tries made on all cores
+pub fn Store.put_with_tasks(mut s: Store, move changes: state.Changes, next: Next)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, Broken, OtherRoot } {
+    if s.is_filling { fail Broken { what: .Unfinished } }
+    let to = Head { hash: next.hash, number: next.number, root: next.root }
+    let parts = std.mem.replace(mut s.parts, .None)
+    let nodes: Vec<state.NodeChanges> = []
+    let root = provide { Now(s.states(), s.ready_codes(), s.extent()) } { changes.apply_with_tasks(s.head.root, mut parts, mut nodes) }
+    // Whatever is wrong, the other way finds out what it is.
+    if root != .Some(to.root) { return s.move_to(move changes, to, next.batch(), true)? }
+    s.write(changes, nodes, to, next.batch(), true)?
+    s.forget_tries()
+    if parts is .Some(it) && it.len() <= MOST_NODES { s.parts = move parts }
+}
+
+/// What is written of a new block besides the state
+priv fn Next.batch(next: Next) -> kv.WriteBatch {
     let batch = kv.WriteBatch.new()
     batch.put(header_key(next.hash), next.header)
     batch.put(block_key(next.hash), next.block)
     batch.put(receipts_key(next.hash), next.receipts)
-    s.move_to(move changes, Head { hash: next.hash, number: next.number, root: next.root }, move batch, true)?
+    batch
+}
+
+/// Forgets what is in memory of the tries, for another head.
+fn Store.forget_tries(mut s: Store) {
+    s.trie = mpt.Trie.new(s.head.root)
+    s.parts = .None
 }
 
 /// Goes back to the state before the last block. That block stays here, and so does what it changed.
@@ -380,7 +398,15 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
         s.confirm(mut changes)?
         fail OtherRoot { root }
     }
-    // Only now do the changes name the new roots of the slots.
+    s.write(changes, nodes, to, move batch, is_new)?
+    s.parts = .None
+    if trie.len() <= MOST_NODES { s.trie = move trie } else { s.trie = mpt.Trie.new(root) }
+}
+
+/// Writes the state after the changes, which have been put into the tries and give these nodes.
+priv fn Store.write(
+    mut s: Store, changes: state.Changes, nodes: Vec<state.NodeChanges>, to: Head, move batch: kv.WriteBatch, is_new: bool,
+) needs { std.sys.Fs } fails { kv.Error } {
     if is_new { batch.put(changes_key(to.hash), changes.encode()) }
 
     for it in changes.accounts {
@@ -412,7 +438,6 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
     batch.put(head_key(), encode_head(to, if s.is_whole { VERSION } else { PARTIAL }))
     s.db.write_batch(batch)?
     s.head = to
-    if trie.len() <= MOST_NODES { s.trie = move trie } else { s.trie = mpt.Trie.new(root) }
 }
 
 /// Starts a new store that isn't whole, with a head whose state isn't here. `Store.fill` brings the parts of it that are needed. This is
@@ -426,7 +451,7 @@ pub fn Store.start_at(mut s: Store, head: Head, header: Vec<u8>) needs { std.sys
     s.db.write_batch(batch)?
     s.head = head
     s.is_whole = false
-    s.trie = mpt.Trie.new(head.root)
+    s.forget_tries()
 }
 
 /// Puts parts of the state after the head into a store that isn't whole: of the trie of accounts, or of the slots of the

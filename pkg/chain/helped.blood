@@ -1,0 +1,96 @@
+/// What runs a block's transactions ahead of it. Whoever runs the block does this, since Blood lets no function call back out of a
+/// `scope` with what may fail:
+///
+///     with_helpers(c.team(rules, block)) { h =>
+///         scope {
+///             let helping = fork { h.work(block.transactions) }
+///             defer {
+///                 h.end()
+///                 helping.join_ok()
+///             }
+///             run_block(.., h, ..) { mut v, mut own, want => if !h.has_given(mut v, mut own, want) { .. } }?
+///         }
+///     }
+///
+/// When the scope is left, by whatever way, no task reads the state anymore.
+namespace chain
+
+/// How many tasks help the one that runs a block, if there is nothing to say against it. More than 12 win nothing more.
+pub fn most_helpers() -> u64 needs { std.tasks.Tasks } { std.num.min(std.tasks.Tasks.width() - 1, 12) }
+
+/// How a block's transactions run ahead
+struct Team {
+    /// How many tasks there are. Without any, nothing here has an effect.
+    many: u64
+    env: Option<evm.Env>
+    /// How many transactions there are
+    count: u64
+    patience: Patience
+    secret: [u8; 16]
+    shake: u64
+}
+
+/// The tasks, and what they know
+struct Helpers {
+    team: view Team
+    turns: view Vec<std.sync.Mutex<Place>>
+    guesses: view Vec<std.sync.Mutex<Part>>
+    signals: view Signals
+    ends: view std.sync.Shared<Ends>
+}
+
+fn Chain.team(c: Chain, rules: evm.Chain, block: evm.Block) -> Team {
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..16 { secret[i] = c.secret[16 + i] }
+    Team {
+        many: c.helpers, env: env_of(rules, block.header), count: if c.helpers > 0 { block.transactions.len() } else { 0 },
+        patience: c.patience, secret, shake: c.shake,
+    }
+}
+
+fn with_helpers<T>(team: Team, run: |Helpers| -> T fails E) -> T fails { E } {
+    let turns = new_turns(team.count)
+    defer drop_turns(move turns)
+    let guesses = new_guesses(std.crypto.SipKey.from_bytes(team.secret))
+    defer drop_guesses(move guesses)
+    let signals = Signals.new(team.count, team.patience)
+    let ends = new_ends()
+    defer let_go(move ends)
+    run(Helpers { team, turns, guesses, signals, ends })?
+}
+
+/// Runs transactions ahead until `Helpers.end`, or until there is nothing left to do.
+fn Helpers.work(h: Helpers, transactions: Vec<evm.Transaction>) needs { evm.Curves, std.tasks.Tasks, state.Source } {
+    std.tasks.parallel_for(h.team.many) { _ =>
+        run_early(h.turns, h.guesses, h.signals, h.ends, h.team.many, h.team.env, transactions, h.team.secret, h.team.shake) { want => state.Source.look(want) }
+    }
+}
+
+fn Helpers.end(h: Helpers) { h.signals.end(h.ends, h.team.many) }
+
+/// Gives the block what some task has read before. Says whether there was that.
+fn Helpers.has_given(h: Helpers, mut w: evm.World, mut codes: Vec<evm.Code>, want: evm.Want) -> bool {
+    if h.team.many == 0 { return false }
+    let .Some(it) = known(h.guesses, want) else { return false }
+    put(mut w, mut codes, want, it)
+    true
+}
+
+/// What a transaction has left that ran ahead, and how long that took. From now on, nobody runs it ahead anymore.
+fn Helpers.take(h: Helpers, i: u64) -> Option<(evm.Left, u64)> {
+    if h.team.many == 0 { return .None }
+    pause(h.team.shake, 16 * i + 15)
+    take_turn(h.turns, h.signals, h.ends, h.team.many, i)
+}
+
+/// Shows the others what the block has written after `at` transactions, the last of which it ran itself with this gas. `old` is
+/// what others were told that it would write.
+fn Helpers.show(h: Helpers, at: u64, gas: u64, w: evm.World, codes: Vec<evm.Code>, old: Option<evm.Left>) {
+    if h.team.many == 0 || h.signals.has_given_up() { return }
+    let then = std.perf.now_ns()
+    let new = evm.writes_of(if at == 0 { w.changed(codes) } else { w.changed_by_transaction(codes) })
+    let gone = if old is .Some(it) { it.writes() } else { evm.Writes { accounts: [], slots: [] } }
+    // Other runs have small numbers.
+    if show(h.guesses, at, std.u64.MAX, gone, new) { h.signals.tell() }
+    if at > 0 { h.signals.has_run(gas, then) }
+}

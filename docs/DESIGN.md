@@ -100,6 +100,10 @@ Each of these tests has two transactions. The second one runs ahead without a gu
 
 What the state was before the block is read once for all tasks, and kept beside the guesses. For balances that are only added to, a guess is the sum of what all earlier transactions have added. These sums are kept, so that a long list isn't gone through each time. Each task keeps the codes that it has used, since most of a code's price is to copy it.
 
+The tasks read through the service `state.Source`, which has one layer for a store (`store.Now`) and one for a witness. A read never says "nothing" unless it is sure of that. If the disk fails, a value can't be read, or a store that isn't whole can't tell, the answer is "unknown", and the run gives nothing. Then the block comes to the same place, asks the store itself, and gets the error. So a fault in the database never looks like an empty account.
+
+No task reads anymore when the block is over, whether it ended well or not, since the tasks are joined first (`pkg/chain/helped.blood`). Only then does the store write. So all of them see the state before the block without holding a snapshot, and a block that fails or that goes back to another branch leaves nothing of them behind. What stays from block to block is a memory of codes, each known by its hash. It has a lock of its own, and each read takes the database's lock for a moment (`pkg/store/look.blood`).
+
 ### What a hostile block can do
 
 A block could be made so that nothing that runs ahead is of any use. The worst ones have contracts that read a slot which the transaction before has changed: with the right value they end at once, and with a wrong guess they go on until all of their gas is burnt. Without the limits below such a block took 40 times as long as without runs ahead. So:
@@ -144,6 +148,8 @@ The idea to let a transaction read what the last one before it has written, and 
 ## The trie
 
 A trie in memory is a list of nodes that name each other by their places in the list. A node that isn't known has only its hash. `get`, `set` and `remove` fail with `Missing` when they come to one, before they have changed anything; the caller fetches the node, `reveal` checks its hash (`reveal_known` doesn't, for nodes that were found by it), and the call is made again. So the trie knows nothing of disks, and the same code will serve witnesses, where nodes are found by their hashes.
+
+On several cores, each trie of slots is the work of one task, the largest first, and then each of the 16 parts of the trie of accounts (`Changes.apply_with_tasks`). The store keeps these parts in memory from block to block. A root that comes out this way only counts if it is the one in the header. If not, or if a node is missing, the changes go through the code for one task, which finds out whether the block or the database is at fault.
 
 A leaf has its whole key and an extension a key that leads through it, not only their own part of the way. So neither changes when nodes above them come and go. `seal` computes the hashes of what has changed, and lists the nodes that the database has to write or delete.
 
