@@ -14,7 +14,7 @@ Only blocks of Osaka, BPO1 and BPO2. Blocks from before and, on the main network
 | Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes. In 9 tests with a block of the largest size a transaction is left out, since the builder keeps a few bytes free |
 | Reorganizations | In the same tests a block without transactions is put beside each valid block, and then the block itself |
 | Real blocks of the main network, each with a witness and no state | 147 blocks from 26,687,119 on. 101 come out as their headers say, with the root of the state. 46 call contracts that the EVM lacks. None counts as valid: the EVM looks for accounts that it doesn't read, a witness lacks those, and nobody can tell the two apart yet |
-| Speed | Bad for real blocks: 5.5 s on average and up to a minute, since a block runs again for each thing that it finds only on its way |
+| Speed | Bad for real blocks: about 0.9 s on average and up to 4.5 s, measured roughly, with 15 programs at a time. A transaction runs again for each thing that it finds only on its way: 1,020 runs for a block on average |
 | Reading state that wasn't loaded | Noticed. With that rule taken out, 6,319 of the same tests fail |
 
 ### Next

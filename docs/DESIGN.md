@@ -45,7 +45,7 @@ evm-blood is a private repository, and the machines that build this one have no 
 
 ## Unloaded state
 
-The EVM wants all state in memory, and takes for empty what isn't there, without a word. It does put everything that it looks for into its `World`, behind what was there before. So `state.Part` gives it a world with what a block names, and looks after the run at what has been added. If the database has any of that, the run was wrong: it is loaded, and the block runs again. A result counts only if the last run has read nothing that wasn't loaded.
+The EVM wants all state in memory, and takes for empty what isn't there, without a word. It does put everything that it looks for into its `World`, behind what was there before. So `state.Part` gives it a world with what a block names, and looks after the run at what has been added. If the database has any of that, the run was wrong: it is loaded, and the run is done again. A result counts only if the last run has read nothing that wasn't loaded. `state.Steps` does this for each transaction by itself, so that those before it stay.
 
 This is right, but a block can make it slow. If each read depends on the one before, each run finds only one more, so a block of 60 million gas could ask for thousands of runs. The EVM will ask for state while it runs instead. Until then this client isn't fit for a public network.
 

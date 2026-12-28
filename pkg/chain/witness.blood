@@ -44,6 +44,43 @@ priv fn read(mut t: mpt.Trie, w: Witness, key: uint.U256) -> Option<Vec<u8>> fai
     }
 }
 
+/// A state of which only a witness is known
+priv struct Alone {
+    accounts: mpt.Trie
+    slots: std.SecureMap<Hash, mpt.Trie>
+    /// How many things the witness lacked
+    assumed: u64
+}
+
+/// Looks one thing up and gives it to the part. What the witness lacks is taken for empty, and counted.
+priv fn look(mut a: Alone, w: Witness, mut part: state.Part, want: state.Want) -> bool fails { mpt.BadNode, evm.NotRlp } {
+    let key = state.account_key(want.address)
+    let found: Option<Vec<u8>> = try { read(mut a.accounts, w, key)? } catch {
+        NotInWitness { .. } => { a.assumed += 1; .None }
+        _ => ?
+    }
+    let record: Option<state.Record> = if found is .Some(it) { .Some(state.read_record(it)?) } else { .None }
+    if want.slot is .None {
+        let code: Option<Vec<u8>> = .None
+        if record is .Some(r) && r.code != state.NO_CODE {
+            code = try { .Some(w.find(r.code)?.to_vec()) } catch { NotInWitness { .. } => { a.assumed += 1; .None } }
+        }
+        return part.give_account(want.address, record, move code)
+    }
+    let .Some(slot) = want.slot else { return false }
+    let value = uint.U256.ZERO
+    if record is .Some(r) && r.root != mpt.EMPTY_ROOT {
+        let trie = a.slots.remove(Hash { word: key }) ?? mpt.Trie.new(r.root)
+        let own: Option<Vec<u8>> = try { read(mut trie, w, state.slot_key(slot))? } catch {
+            NotInWitness { .. } => { a.assumed += 1; .None }
+            _ => ?
+        }
+        if own is .Some(it) { value = state.read_value(it)? }
+        a.slots.insert(Hash { word: key }, move trie)
+    }
+    part.give_slot(want.address, slot, value)
+}
+
 /// Checks a block. `parent` is the header before it, and `hashes` has those of up to 256 blocks before it, the parent's
 /// first.
 pub fn Chain.check_alone(
@@ -56,69 +93,33 @@ pub fn Chain.check_alone(
     if evm.header_problem(schedule, parent, header) is .Some(why) { fail Invalid { why } }
     let rules = evm.Chain { chain_id: c.network.chain_id, schedule, hashes: hashes.clone() }
     let raw = split(bytes)?
-
-    let part = state.Part.new(c.secret)
-    let accounts = mpt.Trie.new(parent.state_root)
     let half: [u8; 16] = [0; 16]
     for i in 0..16 { half[i] = c.secret[16 + i] }
-    let slots: std.SecureMap<Hash, mpt.Trie> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(half))
-    let assumed: u64 = 0
-    let outcome: Option<Outcome> = .None
-    let problem: Option<evm.BadBlock> = .None
+    let a = Alone {
+        accounts: mpt.Trie.new(parent.state_root),
+        slots: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(half)), assumed: 0,
+    }
     try {
-        let (_, world) = state.run_until_loaded(mut part, wants_of(block), { mut p, want =>
-            let key = state.account_key(want.address)
-            let found: Option<Vec<u8>> = try { read(mut accounts, w, key)? } catch {
-                NotInWitness { .. } => { assumed += 1; .None }
-                it => fail it
-            }
-            let record: Option<state.Record> = if found is .Some(it) { .Some(state.read_record(it)?) } else { .None }
-            if want.slot is .Some(slot) {
-                let value = uint.U256.ZERO
-                if record is .Some(r) && r.root != mpt.EMPTY_ROOT {
-                    let trie = slots.remove(Hash { word: key }) ?? mpt.Trie.new(r.root)
-                    let own: Option<Vec<u8>> = try { read(mut trie, w, state.slot_key(slot))? } catch {
-                        NotInWitness { .. } => { assumed += 1; .None }
-                        it => fail it
-                    }
-                    if own is .Some(it) { value = state.read_value(it)? }
-                    slots.insert(Hash { word: key }, move trie)
-                }
-                p.give_slot(want.address, slot, value)
-            } else {
-                let code: Option<Vec<u8>> = .None
-                if record is .Some(r) && r.code != state.NO_CODE {
-                    code = try { .Some(w.find(r.code)?.to_vec()) } catch { NotInWitness { .. } => { assumed += 1; .None } }
-                }
-                p.give_account(want.address, record, move code)
-            }
-        }) { mut inner, mut codes =>
-            c.machine.missing = 0
-            outcome = .None
-            problem = .None
-            try { outcome = .Some(run_block(mut c.machine, mut codes, mut inner, rules, block, raw)?) } catch {
-                why => { problem = .Some(why) }
-            }
+        let steps = state.Steps.new(state.Part.new(c.secret), wants_of(block)) { mut p, want =>
+            look(mut a, w, mut p, want)?
         }?
-        if c.machine.missing != 0 { fail NotChecked.Contracts { missing: c.machine.missing } }
-        if problem is .Some(why) {
-            if assumed > 0 { fail NotChecked.Assumed { many: assumed, agrees: false } }
+        let _ = run_block(mut c.machine, mut steps, rules, block, raw) { mut p, want => look(mut a, w, mut p, want)? }?
+        c.runs = steps.runs
+        let changes = steps.changes()?
+        let nodes: Vec<state.NodeChanges> = []
+        let root = changes.apply(mut a.accounts, mut nodes) { _, m => w.find(m.hash)?.to_vec() }?
+        if root != header.state_root { fail Invalid { why: .StateRoot } }
+    } catch {
+        Invalid { why } => {
+            if a.assumed > 0 { fail NotChecked.Assumed { many: a.assumed, agrees: false } }
             fail Invalid { why }
         }
-        let changes = part.changes(world)?
-        let nodes: Vec<state.NodeChanges> = []
-        let root = changes.apply(mut accounts, mut nodes) { _, m => w.find(m.hash)?.to_vec() }?
-        if root != header.state_root {
-            if assumed > 0 { fail NotChecked.Assumed { many: assumed, agrees: false } }
-            fail Invalid { why: .StateRoot }
-        }
-        if assumed > 0 { fail NotChecked.Assumed { many: assumed, agrees: true } }
-    } catch {
         // A node with the right hash that isn't one: the parent's root was never that of a state.
         mpt.BadNode { } => fail Invalid { why: .StateRoot }
         state.Unfit { } => fail Invalid { why: .StateRoot }
         state.NotLoaded { } => fail NotChecked.Parent
-        it => fail it
+        _ => ?
     }
+    if a.assumed > 0 { fail NotChecked.Assumed { many: a.assumed, agrees: true } }
     block.header.clone()
 }

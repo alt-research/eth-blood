@@ -129,83 +129,86 @@ pub fn Chain.build(
 
     // Transactions that call a contract that the EVM lacks. Each costs another run.
     let room = room_for_transactions(header, attributes.withdrawals)
-    let unknown: Vec<bool> = Vec.filled(transactions.len(), false)
-    let part = state.Part.new(c.secret)
-    loop {
-        let stopped: Option<u64> = .None
-        let problem: Option<evm.BadBlock> = .None
-        let taken: Vec<u64> = []
-        let outcome: Option<Outcome> = .None
-        let (_, w) = run_on(mut part, mut s, wants) { mut world, mut codes =>
+    let steps = state.Steps.new(state.Part.new(c.secret), wants) { mut p, want => answer(mut p, mut s, want)? }?
+    let begun = steps.step({ mut p, want => answer(mut p, mut s, want)? }) { mut w, mut codes =>
+        c.machine.missing = 0
+        let run: Result<Run, evm.BadBlock> = try {
+            .Ok(Run.begin(mut c.machine, mut codes, mut w, rules, header)?)
+        } catch { why => .Err(why) }
+        run
+    }?
+    no_unknown(c.machine)?
+    let run = sure(move begun)?
+    let taken: Vec<u64> = []
+    let bytes: u64 = 0
+    for i in 0..read.len() {
+        let size = size_in_block(transactions[i])
+        if bytes + size > room { continue }
+        let .Some(tx) = read[i] else { continue }
+        let done = steps.step({ mut p, want => answer(mut p, mut s, want)? }) { mut w, mut codes =>
             c.machine.missing = 0
-            stopped = .None
-            problem = .None
-            taken = []
-            outcome = .None
-            try {
-                let run = Run.begin(mut c.machine, mut codes, mut world, rules, header)?
-                let bytes: u64 = 0
-                for i in 0..read.len() {
-                    let size = size_in_block(transactions[i])
-                    if unknown[i] || bytes + size > room { continue }
-                    let .Some(tx) = read[i] else { continue }
-                    let is_in = try {
-                        let _ = run.add(mut c.machine, mut codes, mut world, tx, kind_of(transactions[i]))?
-                        true
-                    } catch { _ => false }
-                    if c.machine.missing != 0 { stopped = .Some(i); break }
-                    if is_in { taken.push(i); bytes += size }
-                }
-                outcome = .Some(run.end(mut c.machine, mut codes, mut world, attributes.withdrawals)?)
-            } catch { why => { problem = .Some(why) } }
+            let done: Option<Done> = try { .Some(run.try_one(mut c.machine, mut codes, mut w, tx)?) } catch { _ => .None }
+            done
         }?
-        if stopped is .Some(i) { unknown[i] = true; continue }
-        if problem is .Some(why) { fail Invalid { why } }
-        if c.machine.missing != 0 { fail NotChecked.Contracts { missing: c.machine.missing } }
-        let .Some(out) = move outcome else { fail NotChecked.Fork }
-
-        let changes = try { part.changes(w)? } catch { state.NotLoaded { } => fail store.Broken { what: .Changes } }
-        let sent: Vec<Vec<u8>> = []
-        let items: Vec<u8> = []
-        let left_out: Vec<u64> = []
-        let fees = uint.U256.ZERO
-        let earlier: u64 = 0
-        for i in 0..transactions.len() {
-            if !taken.contains(i) { left_out.push(i); continue }
-            let raw = transactions[i].clone()
-            if kind_of(raw) == 0 { items.append_copy(raw) } else { evm.push_bytes(mut items, raw) }
-            // What the receipts have used up to here, less what they had before
-            let used = gas_of(out.receipts[sent.len()])
-            if read[i] is .Some(tx) {
-                let room = tx.max_fee.wrapping_sub(base_fee)
-                let tip = if tx.max_tip.cmp(room) == .Less { tx.max_tip } else { room }
-                fees = fees.wrapping_add(tip.wrapping_mul(uint.U256.from_u64(used - earlier)))
-            }
-            earlier = used
-            sent.push(move raw)
+        // Nobody could check a block with a transaction that calls a contract that the EVM lacks.
+        if c.machine.missing != 0 { steps.undo(); continue }
+        if move done is .Some(it) {
+            run.take(tx, kind_of(transactions[i]), move it)
+            taken.push(i)
+            bytes += size
         }
-        let returned: Vec<Vec<u8>> = []
-        let withdrawal_items: Vec<u8> = []
-        for it in attributes.withdrawals {
-            let raw = encode_withdrawal(it)
-            withdrawal_items.append_copy(raw)
-            returned.push(move raw)
-        }
-        header.state_root = s.root_after(move changes)?
-        header.transactions_root = evm.ordered_root(sent)
-        header.receipts_root = evm.ordered_root(out.receipts)
-        header.withdrawals_root = evm.ordered_root(returned)
-        header.requests_hash = evm.requests_hash(out.requests)
-        header.bloom = out.bloom.clone()
-        header.gas_used = out.gas_used
-        header.blob_gas_used = out.blob_gas_used
-        let block = encode_header(header)
-        header.hash = evm.keccak(block)
-        block.append_copy(evm.as_list(items))
-        block.push(0xc0)
-        block.append_copy(evm.as_list(withdrawal_items))
-        return Built { header: move header, block: evm.as_list(block), outcome: move out, fees, left_out: move left_out }
     }
+    let ended = steps.step({ mut p, want => answer(mut p, mut s, want)? }) { mut w, mut codes =>
+        c.machine.missing = 0
+        let out: Result<Outcome, evm.BadBlock> = try {
+            .Ok(run.end(mut c.machine, mut codes, mut w, attributes.withdrawals)?)
+        } catch { why => .Err(why) }
+        out
+    }?
+    no_unknown(c.machine)?
+    let out = sure(move ended)?
+    let changes = try { steps.changes()? } catch { state.NotLoaded { } => fail store.Broken { what: .Changes } }
+
+    let sent: Vec<Vec<u8>> = []
+    let items: Vec<u8> = []
+    let left_out: Vec<u64> = []
+    let fees = uint.U256.ZERO
+    let earlier: u64 = 0
+    for i in 0..transactions.len() {
+        if !taken.contains(i) { left_out.push(i); continue }
+        let raw = transactions[i].clone()
+        if kind_of(raw) == 0 { items.append_copy(raw) } else { evm.push_bytes(mut items, raw) }
+        // What the receipts have used up to here, less what they had before
+        let used = gas_of(out.receipts[sent.len()])
+        if read[i] is .Some(tx) {
+            let room = tx.max_fee.wrapping_sub(base_fee)
+            let tip = if tx.max_tip.cmp(room) == .Less { tx.max_tip } else { room }
+            fees = fees.wrapping_add(tip.wrapping_mul(uint.U256.from_u64(used - earlier)))
+        }
+        earlier = used
+        sent.push(move raw)
+    }
+    let returned: Vec<Vec<u8>> = []
+    let withdrawal_items: Vec<u8> = []
+    for it in attributes.withdrawals {
+        let raw = encode_withdrawal(it)
+        withdrawal_items.append_copy(raw)
+        returned.push(move raw)
+    }
+    header.state_root = s.root_after(move changes)?
+    header.transactions_root = evm.ordered_root(sent)
+    header.receipts_root = evm.ordered_root(out.receipts)
+    header.withdrawals_root = evm.ordered_root(returned)
+    header.requests_hash = evm.requests_hash(out.requests)
+    header.bloom = out.bloom.clone()
+    header.gas_used = out.gas_used
+    header.blob_gas_used = out.blob_gas_used
+    let block = encode_header(header)
+    header.hash = evm.keccak(block)
+    block.append_copy(evm.as_list(items))
+    block.push(0xc0)
+    block.append_copy(evm.as_list(withdrawal_items))
+    Built { header: move header, block: evm.as_list(block), outcome: move out, fees, left_out: move left_out }
 }
 
 /// The gas that a block had used after the transaction of this receipt
