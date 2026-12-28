@@ -73,4 +73,5 @@ Version 0.0.25. Each of these is something that the compiler has said.
   ```
 - **Locks and atomic values in a `Vec` need detours**, since they are linear: `Vec.new_linear()`, `push_linear`, and `let all: [std.sync.Mutex<T>] = v.view_linear()` before `all[i].with { .. }`. In the end each has to be taken out by hand.
 - **There is no lock for many readers and one writer** in the standard library.
+- **`std.SecureMap` gives a place only to text and bytes.** `with_value_mut` changes a value at its place, but only `index_of_str_opt` and `index_of_slice_opt` find one. With another type of key, a value has to be taken out and put back, or the map holds places in a list of one's own, as in `pkg/live/pool.blood`.
 - **`match` can't bind a part of an enum so that it can change.** `match turn { .Done { left, times, seen } => { seen = now } }` changes a copy or is refused. Put what changes into a struct beside the enum.

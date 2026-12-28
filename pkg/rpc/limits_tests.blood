@@ -1,0 +1,129 @@
+namespace rpc
+
+/// `n` times the same in a list
+priv fn many(it: str, n: u64) -> str { if n == 0 { "[]" } else { "[${"$it,".repeat(n - 1)}$it]" } }
+
+/// Changes of the balances of `n` accounts
+priv fn many_accounts(n: u64) -> str {
+    let all: Vec<str> = []
+    for i in 0..n { all.push("\"0x${"0".repeat(34)}${100_000 + i}\":{\"balance\":\"0x1\"}") }
+    std.text.join(all, ",")
+}
+
+/// A chain of 20,001 blocks that are all the same
+priv layer Long(own: Vec<u8>): Chain needs { Chain } {
+    fn heads() -> Heads { Heads { head: Place { hash: script_hash(own), number: 20_000 }, safe: .None, finalized: .None } }
+    fn hash_at(number: u64) -> Option<uint.U256> fails { Unavailable } { if number <= 20_000 { .Some(script_hash(own)) } else { .None } }
+    fn known(_hash: uint.U256) -> Known fails { Unavailable } { .Valid }
+    fn receipts(_hash: uint.U256) -> Option<Vec<Vec<u8>>> fails { Unavailable } { .Some([]) }
+    fn block(_hash: uint.U256) -> Option<Vec<u8>> fails { Unavailable } { .Some(own.clone()) }
+    fn header(_hash: uint.U256) -> Option<Vec<u8>> fails { Unavailable } {
+        let h = read_header(header_bytes(own) ?? []) ?? fail Unavailable { why: "no header" }
+        h.number = 20_000
+        .Some(h.encode())
+    }
+    ..
+}
+
+/// Whoever runs a message here touches one more slot each time.
+priv layer Restless(ran: std.sync.Shared<std.sync.Atomic<u64>>): Runner needs { Runner } {
+    fn run(at: Point, message: Call, over: Over, wish: Wish, who: Ticket) -> Ran fails { Unavailable, Refused } {
+        let own = Runner.run(at, message, over, wish, who)?
+        let n = add_one(ran)
+        if own.trace is .Some(t) {
+            let trace = t.clone()
+            let keys: std.Map<uint.U256, bool> = std.Map.new()
+            for i in 0..n + 1 { keys.insert(uint.U256.from_u64(i), true) }
+            trace.slots.insert(uint.U256.from_u64(9), move keys)
+            own.trace = .Some(move trace)
+        }
+        own
+    }
+    ..
+}
+
+const ONE_WORD: str = "\"0x0000000000000000000000000000000000000000000000000000000000000001\""
+const ONE_ADDRESS: str = "\"0x0000000000000000000000000000000000000001\""
+
+test "what one request may ask for" {
+    let first = script_block(400, 0, uint.U256.ZERO)
+    provide { Script(first.clone(), 200), Desk.Live, Echo, Patient } { provide { Long(first) } {
+        let bad: Vec<str> = []
+        // Each has the largest one that is fine, and the smallest one that isn't.
+        for (method, right, wrong_one, why) in [
+            ("eth_getProof", "[$ONE_ADDRESS,${many(ONE_WORD, 1024)},\"latest\"]", "[$ONE_ADDRESS,${many(ONE_WORD, 1025)},\"latest\"]", "1024"),
+            ("eth_feeHistory", "[\"0x1\",\"latest\",${many("50", 100)}]", "[\"0x1\",\"latest\",${many("50", 101)}]", "100"),
+            ("eth_getLogs", "[{\"fromBlock\":\"0x0\",\"toBlock\":\"0x4e1f\"}]", "[{\"fromBlock\":\"0x0\",\"toBlock\":\"0x4e20\"}]", "at most 20000 blocks"),
+            ("eth_getLogs", "[{\"address\":${many(ONE_ADDRESS, 1000)}}]", "[{\"address\":${many(ONE_ADDRESS, 1001)}}]", "1000"),
+            ("eth_getLogs", "[{\"topics\":[${many(ONE_WORD, 1000)}]}]", "[{\"topics\":[${many(ONE_WORD, 1001)}]}]", "1000"),
+            ("eth_getLogs", "[{\"topics\":${many("null", 4)}}]", "[{\"topics\":${many("null", 5)}}]", "topics"),
+            (
+                "eth_call", "[{\"accessList\":${many("{\"address\":$ONE_ADDRESS,\"storageKeys\":[]}", 10_000)}}]",
+                "[{\"accessList\":${many("{\"address\":$ONE_ADDRESS,\"storageKeys\":[]}", 10_001)}}]", "10000",
+            ),
+            (
+                "eth_call", "[{\"accessList\":[{\"address\":$ONE_ADDRESS,\"storageKeys\":${many(ONE_WORD, 10_000)}}]}]",
+                "[{\"accessList\":[{\"address\":$ONE_ADDRESS,\"storageKeys\":${many(ONE_WORD, 10_001)}}]}]", "10000",
+            ),
+            ("eth_simulateV1", "[{\"blockStateCalls\":${many("{}", 256)}}]", "[{\"blockStateCalls\":${many("{}", 257)}}]", "too many blocks"),
+            (
+                "eth_simulateV1", "[{\"blockStateCalls\":[{\"calls\":${many("{}", 5000)}}]}]",
+                "[{\"blockStateCalls\":[{\"calls\":${many("{}", 5001)}}]}]", "too many calls in block: 5001 > 5000",
+            ),
+            (
+                "eth_simulateV1", "[{\"blockStateCalls\":${many("{\"calls\":${many("{}", 5000)}}", 2)}}]",
+                "[{\"blockStateCalls\":[{\"calls\":${many("{}", 5000)}},{\"calls\":${many("{}", 5000)}},{\"calls\":[{}]}]}]", "too many calls: 10001 > 10000",
+            ),
+            (
+                "eth_call", "[{},\"latest\",{${many_accounts(10_000)}}]", "[{},\"latest\",{${many_accounts(10_001)}}]", "more than 10000 accounts",
+            ),
+            ("eth_chainId", "[${"[".repeat(14)}${"]".repeat(14)}]", "[${"[".repeat(17)}${"]".repeat(17)}]", "nested too deeply"),
+        ] {
+            let (fine, refused) = (ask_public(method, right), ask_public(method, wrong_one))
+            if fine.contains(why) || !fine.contains("\"result\":") && method != "eth_chainId" { bad.push("$method: ${fine[..std.num.min(fine.len(), 200)]}") }
+            if !refused.contains("\"error\":") || !refused.contains(why) { bad.push("$method takes too much: ${refused[..std.num.min(refused.len(), 200)]}") }
+        }
+        assert std.text.join(bad, " | ") == ""
+        // One fee more than blocks, that of the next one
+        let fees = ask_public("eth_feeHistory", "[\"0x800\",\"latest\",[]]")
+        let from = (fees.find("\"baseFeePerGas\":[") ?? 0) + 17
+        let list = fees[from..from + (fees[from..].find("]") ?? 0)].clone()
+        let commas = list.len() - list.replace(",", "").len()
+        assert commas == 1024
+    } }
+}
+
+test "a list of accesses that never comes to its end" {
+    let ran = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move ran)
+    provide { Script(script_block(400, 0, uint.U256.ZERO), 200), Desk.Live, Echo, Patient } {
+        provide { Restless(ran) } {
+            let text = ask_public("eth_createAccessList", "[{\"to\":$ONE_ADDRESS}]")
+            assert text == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"the access list still changes after 32 rounds\"},\"id\":1}"
+        }
+    }
+    let rounds = count_in(ran)
+    assert rounds == 32
+}
+
+test "only the last orders of a consensus client are kept" {
+    let first = script_block(400, 0, uint.U256.ZERO)
+    provide { Desk.Live } {
+        let a = Attributes { timestamp: 1, random: uint.U256.ZERO, coinbase: uint.U256.ZERO, withdrawals: .None, beacon_root: .None, slot: .None, gas_target: .None }
+        for id in 0..17 { Desk.place(id, Order { parent: script_hash(first), attributes: a.clone(), built: .None }) }
+        assert Desk.order(0) is .None && Desk.order(1) is .Some(_) && Desk.order(16) is .Some(_)
+    }
+}
+
+test "how many values a request at each port may have" {
+    provide { Script(script_block(400, 0, uint.U256.ZERO), 200), Desk.Live, Echo, Patient } {
+        for (count, limits) in [(250_000u64, Limits { }), (1_000_000, ENGINE_LIMITS)] {
+            let answers: Vec<str> = []
+            for n in [count, count + 1] {
+                answers.push(std.text.from_utf8_slice(answer("[${"0,".repeat(n - 1)}0]", .Public, limits).view_of()) ?? "?")
+            }
+            assert answers[1] == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"the request has more than $count values\"},\"id\":null}"
+            assert !answers[0].contains("values")
+        }
+    }
+}

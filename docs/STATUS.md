@@ -60,6 +60,21 @@ Not done: nobody has audited `pkg/bn254`, `pkg/p256` and `pkg/inverse`. eth-ratt
 
 Open: the tests of `pkg/p256` don't notice if one of eight checks of its input or result is taken out. [CRYPTO.md](CRYPTO.md) has more.
 
+## Input from outside
+
+[LIMITS.md](LIMITS.md) has all limits, beside those of Geth, Reth and eth-rattle.
+
+| What | State |
+|---|---|
+| The pool when it is full | What a block could have beats what waits behind a gap, then the fee decides. 400 of 400 good transactions got into a pool that one account had filled with others |
+| JSON with millions of values | Counted before it is read. A request with 5 MiB of zeros took 677 MiB, now four of them take 44 |
+| Contract code that looks like a node of a trie (0xc22001) | Code has a key of its own in the database, so the two never meet: tried with starts after SIGKILL, blocks that call and copy it, and the snapshot sync |
+| Power cuts | 3,000 folders as a cut at any moment could leave them, 750 of them from the first start. After each the client starts, has every chosen block and goes on. Before, half a key in the first start could end it for good |
+| Files of different moments, and two changed files | 1,000 folders, none with a wrong answer |
+| Limits that no test holds | LIMITS_LINE |
+
+What other parts had to fix is in their sections: senders that were recovered for every log, logs without a limit in bytes, calls that ran twice, hashes that were looked for in a list, bodies with millions of items, and questions that waited with up to 16 MiB of one node.
+
 ## Amsterdam
 
 The fork of 26 January 2027. Its blocks are "not checked" until the EVM has it. [AMSTERDAM.md](AMSTERDAM.md) says what changes and what is missing.
@@ -128,12 +143,12 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 ### Next
 
 1. The rest of hive: all of `eels/consume-rlp`, and `devp2p` with a chain that begins with Osaka
-2. Random chains with faults of the disk: power cuts, and files from different moments
+2. Power cuts and files from different moments with branches too. `tools/torn-store.py` does it with a chain without any
 
 ### Not tested
 
 - Forks before Osaka, and Amsterdam
-- Power cuts. All kills so far are SIGKILL, after which the disk still gets what the system has
+- Power cuts on a real disk. `tools/torn-store.py` only makes the files that one would leave
 
 ### Known faults
 

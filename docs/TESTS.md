@@ -278,12 +278,73 @@ The list and the test changed on the way:
 
 ### Not covered
 
-- A power cut, where the disk loses what the system hadn't written yet. SIGKILL doesn't do that, neither here nor in `tools/crash.sh`. The tests of `pkg/store` only cut the end of the log or put a hole into it.
+- A power cut, where the disk loses what the system hadn't written yet. SIGKILL doesn't do that, neither here nor in `tools/crash.sh`. [The next part](#power-cuts-and-files-that-dont-belong-together) does it with a chain without branches.
 - Chains of thousands of blocks. The longest branch here has 197.
-- Files of the database from two different moments, and more than one changed file.
 - Amsterdam.
 
 The ideas come from others, the code doesn't: the table of crashes and reorganizations in Geth's `blockchain_repair_test.go`, Reth's tests of its engine tree and its random forks, hive's engine tests, and eth-rattle's `tools/power_cuts`.
+
+## Power cuts, and files that don't belong together
+
+```
+tools/torn-store.py cuts ETHBLOOD COUNT [SEED]
+tools/torn-store.py logs ETHBLOOD COUNT [SEED]
+tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
+```
+
+`cuts` has strace write down every call of a client that changes a file: its first start, 64 blocks, a kill, stops and more starts, with small tables, so that the database saves and merges its files all the time. That is about 10,000 calls, 180 of them in the first start. Then it picks a call, and makes the folder as a disk could have it if the power went away right there: what was synced is there, and of all else any part, by pages of 4 KiB or sectors of 512 bytes. Of the changes of names in a folder that weren't synced any number of the last ones may be missing. Every fourth cut is in the first start, and another fourth right before or after a call that makes, renames or removes a file. After it, a client has to start, have every block that it had been told to take as its head, know the right state, go on with six blocks, and look at everything with `--examine on`. Before that, the tool checks itself: all calls, one after the other, have to give the folder that the real client left.
+
+`logs` cuts the end off one of the database's logs, at any byte that was synced, too. A power cut can't do that. The client may start with an older head if it says so, or refuse.
+
+`mixed` puts files of two moments into one folder, all of them or just one, or changes two files. The client may refuse to start if it says why, and it may come back with an older head.
+
+29 December 2026:
+
+| Cuts: what was there of what wasn't synced | Times | All right | Wrong |
+|---|---:|---:|---:|
+| Nothing | 364 | 364 | 0 |
+| Some of the calls | 382 | 382 | 0 |
+| Some of the pages | 348 | 348 | 0 |
+| Some of the sectors | 396 | 396 | 0 |
+| One of these for each file by itself | 1,108 | 1,108 | 0 |
+| Everything | 402 | 402 | 0 |
+
+"All right" means that no chosen block was lost either. These cuts were made before the fourth near changed names was added. With it, 3,000 more cuts of a program with the storage that flushes and merges beside the database (not on main then) were all right too, 433 of its 6,000 databases with two logs.
+
+With that same program, 900 cut or missing logs gave no wrong answer. 190 were refused, 487 came back with an older head and said so, and 165 had lost nothing. The other 58 came back with an older choice of the head without a word: the cut was exactly between two choices, and nobody can see that.
+
+| Mixed: the client | Times |
+|---|---:|
+| didn't start, and said why | 671 |
+| came back with an older head | 162 |
+| wasn't affected | 141 |
+| went on, and only a look at everything (`--examine on`) found the fault | 20 |
+| gave an error for a block that it couldn't read | 5 |
+| wasn't tried, since a port was taken | 1 |
+| answered wrongly | 0 |
+
+### What it found
+
+- `node.key` was written in place. A cut in the first start could leave a part of it, and then the client never started again. `jwt.hex` was the same, and it wasn't synced at all. Now both get their names once they are whole and on the disk (`peers.write_secret`).
+- The client made its own folder and didn't sync the one above it. Now the database makes it, and does.
+
+The list of known nodes isn't synced. A cut can take it, or a part of it, and then the client reads what is a node and starts to look for others. `pkg/peers` has a test of that.
+
+### Can it fail?
+
+Three faults were put into the database on purpose, one at a time. 600 cuts each:
+
+| What was broken | Cuts that went wrong |
+|---|---:|
+| No folder is synced | 158 |
+| The log isn't synced | 141 |
+| Tables and manifests aren't synced before they get their names | 478 |
+
+### Not covered
+
+- A drive that says it has written something and then loses it
+- A chain with branches, and the snapshot sync. The latter has tests with kills (`tools/net_sync.py`)
+- Other file systems than one that keeps the order of names in a folder
 
 ## Hive
 

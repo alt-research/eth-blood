@@ -116,6 +116,7 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 |---|---:|---:|
 | Connections | 128 | 32 |
 | Bytes of a request | 5 MiB | 128 MiB |
+| Numbers, strings, lists and objects in a request | 250,000 | 1,000,000 |
 | Requests in a batch | 100 | 100 |
 | Bytes of the answers to a batch | 128 MiB | 256 MiB |
 
@@ -132,9 +133,12 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 | Blocks for `eth_getLogs`, and bytes of the answer if it is for more than one block | 20,000 and 32 MiB |
 | Blocks in `eth_feeHistory`, and of bodies in one answer | 1,024 |
 | Hashes in `engine_getBlobs` | 128 |
-| Transactions that wait, and those of one account | 4,096 and 64 |
+| Transactions that wait | 4,096 places of 32 KiB |
+| Those of one account | 64, and more while nobody else needs the room |
 | Bytes of a transaction without its blobs | 128 KiB |
 | Blobs that wait | 128 |
+
+[LIMITS.md](LIMITS.md) has all limits of the client, also those for other nodes and the pool, with their places in the code and those of other clients.
 
 The gate looks at the head of a request before its body is read. It wants the path `/`, the method `POST`, a JSON type, and a `Host` that is an address or `localhost`. The last two keep out pages in a browser on the same machine, also if they give their own name the address 127.0.0.1.
 
