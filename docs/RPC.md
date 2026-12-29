@@ -9,6 +9,12 @@ This starts the client on a network that begins with Osaka. The genesis file has
 
 A block whose parent isn't here gets `SYNCING`. Once `forkchoiceUpdated` names it or one after it, the client fetches what is missing from other nodes, see [NET.md](NET.md#in-the-client).
 
+### A new version
+
+- **Going on with an older folder can't be undone.** If the new version has another format, the first start changes the folder, also with `--examine on`, and the old version refuses it from then on. Whoever may want to go back stops the client and copies the folder first. A folder that is too old is refused in words and stays as it is ([DESIGN.md](DESIGN.md#the-database)).
+- After a change from format 6 to 7, `bigstate renew FOLDER GENESIS` writes all files anew at once, while the client is stopped. Until all are, some lookups can be made slow [on purpose](DESIGN.md#keys-that-others-choose). It needs as much room again as the files have. A folder that format 7 has made doesn't need it. `blood build bigstate.main -o bigstate` makes the program.
+- SIGTERM ends the client within a second. It loses nothing that a kill wouldn't, and a kill loses nothing that had an answer.
+
 ## Packages
 
 | Package | What it does | Access to the host |
