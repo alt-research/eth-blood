@@ -305,9 +305,9 @@ tools/traffic.py compare http://127.0.0.1:21545 http://127.0.0.1:22545
 tools/network.py remove net
 ```
 
-This needs Docker and Python. `ethblood` has to be a program for Linux, and `trusted_setup.txt` is the one of c-kzg-4844. All containers and the network have names that begin with `ebl-`, so there can be one such network at a time. Its ports are on 127.0.0.1 only: node N has JSON-RPC at 2N545, the Engine API at 2N551 and the beacon API at 2N052.
+This needs Docker and Python. `ethblood` has to be a program for Linux, and `trusted_setup.txt` is the one of c-kzg-4844. All containers and the network have names that begin with `ebl-`, and its ports are on 127.0.0.1 only: node N has JSON-RPC at 2N545, the Engine API at 2N551 and the beacon API at 2N052. With `make --second` another one can run beside it, with 3N545, 3N551 and 3N052.
 
-The genesis comes from ethpandaops' generator, with the preset of the main network: Osaka and Fulu from the first block, BPO1 at epoch 1, BPO2 at epoch 3, no later fork, slots of 3 s. The fee recipient of a block (`0x…eb01`) tells which node has built it. The execution clients know each other, unless `make` gets `--alone`.
+The genesis comes from ethpandaops' generator, with the preset of the main network: Osaka and Fulu from the first block, BPO1 at epoch 1, BPO2 at epoch 6, no later fork, slots of 3 s. With `--amsterdam EPOCH`, Amsterdam and Gloas come in that epoch, and both changes of the blobs are there from the start. eth-rattle's client can be in it too (`rattle/lighthouse/32`, with `--rattle PROGRAM`). The fee recipient of a block (`0x…eb01`) tells which node has built it. The execution clients know each other, unless `make` gets `--alone`.
 
 `send` makes 18 kinds of transactions: all five types, blobs with proofs, new contracts, precompiled contracts, reverts, too little gas, deposits, and requests to leave and to merge. `compare` asks both clients for the same things: each block, header and receipt as JSON and as bytes, logs, transactions, proofs, codes, balances, nonces, calls, estimates and the history of fees.
 
@@ -334,3 +334,15 @@ Seen with Lighthouse v9.0.0:
 With Geth as a peer, ethblood recovers from all three by itself, behind Lighthouse and behind Teku. (For Teku, the last one wasn't tried.) With no peer it stays behind in the last two, and answers `SYNCING` all the time. With that option and no peer it was at the head again after about 12 seconds, 124 blocks.
 
 When both folders were lost, the validators have to wait until the consensus client has caught up. Otherwise they make a block on the first one, and the other nodes break off the connection.
+
+### Why a small network stays split
+
+If one of four nodes is cut off for a minute and comes back, all agree again after 6 to 30 s. Three times it took minutes, or never happened, and each time the consensus clients were the reason. With only a few nodes there is nobody else to hear a block from. On the way there, ethblood answered within 25 ms, also when Lighthouse said that its Engine API had timed out: Lighthouse had used up its own share of the machine then.
+
+| What was seen | The reason | What `tools/network.py` does |
+|---|---|---|
+| Two Lighthouses are connected and never hear each other's blocks. `libp2p.log` says "too many subscriptions per request" | Around a fork Lighthouse has the topics of the old and the new one, and it takes no more than those of two forks from others. With three forks at once, a node that connects again is over that | It has at least four epochs between two forks |
+| Teku has one peer left, or none, and says goodbye with "Bad Score" to whoever comes | One large fault is enough, such as columns of blobs that a node doesn't have in time, and Teku bans it for 12 hours | It makes all others fixed peers of Teku (`/teku/v1/admin/add_peer`), which are never banned |
+| Lighthouses on two branches with the same height, more than 32 blocks long. They ask for a parent again and again, and give up | Lighthouse goes back 32 blocks for unknown parents. It fetches longer ranges only from nodes that are 32 slots ahead | Nothing. So no cut may last longer than about 25 slots |
+
+With `make --scores`, Lighthouse and Teku judge others as they do by themselves.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A small private network of real consensus clients, each with ethblood or another execution client behind it.
 
-    tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM]
+    tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM] [--rattle PROGRAM] [--amsterdam EPOCH]
     tools/network.py start FOLDER [NUMBER...]        # all of a node, or of all nodes
     tools/network.py stop | kill | go FOLDER NUMBER PART      # PART is el, cl or vc
     tools/network.py wipe FOLDER NUMBER PART          # stops it and deletes its data
@@ -10,9 +10,11 @@
     tools/network.py status FOLDER
     tools/network.py remove FOLDER
 
-A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96, or with 0 for a node that only follows. The network begins 45 s after `make`, with
-Osaka and Fulu from its first block, two changes of the number of blobs in epochs 1 and 6, and no later fork. The genesis and the keys
-come from ethpandaops' tools, and the settings of the clients from their ethereum-package.
+A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96, or with 0 for a node that only follows. The
+execution client is ethblood, geth or rattle (eth-rattle's client). The network begins 45 s after `make`, with Osaka and Fulu from its
+first block, and two changes of the number of blobs in epochs 1 and 6. With --amsterdam, Amsterdam and Gloas come in that epoch, and the
+two changes are there from the first block. The genesis and the keys come from ethpandaops' tools, and the settings of the clients from
+their ethereum-package.
 
 It needs Docker. Every container and the network have names that begin with "ebl-", and ports are open on 127.0.0.1 only. The parts of a
 node share the network of a small container (`box`), since ethblood listens on 127.0.0.1 only. So each part can be stopped by itself.
@@ -33,13 +35,13 @@ IMAGES = {
     "keys": "ethpandaops/eth2-val-tools:latest",
     "box": "python:3.14-alpine",
     "ethblood": "ubuntu:24.04",
+    "rattle": "ubuntu:24.04",
     "geth": "ethereum/client-go:v1.17.12",
     "lighthouse": "sigp/lighthouse:v9.0.0",
     "teku": "consensys/teku:26.12.1",
     "lodestar": "chainsafe/lodestar:v2.1.1",
 }
 MNEMONIC = "sleep moment list remain like wall lake industry canvas wonder ecology elite duck salad naive syrup frame brass utility club odor country obey pudding"
-NETWORK = "ebl-net"
 # Accounts with money: those of the private keys 1 to 60
 RICH = 60
 
@@ -82,6 +84,11 @@ def docker(*args, **more):
     return run("docker", *args, **more)
 
 
+def name_of(second):
+    """What the names of all containers begin with, and that of their network"""
+    return "ebl-b" if second else "ebl"
+
+
 def me():
     return "%d:%d" % (os.getuid(), os.getgid())
 
@@ -106,7 +113,7 @@ def enode(i, ip):
     return "enode://%s@%s:30303" % (b"".join(x.to_bytes(32, "big") for x in times(0xEB00 + i)).hex(), ip)
 
 
-def make(folder, nodes, slot_ms, program, alone, scores):
+def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second):
     os.makedirs(folder + "/config")
     os.makedirs(folder + "/genesis")
     parts = [dict(zip(("el", "cl", "validators"), n.split("/"))) for n in nodes]
@@ -123,19 +130,20 @@ def make(folder, nodes, slot_ms, program, alone, scores):
         # So that withdrawals happen: what is above 32 ETH goes out
         "WITHDRAWAL_TYPE": "0x01",
         "WITHDRAWAL_ADDRESS": "0x8943545177806ED17B9F23F0a21ee5948eCaa776",
-        "BPO_1_EPOCH": 1,
-        "BPO_1_BASE_FEE_UPDATE_FRACTION": 8346193,
-        # Not before epoch 5: Lighthouse has the topics of a fork from one epoch before it to two epochs after it is over. With three
+        # Epoch 6, and not earlier: Lighthouse has the topics of a fork from one epoch before it to two epochs after it is over. With three
         # forks at once it asks for more topics than another Lighthouse takes from a node that connects again ("too many subscriptions per
         # request"). Both then look connected, but never hear each other's blocks.
-        "BPO_2_EPOCH": 6,
+        "BPO_1_EPOCH": 0 if amsterdam else 1,
+        "BPO_2_EPOCH": 0 if amsterdam else 6,
+        "BPO_1_BASE_FEE_UPDATE_FRACTION": 8346193,
         "BPO_2_BASE_FEE_UPDATE_FRACTION": 11684671,
+        **({"GLOAS_FORK_EPOCH": amsterdam} if amsterdam else {}),
         "EL_PREMINE_ADDRS": json.dumps({a: {"balance": "1000000ETH"} for a in rich_addresses()}),
     }
     with open(folder + "/config/values.env", "w") as f:
         f.writelines("export %s='%s'\n" % it for it in values.items())
     mount = lambda a, b: "%s/%s:%s" % (folder, a, b)
-    docker("run", "--rm", "--name", "ebl-genesis", "--network", "none", "--user", me(), "-e", "HOME=/tmp", "-v", mount("genesis", "/data"),
+    docker("run", "--rm", "--name", name_of(second) + "-genesis", "--network", "none", "--user", me(), "-e", "HOME=/tmp", "-v", mount("genesis", "/data"),
            "-v", mount("config/values.env", "/config/values.env:ro"), IMAGES["genesis"], "all")
     first = 0
     for i, p in enumerate(parts, 1):
@@ -144,32 +152,41 @@ def make(folder, nodes, slot_ms, program, alone, scores):
             os.makedirs("%s/%d/%s" % (folder, i, part))
         p["validators"] = int(p["validators"])
         if p["validators"]:
-            docker("run", "--rm", "--name", "ebl-keys", "--network", "none", "--user", me(), "-v", mount(str(i), "/out"), "--entrypoint",
+            docker("run", "--rm", "--name", name_of(second) + "-keys", "--network", "none", "--user", me(), "-v", mount(str(i), "/out"), "--entrypoint",
                    "/app/eth2-val-tools", IMAGES["keys"], "keystores", "--insecure", "--prysm-pass", "x", "--out-loc", "/out/keys",
                    "--source-mnemonic", MNEMONIC, "--source-min", str(first), "--source-max", str(first + p["validators"]))
         first += p["validators"]
     with open(folder + "/jwt.hex", "w") as f:
         f.write("0x" + secrets.token_hex(32))
-    shutil.copy(program, folder + "/ethblood")
+    for name, program in programs.items():
+        if any(p["el"] == name for p in parts):
+            shutil.copy(program, folder + "/" + name)
     with open(folder + "/net.json", "w") as f:
-        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores}, f)
-    docker("network", "create", NETWORK)
+        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores, "second": second}, f)
+    docker("network", "create", name_of(second) + "-net")
     print("begins in %d s" % (begin - time.time()))
 
 
 class Network:
     def __init__(self, folder):
         self.folder = os.path.abspath(folder)
+        self.scores = self.second = False
         self.__dict__.update(json.load(open(folder + "/net.json")))
+        self.name = name_of(self.second)
+        self.net = self.name + "-net"
+
+    def port(self, i, own):
+        """The port of 127.0.0.1 for one of node i's, which are 545, 551 and 52"""
+        return (30000 if self.second else 20000) + 1000 * i + own
 
     def ip(self, i):
-        return docker("inspect", "-f", '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % NETWORK, "ebl-%d-box" % i)
+        return docker("inspect", "-f", '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % self.net, "%s-%d-box" % (self.name, i))
 
     def box(self, i):
-        if docker("ps", "-aq", "-f", "name=^ebl-%d-box$" % i):
+        if docker("ps", "-aq", "-f", "name=^%s-%d-box$" % (self.name, i)):
             return
-        ports = [(20000 + 1000 * i + 545, 18545), (20000 + 1000 * i + 551, 18551), (20000 + 1000 * i + 52, 5052)]
-        docker("run", "-d", "--name", "ebl-%d-box" % i, "--network", NETWORK, "--cpus", "0.5", "--memory", "256m", "--user", me(),
+        ports = [(self.port(i, own), inside) for own, inside in ((545, 18545), (551, 18551), (52, 5052))]
+        docker("run", "-d", "--name", "%s-%d-box" % (self.name, i), "--network", self.net, "--cpus", "0.5", "--memory", "256m", "--user", me(),
                # For `cut`, which changes the routes of this small network only
                "--cap-add", "NET_ADMIN",
                *[x for out, own in ports for x in ("-p", "127.0.0.1:%d:%d" % (out, own))], IMAGES["box"], "python3", "-c", RELAY)
@@ -182,7 +199,7 @@ class Network:
             for b in all:
                 if a != b:
                     is_cut = (a in some) != (b in some)
-                    docker("exec", "--user", "0", "ebl-%d-box" % a, "ip", "route", "add" if is_cut else "del", "blackhole", ips[b] + "/32", check=False)
+                    docker("exec", "--user", "0", "%s-%d-box" % (self.name, a), "ip", "route", "add" if is_cut else "del", "blackhole", ips[b] + "/32", check=False)
 
     def enrs(self, i):
         """The addresses of the other consensus clients that run already"""
@@ -190,10 +207,28 @@ class Network:
         for k in range(1, len(self.nodes) + 1):
             if k != i:
                 try:
-                    out.append(fetch("http://127.0.0.1:%d/eth/v1/node/identity" % (20000 + 1000 * k + 52))["data"]["enr"])
+                    out.append(fetch("http://127.0.0.1:%d/eth/v1/node/identity" % self.port(k, 52))["data"]["enr"])
                 except OSError:
                     pass
         return out
+
+    def befriend(self):
+        """Makes all others fixed peers of each Teku. Any other peer is banned for 12 hours for one large fault, such as columns that it
+        didn't have in time, and then Teku may be left with one peer, or with none."""
+        for i in [i for i, node in enumerate(self.nodes, 1) if node["cl"] == "teku"]:
+            for k in range(1, len(self.nodes) + 1):
+                for _ in range(60 if k != i else 0):
+                    try:
+                        name = fetch("http://127.0.0.1:%d/eth/v1/node/identity" % self.port(k, 52))["data"]["peer_id"]
+                        place = json.dumps("/ip4/%s/tcp/9000/p2p/%s" % (self.ip(k), name)).encode()
+                        q = urllib.request.Request("http://127.0.0.1:%d/teku/v1/admin/add_peer" % self.port(i, 52), place, {"Content-Type": "application/json"})
+                        urllib.request.urlopen(q, timeout=5).close()
+                        break
+                    except (OSError, ValueError):
+                        time.sleep(0.5)
+                else:
+                    if k != i:
+                        print("node %d isn't a fixed peer of Teku in node %d" % (k, i))
 
     def command(self, i, part):
         node, fee = self.nodes[i - 1], "0x" + "%040x" % (0xEB00 + i)
@@ -207,6 +242,14 @@ class Network:
             return kind, [
                 "/net/ethblood", "--genesis", "/net/genesis/metadata/genesis.json", "--folder", "/own/data", "--jwt-secret", "/net/jwt.hex",
                 "--discovery", "off", "--listen", "0.0.0.0:30303", "--public", self.ip(i),
+            ] + (["--peers", ",".join(others)] if others else [])
+        if kind == "rattle":
+            os.makedirs("%s/%d/el/data" % (self.folder, i), exist_ok=True)
+            with open("%s/%d/el/data/nodekey.hex" % (self.folder, i), "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+                f.write("%064x" % (0xEB00 + i))
+            return kind, [
+                "/net/rattle", "--genesis", "/net/genesis/metadata/genesis.json", "--data", "/own/data", "--jwt", "/net/jwt.hex",
+                "--engine", "127.0.0.1:8551", "--rpc", "127.0.0.1:8545", "--sync", "full", "--listen", "0.0.0.0:30303", "--public", self.ip(i),
             ] + (["--peers", ",".join(others)] if others else [])
         if kind == "geth":
             with open("%s/%d/el/geth.toml" % (self.folder, i), "w") as f:
@@ -225,7 +268,7 @@ class Network:
                 "--enr-quic-port=9001", "--enable-private-discovery", "--execution-endpoints=http://127.0.0.1:8551", "--jwt-secrets=/net/jwt.hex",
                 "--suggested-fee-recipient=" + fee, "--supernode", "--allow-insecure-genesis-sync", "--ignore-ws-check",
                 # After a cut Lighthouse bans a client for what it sent from its own branch. With so few nodes, that would be another cut.
-                *([] if self.__dict__.get("scores") else ["--disable-peer-scoring"]),
+                *([] if self.scores else ["--disable-peer-scoring"]),
                 # Without this, Lighthouse gives no block up to the finalized one to its execution client, which should get those by itself.
                 *(["--disable-optimistic-finalized-sync"] if self.alone else []),
             ] + (["--boot-nodes=" + ",".join(enrs)] if enrs else [])
@@ -244,6 +287,9 @@ class Network:
                 "--rest-api-interface=0.0.0.0", "--rest-api-port=5052", "--rest-api-host-allowlist=*", "--ee-jwt-secret-file=/net/jwt.hex",
                 "--ee-endpoint=http://127.0.0.1:8551", "--logging=INFO", "--log-destination=CONSOLE", "--p2p-subscribe-all-custody-subnets-enabled=true",
                 "--ignore-weak-subjectivity-period-enabled=true",
+                # Teku doesn't listen to a node below 0, and after a cut each has too few points for what it couldn't pass on. It hears no
+                # blocks from it for minutes then, until the bad points have faded.
+                *([] if self.scores else ["--Xp2p-gossip-scoring-enabled=false"]),
             ] + (keys if node["validators"] else []) + (["--p2p-discovery-bootnodes=" + ",".join(enrs)] if enrs else [])
         if kind == "lodestar" and part == "cl":
             ip, enrs = self.ip(i), self.enrs(i)
@@ -253,7 +299,7 @@ class Network:
                 "--network.connectToDiscv5Bootnodes=true", "--nat=true", "--enr.ip=" + ip, "--enr.tcp=9000", "--enr.udp=9000", "--enr.quic=9001",
                 "--rest=true", "--rest.address=0.0.0.0", "--rest.namespace=*", "--rest.port=5052", "--execution.urls=http://127.0.0.1:8551",
                 "--jwt-secret=/net/jwt.hex", "--suggestedFeeRecipient=" + fee, "--supernode",
-                *([] if self.__dict__.get("scores") else ["--disablePeerScoring"]),
+                *([] if self.scores else ["--disablePeerScoring"]),
             ] + (["--bootnodes=" + ",".join(enrs)] if enrs else [])
         if kind == "lodestar":
             return kind, [
@@ -264,7 +310,7 @@ class Network:
         return kind, None
 
     def start(self, i, part):
-        name = "ebl-%d-%s" % (i, part)
+        name = "%s-%d-%s" % (self.name, i, part)
         if part == "vc" and not self.nodes[i - 1]["validators"]:
             return
         if docker("ps", "-aq", "-f", "name=^%s$" % name):
@@ -276,7 +322,7 @@ class Network:
         # About 10 cores together
         cores = "%.1f" % min(2, 4.5 / len(self.nodes))
         limits = {"el": (cores, "6g"), "cl": (cores, "4g"), "vc": ("0.5", "1g")}[part]
-        docker("run", "-d", "--name", name, "--network", "container:ebl-%d-box" % i, "--user", me(), "--cpus", limits[0], "--memory", limits[1],
+        docker("run", "-d", "--name", name, "--network", "container:%s-%d-box" % (self.name, i), "--user", me(), "--cpus", limits[0], "--memory", limits[1],
                "-e", "HOME=/own", "-e", "JAVA_OPTS=-Xmx2g", "-v", self.folder + ":/net:ro", "-v", "%s/%d/%s:/own" % (self.folder, i, part),
                "-v", "%s/%d/keys:/keys" % (self.folder, i), "--log-opt", "max-size=50m", IMAGES[kind], *command)
 
@@ -284,9 +330,9 @@ class Network:
         slot = (time.time() - self.begin) * 1000 / self.slot_ms
         print("slot %.1f, epoch %.2f" % (slot, slot / 32))
         for i, node in enumerate(self.nodes, 1):
-            up = docker("ps", "--format", "{{.Names}}", "-f", "name=^ebl-%d-" % i).split()
-            line = "%d %s/%s: %s" % (i, node["el"], node["cl"], " ".join(sorted(x[6:] for x in up)))
-            base = 20000 + 1000 * i
+            up = docker("ps", "--format", "{{.Names}}", "-f", "name=^%s-%d-" % (self.name, i)).split()
+            line = "%d %s/%s: %s" % (i, node["el"], node["cl"], " ".join(sorted(x.rsplit("-", 1)[1] for x in up)))
+            base = self.port(i, 0)
             try:
                 ask = json.dumps([{"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [w, False]} for w in ("latest", "safe", "finalized")]
                                  + [{"jsonrpc": "2.0", "id": 1, "method": "net_peerCount", "params": []}])
@@ -306,10 +352,10 @@ class Network:
             print(line)
 
     def remove(self):
-        names = [x for x in docker("ps", "-a", "--format", "{{.Names}}", "-f", "name=^ebl-").split() if x.startswith("ebl-")]
+        names = docker("ps", "-a", "--format", "{{.Names}}", "-f", "name=^%s-[0-9]" % self.name).split()
         if names:
             docker("rm", "-f", *names)
-        docker("network", "rm", NETWORK, check=False)
+        docker("network", "rm", self.net, check=False)
 
 
 def main():
@@ -319,12 +365,15 @@ def main():
     p.add_argument("rest", nargs="*")
     p.add_argument("--slot-ms", type=int, default=3000)
     p.add_argument("--ethblood", default="ethblood")
+    p.add_argument("--rattle", default="rattle")
+    p.add_argument("--amsterdam", type=int, default=0, metavar="EPOCH")
     p.add_argument("--alone", action="store_true", help="the execution clients don't know each other")
-    p.add_argument("--scores", action="store_true", help="Lighthouse bans others for what it finds wrong with them, as it does by itself")
+    p.add_argument("--scores", action="store_true", help="Lighthouse and Teku ban others for what they find wrong with them, as they do by themselves")
+    p.add_argument("--second", action="store_true", help="another name and ports 3N545, 3N551 and 3N052, so that it can run beside a first one")
     a = p.parse_args()
     folder = os.path.abspath(a.folder)
     if a.what == "make":
-        return make(folder, a.rest, a.slot_ms, a.ethblood, a.alone, a.scores)
+        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.second)
     net = Network(folder)
     if a.what == "start":
         for i in range(1, len(net.nodes) + 1):
@@ -335,15 +384,19 @@ def main():
                 # The next node wants to know the address of this one's consensus client.
                 for _ in range(60 if part == "cl" and i < len(net.nodes) else 0):
                     try:
-                        fetch("http://127.0.0.1:%d/eth/v1/node/identity" % (20000 + 1000 * i + 52))
+                        fetch("http://127.0.0.1:%d/eth/v1/node/identity" % net.port(i, 52))
                         break
                     except OSError:
                         time.sleep(0.5)
+        if not net.scores:
+            net.befriend()
     elif a.what in ("stop", "kill", "go", "wipe"):
         i, part = int(a.rest[0]), a.rest[1]
-        name = "ebl-%d-%s" % (i, part)
+        name = "%s-%d-%s" % (net.name, i, part)
         if a.what == "go":
             net.start(i, part)
+            if part == "cl" and not net.scores:
+                net.befriend()
         else:
             docker("kill" if a.what == "kill" else "stop", name)
         if a.what == "wipe":

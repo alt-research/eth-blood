@@ -98,6 +98,14 @@ class Run:
                 it += ", didn't listen to what others want %d times" % deaf if deaf else ""
             except OSError:
                 pass
+            if self.kinds[i - 1].endswith("/teku"):
+                # It doesn't listen to those below 0.
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:%d/teku/v1/nodes/peer_scores" % (20052 + 1000 * i), timeout=5) as answer:
+                        bad = [round(float(x["gossip_score"]), 1) for x in json.load(answer)["data"] if float(x["gossip_score"]) < 0]
+                    it += ", bad points for others: %s" % bad if bad else ""
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
             out.append("%d: %s" % (i, it))
         return "; ".join(out)
 
