@@ -6,12 +6,13 @@
 # CLONE is a clone of eth-rattle, whose tool random_blocks does it, with the changes in tools/real-blocks.patch. This works on a
 # copy in FOLDER/source, and needs Rust's cargo. The files are blocks with their witnesses that follow each other, as `replay`
 # takes them. FOLDER then has `genesis.json`, with all accounts and slots that the blocks need, and `blocks.jsonl` for
-# tools/race.py. With ACCOUNTS=N and SLOTS=M there are so many others, which no block needs.
+# tools/race.py. With ACCOUNTS=N and SLOTS=M there are so many others, which no block needs. With FROM_ZERO=1 the chain begins with
+# block 0, for clients that can't begin with another one; then contracts see other numbers of blocks.
 #
 # The blocks have the same transactions in the same order, but for those that ask for the hash of a block from before the first
 # one. What depends on these comes out in another way, and so do other roots. The tool says how much is different.
 set -eu
-[ $# -ge 3 ] || { sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2; }
 commit=f151b07ba7cad96633096a6272134e9a09cf4913
 clone=$1
 mkdir -p "$2"
