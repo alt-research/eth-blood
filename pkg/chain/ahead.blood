@@ -168,6 +168,8 @@ struct Signals {
     patience: Patience
     /// The gas of all runs ahead, and that of the block so far
     burnt: std.sync.Atomic<u64>
+    /// How many bytes of codes they have loaded
+    loaded: std.sync.Atomic<u64>
     spent: std.sync.Atomic<u64>
     /// Only the block's own task uses these times, in nanoseconds: when the block began, how much it has lost so far, how
     /// long it has waited for the last transaction, and when it was done with that
@@ -270,7 +272,7 @@ fn Signals.new(many: u64, move lines: Lines, move simple: Vec<u64>, move large: 
         changes: std.sync.Atomic.new(0u64), idle: std.sync.Atomic.new(0u64), bell: std.sync.Semaphore.new(0),
         wanted: std.sync.Atomic.new(0u64), sound: std.sync.Atomic.new(0u64), is_sound: std.sync.Atomic.new(true),
         ready: std.sync.Semaphore.new(0), is_off: std.sync.Atomic.new(false), patience, start,
-        burnt: std.sync.Atomic.new(0u64), spent: std.sync.Atomic.new(0u64),
+        burnt: std.sync.Atomic.new(0u64), loaded: std.sync.Atomic.new(0u64), spent: std.sync.Atomic.new(0u64),
         lost: std.sync.Atomic.new(0u64), waited: std.sync.Atomic.new(0u64), since: std.sync.Atomic.new(start),
         own_time: std.sync.Atomic.new(0u64), own_gas: std.sync.Atomic.new(0u64),
     }
@@ -331,6 +333,24 @@ fn Signals.has_burnt(s: Signals, ends: std.sync.Shared<Ends>, gas: u64, limit: u
     s.is_off.store(true, .Relaxed)
     s.end(ends, helpers)
 }
+
+/// Counts what a run ahead has loaded of codes since it was last asked, and says whether it may go on. That depends on no clock either.
+fn Signals.may_load(s: Signals, mut asked: Asked, limit: u64) -> bool {
+    let more = asked.code - asked.told
+    asked.told = asked.code
+    let sum = s.loaded.fetch_add(more, .Relaxed) + more
+    asked.code == 0 || asked.code <= MOST_CODE && sum <= limit / GAS_FOR_CODE
+}
+
+/// A transaction that needs more bytes of codes than this doesn't run ahead: 85 of the longest codes. The block has each code once for all
+/// of its transactions, but each task has to load it for itself. If all transactions of a block ask for the sizes of the same 600 long codes,
+/// the block needs a tenth of the time of its helpers for each, and to wait for them took it three times as long.
+const MOST_CODE: u64 = 0x20_0000
+
+/// All tasks together may load a byte of codes for so much gas of a full block, which is 30 MB for 60 million gas. Of 147 blocks of the main
+/// network with 12 helpers, half loaded less than 4 MB, and none more than 15.7. Twelve helpers can come to 170 MB, and while they copy as
+/// much as that, the block's own copies take longer, too.
+const GAS_FOR_CODE: u64 = 2
 
 /// How often the gas of the block so far, and a full block's besides, may be burnt ahead
 pub const MOST_BURNT: u64 = 3
@@ -564,9 +584,11 @@ priv fn run_turn(
         let mine = std.sync.Shared.share(ends)
         let most = if shake % 4 == 1 { stop_at(shake, i, count) } else { std.u64.MAX }
         let asked = Asked { }
+        let limit = env.gas_limit
         let left = provide { Until(move mine, at, most) } { {
             let has_come = false
-            run_ahead(mut m, mut shelf, mut env, tx, parts, at, key, shake, mut asked, look) { asked =>
+            run_ahead(mut m, mut shelf, mut env, tx, parts, at, key, shake, mut asked, look) { mut asked =>
+                if !s.may_load(mut asked, limit) { return false }
                 // Until the block is here, more may change.
                 if has_come || s.next.load(.Relaxed) < at { return true }
                 has_come = true
@@ -576,7 +598,9 @@ priv fn run_turn(
             }
         } }
         it.took = std.perf.now_ns().saturating_sub(start)
-        s.has_burnt(ends, m.gas_apart, env.gas_limit, helpers)
+        s.has_burnt(ends, m.gas_apart, limit, helpers)
+        // Another time it would load as much again.
+        let is_much = !s.may_load(mut asked, limit)
         pause(shake, 16 * i + 2 * count + 1)
         // The block has run it in the meantime, and has shown what it really leaves.
         if is_useless(ends, at) { return true }
@@ -588,8 +612,7 @@ priv fn run_turn(
             it.ran.push(Ran.new(move own))
             it.turn = .Done
         }
-        // It would load as much again.
-        it.times = if asked.has_much_code() { MOST_REFUSALS } else { count + 1 }
+        it.times = if is_much { MOST_REFUSALS } else { count + 1 }
         s.seen[i].store(now, .SeqCst)
         true
     }
@@ -603,14 +626,9 @@ struct Asked {
     accounts: Vec<(uint.U256, Option<evm.AccountLeft>)> = []
     slots: Vec<(SlotName, Option<uint.U256>)> = []
     code: u64 = 0
+    /// How many of these `Signals.may_load` has counted
+    told: u64 = 0
 }
-
-/// A transaction that needs more codes than this doesn't run ahead: 85 of the longest ones. The block has each code once for all of its
-/// transactions, but each task has to load it for itself. If all transactions of a block ask for the sizes of the same 600 long codes, the
-/// block needs a tenth of the time of its helpers for each, and to wait for them took it three times as long.
-const MOST_CODE: u64 = 0x20_0000
-
-fn Asked.has_much_code(a: Asked) -> bool { a.code > MOST_CODE }
 
 /// Whether the guesses for a transaction are still the same. If only what was added to a balance is another one, that may not matter.
 @derive(Copy, Eq)
@@ -643,11 +661,11 @@ fn Asked.still_holds(a: Asked, parts: Vec<std.sync.Mutex<Part>>, at: u64, sender
 /// this asks before each read.
 fn run_ahead(
     mut m: evm.Machine, mut shelf: Shelf, mut env: evm.Env, tx: evm.Transaction, parts: Vec<std.sync.Mutex<Part>>, at: u64,
-    key: std.crypto.SipKey, shake: u64, mut asked: Asked, look: |evm.Want| -> state.Found, goes_on: |Asked| -> bool,
+    key: std.crypto.SipKey, shake: u64, mut asked: Asked, look: |evm.Want| -> state.Found, goes_on: |mut Asked| -> bool,
 ) -> Option<evm.Left> needs { evm.Curves } {
     let done = m.run_apart(mut env, tx, key) { mut w, mut codes, want =>
         // Without an answer the run ends, and gives nothing.
-        if evm.Curves.is_stopped() || !goes_on(asked) || asked.has_much_code() { return }
+        if evm.Curves.is_stopped() || !goes_on(mut asked) { return }
         put_guess(mut w, mut codes, mut shelf, want, parts, at, shake, mut asked, look)
     }
     let .Some(left) = move done else { return .None }
