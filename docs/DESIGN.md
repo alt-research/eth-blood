@@ -250,7 +250,7 @@ These blocks were made to lose as much time as possible, by eth-rattle's tool fo
 
 Without the limits and the stops, the first three had taken 292, 488 and 889 ms. `reads --time` says it for all kinds. Those that aren't in the table take between 0.12 and 1.2 times as long with helpers as alone: where transactions have nothing to do with each other, helpers make a hostile block faster too, up to eight times.
 
-**Blocks of Osaka whose transactions depend on each other are the slowest that nothing on a disk explains.** Each of four transactions changes a slot that the next one reads, so whatever runs ahead is for nothing, and all the work happens on one core. The time of `engine_newPayload` for 60 million gas in milliseconds, on the server from [AMSTERDAM.md](AMSTERDAM.md#what-a-hostile-block-costs), the middle one of five (`tools/heavy-blocks.py`):
+**Blocks of Osaka whose transactions depend on each other are the slowest that we know of, apart from those that wait for a disk.** Each of four transactions changes a slot that the next one reads, so whatever runs ahead is for nothing, and all the work happens on one core. The time of `engine_newPayload` for 60 million gas in milliseconds, on the server from [AMSTERDAM.md](AMSTERDAM.md#what-a-hostile-block-costs), the middle one of five (`tools/heavy-blocks.py`):
 
 | | Side by side, 16 cores | 4 | In a line, 16 cores | 4 |
 |---|--:|--:|--:|--:|
