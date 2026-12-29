@@ -125,7 +125,7 @@ class Client(drive.Client):
                     if self.process.poll() is not None:
                         raise SystemExit("WRONG: the client ended at once: " + " / ".join(self.said))
                     time.sleep(0.005)
-        self.started = time.time() - begin
+        self.started, self.told = time.time() - begin, len(self.said)
         threading.Thread(target=self.listen, args=(self.process.stderr,), daemon=True).start()
         self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
         self.engine, self.public, self.number = Port(engine, self.key), Port(public), public
@@ -154,6 +154,13 @@ def on_disk(folder):
                 pass  # It was merged or packed meanwhile.
     count = lambda of, end: sum(n.endswith(end) for n in of)
     return sizes[0] / 1e6, count(names[0], ".sst"), sizes[1] / 1e6, count(names[1], ".raw"), count(names[1], ".old")
+
+
+def tell_more(client):
+    """What the client has said since its start, such as that a block had to wait for the disk"""
+    for line in client.said[client.told :]:
+        print("  the client said: " + line, flush=True)
+    client.told = len(client.said)
 
 
 def without_key(folder):
@@ -285,6 +292,7 @@ def main():
             if len(starts) >= sent:
                 foreign.append(number)  # This tool didn't do it. The system does, if there is a limit of memory.
                 sent += 1
+            tell_more(client)
             program = os.path.abspath(a.next) if a.next and len(starts) + 1 >= a.next_after else client.program
             if program != client.program:
                 print("now the other version goes on. %d of %d tables have no key for their filter" % without_key(a.folder), flush=True)
@@ -351,6 +359,7 @@ def main():
         print("%d blocks have to be here, and %d of them aren't right. Of the %d before them %d are gone. %d have a list of accesses" % (len(here), len(bad), len(hashes) - 1 - len(here), gone, kept))
         if bad:
             wrong.append("blocks that aren't right: %s" % bad[:10])
+    tell_more(client)
     code = client.process.poll()
     if code is None:
         client.process.send_signal(signal.SIGTERM)

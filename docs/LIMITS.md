@@ -3,6 +3,7 @@
 What others may cost this client, for everything that it takes from outside. `-` in the last column means that the others have nothing of the kind, or that nobody looked. The others are Geth 1.16.7, Reth 1.9.3 and eth-rattle, read in December 2026.
 
 What one answer or one block costs in time is in [RPC.md](RPC.md), [NET.md](NET.md) and [DESIGN.md](DESIGN.md#what-a-hostile-block-can-do).
+Which keys others can choose, and what that does to each table, is in [DESIGN.md](DESIGN.md#keys-that-others-choose).
 
 ## Connections of other nodes
 
