@@ -1416,8 +1416,10 @@ def sockets(client):
         waits.append(time.time() - begun)
         made.append(parent)
         assert len(built["executionPayload"]["transactions"]) == 10
+        ws("eth_chainId")  # Who says nothing for 90 s has to go, and on a busy machine this takes longer.
     for it in readers:
         it.join()
+    ws("eth_chainId")
     late = list(late.values())
     after = memory_of(client)
     check("forty who read get all of 40 blocks and 400 logs beside twenty who never do", all(x == (True, 400) for x in late), late[:3])
@@ -1427,15 +1429,19 @@ def sockets(client):
     time.sleep(max(0, begun_lazy + 40 - time.time()))
     # The others have only listened, and who says nothing for 90 s has to go as well.
     check("those who read are still there", all(it("eth_chainId") == hex(CHAIN) for it in busy))
+    # These two may be gone already or not, so they go now.
+    flood.close()
+    stranger.close()
+    time.sleep(0.6)
     more = []
     try:
         for _ in range(200):
             more.append(Socket(number, timeout=5))
     except (Refused, OSError):
         pass
-    check("there are 96 places, and who never reads loses his", len(more) + len(busy) + 3 == 96, len(more))
+    check("there are 96 places, and who never reads loses his", len(more) + len(busy) + 1 == 96, len(more))
     check("and HTTP has its own", ask("eth_blockNumber") == hex(4 + 40))
-    for it in [*more, *lazy, *busy, flood, stranger]:
+    for it in [*more, *lazy, *busy]:
         it.close()
     time.sleep(0.6)
     check("they are free again", refused() == "it is open")
