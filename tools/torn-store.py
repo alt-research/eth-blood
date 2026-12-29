@@ -128,7 +128,9 @@ class Quiet(Client):
             if self.process.poll() is not None:
                 raise SystemError(self.said())
             try:
-                socket.create_connection(("127.0.0.1", public), timeout=5).close()
+                # The client opens both at the same time, so either can be the later one.
+                for port in (engine, public):
+                    socket.create_connection(("127.0.0.1", port), timeout=5).close()
                 break
             except ConnectionRefusedError:
                 assert time.time() < until, "it doesn't open its ports"
