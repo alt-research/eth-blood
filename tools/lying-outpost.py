@@ -236,7 +236,7 @@ def flood(far):
             some, conn = os.urandom(32), dice.randrange(1 << 20, 1 << 30)
             tx = b"\2" + write([os.urandom(20) for _ in range(9)] + [os.urandom(100_000)])
             for m in (
-                bytes([CAME]) + words(conn) + some * 2 + words(71, 1), bytes([GONE]) + words(conn, 3, 100) + b"x" * 100 + b"\1" + words(3) + b"abc",
+                bytes([CAME]) + words(conn) + some * 2 + words(71, 1), bytes([GONE]) + words(conn, 3, 100) + b"x" * 100 + b"\1" + words(3) + b"abc" + words(0),
                 bytes([OFFER]) + words(len(tx)) + tx, bytes([FETCHED]) + some, bytes([NOT_FETCHED]) + some + b"\3", bytes([NO_ANSWER]) + words(conn),
                 bytes([WAY_TO]) + some + words(1, 100) + bytes(100), bytes([ROW]) + root + b"\0" + some + b"\xff" * 32 + words(1 << 40),
                 bytes([BODY]) + head, bytes([RECEIPTS]) + head,
