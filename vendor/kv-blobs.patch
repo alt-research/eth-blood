@@ -1,0 +1,204 @@
+--- a/beside.blood
++++ b/beside.blood
+@@ -273,7 +273,7 @@
+         match move (try backing_map_same_fd(b.backing)) {
+             .Ok(map) => {
+                 c.blobs.push_linear(OpenBlob { id: b.id, backing: move map, seal: b.seal })
+-                c.look_blobs.push_linear(LookBlob { id: b.id, file: std.sync.Mutex.new(move b.backing) })
++                c.look_blobs.push_linear(LookBlob.new(b.id, move b.backing))
+             }
+             .Err(error) => { c.blobs.push_linear(move b); c.fault = Option.Some { value: error } }
+         }
+--- a/blob.blood
++++ b/blob.blood
+@@ -395,6 +395,21 @@
+     if hasher.finish() != std.bytes.load_u64_le(scratch.view_of(), 0u64) { fail Error.Corrupt }
+ }
+ 
++/// Reads the value of `key` that `ptr` names from an open file of `total` bytes, and compares its checksum. The length of all that belongs to
++/// it is known, so that takes one read. Whatever fails, `out` is empty then.
++priv fn blob_read_of(fd: std.os.Fd, total: u64, ptr: BlobPtr, key: [u8], mut record: std.bytes.Bytes, mut out: std.bytes.Bytes)
++    needs { std.sys.Fs } fails { Error } {
++    errdefer out.clear()
++    if total < BLOB_HEADER_LEN + BLOB_TRAILER_LEN || ptr.off < BLOB_HEADER_LEN { fail Error.Corrupt }
++    let want_len: u64 = ptr.len.to_u64()
++    if want_len > MAX_VAL_LEN || key.len > MAX_KEY_LEN { fail Error.Corrupt }
++    let rec_len: u64 = BLOB_REC_HDR_LEN + key.len + want_len + BLOB_REC_CRC_LEN
++    fd_read_exact(fd, total - BLOB_TRAILER_LEN, ptr.off, rec_len, mut record)?
++    let all: [u8] = record.view_of()
++    if !std.bytes.eq(all[BLOB_REC_HDR_LEN..BLOB_REC_HDR_LEN + key.len], key) || std.bytes.load_u32_le(all, 0u64).to_u64() != key.len { fail Error.Corrupt }
++    blob_read_slice_into(all, rec_len, 0u64, want_len, mut out)?
++}
++
+ /// Builds a `file_id -> slot` map when `blobs.len >= KV_INDEX_MIN`, keeping the first index for
+ /// duplicate IDs to match [[resolve_blob_into]]. Returns an empty map below threshold.
+ priv fn build_blob_slot_index(blobs: [OpenBlob]) -> std.Map<u32, u64> {
+--- a/blobs_tests.blood
++++ b/blobs_tests.blood
+@@ -0,0 +1,71 @@
++/// Lookups of values that lie in a file of their own
++namespace kv
++
++priv fn bl_key(i: u64) -> [u8; 9] { [0x63u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, i.to_u8()] }
++
++priv fn bl_value(i: u64) -> Vec<u8> {
++    let out: Vec<u8> = Vec.new<u8>()
++    for j: u64 in 0u64..1500u64 { out.push((xxh64([i.to_u8(), (j & 255u64).to_u8(), (j >> 8u64).to_u8()]) & 255u64).to_u8()) }
++    out
++}
++
++/// How a lookup and a range answer for a key: 0 is right, 1 is refused, and all else is wrong
++priv fn bl_ask(mut db: KvDb, i: u64) -> (u64, u64) needs { std.sys.Fs } {
++    let alone: u64 = match (try db.get(bl_key(i))) {
++        .Ok(.Some(value)) => if std.bytes.eq(value.view_of(), bl_value(i).view_of()) { 0u64 } else { 2u64 }
++        .Ok(.None) => 3u64
++        .Err(error) => if error is .Corrupt { 1u64 } else { 4u64 }
++    }
++    let ranged: u64 = 3u64
++    let over: std.Result<(), Error> = try {
++        let .Some(r) = db.rows(bl_key(i), bl_key(i + 1u64))? else { fail Error.NotFound }
++        let _ = r.each { key, value =>
++            ranged = if std.bytes.eq(key, bl_key(i)) && std.bytes.eq(value, bl_value(i).view_of()) { 0u64 } else { 2u64 }
++            true
++        }?
++    }
++    if over is .Err(error) { ranged = if error is .Corrupt { 1u64 } else { 4u64 } }
++    (alone, ranged)
++}
++
++/// Opens the database with these bytes in the file of the values, and asks for all three.
++priv fn bl_with(path: str, bytes: Vec<u8>) -> [(u64, u64); 3] needs { std.sys.Fs } fails { Error } {
++    std.sys.Fs.write(path, bytes) ?? fail Error.Io
++    let db: KvDb = KvDb.open_mapped("/bl", PT_CONFIG)?
++    defer db.close_quiet()
++    [bl_ask(mut db, 0u64), bl_ask(mut db, 1u64), bl_ask(mut db, 2u64)]
++}
++
++test "a long value with a changed byte is refused, and so is one that belongs to another key" {
++    provide { std.sys.MemFs } {
++        let new: KvDb = KvDb.open_with("/bl", PT_CONFIG)?
++        let made: std.Result<(), Error> = try {
++            for i: u64 in 0u64..3u64 { new.put(bl_key(i), bl_value(i).view_of())? }
++            new.flush()?
++        }
++        new.close_quiet()
++        assert made.is_ok()
++        let path: str = ""
++        for it in std.sys.Fs.list("/bl")? { if it.name.ends_with(BLOB_NAME_SUFFIX) { path = "/bl/${it.name}" } }
++        let bytes: Vec<u8> = std.sys.Fs.read(path)?
++        let one: u64 = BLOB_REC_HDR_LEN + 9u64 + 1500u64 + BLOB_REC_CRC_LEN
++        assert bytes.len() == BLOB_HEADER_LEN + 3u64 * one + BLOB_TRAILER_LEN
++        assert bl_with(path, bytes)? == [(0u64, 0u64), (0u64, 0u64), (0u64, 0u64)]
++        for i: u64 in 0u64..3u64 {
++            for at: u64 in 0u64..one {
++                if at > 40u64 && at + 12u64 < one && at % 97u64 != i { continue }
++                let changed: Vec<u8> = owned_vec(bytes.view_of())
++                changed[BLOB_HEADER_LEN + i * one + at] ^= 1u8 << (at % 8u64).to_u8()
++                let answers: [(u64, u64); 3] = bl_with(path, changed)?
++                for j: u64 in 0u64..3u64 { assert answers[j] == if i == j { (1u64, 1u64) } else { (0u64, 0u64) } }
++            }
++        }
++        // Two values change places, each with its key and its checksum.
++        let swapped: Vec<u8> = owned_vec(bytes.view_of())
++        for at: u64 in 0u64..one {
++            swapped[BLOB_HEADER_LEN + at] = bytes[BLOB_HEADER_LEN + one + at]
++            swapped[BLOB_HEADER_LEN + one + at] = bytes[BLOB_HEADER_LEN + at]
++        }
++        assert bl_with(path, swapped)? == [(1u64, 1u64), (1u64, 1u64), (0u64, 0u64)]
++    }
++}
+--- a/db.blood
++++ b/db.blood
+@@ -580,7 +580,7 @@
+         match move (try remap_blob_backing(b.backing, b.id, b.seal, db.manifest.blobs.view_of(), blob_meta_idx, verify)) {
+             .Ok(map) => {
+                 db.blobs.push_linear(OpenBlob { id: b.id, backing: move map, seal: b.seal })
+-                look_blobs.push_linear(LookBlob { id: b.id, file: std.sync.Mutex.new(move b.backing) })
++                look_blobs.push_linear(LookBlob.new(b.id, move b.backing))
+             }
+             .Err(err) => {
+                 fault = .Some(err)
+--- a/look.blood
++++ b/look.blood
+@@ -30,8 +30,8 @@
+     priv seen: Vec<std.sync.Atomic<u64>>,
+ }
+ 
+-/// A file of large values. Who reads one holds the lock, since such values are rare.
+-struct LookBlob { priv id: u32, priv file: std.sync.Mutex<TableBacking> }
++/// A file of large values, `len` bytes long. Any number of readers use it at the same time.
++struct LookBlob { priv id: u32, priv fd: Option<std.os.Fd>, priv len: u64 }
+ 
+ /// All files of one list of files. Nothing in it changes.
+ struct Files {
+@@ -152,9 +152,16 @@
+     kv_fd_close_quiet(move fd)
+ }
+ 
++/// The file `file`, which is open for reads at any place
++fn LookBlob.new(id: u32, move file: TableBacking) -> LookBlob needs { std.sys.Fs } {
++    let TableBacking { map: none, fd, len, .. } = move file
++    let _ = (try none.close()).ok()
++    LookBlob { id, fd: move fd, len }
++}
++
+ priv fn LookBlob.close(move b: LookBlob) needs { std.sys.Fs } {
+-    let LookBlob { file, .. } = move b
+-    let _ = (try backing_close(std.sync.Mutex.into_inner(move file))).ok()
++    let LookBlob { fd, .. } = move b
++    kv_fd_close_quiet(move fd)
+ }
+ 
+ /// Compares the pages with these bytes of the file with their checksums, unless somebody has done that since the file was opened. The bytes
+@@ -476,18 +483,20 @@
+ }
+ 
+ /// Turns a hit into an answer: the value is in `out`, or there is none.
+-priv fn Files.settle(f: Files, kind: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
++priv fn Files.settle(f: Files, kind: u64, key: [u8], mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+     if kind == HIT_PUT { return true }
+     if kind == HIT_DELETED { out.clear(); return false }
+     let ptr: BlobPtr = BlobPtr.decode(out.view_of())?
+-    f.read_blob(ptr, mut b.blob, mut out)?
++    f.read_blob(ptr, key, mut b.blob, mut out)?
+     true
+ }
+ 
+-priv fn Files.read_blob(f: Files, ptr: BlobPtr, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
++/// The value that `ptr` names comes into `out`. It has to be that of `key`.
++priv fn Files.read_blob(f: Files, ptr: BlobPtr, key: [u8], mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+     let .Some(slot) = f.blob_slots.get_cloned(ptr.file_id) else { out.clear(); fail Error.Corrupt }
+     let read: std.Result<(), Error> = std.sync.Shared.with(f.blobs[slot]) { t =>
+-        std.sync.Mutex.with(t.file) { mut file => try blob_read_into(file, ptr, mut scratch, mut out) }
++        let .Some(fd) = t.fd else { return std.Result<(), Error>.Err { error: Error.Io } }
++        try blob_read_of(fd, t.len, ptr, key, mut scratch, mut out)
+     }
+     if read is .Err(error) { out.clear(); fail error }
+ }
+@@ -503,7 +512,7 @@
+         let r: FileRow = f.rows[i]
+         if f.begins_after(r, key, key_be) || f.ends_before(r, key, key_be) { continue }
+         let kind: u64 = f.probe(r, key, hash, seq, turn, mut b, mut out)? & 255u64
+-        if kind != HIT_MISSING { return f.settle(kind, mut b, mut out)? }
++        if kind != HIT_MISSING { return f.settle(kind, key, mut b, mut out)? }
+     }
+     for l: u64 in 1u64..NUM_LEVELS {
+         // The first file that doesn't end before the key
+@@ -514,7 +523,7 @@
+         }
+         if lo == f.ends[l] || f.begins_after(f.rows[lo], key, key_be) { continue }
+         let kind: u64 = f.probe(f.rows[lo], key, hash, seq, turn, mut b, mut out)? & 255u64
+-        if kind != HIT_MISSING { return f.settle(kind, mut b, mut out)? }
++        if kind != HIT_MISSING { return f.settle(kind, key, mut b, mut out)? }
+     }
+     out.clear()
+     false
+@@ -687,7 +696,7 @@
+                 .Put => each(last.view_of(), if is_mem { mem.iter_val(mem_it) } else { cursors[best].it.val_view() })
+                 .BlobRef => {
+                     let ptr: BlobPtr = BlobPtr.decode(if is_mem { mem.iter_val(mem_it) } else { cursors[best].it.val_view() })?
+-                    f.read_blob(ptr, mut b.block, mut b.blob)?
++                    f.read_blob(ptr, last.view_of(), mut b.block, mut b.blob)?
+                     each(last.view_of(), b.blob.view_of())
+                 }
+             }

@@ -1,0 +1,68 @@
+/// Codes and other long values are in files of their own. Many tasks read them at the same time, so nobody may stand in a line there.
+namespace store
+
+/// So long is each value here. No block of a table is read with as many bytes at once.
+priv const LONG_VALUE: u64 = 40_000
+
+priv struct Crowd { inside: u64, most: u64, reads: u64, has_left: bool }
+
+/// Where the reads of long values wait for each other
+priv shareable service Meeting {
+    fn come()
+    fn leave()
+    /// How many were there at the same time, and how many reads there were
+    fn seen() -> (u64, u64)
+}
+
+priv layer MeetingRoom(): Meeting needs { std.sys.Clock } {
+    let room: std.sync.Shared<std.sync.Mutex<Crowd>> = std.sync.Shared.new_mutex(Crowd { inside: 0, most: 0, reads: 0, has_left: false })
+    fn come() {
+        std.sync.Shared.with_mutex(room) { mut r => r.inside += 1; r.reads += 1; r.most = std.num.max(r.most, r.inside) }
+        // For the second one, but not for ever. If nobody comes once, nobody waits anymore.
+        for _ in 0..2000 {
+            let is_over = std.sync.Shared.with_mutex(room) { mut r => r.most > 1 || r.has_left }
+            if is_over { return }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        std.sync.Shared.with_mutex(room) { mut r => r.has_left = true }
+    }
+    fn leave() { std.sync.Shared.with_mutex(room) { mut r => r.inside -= 1 } }
+    fn seen() -> (u64, u64) { std.sync.Shared.with_mutex(room) { mut r => (r.most, r.reads) } }
+}
+
+priv layer MeetingFiles: std.sys.Fs needs { std.sys.Fs, Meeting } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if len < LONG_VALUE { return std.sys.Fs.read_at(fd, at, len, mut into)? }
+        Meeting.come()
+        let n = try std.sys.Fs.read_at(fd, at, len, mut into)
+        Meeting.leave()
+        n?
+    }
+    ..
+}
+
+priv fn long_value(i: u64) -> Vec<u8> { Vec.filled(LONG_VALUE, (i & 255).to_u8()) }
+
+test "two tasks read long values of the same file at the same time, and each value with one read" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { MeetingRoom() } {
+            provide { MeetingFiles } {
+                let d = open_by_hand("/db", 0x100_0000)?
+                defer d.close_quiet()
+                let batch = kv.WriteBatch.new()
+                for i in 0..20 { batch.put(word_key(0x63, small(i)), long_value(i)) }
+                d.write_batch(mut batch)?
+                d.flush()?
+                let (_, before) = Meeting.seen()
+                let right = std.tasks.par_map_dynamic(Vec.from_fn(40, { i: u64 => i }), 1) { i =>
+                    match try d.get(word_key(0x63, small(i % 20))) { .Ok(.Some(value)) => std.slice.eq(value, long_value(i % 20)), _ => false }
+                }
+                for is_right in right { assert is_right }
+                let (most, reads) = Meeting.seen()
+                assert most > 1
+                assert reads - before == 40
+            }
+        }
+    }
+}

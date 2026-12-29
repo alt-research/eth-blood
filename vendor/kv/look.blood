@@ -30,8 +30,8 @@ struct LookTable {
     priv seen: Vec<std.sync.Atomic<u64>>,
 }
 
-/// A file of large values. Who reads one holds the lock, since such values are rare.
-struct LookBlob { priv id: u32, priv file: std.sync.Mutex<TableBacking> }
+/// A file of large values, `len` bytes long. Any number of readers use it at the same time.
+struct LookBlob { priv id: u32, priv fd: Option<std.os.Fd>, priv len: u64 }
 
 /// All files of one list of files. Nothing in it changes.
 struct Files {
@@ -152,9 +152,16 @@ fn LookTable.close(move t: LookTable) needs { std.sys.Fs } {
     kv_fd_close_quiet(move fd)
 }
 
+/// The file `file`, which is open for reads at any place
+fn LookBlob.new(id: u32, move file: TableBacking) -> LookBlob needs { std.sys.Fs } {
+    let TableBacking { map: none, fd, len, .. } = move file
+    let _ = (try none.close()).ok()
+    LookBlob { id, fd: move fd, len }
+}
+
 priv fn LookBlob.close(move b: LookBlob) needs { std.sys.Fs } {
-    let LookBlob { file, .. } = move b
-    let _ = (try backing_close(std.sync.Mutex.into_inner(move file))).ok()
+    let LookBlob { fd, .. } = move b
+    kv_fd_close_quiet(move fd)
 }
 
 /// Compares the pages with these bytes of the file with their checksums, unless somebody has done that since the file was opened. The bytes
@@ -476,18 +483,20 @@ priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: u64, seq: u64, turn: 
 }
 
 /// Turns a hit into an answer: the value is in `out`, or there is none.
-priv fn Files.settle(f: Files, kind: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn Files.settle(f: Files, kind: u64, key: [u8], mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     if kind == HIT_PUT { return true }
     if kind == HIT_DELETED { out.clear(); return false }
     let ptr: BlobPtr = BlobPtr.decode(out.view_of())?
-    f.read_blob(ptr, mut b.blob, mut out)?
+    f.read_blob(ptr, key, mut b.blob, mut out)?
     true
 }
 
-priv fn Files.read_blob(f: Files, ptr: BlobPtr, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+/// The value that `ptr` names comes into `out`. It has to be that of `key`.
+priv fn Files.read_blob(f: Files, ptr: BlobPtr, key: [u8], mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     let .Some(slot) = f.blob_slots.get_cloned(ptr.file_id) else { out.clear(); fail Error.Corrupt }
     let read: std.Result<(), Error> = std.sync.Shared.with(f.blobs[slot]) { t =>
-        std.sync.Mutex.with(t.file) { mut file => try blob_read_into(file, ptr, mut scratch, mut out) }
+        let .Some(fd) = t.fd else { return std.Result<(), Error>.Err { error: Error.Io } }
+        try blob_read_of(fd, t.len, ptr, key, mut scratch, mut out)
     }
     if read is .Err(error) { out.clear(); fail error }
 }
@@ -503,7 +512,7 @@ fn Files.get(f: Files, key: [u8], seq: u64, turn: u64, mut b: LookBuffers, mut o
         let r: FileRow = f.rows[i]
         if f.begins_after(r, key, key_be) || f.ends_before(r, key, key_be) { continue }
         let kind: u64 = f.probe(r, key, hash, seq, turn, mut b, mut out)? & 255u64
-        if kind != HIT_MISSING { return f.settle(kind, mut b, mut out)? }
+        if kind != HIT_MISSING { return f.settle(kind, key, mut b, mut out)? }
     }
     for l: u64 in 1u64..NUM_LEVELS {
         // The first file that doesn't end before the key
@@ -514,7 +523,7 @@ fn Files.get(f: Files, key: [u8], seq: u64, turn: u64, mut b: LookBuffers, mut o
         }
         if lo == f.ends[l] || f.begins_after(f.rows[lo], key, key_be) { continue }
         let kind: u64 = f.probe(f.rows[lo], key, hash, seq, turn, mut b, mut out)? & 255u64
-        if kind != HIT_MISSING { return f.settle(kind, mut b, mut out)? }
+        if kind != HIT_MISSING { return f.settle(kind, key, mut b, mut out)? }
     }
     out.clear()
     false
@@ -687,7 +696,7 @@ fn Files.scan(f: Files, mem: MemTable, from: [u8], to: [u8], seq: u64, mut b: Lo
                 .Put => each(last.view_of(), if is_mem { mem.iter_val(mem_it) } else { cursors[best].it.val_view() })
                 .BlobRef => {
                     let ptr: BlobPtr = BlobPtr.decode(if is_mem { mem.iter_val(mem_it) } else { cursors[best].it.val_view() })?
-                    f.read_blob(ptr, mut b.block, mut b.blob)?
+                    f.read_blob(ptr, last.view_of(), mut b.block, mut b.blob)?
                     each(last.view_of(), b.blob.view_of())
                 }
             }

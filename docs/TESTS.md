@@ -630,6 +630,21 @@ For blocks whose values are in the system's memory, the list saves time too, sin
 
 **What decides that a wrong list changes nothing** are the official tests, not this tool. All 54,125 tests of blocks for Amsterdam passed four times, three of them with tasks that wait at random places, and all 5,147 through the Engine API.
 
+### Many long codes
+
+```
+tools/heavy-blocks.py ETHBLOOD --before OTHER_ETHBLOOD --forks amsterdam --cold codes
+```
+
+A block that calls 800 contracts, each with a code of 64 KB of its own, so 52 MB. With `--cold` the client stops before the block and starts again, and the system lets go of all pages of its files in between. 29 December 2026, 7 and 9 turns, a load of 10 to 21 with 32 threads:
+
+| | With a lock for each file | Without |
+|---|---:|---:|
+| Everything from the disk, half under and the shortest | 772, 753 ms | 376, 339 ms |
+| Everything in the system's memory | 100, 97 ms | 65, 59 ms |
+
+`pkg/store/long_values_tests.blood` has a file system in which a read of a long value waits until a second one is there: so two tasks have to be inside at the same time, and each value has to come with one read. `vendor/kv/blobs_tests.blood` changes bytes of such a file: a lookup and a range refuse the value with the changed byte and give all others, and they refuse one that is whole but belongs to another key. Three faults on purpose, a lock around the read, no look at the key and no look at the checksum, all failed these tests.
+
 ## Hive
 
 [Hive](https://github.com/ethereum/hive) starts clients in Docker and asks them over HTTP, as a consensus client does.

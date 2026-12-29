@@ -1,0 +1,71 @@
+/// Lookups of values that lie in a file of their own
+namespace kv
+
+priv fn bl_key(i: u64) -> [u8; 9] { [0x63u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, i.to_u8()] }
+
+priv fn bl_value(i: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for j: u64 in 0u64..1500u64 { out.push((xxh64([i.to_u8(), (j & 255u64).to_u8(), (j >> 8u64).to_u8()]) & 255u64).to_u8()) }
+    out
+}
+
+/// How a lookup and a range answer for a key: 0 is right, 1 is refused, and all else is wrong
+priv fn bl_ask(mut db: KvDb, i: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let alone: u64 = match (try db.get(bl_key(i))) {
+        .Ok(.Some(value)) => if std.bytes.eq(value.view_of(), bl_value(i).view_of()) { 0u64 } else { 2u64 }
+        .Ok(.None) => 3u64
+        .Err(error) => if error is .Corrupt { 1u64 } else { 4u64 }
+    }
+    let ranged: u64 = 3u64
+    let over: std.Result<(), Error> = try {
+        let .Some(r) = db.rows(bl_key(i), bl_key(i + 1u64))? else { fail Error.NotFound }
+        let _ = r.each { key, value =>
+            ranged = if std.bytes.eq(key, bl_key(i)) && std.bytes.eq(value, bl_value(i).view_of()) { 0u64 } else { 2u64 }
+            true
+        }?
+    }
+    if over is .Err(error) { ranged = if error is .Corrupt { 1u64 } else { 4u64 } }
+    (alone, ranged)
+}
+
+/// Opens the database with these bytes in the file of the values, and asks for all three.
+priv fn bl_with(path: str, bytes: Vec<u8>) -> [(u64, u64); 3] needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write(path, bytes) ?? fail Error.Io
+    let db: KvDb = KvDb.open_mapped("/bl", PT_CONFIG)?
+    defer db.close_quiet()
+    [bl_ask(mut db, 0u64), bl_ask(mut db, 1u64), bl_ask(mut db, 2u64)]
+}
+
+test "a long value with a changed byte is refused, and so is one that belongs to another key" {
+    provide { std.sys.MemFs } {
+        let new: KvDb = KvDb.open_with("/bl", PT_CONFIG)?
+        let made: std.Result<(), Error> = try {
+            for i: u64 in 0u64..3u64 { new.put(bl_key(i), bl_value(i).view_of())? }
+            new.flush()?
+        }
+        new.close_quiet()
+        assert made.is_ok()
+        let path: str = ""
+        for it in std.sys.Fs.list("/bl")? { if it.name.ends_with(BLOB_NAME_SUFFIX) { path = "/bl/${it.name}" } }
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        let one: u64 = BLOB_REC_HDR_LEN + 9u64 + 1500u64 + BLOB_REC_CRC_LEN
+        assert bytes.len() == BLOB_HEADER_LEN + 3u64 * one + BLOB_TRAILER_LEN
+        assert bl_with(path, bytes)? == [(0u64, 0u64), (0u64, 0u64), (0u64, 0u64)]
+        for i: u64 in 0u64..3u64 {
+            for at: u64 in 0u64..one {
+                if at > 40u64 && at + 12u64 < one && at % 97u64 != i { continue }
+                let changed: Vec<u8> = owned_vec(bytes.view_of())
+                changed[BLOB_HEADER_LEN + i * one + at] ^= 1u8 << (at % 8u64).to_u8()
+                let answers: [(u64, u64); 3] = bl_with(path, changed)?
+                for j: u64 in 0u64..3u64 { assert answers[j] == if i == j { (1u64, 1u64) } else { (0u64, 0u64) } }
+            }
+        }
+        // Two values change places, each with its key and its checksum.
+        let swapped: Vec<u8> = owned_vec(bytes.view_of())
+        for at: u64 in 0u64..one {
+            swapped[BLOB_HEADER_LEN + at] = bytes[BLOB_HEADER_LEN + one + at]
+            swapped[BLOB_HEADER_LEN + one + at] = bytes[BLOB_HEADER_LEN + at]
+        }
+        assert bl_with(path, swapped)? == [(1u64, 1u64), (1u64, 1u64), (0u64, 0u64)]
+    }
+}

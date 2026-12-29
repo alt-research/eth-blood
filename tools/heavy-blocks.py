@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Blocks of 60 million gas that are as slow as anybody could make them, and how long a client takes for each.
 
-    tools/heavy-blocks.py ETHBLOOD [--beside RATTLE] [--rounds N] [--forks osaka,amsterdam] [--cores 16,4] [--quiet CORES] [KIND...]
+    tools/heavy-blocks.py ETHBLOOD [--beside RATTLE] [--rounds N] [--forks osaka,amsterdam] [--cores 16,4] [--quiet CORES] [--cold]
+                          [KIND...]
 
 The client builds each block itself, on a state made for it, by the rules of Osaka and then by those of Amsterdam. After that a client
 that has never seen it, with an empty folder, gets it over the Engine API, N times (5). The time is that of `engine_newPayload` over
@@ -10,7 +11,8 @@ eth-rattle's client, which gets the same payloads in turns with ours. Without a 
 Each number of cores is a measurement of its own (Linux), and it says how many of them the client kept busy. With `--quiet`, a time only
 counts if all other programs together kept fewer CORES than that busy right before and right after it. Otherwise it waits and tries again.
 
-The state is small and in memory, so what a disk would add isn't in these times.
+The state is small and in memory, so what a disk would add isn't in these times. With `--cold` (Linux) it is: before the last block the client
+stops and starts again, and meanwhile the system lets go of all pages of its files.
 """
 import argparse
 import copy
@@ -20,6 +22,7 @@ import importlib.util
 import json
 import os
 import random
+import signal
 import statistics
 import sys
 import tempfile
@@ -353,24 +356,42 @@ def quiet_time_of(most, *rest):
         time.sleep(5)
 
 
-def time_of(looks, kind, program, path, is_new, before, built, cores):
+def forget(folder):
+    """Lets the system drop what it has in memory of all files there."""
+    os.sync()
+    for at, _, names in os.walk(folder):
+        for name in names:
+            file = os.open(os.path.join(at, name), os.O_RDONLY)
+            os.posix_fadvise(file, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.close(file)
+
+
+def time_of(looks, is_cold, kind, program, path, is_new, before, built, cores):
     """How many milliseconds the last block takes, how many MB more the client has at most meanwhile, how many cores it keeps busy, and how
-    many others do if somebody `looks`"""
+    many others do if somebody `looks`. If it `is_cold`, the client has to read everything from the disk."""
     with tempfile.TemporaryDirectory() as folder:
         client = chains.Client(kind, program, path, os.path.join(folder, "data"))
-        if cores:
-            # The client keeps what this program has at its start.
-            all = os.sched_getaffinity(0)
-            os.sched_setaffinity(0, processors(cores))
-            os.environ["BLOOD_THREADS"] = str(cores)
-        has_started = client.start()
-        if cores:
-            os.sched_setaffinity(0, all)
-        assert has_started, client.said
-        try:
+
+        def start_it():
+            if cores:
+                # The client keeps what this program has at its start.
+                all = os.sched_getaffinity(0)
+                os.sched_setaffinity(0, processors(cores))
+                os.environ["BLOOD_THREADS"] = str(cores)
+            has_started = client.start()
+            if cores:
+                os.sched_setaffinity(0, all)
+            assert has_started, client.said
             client.public("eth_call", {"to": "0x%040x" % 10, "data": "0x" + PROOF}, "latest")
             settle(client.process)
+
+        try:
+            start_it()
             for one in before + [built]:
+                if is_cold and one is built:
+                    assert client.end(signal.SIGTERM) is not None, client.tail()
+                    forget(client.folder)
+                    start_it()
                 method = "engine_newPayloadV5" if is_new else "engine_newPayloadV4"
                 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": [one["executionPayload"], one["hashes"], one["root"], one["executionRequests"]]})
                 noise = others(client.process) if looks and one is built else 0
@@ -402,6 +423,7 @@ def main():
     a.add_argument("--forks", default="osaka,amsterdam")
     a.add_argument("--cores", default="0", help="how many a client gets, such as 16,4 for two measurements; all if 0")
     a.add_argument("--quiet", type=float, default=0, metavar="CORES", help="wait while others keep that many cores busy (Linux)")
+    a.add_argument("--cold", action="store_true", help="let the client read everything from the disk (Linux)")
     a.add_argument("--list", action="store_true")
     o = a.parse_intermixed_args()
     if o.list:
@@ -440,7 +462,7 @@ def main():
                     took = {n: [] for n, _ in programs}
                     for _ in range(o.rounds):
                         for n, program in programs:
-                            took[n].append(quiet_time_of(o.quiet, "rattle" if n == "rattle" else "ethblood", program, path, is_new, blocks[:i], built, cores))
+                            took[n].append(quiet_time_of(o.quiet, o.cold, "rattle" if n == "rattle" else "ethblood", program, path, is_new, blocks[:i], built, cores))
                     payload = built["executionPayload"]
                     text = "%-18s %-9s %6d %11d %10d %10d %5s" % (
                         name + (", lie" if "wrong" in built else ", then" if i > is_new else ""), fork, len(payload["transactions"]), int(payload["gasUsed"], 16),
