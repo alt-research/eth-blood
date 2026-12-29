@@ -388,8 +388,11 @@ With [lists of accesses](#with-lists-of-accesses-snap2), on the same chain after
 | Geth | `snap/1` | 0 | 50 s | 98 | None, 12,354 nodes healed |
 | eth-rattle | `snap/2` | 0, 0 | 72, 77 s | 145, 154 | 98 each, 8,765 and 11,804 |
 | Both | `snap/2` | 3, 6 | 41, 54 s | 95, 133 | None after the last kill, and 49, 10,363 |
+| Geth | `snap/2` | 6 | 60 s | 184 | 49, 8,811 |
+| Both, three clients at once, four times | `snap/2` | 0 to 19 | 29 to 79 s | 76 to 200 | 14 to 63, 3,922 to 18,672 |
+| Both, two and three clients at once | `snap/1` | 0 to 9 | 27 to 46 s | 73 to 124 | None, 5,848 to 14,152 nodes healed |
 
-All six had the right state. The first two ran while about 20 of the machine's 32 threads were busy, and the others while about 150 tasks wanted one, so their times can't be compared.
+All 18 clients with `snap/2` and all 6 with `snap/1` had the right state, found by reading all of it again, and none called a block invalid. For three of the 18, that is all that is known: their answers weren't compared with Geth's, which no longer had that state. The lists are those since the last kill. The machine had other work, from 20 to 150 tasks for its 32 threads, so these times can't be compared.
 
 When the fill was new, this found the lists of slots that Geth cuts short: with Geth as the only node, three of three runs stood still. In two of them it is known that this client had taken such a list for a lie. Nobody looked for the reason in the first.
 
