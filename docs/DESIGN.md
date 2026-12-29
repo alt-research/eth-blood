@@ -297,7 +297,7 @@ A block is one batch: accounts, slots, codes, nodes, its header, where the rest 
 
 The file `FORMAT` beside the database has the number of the format. `pkg/store/format.blood` reads it before anything else, and writes it into a new folder before the database is there. A folder with a higher number, or one below the oldest that the program knows, doesn't open: the client says which version it needs, and changes nothing. A folder without the file is from before there was a number. Whoever makes a change that an older program can't read raises `FORMAT`, and also `OLDEST_FORMAT` if the new program can't go on with older folders.
 
-**Format 6 opens no older folder, and doesn't convert one.** The client refuses it in words, also with `--examine on`, and leaves every file as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder ([TESTS.md](TESTS.md#folders-of-another-version)).
+**Format 6 opens no older folder, and doesn't convert one.** The client refuses it in words, also with `--examine on`, and leaves every file as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder. [TESTS.md](TESTS.md#how-long-a-new-folder-takes) says how long that takes.
 
 ### What is on the disk when
 

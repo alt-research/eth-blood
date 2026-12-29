@@ -534,6 +534,17 @@ tools/formats.py OLD NEW
 
 A client of one format makes a folder, and one of the next format gets it, and the other way round: after a kill, after an orderly end, and without a single block. Each time the second one refuses, also with `--examine on`, and says which format the folder has and which one it needs. No file has changed by then, neither in its bytes nor in its time, and the first client goes on from its head and takes the next block. All of that held on 29 December 2026, for formats 3 and 4, 4 and 5, and 5 and 6. Nothing converts an older folder ([DESIGN.md](DESIGN.md#the-database)).
 
+#### How long a new folder takes
+
+Nobody has filled a folder with a whole public network yet, so these are estimates from what was measured in parts:
+
+| Way | Measured | So a new folder takes about |
+|---|---|---|
+| Sync with the state from others (`--sync snap`, the usual way) | 25 million accounts and slots in 1 to 2 minutes, and 90 million in 5 to 7, from nodes on the same machine ([NET.md](NET.md#how-fast-a-large-state-comes)) | A test network of up to 100 million values: some minutes. Mainnet with 2.13 billion: 2 to 3 hours, if the others give 13 to 18 MB a second, and 330 GB on the disk |
+| All blocks from the first one on (`--import`, `--sync blocks`) | 26.5 ms on average for real blocks of mainnet, on 16 cores, with a small state that is in memory | At least 45 minutes for 100,000 such blocks, and 7 to 8 hours for a million. With a large state it takes longer, and with small blocks it goes faster. Only for networks that begin with Osaka or later |
+
+The older version can go on until the new one is at the head: give the new one another folder and other ports. Then stop the older one, and delete its folder.
+
 ### Whole files that come in, and ranges that go
 
 ```

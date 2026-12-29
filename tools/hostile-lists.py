@@ -7,7 +7,9 @@ FOLDER and BLOCKS come from `bigstate make` and `bigstate blocks`, with ACCOUNTS
 block. Such a list may name up to one account or slot for each 2,000 gas, whether the block looks at them or not. A block with a wrong list
 is invalid, but that shows only at its end. So for each kind of list the programs take turns on a linked copy of FOLDER that the system has
 nothing of in memory. The client gets blocks one after the other, each first with the list of that kind, which it has to refuse, and then as it is.
-The times are those of half of all blocks, of the slowest block in half of the turns, and the longest of all. The kinds are
+The times are those of half of all blocks, of the slowest block in half of the turns, and the longest of all. With more than one program, a
+line says how much longer each takes than the first one: the same block in the same turn, for half of them, and how many of them were slower.
+A program that needs another folder, since it has another format, is given as ETHBLOOD@FOLDER. The kinds are
 
     right       the block as it is
     useless     only accounts that the block doesn't look at
@@ -126,15 +128,21 @@ def main():
     for kind in os.environ.get("KINDS", " ".join(KINDS)).split():
         # For each program all blocks with this list, and all as they are, each in all turns
         seen = {p: ([[] for _ in range(BLOCKS)], [[] for _ in range(BLOCKS)]) for p in programs}
-        for _ in range(turns):
-            for p in programs:
-                for all, new in zip(seen[p], run(p, first, blocks, kind, accounts)):
+        for turn in range(turns):
+            # Each one is the first as often as the others.
+            for p in programs[turn % len(programs) :] + programs[: turn % len(programs)]:
+                program, _, folder = p.partition("@")
+                for all, new in zip(seen[p], run(program, folder or first, blocks, kind, accounts)):
                     for one, time_of in zip(all, new):
                         one.append(time_of)
         for p in programs:
             half = lambda times: statistics.median(times) * 1000
             ms = lambda all: "%5.0f ms, slowest block %5.0f, longest %5.0f" % (half(sum(all, [])), max(map(half, all)), max(sum(all, [])) * 1000) if all[0] else "-"
-            print("%-8s %-20s this list: %-50s the same blocks after that: %s, load %.1f" % (kind, os.path.basename(p), ms(seen[p][0]), ms(seen[p][1]), os.getloadavg()[0]), flush=True)
+            print("%-8s %-20s this list: %-50s the same blocks after that: %s, load %.1f" % (kind, os.path.basename(p.partition("@")[0]), ms(seen[p][0]), ms(seen[p][1]), os.getloadavg()[0]), flush=True)
+        for p in programs[1:]:
+            pairs = [[b / a for one, two in zip(seen[programs[0]][i], seen[p][i]) for a, b in zip(one, two)] for i in range(2)]
+            say = lambda them: "%+.1f %%, %d of %d slower" % ((statistics.median(them) - 1) * 100, sum(it > 1 for it in them), len(them)) if them else "-"
+            print("%-8s %-20s against the first: this list %s; the blocks after that %s" % (kind, os.path.basename(p.partition("@")[0]), say(pairs[0]), say(pairs[1])), flush=True)
 
 
 if __name__ == "__main__":
