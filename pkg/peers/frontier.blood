@@ -227,7 +227,7 @@ priv fn Desk.forget_conn(mut d: Desk, conn: u64) {
 }
 
 /// Whoever's bytes were being read when the process ended is left alone for a while. They come back one after the other, so that the next end
-/// has one name. That process has noted them itself, so this may be a lie. Then the worst is that a few nodes rest.
+/// has one name. The time gets longer only for a node that was the only one, since of several most have done nothing. That process has noted them itself, so this may be a lie. Then the worst is that a few nodes rest.
 fn Office.blame(o: Office, nodes: Vec<[u8; 64]>, now: u64) {
     o.at_desk { d =>
         for k in 0..nodes.len() {
@@ -235,7 +235,7 @@ fn Office.blame(o: Office, nodes: Vec<[u8; 64]>, now: u64) {
             let count: u64 = 1
             if d.frontier.blamed.find_index({ it => it.public == public }) is .Some(i) {
                 let old = d.frontier.blamed.remove(i) ?? return
-                if old.until + FORGET_BLAME > now { count = old.count + 1 }
+                if old.until + FORGET_BLAME > now { count = if nodes.len() == 1 { old.count + 1 } else { old.count } }
             } else if d.frontier.blamed.len() >= MOST_BLAMED { let _ = d.frontier.blamed.remove(0) ?? return }
             let time = std.num.min(FIRST_BLAME << std.num.min(count - 1, 10), LONGEST_BLAME)
             d.frontier.blamed.push(Blamed { public, count, until: now + time * (k + 1) })
@@ -308,12 +308,12 @@ fn Office.serve_there(o: Office, what: u8, b: [u8], p: Plan, life: u64) -> Vec<u
         Q_CODE => said(raw_of(net.Chain.code(apart.take_all(b)?)))
         Q_OUTSET => said(o.outset(p))
         Q_READY => {
-            o.hear_sight(apart.take_all(b)?, now)
-            o.at_desk { d => d.frontier.is_ready = true }
+            o.hear_sight(apart.take_all(b)?, now, life)
+            o.at_desk { d => if d.frontier.life == life { d.frontier.is_ready = true } }
             said(apart.Silence { })
         }
-        Q_CAME => { o.hear_came(b, mut at)?; said(apart.Silence { }) }
-        Q_GONE => { o.hear_gone(b, mut at)?; said(apart.Silence { }) }
+        Q_CAME => { o.hear_came(b, mut at, life)?; said(apart.Silence { }) }
+        Q_GONE => { o.hear_gone(b, mut at, life)?; said(apart.Silence { }) }
         Q_ANSWER => { o.hear_answer(b)?; said(apart.Silence { }) }
         Q_NO_ANSWER => {
             let number: u64 = apart.take_all(b)?
@@ -324,7 +324,7 @@ fn Office.serve_there(o: Office, what: u8, b: [u8], p: Plan, life: u64) -> Vec<u
         Q_FETCHED => { o.hear(net.News.Fetched(apart.take_all(b)?), now); said(apart.Silence { }) }
         Q_NOT_FETCHED => { o.hear_not_fetched(b, mut at, now)?; said(apart.Silence { }) }
         Q_WAY_TO => { o.hear_way(b, mut at)?; said(apart.Silence { }) }
-        Q_SIGHT => { o.hear_sight(apart.take_all(b)?, now); said(apart.Silence { }) }
+        Q_SIGHT => { o.hear_sight(apart.take_all(b)?, now, life); said(apart.Silence { }) }
         _ => fail apart.Garbled { }
     }
 }
@@ -338,12 +338,14 @@ priv fn Desk.take_open(mut d: Desk, number: u64) -> Option<Open> {
     try { .Some(d.frontier.open.remove(i)?) } catch { std.NotFound { } => .None }
 }
 
-priv fn Office.hear_came(o: Office, b: [u8], mut at: u64) fails { apart.Garbled } {
+/// `life` is the number of the process that says so, here and below. A new one may have begun since the message came.
+fn Office.hear_came(o: Office, b: [u8], mut at: u64, life: u64) fails { apart.Garbled } {
     let (conn, public): (u64, [u8; 64]) = (apart.Goes.take(b, mut at)?, apart.Goes.take(b, mut at)?)
     let (eth, snap_version): (u64, u64) = (apart.Goes.take(b, mut at)?, apart.Goes.take(b, mut at)?)
     if eth < 68 || eth > 72 || snap_version > 2 { fail apart.Garbled { } }
     let can = snap.Skill { eth, snap: snap_version }
     let is_fine = o.at_desk { d =>
+        if d.frontier.life != life { return false }
         let .Some(name) = d.frontier.name(conn) else { return false }
         // Its versions are taken once.
         if d.frontier.find(name) is .Some(_) || d.frontier.conns.len() >= MOST_CONNECTED { return false }
@@ -357,11 +359,12 @@ priv fn Office.hear_came(o: Office, b: [u8], mut at: u64) fails { apart.Garbled 
     o.ring_mail()
 }
 
-priv fn Office.hear_gone(o: Office, b: [u8], mut at: u64) needs { std.sys.Stdio } fails { apart.Garbled } {
+fn Office.hear_gone(o: Office, b: [u8], mut at: u64, life: u64) needs { std.sys.Stdio } fails { apart.Garbled } {
     let (conn, why, note): (u64, u64, str) = (apart.Goes.take(b, mut at)?, apart.Goes.take(b, mut at)?, apart.Goes.take(b, mut at)?)
     let (is_theirs, client): (bool, str) = (apart.Goes.take(b, mut at)?, apart.Goes.take(b, mut at)?)
     // One that was never ready has no name here, but it is counted.
     let name = o.at_desk { d =>
+        if d.frontier.life != life { return Option<u64>.None }
         let name = d.frontier.name(conn) ?? return Option<u64>.None
         d.frontier.conns.retain { it => it.conn != name }
         d.frontier.open.retain { it => it.conn != name }
@@ -459,7 +462,7 @@ priv fn Office.hear_way(o: Office, b: [u8], mut at: u64) fails { apart.Garbled }
 }
 
 /// How things are over there, for users and for those who look for blocks
-priv fn Office.hear_sight(o: Office, move s: Sight, now: u64) {
+fn Office.hear_sight(o: Office, move s: Sight, now: u64, life: u64) {
     let Sight { own, others, callable, number } = move s
     let nodes: Vec<rpc.OtherNode> = []
     let ranges: Vec<(u64, wire.Range)> = []
@@ -474,13 +477,16 @@ priv fn Office.hear_sight(o: Office, move s: Sight, now: u64) {
             is_inbound: it.node.is_inbound, is_static: it.node.is_static,
         })
     }
-    // Its key can't change, and the first process has said it before anybody had written to it.
+    // Its key can't change, and the first process has said it before anybody had written to it. So the first one stays.
     let own_node = rpc.OwnNode {
         public: if own.public.len() == 64 { own.public.clone() } else { [] }, name: clean(own.name), record: clean(own.record), ip: clean(own.ip), port: own.port,
         discovery: own.discovery,
     }
     o.desk.with_mutex { d =>
-        d.nodes = rpc.Nodes { own: .Some(move own_node), others: move nodes }
+        if d.frontier.life != life { return }
+        let is_other = d.nodes.own is .Some(it) && it.public != own_node.public
+        if !is_other { d.nodes.own = .Some(move own_node) }
+        d.nodes.others = move nodes
         d.frontier.callable = callable
         for (conn, range) in ranges {
             let name = d.frontier.name(conn) ?? continue
