@@ -421,6 +421,41 @@ def another_list(dice, text):
     return None if out == text else out
 
 
+def is_in_order(text):
+    """Whether the accounts, slots and parts of an access list rise, and none is there twice. EIP-7928 wants that of every list."""
+
+    def rises(them):
+        return all(a < b for a, b in zip(them, them[1:]))
+
+    def numbers(them):
+        return [int.from_bytes(it, "big") for it in them]
+
+    accounts = parts_of(raw(text))
+    for _, slots, reads, *changes in accounts:
+        written, reads = numbers(slot[0] for slot in slots), numbers(reads)
+        parts = [slot[1] for slot in slots] + changes
+        if not rises(written) or not rises(reads) or set(written) & set(reads) or not all(rises(numbers(c[0] for c in it)) for it in parts):
+            return False
+    return rises([it[0] for it in accounts])
+
+
+def no_list(dice, text):
+    """Bytes that aren't an access list at all"""
+    whole = raw(text)
+    accounts = parts_of(whole)
+    one = dice.choice(accounts)
+    way = dice.choice(["cut", "longer", "nothing", "string", "fields", "address", "zero"])
+    if way in ("cut", "longer", "nothing", "string"):
+        return hexed({"cut": whole[:-1], "longer": whole + b"\xc0", "nothing": b"", "string": b"\x80"}[way])
+    if way == "fields":
+        one.pop()
+    elif way == "address":
+        one[0] = one[0][1:]
+    else:
+        one[2] = [b"\0\1"] + one[2]
+    return hexed(rlp(accounts))
+
+
 def turned(text, dice):
     """The same bytes with one bit turned"""
     b = bytearray(raw(text))
@@ -435,7 +470,7 @@ def spoil(dice, block, parent, uncle, new_from):
     kinds = ["state", "receipts", "bloom", "gas", "limit", "fee", "time", "blob gas", "requests", "number", "withdrawal", "parent"]
     kinds += ["gone", "twice", "extra", "name", "hashes", "empty"]
     if "blockAccessList" in p:
-        kinds += ["list"] * 9
+        kinds += ["list"] * 9 + ["form"] * 2
     kind = dice.choice(kinds)
     if kind == "state":
         p["stateRoot"] = dice.choice([turned(p["stateRoot"], dice), parent["call"][0]["stateRoot"] if parent["call"] else ZERO])
@@ -479,6 +514,8 @@ def spoil(dice, block, parent, uncle, new_from):
         is_early = True
     elif kind == "list" and (other := another_list(dice, p["blockAccessList"])):
         p["blockAccessList"] = other
+    elif kind == "form":
+        p["blockAccessList"], is_early = no_list(dice, p["blockAccessList"]), True
     else:
         return None
     if is_wrong_form(call, new_from):
@@ -997,6 +1034,9 @@ class Player:
             self.count("invalid blocks that wait for their parents")
             return
         goals = [None] if b["is_early"] and b["wrong"] != "extra" else [None, parent] if b["wrong"] == "extra" or not on_sure else [parent]
+        if b["wrong"] == "list" and on_sure and not is_in_order(b["call"][0]["blockAccessList"]):
+            # Whether that is still a list, or one that can't be read, the specification leaves open.
+            goals = [None, parent]
         if status != "INVALID" or last not in goals:
             self.wrong("%s: %s on %s" % (what, answer, parent[:10]))
         self.count("invalid blocks refused")
