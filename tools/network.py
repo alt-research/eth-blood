@@ -2,7 +2,7 @@
 """A small private network of real consensus clients, each with ethblood or another execution client behind it.
 
     tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM] [--rattle PROGRAM] [--amsterdam EPOCH] [--gas-limit 60000000]
-                               [--cores 3]
+                               [--cores 3] [--early] [--find] [--name NAME]
     tools/network.py start FOLDER [NUMBER...]        # all of a node, or of all nodes
     tools/network.py stop | kill | go FOLDER NUMBER PART [--checkpoint]      # PART is el, cl or vc
     tools/network.py wipe FOLDER NUMBER PART          # stops it and deletes its data
@@ -16,7 +16,8 @@ execution client is ethblood, geth or rattle (eth-rattle's client). Behind that 
 many KB in a second it gets from other nodes at most: ethblood/lighthouse/0/snap/20. Others don't know the address of such a slow node, so it
 connects to them, through a relay in its own box. Its consensus client isn't slowed down. The network begins 45 s after `make`, with Osaka and Fulu from its
 first block, and two changes of the number of blobs in epochs 1 and 6. With --amsterdam, Amsterdam and Gloas come in that epoch, and the
-two changes are there from the first block. The genesis and the keys come from ethpandaops' tools, and the settings of the clients from
+two changes are there from the first block. With --early it begins with Cancun, as Hoodi did: Prague comes in epoch 1, and Osaka with both
+changes in epoch 3. ethblood can't run such blocks, so all nodes have to be Geth, and tools/join.py brings one that begins later. The genesis and the keys come from ethpandaops' tools, and the settings of the clients from
 their ethereum-package.
 
 Each consensus client gets up to 3 processor cores. With one, Teku and Lighthouse stay behind for minutes after a cut, since they check the
@@ -26,9 +27,13 @@ has fewer than all of them may want together.
 A consensus client with an empty folder begins with the first block, and checks the columns of all blobs since then. With --checkpoint it
 begins with the final state of another node, as most people have it, and its execution client gets the older blocks from other nodes.
 
+With --find, Geth looks for other nodes with discovery v4, only at private addresses, and node 1 is the first one that all ask. Otherwise
+each has the names of all others.
+
 It needs Docker. Every container and the network have names that begin with "ebl-", and ports are open on 127.0.0.1 only. The parts of a
 node share the network of a small container (`box`), since ethblood listens on 127.0.0.1 only. So each part can be stopped by itself.
-Node N has JSON-RPC on port 2N545, the Engine API on 2N551 and the API of its consensus client on 2N052.
+Node N has JSON-RPC on port 2N545, the Engine API on 2N551 and the API of its consensus client on 2N052. With --name, the names begin with
+that one instead, and the ports with 1.
 """
 import argparse
 import json
@@ -133,7 +138,7 @@ def docker(*args, **more):
 
 def name_of(second):
     """What the names of all containers begin with, and that of their network"""
-    return "ebl-b" if second else "ebl"
+    return {False: "ebl", True: "ebl-b"}.get(second, second)
 
 
 def me():
@@ -169,7 +174,7 @@ def cores_for_each(nodes, wanted):
     return min(wanted, have)
 
 
-def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas_limit, cores):
+def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas_limit, cores, early, find):
     cores = cores_for_each(len(nodes), cores)
     os.makedirs(folder + "/config")
     os.makedirs(folder + "/genesis")
@@ -195,6 +200,7 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas
         "BPO_1_BASE_FEE_UPDATE_FRACTION": 8346193,
         "BPO_2_BASE_FEE_UPDATE_FRACTION": 11684671,
         **({"GLOAS_FORK_EPOCH": amsterdam} if amsterdam else {}),
+        **({"ELECTRA_FORK_EPOCH": 1, "FULU_FORK_EPOCH": 3, "BPO_1_EPOCH": 3, "BPO_2_EPOCH": 3} if early else {}),
         "EL_PREMINE_ADDRS": json.dumps({a: {"balance": "1000000ETH"} for a in rich_addresses()}),
     }
     with open(folder + "/config/values.env", "w") as f:
@@ -220,7 +226,7 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas
             shutil.copy(program, folder + "/" + name)
     with open(folder + "/net.json", "w") as f:
         json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores, "second": second, "amsterdam": amsterdam,
-                   "gas_limit": gas_limit, "cores": cores}, f)
+                   "gas_limit": gas_limit, "cores": cores, "early": early, "find": find}, f)
     docker("network", "create", name_of(second) + "-net")
     print("begins in %d s" % (begin - time.time()))
 
@@ -229,13 +235,14 @@ class Network:
     def __init__(self, folder):
         self.folder = os.path.abspath(folder)
         self.scores, self.second, self.gas_limit, self.cores = False, False, 60_000_000, CORES
+        self.early = self.find = False
         self.__dict__.update(json.load(open(folder + "/net.json")))
         self.name, self.from_checkpoint = name_of(self.second), False
         self.net = self.name + "-net"
 
     def port(self, i, own):
         """The port of 127.0.0.1 for one of node i's, which are 545, 551 and 52"""
-        return (30000 if self.second else 20000) + 1000 * i + own
+        return {False: 20000, True: 30000}.get(self.second, 10000) + 1000 * i + own
 
     def ip(self, i):
         return docker("inspect", "-f", '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % self.net, "%s-%d-box" % (self.name, i))
@@ -330,11 +337,15 @@ class Network:
             ] + (["--peers", ",".join(others)] if others else [])
         if kind == "geth":
             with open("%s/%d/el/geth.toml" % (self.folder, i), "w") as f:
-                f.write("[Node.P2P]\nStaticNodes = %s\n" % json.dumps(others))
+                f.write("[Node.P2P]\nStaticNodes = %s\n" % json.dumps([] if self.find else others))
+            mode = "full" if way == "snap" or self.early else "archive"
+            finds = ["--nodiscover", "--bootnodes="]
+            if self.find:
+                finds = ["--discovery.v4", "--discovery.v5=false", "--netrestrict=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16", "--bootnodes=" + ("" if i == 1 else enode(1, self.ip(1)))]
             return kind, [
-                "--override.genesis=/net/genesis/metadata/genesis.json", "--datadir=/own/data", "--syncmode=" + ("snap" if way == "snap" else "full"), "--gcmode=" + ("full" if way == "snap" else "archive"), "--http",
-                "--http.api=admin,net,eth,web3,debug,txpool", "--authrpc.jwtsecret=/net/jwt.hex", "--nodiscover", "--config=/own/geth.toml",
-                "--nodekeyhex=%064x" % (0xEB00 + i), "--maxpeers=%d" % (0 if self.alone else 25), "--bootnodes=", "--miner.gasprice=1", "--miner.gaslimit=%d" % self.gas_limit, "--rpc.allow-unprotected-txs", "--nat=none",
+                "--override.genesis=/net/genesis/metadata/genesis.json", "--datadir=/own/data", "--syncmode=" + ("snap" if way == "snap" else "full"), "--gcmode=" + mode, "--http",
+                "--http.api=admin,net,eth,web3,debug,txpool", "--authrpc.jwtsecret=/net/jwt.hex", *finds, "--config=/own/geth.toml",
+                "--nodekeyhex=%064x" % (0xEB00 + i), "--maxpeers=%d" % (0 if self.alone else 25), "--miner.gasprice=1", "--miner.gaslimit=%d" % self.gas_limit, "--rpc.allow-unprotected-txs", "--nat=" + ("extip:" + self.ip(i) if self.find else "none"),
             ]
         if kind == "lighthouse" and part == "cl":
             ip, enrs = self.ip(i), self.enrs(i)
@@ -458,10 +469,15 @@ def main():
     p.add_argument("--checkpoint", action="store_true", help="with `go`: a new consensus client begins with the final state of another node")
     p.add_argument("--scores", action="store_true", help="Lighthouse and Teku have no fixed peers and ban others for what they find wrong with them, as they do by themselves")
     p.add_argument("--second", action="store_true", help="another name and ports 3N545, 3N551 and 3N052, so that it can run beside a first one")
+    p.add_argument("--name", help="another name, and ports 1N545, 1N551 and 1N052")
+    p.add_argument("--early", action="store_true", help="the network begins with Cancun")
+    p.add_argument("--find", action="store_true", help="Geth finds the others by discovery")
     a = p.parse_args()
+    if a.early and any(not it.startswith("geth/") for it in a.rest) and a.what == "make":
+        sys.exit("only Geth can run the first blocks of such a network")
     folder = os.path.abspath(a.folder)
     if a.what == "make":
-        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.second, a.gas_limit, a.cores)
+        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.name or a.second, a.gas_limit, a.cores, a.early, a.find)
     net = Network(folder)
     net.from_checkpoint = a.checkpoint
     if a.what == "start":

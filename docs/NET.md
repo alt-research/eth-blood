@@ -255,6 +255,42 @@ No question can say how many bytes the answer may have, only which blocks it is 
 3. Older things are read from the chain by one task at a time, one thing for each time the lock is taken. So a payload waits for at most one such read.
 4. Blocks that were fetched, and transactions from others, wait while the consensus client wants something. The signature and the proofs of blobs are checked before the lock is taken.
 
+### Blocks from before Osaka
+
+This client has the rules of Osaka and Amsterdam only. What that means in a network with an older beginning:
+
+| | What the client does |
+|---|---|
+| The first block and the forks | Reads the usual file with all forks since Homestead. From it come the hash of the first block and the fork identifiers, so other nodes know that this one is on their chain |
+| A start without other nodes, or with `--sync blocks` | Refuses with a message: it would have to run blocks that it can't |
+| The state | Comes from others, after a block of Osaka or later. If Osaka began fewer than 64 blocks ago, the client says so and waits |
+| Blocks before that state | Are never run, and nobody hears that they are valid. The client compares their hashes, transactions, withdrawals, ommers, receipts and lists of accesses with what the headers say, back from a block that the consensus client has named. So they are the right ones, of any fork |
+| Payloads of the consensus client before Osaka | Can't come, since the client starts at the head. If one came, the answer would be `SYNCING` and never `VALID` |
+| Calls and traces in old blocks | Get an error, also in later ones than Osaka if their state is gone |
+| A fork that it doesn't know | Said at the start, with its time. From then on no block counts as checked |
+
+### Joining a network that runs
+
+`tools/join.py` starts this client beside Lighthouse in containers, as a plain node without validators or keys. Lighthouse begins with the last final state of a checkpoint server, after a second server has named the same block. `networks/hoodi` has what Hoodi needs, from its official lists: the file with the first block, the first nodes and the checkpoint servers.
+
+```sh
+tools/join.py make FOLDER --network hoodi --ethblood PROGRAM --public ADDRESS
+tools/join.py start FOLDER --go-public
+tools/join.py watch FOLDER --other URL --seconds 86400
+```
+
+**Nobody has joined a public network with it yet.** Without `--go-public`, `start` only says what it would do. It was tried on private networks, [see below](#a-network-that-begins-with-cancun).
+
+- *Memory*: 15.5 GB for everything, which the system enforces: 6 for this client, 9 for Lighthouse and the rest for two helpers.
+- *Disk*: a guard in the container of each client looks at the disk every 5 seconds, and at the folder every 20. With less than 150 GB left on the disk, or more than 250 GB in the folder, it stops the client in good order, and the other guard stops the other client. If a guard can't read these numbers, it stops the client too. `start` refuses until there is room.
+- *Ports*: JSON-RPC and the API of Lighthouse are open at 127.0.0.1 only, and the Engine API only inside of the containers. Others can't call the two clients without `--open`.
+- *What `watch` looks at*, each minute: the head and its hash against another node, how old the head is, blocks called invalid, connected nodes, memory, disk, and how long `newPayload` took. Every ten minutes it compares accounts and slots with another node, with proofs if that one gives any. They are those that random blocks have touched.
+- *At the end*, `examine` reads all of the state and makes its tries anew. That finds faults in places that no block has touched since.
+
+What Hoodi would take is an estimate, from eth-rattle's sync of it and our own numbers for each value: 341 million accounts and slots have about 53 GB, and take 20 to 60 minutes if others give them fast enough.
+
+The first nodes of public networks only help to find others. Their names have port 0 for connections, as in `enode://KEY@ADDRESS:0?discport=30503`. `--bootnodes` takes these, and `--peers` doesn't. This client reads no lists of nodes from DNS (EIP-1459).
+
 ## Everything from outside is hostile
 
 All numbers are in [`limits.blood`](../pkg/net/limits.blood), each with its reason. The most important ones:
