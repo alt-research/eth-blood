@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [restart] [codes]
+    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1. For the part amsterdam it is
@@ -810,6 +810,48 @@ def steady(client):
     took.sort()
     check("%d looks at the state from %d callers while 300 blocks came, a call in %.1f ms, one of 100 in %.1f ms, at most %.1f ms" % (
         sum(asked), len(asked), *[1000 * took[len(took) * k // 100 - (k == 100)] for k in (50, 99, 100)]), not wrong and min(asked) > 20, wrong[:3])
+    reach(client, "300 blocks", 300 - 128, 0)
+
+
+def past(client):
+    """300 blocks of which only 100 have to stay, in files of 32, and those that the states need. The rest goes with its file, a moment later."""
+    client.kill()
+    shutil.rmtree(client.folder + "/data")
+    client.more = ["--test-history", "100,130,32"]
+    client.start()
+    head, at = client.first()
+    for i in range(300):
+        client.public("eth_sendRawTransaction", transaction(i, value=1))
+        head = client.make(head, at + 12 + 12 * i)["executionPayload"]["blockHash"]
+    client.choose(head, finalized=head)
+    until = time.time() + 20
+    while time.time() < until and "result" in client.public.full("eth_getBlockByNumber", hex(159), True):
+        time.sleep(0.1)
+    reach(client, "300 blocks of which 100 have to stay", 300 - 128, 160, 100)
+
+
+def reach(client, what, first_state, first_block, stay=None):
+    """Whether what eth_capabilities says is so: the oldest it names is there, and nothing long before it. The client may have a few states
+    more, since it keeps the last three or so and finds the 128 before each of them."""
+    said = client.public("eth_capabilities")
+    head = client.public("eth_getBlockByNumber", "latest", False)
+    states = {"disabled": False, "oldestBlock": hex(first_state), "deleteStrategy": {"type": "window", "retentionBlocks": hex(129)}}
+    blocks = {"disabled": False, "oldestBlock": hex(first_block)}
+    if stay:
+        blocks["deleteStrategy"] = {"type": "window", "retentionBlocks": hex(stay)}
+    elif "deleteStrategy" in said["blocks"]:
+        # As few as the protocol allows, 33,024 epochs
+        blocks["deleteStrategy"] = {"type": "window", "retentionBlocks": hex(33024 * 32)}
+    want = {"head": {"number": head["number"], "hash": head["hash"]}, "state": states, "stateproofs": states} | dict.fromkeys(("tx", "logs", "receipts", "blocks"), blocks)
+    check("eth_capabilities after %s" % what, said == want, said)
+    has = lambda method, *params: client.public.full(method, *params).get("result") is not None
+    for n in (first_state, first_state - 10):
+        there = [has("eth_getBalance", ME, hex(n)), has("eth_getProof", ME, [], hex(n)), has("eth_call", {"to": TO}, hex(n))]
+        check("  the state of block %d is%s there" % (n, "" if n == first_state else "n't"), there == [n == first_state] * 3, there)
+    for n in (first_block, first_block - 1):
+        if n > 0:
+            there = [has("eth_getBlockByNumber", hex(n), True), has("eth_getBlockReceipts", hex(n)), has("eth_getLogs", {"fromBlock": hex(n), "toBlock": hex(n)})]
+            check("  block %d is%s there" % (n, "" if n == first_block else "n't"), there == [n == first_block] * 3, there)
 
 
 def restart(client):
@@ -953,7 +995,7 @@ def signers(client):
         other.kill()
 
 
-PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, restart, codes)}
+PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes)}
 
 
 def main():

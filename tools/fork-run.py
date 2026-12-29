@@ -90,7 +90,7 @@ class Run(long_run.Run):
     # What happens around the fork
 
     def make_first(self, node):
-        """Lets only this node propose until it has made the first block of the fork."""
+        """Lets only this node propose until it has made the first block of the fork. Teku holds its validators itself, so it can't be kept from it."""
         slots = []
         for epoch in (self.first_slot // 32, self.first_slot // 32 + 1):
             try:
@@ -101,12 +101,14 @@ class Run(long_run.Run):
                 break
         first = min(slots)
         self.say("node %d proposes first in slot %d, %d after the fork" % (node, first, first - self.first_slot))
-        others = ["%s-%d-vc" % (self.name, i) for i in set(self.whose) - {node}]
+        others = ["%s-%d-vc" % (self.name, i) for i in set(self.whose) - {node} if not self.kinds[i - 1].endswith("/teku")]
         if first > self.first_slot:
             self.until(self.fork - 0.3)
-            subprocess.run(["docker", "pause", *others], capture_output=True, check=True)
-            self.until(self.begin + first * self.slot - 0.3)
-            subprocess.run(["docker", "unpause", *others], capture_output=True, check=True)
+            try:
+                subprocess.run(["docker", "pause", *others], capture_output=True, check=True)
+                self.until(self.begin + first * self.slot - 0.3)
+            finally:
+                subprocess.run(["docker", "unpause", *others], capture_output=True)
 
     def cut_off(self, node):
         self.until(self.fork - 2 * self.slot)

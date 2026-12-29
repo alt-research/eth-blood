@@ -35,7 +35,7 @@ Each version takes only the forks that the specification gives it, and answers -
 
 Public port, without a token:
 
-- `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `chainId`, `config`, `createAccessList`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionCount`, `getTransactionReceipt`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `simulateV1`, `syncing`
+- `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `capabilities`, `chainId`, `config`, `createAccessList`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionCount`, `getTransactionReceipt`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `simulateV1`, `syncing`
 - `net_`: `listening`, `peerCount`, `version`
 - `web3_`: `clientVersion`, `sha3`
 - `txpool_`: `content`, `contentFrom`, `status`
@@ -50,9 +50,11 @@ The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 - Calls, estimates, access lists, simulated blocks and traces follow the rules of the block that they name, see [Messages in Amsterdam](#messages-in-amsterdam).
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
-Not there: `eth_capabilities`, filters and subscriptions, `txpool_inspect`, `testing_*`, WebSocket.
+Not there: filters and subscriptions, `txpool_inspect`, `testing_*`, WebSocket.
 
 `eth_config` (EIP-7910) is there so that operators can compare clients before a fork. Its answer comes from what the client runs with: the addresses are the constants that blocks are run with, a test compares the list of precompiled contracts with the EVM's, and the name of a fork is computed from the first block. It showed a mistake at once: the client took the deposits of any network from the main network's deposit contract, whatever `depositContractAddress` said. On a network with another one, it would have called the first block with a deposit invalid. The address comes from the genesis file now. If the file names none, it is the main network's.
+
+`eth_capabilities` says how far back this client can answer, for somebody who has several nodes and wants to ask the right one. Blocks, transactions, receipts and logs go back as far as `--history` leaves them, or to the block after which a state sync began. `retentionBlocks` is what stays at least, so `oldestBlock` can be further back. States and proofs go back 128 blocks before the head, and a few more until the client starts again. `tools/drive.py past` asks for the oldest block and state that it names, and for some before them.
 
 `txpool_content` has an end at 64 MiB, since what waits can be 128 MB, and twice that as text. Then it is an error, and `txpool_contentFrom` still answers for each account.
 
@@ -299,7 +301,7 @@ tools/beside-geth.py ./ethblood --seed 1 --blocks 40 --questions 300  # with Doc
 - The packages' own tests have round trips of headers, blocks and hex over random values, wrong requests of each kind, and 6,000 random requests over all methods, which may fail only with the codes that the specifications have.
 - `enginetest` sends the official tests through the handlers as JSON, with the database on files in memory. After each test it compares the accounts and slots with the expected state, by `eth_getProof`, and checks the proofs against the state root. `--all` says why a test was skipped.
 - `--examples` compares each answer with the one in execution-apis. The example chain begins before Osaka, and this client can't run those blocks. So Ethereum's specification in Python runs them first (`example_states.py`), and the client gets the changed accounts of each block, whose roots it checks.
-- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, reads while a block with 50 million gas is built and imported, and kills the client with SIGKILL.
+- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, asks for old blocks and states, reads while a block with 50 million gas is built and imported, and kills the client with SIGKILL.
 
 `tools/network.py` and `tools/traffic.py` are for a network with real consensus clients, see below. [STATUS.md](STATUS.md) has the results.
 
