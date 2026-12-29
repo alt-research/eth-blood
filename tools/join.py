@@ -14,7 +14,7 @@
 private network is one of tools/network.py in NETFOLDER, and the node joins that one's network of containers.
 
 Everything runs in containers of Docker, whose names begin with --name. Limits, all of them options of `make`:
-- Memory: --memory-el and --memory-cl, 6 and 9 GB, and 0.5 GB for two small helpers. More is never taken: the system ends a client that wants it.
+- Memory: --memory-el and --memory-cl, 6 and 9 GB, and 0.5 GB for two small helpers. A GB is 10^9 bytes, so all of it is 15.5 GB. More is never taken: the system ends a client that wants it.
 - Disk: each client has a guard in its own container, which looks at the disk every 5 seconds and at the folder every 20. It stops the client in good order when less than
   --keep-free GB (150) of the disk are left, or when the folder has more than --most-disk GB (250). The guard of the other client then stops
   that one too. If a guard can't read these numbers, it stops the client as well. `start` refuses until there is room again.
@@ -54,6 +54,13 @@ sys.path.insert(0, HERE)
 from network import IMAGES, RELAY, docker, me  # noqa: E402
 
 GB = 10**9
+# What each of the two helpers may have. Docker counts its "m" and "g" in powers of two, so every limit is given in bytes.
+HELPER = GB // 4
+
+
+def memory(most):
+    return ["--memory", str(most), "--memory-swap", str(most)]
+
 
 # Starts a client, and stops it when the disk gets short. Bytes that have to stay free, bytes that the folder may have, seconds between two looks
 GUARD = r"""
@@ -240,7 +247,7 @@ class Node:
                 ports += ["-p", "%d:%d/tcp" % (port, port), "-p", "%d:%d/udp" % (port, port)]
         relay = RELAY.replace("(8545, 8551)", "(8545, 5052)")
         assert relay != RELAY
-        docker("run", "-d", "--name", self.full("box"), "--network", net, "--cpus", "0.5", "--memory", "256m", "--memory-swap", "256m", "--user", me(), "--log-opt", "max-size=5m",
+        docker("run", "-d", "--name", self.full("box"), "--network", net, "--cpus", "0.5", *memory(HELPER), "--user", me(), "--log-opt", "max-size=5m",
                *ports, IMAGES["box"], "python3", "-c", relay)
 
     def ip(self):
@@ -316,8 +323,8 @@ class Node:
         if it:
             self.keep_log(part)
             docker("rm", self.full(part))
-        docker("run", "-d", "--name", self.full(part), "--network", "container:" + self.full("box"), "--user", me(), "--cpus", "%g" % limits[0], "--memory", "%dm" % (1000 * limits[1]),
-               "--memory-swap", "%dm" % (1000 * limits[1]), "--cpu-shares", "256", "--stop-timeout", "150", "-e", "HOME=/all/" + part, "-v", self.folder + ":/all", "--log-opt", "max-size=50m",
+        docker("run", "-d", "--name", self.full(part), "--network", "container:" + self.full("box"), "--user", me(), "--cpus", "%g" % limits[0], *memory(int(limits[1] * GB)),
+               "--cpu-shares", "256", "--stop-timeout", "150", "-e", "HOME=/all/" + part, "-v", self.folder + ":/all", "--log-opt", "max-size=50m",
                "--log-opt", "max-file=3", IMAGES[{"el": "ethblood", "cl": "lighthouse"}[part]], "bash", "-c", GUARD, "guard", str(self.keep_free), str(self.most_disk), str(self.guard_every), *command)
 
     def keep_log(self, part):
@@ -332,7 +339,7 @@ class Node:
             return
         if it:
             docker("rm", self.full("calls"))
-        docker("run", "-d", "--name", self.full("calls"), "--network", "container:" + self.full("box"), "--cpus", "0.5", "--memory", "256m", "--memory-swap", "256m", "--log-opt", "max-size=20m",
+        docker("run", "-d", "--name", self.full("calls"), "--network", "container:" + self.full("box"), "--cpus", "0.5", *memory(HELPER), "--log-opt", "max-size=20m",
                "-v", HERE + "/engine-calls.py:/calls.py:ro", IMAGES["box"], "python3", "/calls.py")
 
     def up(self, parts, may_go_public):
@@ -369,7 +376,7 @@ class Node:
     def examine(self):
         if (self.state("el") or {}).get("runs"):
             sys.exit("stop ethblood first")
-        done = subprocess.run(["docker", "run", "--rm", "--name", self.full("look"), "--network", "none", "--user", me(), "--cpus", "%g" % self.cores_el, "--memory", "%dm" % (1000 * self.memory_el),
+        done = subprocess.run(["docker", "run", "--rm", "--name", self.full("look"), "--network", "none", "--user", me(), "--cpus", "%g" % self.cores_el, *memory(int(self.memory_el * GB)),
                                "-v", self.folder + ":/all", IMAGES["ethblood"], "/all/ethblood", "--genesis", "/all/genesis.json", "--folder", "/all/el/data", "--jwt-secret", "/all/jwt.hex", "--examine", "on"])
         return done.returncode
 

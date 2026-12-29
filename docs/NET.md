@@ -290,7 +290,7 @@ tools/join.py watch FOLDER --other URL --seconds 86400
 
 Without `--go-public`, `start` only says what it would do. It was tried on private networks first, [see below](#a-network-that-begins-with-cancun), and then on [Hoodi](#hoodi).
 
-- *Memory*: 15.5 GB for everything, which the system enforces: 6 for this client, 9 for Lighthouse and the rest for two helpers.
+- *Memory*: 15.5 GB for everything, at 10^9 bytes each, which the system enforces: 6 for this client, 9 for Lighthouse and the rest for two helpers.
 - *Disk*: a guard in the container of each client looks at the disk every 5 seconds, and at the folder every 20. With less than 150 GB left on the disk, or more than 250 GB in the folder, it stops the client in good order, and the other guard stops the other client. If a guard can't read these numbers, it stops the client too. `start` refuses until there is room.
 - *Ports*: JSON-RPC and the API of Lighthouse are open at 127.0.0.1 only, and the Engine API only inside of the containers. Others can't call the two clients without `--open`.
 - *What `watch` looks at*, each minute: the head and its hash against another node, how old the head is, blocks called invalid, connected nodes, memory, disk, and how long `newPayload` took. Every ten minutes it compares accounts and slots with another node, with proofs if that one gives any. They are those that random blocks have touched. With `--strangers` for a server of somebody else, that is 25 accounts every half hour and the head every 5 minutes, and nothing any more once the server has said that it is too much.
@@ -300,16 +300,27 @@ The first nodes of public networks only help to find others. Their names have po
 
 ### Hoodi
 
-The first public network, on 29 December 2026, with one machine that others can't call, beside Lighthouse 9.0.0. The disk was empty at the start.
+The first public network, on 29 December 2026, on one machine that others can't call, beside Lighthouse 9.0.0, one run after the other. Both began with an empty folder. The times are UTC.
 
-| | From (UTC) | Took |
+| | An earlier version | v0.1.0 |
 |---|---|---|
-| The state for the first time: about 58 million accounts, 284 million slots and 5.1 million codes, 155,000 accounts and slots a second | 13:46 | 36 min 40 s |
-| The changes of 196 blocks put in with their lists of accesses, and all of the state read once more | 14:23 | 8 min |
-| The 120 blocks since then. After that it was at the head | 14:31 | Less than 30 s |
-| 459,000 older blocks with their receipts, while it followed the head | 14:31 | 11 min 26 s |
+| The state for the first time: about 58 million accounts, 284 million slots and 5.1 million codes | From 13:46 on, 36 min 40 s, or 155,000 accounts and slots a second | From 16:54 on, 36 min 27 s |
+| The changes of the blocks since then, put in with their lists of accesses, and all of the state read once more | 196 blocks, 8 min | 313 blocks, 6 min |
+| The blocks after that, until it was at the head | 120 blocks, less than 30 s | 21 s |
+| 459,000 and 458,000 older blocks with their receipts, while it followed the head | 11 min 26 s | 11 min 25 s |
+| From the start of Lighthouse to the head | 45 min | 47 min |
 
-All of it has 65 GB on the disk, of which 3.8 GB are old blocks. The client's own memory was 1.6 GB at most. While old blocks came in, `newPayload` took 28 to 37 ms at the median of each minute, and 94 ms at most.
+All of it has 65 GB on the disk, of which 3.8 GB are old blocks. The client's own memory was 1.6 GB at most during the sync, and 0.1 to 0.3 GB after a restart.
+
+What v0.1.0 did at the head:
+
+- *Restart*: it ended 0.6 seconds after SIGTERM and gave its first answer 1.5 seconds after the start, with the same block at the head. After a SIGKILL that was 0.8 seconds. It followed new blocks both times.
+- *Against a public server*, which was asked little: 25 accounts with the roots of all their slots after the sync, and again after the SIGKILL, with 18 slots and their proofs. All were the same. 510 blocks each time, some of them the oldest ones, were linked and had all of their receipts, and 7 hashes were the server's.
+- *`newPayload`* in the first 58 minutes, 296 calls: 21 ms at the median of the minutes' medians. The longest was 78 ms, until another program began to read 65 GB from the same disk for 41 minutes. In that time four minutes had one of 169 to 485 ms. Blocks had 180 to 200 million gas then, and few of the client's files were in memory after the restarts. That the disk was the reason is likely, but not proven.
+- *A folder of the version before*, format 6 with 65 GB: v0.1.0 changed it to format 7 and read everything in it with `--examine on`. All was right. That took 41 minutes with 3 cores and 117 MB of its own memory, without a network.
+- *Nothing wrong* in the logs of both clients: no block was called invalid. Ten times a node said that this one had broken the rules. That was most likely ethrex, which has no room and says so in packed form before anybody has agreed to that. On one machine, ethrex gave the same line.
+
+What both runs have shown:
 
 - *Other nodes are the limit.* 2 to 9 were connected, all of them Geth. Of 891 connections that ended in the first 21 minutes, 504 did with "too many peers", and at 157 addresses nobody answered. Some nodes that still take calls are stuck at an old block themselves, and have nearly nothing to give.
 - *It stood still at first.* The way down from a new head was asked for in several questions, from each node in turn, and one answer with nothing threw away all that had come. With a head that was 84 blocks further and one such node among three, it never got there. Now only as many empty answers in a row as there are nodes mean that nobody has it.
