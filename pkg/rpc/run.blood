@@ -65,10 +65,16 @@ pub struct Refused {
 /// The number of the error for a message that can't even pay for its own bytes
 const TOO_LITTLE_GAS: i32 = -38013
 
-/// How much gas a call may use if it says nothing, and at most
+/// How much gas a call may use if it says nothing, and at most. Since Amsterdam, this is without the gas for new state.
 pub const CALL_GAS: u64 = 50_000_000
+/// How much a call may have in all since Amsterdam. New state costs a client less work than its gas says, and the longest contract
+/// takes 100.3 million.
+priv const CALL_GAS_WITH_STATE: u64 = 200_000_000
 /// How much gas a transaction may have (EIP-7825)
 pub const TRANSACTION_GAS: u64 = 0x100_0000
+
+/// How much gas a call may have in this fork
+pub fn most_call_gas(fork: evm.Fork) -> u64 { if fork == .Osaka { CALL_GAS } else { CALL_GAS_WITH_STATE } }
 
 /// What contracts read of a block. `hashes` are those of the blocks before it, the parent's first.
 pub fn env_of(network: Network, h: Header, move hashes: Vec<uint.U256>) -> evm.Env {
@@ -88,8 +94,8 @@ pub struct Manner {
     pub is_strict: bool = false
     /// Contracts read the block's prices, even if the message pays nothing.
     pub is_in_block: bool = false
-    /// Since Amsterdam, only the gas beyond what a transaction may use for anything else is for new state. Otherwise it is all for both.
-    pub is_limited: bool = false
+    /// Since Amsterdam, how much of its gas is for anything. The rest is for new state only.
+    pub work: u64 = CALL_GAS
 }
 
 /// What a message pays for its gas
@@ -192,7 +198,6 @@ pub fn run_call(
     if have.lt(want) {
         fail Refused { why: "insufficient funds for gas * price + value: address $who have $have want $want", code: -38014 }
     }
-    let is_limited = how.is_limited && env.fork != .Osaka
     let tx = evm.Transaction {
         sender: c.from, nonce, gas, to: c.to, value: c.value, input: c.input.clone(), max_fee: price.each, max_tip: price.tip,
         chain_id: .None, access_list: c.access_list.clone(),
@@ -202,7 +207,7 @@ pub fn run_call(
     let (base, floor) = evm.base_costs(tx, env.fork)
     if gas < base { fail Refused { why: "intrinsic gas too low: have $gas, want $base", code: TOO_LITTLE_GAS } }
     if gas < floor { fail Refused { why: "insufficient gas for floor data gas cost: have $gas, want $floor" } }
-    if is_limited && std.num.max(base, floor) > TRANSACTION_GAS {
+    if env.fork != .Osaka && std.num.max(base, floor) > how.work {
         fail Refused { why: "insufficient gas for floor data gas cost: intrinsic cost $base, floor: $floor" }
     }
 
@@ -210,7 +215,7 @@ pub fn run_call(
     // Somebody may set a price for blobs above what the message pays at most. Then it pays all that it has.
     let cost = price.each.saturating_mul(units).saturating_add(env.blob_base_fee.saturating_mul(blob_gas))
     if have.lt(cost) { w.set_balance(sender, cost) }
-    let limit = if is_limited { TRANSACTION_GAS } else { std.u64.MAX }
+    let limit = if env.fork == .Osaka { std.u64.MAX } else { how.work }
     let it = m.run_on(mut codes, mut env, mut w, tx, evm.Terms { price: price.each, tip: price.tip, limit }, read)?
     let is_reverted = it.fault == .Some(.Reverted)
     Outcome {
@@ -239,7 +244,7 @@ pub fn estimate_gas(
     let most = env.gas_limit
     if c.gas is .Some(gas) && gas >= 21000 { most = gas }
     // Since Amsterdam, a transaction may have more. What is over this is for new state then.
-    most = std.num.min(most, if env.fork == .Osaka { TRANSACTION_GAS } else { CALL_GAS })
+    most = std.num.min(most, if env.fork == .Osaka { TRANSACTION_GAS } else { most_call_gas(env.fork) })
     let can_pay = payable(balance, c, c.gas_price ?? c.max_fee ?? uint.U256.ZERO)?
     if can_pay < most { most = can_pay }
 

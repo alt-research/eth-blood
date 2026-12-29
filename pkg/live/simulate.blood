@@ -134,7 +134,7 @@ fn simulate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis
             // The hashes of the blocks before, the last one's first
             let hashes = g.env.block_hashes.clone()
             let out: Vec<rpc.TriedBlock> = []
-            let left = rpc.CALL_GAS
+            let left = Left { used: 0, work: rpc.CALL_GAS }
             for it in plan.blocks {
                 hashes = shifted(hashes, parent_hash)
                 if it.change.difficulty is .Some(_) {
@@ -156,10 +156,14 @@ fn simulate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis
     }
 }
 
-/// `left` is how much gas the calls of this request may still use.
+/// How much gas the calls of a request have used in all, and how much they may still use for anything but new state
+@derive(Copy)
+priv struct Left { used: u64, work: u64 }
+
+/// `left` is what the calls of this request may still use.
 priv fn Ground.try_block(
     mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, mut named: std.Map<uint.U256, bool>, b: Basis, it: rpc.Planned, mut h: rpc.Header,
-    hashes: Vec<uint.U256>, plan: rpc.Plan, mut left: u64,
+    hashes: Vec<uint.U256>, plan: rpc.Plan, mut left: Left,
 ) -> rpc.TriedBlock needs { std.sys.Fs, evm.Curves } fails { store.Broken, store.NoState, rpc.Unavailable, rpc.Refused } {
     // Precompiled contracts move for one block.
     g.moved = std.Map.new()
@@ -201,11 +205,14 @@ priv fn Ground.try_block(
             if !plan.is_strict && nonce_now == std.u64.MAX {
                 fail rpc.Refused { why: "nonce has max value: address ${rpc.cased(c.from)}, nonce: $nonce_now", is_early: true }
             }
-            let is_capped = gas > left
-            if is_capped { gas = left }
+            // Together, the calls get as much as one alone (`eth_call`). Those that name no gas share 50 million in each fork, as
+            // the examples of execution-apis have it.
+            let rest = (if c.gas is .None { rpc.CALL_GAS } else { rpc.most_call_gas(g.env.fork) }).saturating_sub(left.used)
+            let is_capped = gas > rest
+            if is_capped { gas = rest }
             let bytes = rpc.unsigned(c, b.network.chain_id, nonce, gas)
             let kind: u8 = if bytes[0] >= 0xc0 { 0 } else { bytes[0] }
-            let how = rpc.Manner { is_strict: plan.is_strict, is_in_block: true, is_limited: plan.is_strict }
+            let how = rpc.Manner { is_strict: plan.is_strict, is_in_block: true, work: if plan.is_strict { std.num.min(rpc.TRANSACTION_GAS, left.work) } else { left.work } }
             let has_empty = false
             for address in named.keys() { has_empty = has_empty || g.world.is_empty(g.world.find(address)) }
             // Since Amsterdam, each transfer leaves a log by itself.
@@ -215,8 +222,9 @@ priv fn Ground.try_block(
             g.world.settle()
             let logs = g.world.take_logs()
             run.next(mut g.world, g.codes)
-            if outcome.gas_used > left { fail rpc.Refused { why: "RPC gas cap exhausted: need ${outcome.gas_used}, remaining $left", code: -32000 } }
-            left -= outcome.gas_used
+            if outcome.gas_used > rest { fail rpc.Refused { why: "RPC gas cap exhausted: need ${outcome.gas_used}, remaining $rest", code: -32000 } }
+            left.used += outcome.gas_used
+            left.work = left.work.saturating_sub(outcome.gas_used.saturating_sub(outcome.state_gas))
             spent += outcome.block_gas
             spent_on_state += outcome.state_gas
             let shown = logs.clone()

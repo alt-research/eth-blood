@@ -13,14 +13,19 @@ priv fn genesis_of_two() -> str {
         ("a6", "4b5f5260205ff3"),
     ] { all.push("\"${"0".repeat(38)}$address\":{\"balance\":\"0x0\",\"nonce\":\"0x1\",\"code\":\"0x$code\"},") }
     all.push("\"${"0".repeat(38)}b1\":{\"balance\":\"0xde0b6b3a7640000\"},\"${"0".repeat(38)}b2\":{\"balance\":\"0x1\"},\"${"0".repeat(39)}4\":{\"balance\":\"0x9\"},")
+    // The system's contracts for those who build blocks (EIP-8282), without which no block of Amsterdam is right
+    for address in ["0000bff46984e3725691fa540a8c7589300d8282", "000064d678505ad48f8ccb093bc65613800e8282"] {
+        all.push("\"$address\":{\"balance\":\"0x0\",\"nonce\":\"0x1\",\"code\":\"0x00\"},")
+    }
     let later = "\"amsterdam\":{\"target\":14,\"max\":21,\"baseFeeUpdateFraction\":11684671},"
     stop_genesis().replace("\"alloc\":{", "\"alloc\":{$all").replace("\"osakaTime\":0", "\"osakaTime\":0,\"amsterdamTime\":1000")
         .replace("\"blobSchedule\":{", "\"blobSchedule\":{$later")
 }
 
 /// What the messages below come to. The 183,600 gas for a new account and the 97,920 for a new slot are for new state. A call that nobody has
-/// signed has all its gas for everything. What is signed has 16,777,216 for the rest, and so an estimate may be higher than that.
-const SAID: [str; 26] = [
+/// signed has 50 million for everything, and 150 million more for new state. What is signed has 16,777,216 for the rest, and so an estimate
+/// may be higher than that. The longest contract, with 65,536 bytes, takes 1,530 for each byte.
+const SAID: [str; 35] = [
     "at 999",
     "gas 49978998", "gas 49978998",
     "two slots 65409, of that for state 0, in the block 65409",
@@ -31,8 +36,13 @@ const SAID: [str; 26] = [
     "gas 49984998", "gas 16762214",
     "two slots 235249, of that for state 195840, in the block 39409",
     "SLOTNUM: true, ${Option<evm.Fault>.None}",
-    "1 slots: 126277", "200 slots: 22201518", "400 slots: 44386616", "800 slots: ${Option<evm.Fault>.Some(.OutOfGas)} with 50000000",
+    "1 slots: 126277", "200 slots: 22201518", "400 slots: 44386616", "800 slots: ${Option<evm.Fault>.Some(.OutOfGas)} with 60000000",
     "ether to somebody: 21000", "ether to nobody: 207391",
+    "the longest contract",
+    "101303204", "true, 100504383 of 200000000, of that for state 100453680", "true, 100504383 of 200000000, of that for state 100453680",
+    "true, 100504383",
+    "${Option<evm.Fault>.Some(.CodeTooLong { size: 65537, most: 65536 })} with 150000000", "false, 50000000 of 200000000, of that for state 0",
+    "false, 16777216 of 200000000, of that for state 0", "false, 50000000",
     "in blocks", "nothing, 7", "nothing, 7", "49978858, 7",
 ]
 
@@ -78,6 +88,30 @@ priv fn both_forks(head: uint.U256) -> str needs { rpc.Runner } fails { rpc.Unav
     std.text.join(lines, "\n")
 }
 
+/// The longest contract that there can be since Amsterdam, in a block that has room for it: tried in each way that a caller has
+priv fn longest(head: uint.U256) -> str needs { rpc.Runner } fails { rpc.Unavailable, rpc.Refused } {
+    let lines: Vec<str> = []
+    // PUSH3 65536, PUSH0, RETURN, and with one byte more
+    for last in [0u8, 1] {
+        let c = a_call(0)
+        c.to = .None
+        c.input = [0x62, 1, 0, last, 0x5f, 0xf3]
+        let over = at_time(1000)
+        over.block.gas_limit = .Some(150_000_000)
+        lines.push(match rpc.Runner.estimate(head, c, over, rpc.PATIENT)? { .Gas { gas } => "$gas", .Fails { outcome, most } => "${outcome.fault} with $most" })
+        for is_limited in [false, true] {
+            let ran = rpc.Runner.run(rpc.Point { block: head }, c, over, rpc.Wish { is_limited }, rpc.PATIENT)?
+            lines.push("${ran.outcome.is_ok}, ${ran.outcome.gas_used} of ${ran.gas}, of that for state ${ran.outcome.state_gas}")
+        }
+        let change = rpc.BlockChange { time: .Some(1000), gas_limit: .Some(150_000_000) }
+        c.gas = .Some(140_000_000)
+        let plan = rpc.Plan { blocks: [rpc.Planned { change, accounts: [], calls: [c.clone()] }], shows_transfers: false, is_strict: false }
+        let out = rpc.Runner.simulate(head, plan, rpc.PATIENT)?
+        lines.push("${out[0].calls[0].outcome.is_ok}, ${out[0].calls[0].outcome.gas_used}")
+    }
+    std.text.join(lines, "\n")
+}
+
 /// What was wrong once: an account that somebody gives a slot and nothing else, and that the next block looks at. So it is gone, with its slot.
 /// And a precompiled contract with a code that names another one. It is itself again in the block after that.
 priv fn in_blocks(head: uint.U256) -> str needs { rpc.Runner } {
@@ -115,7 +149,7 @@ test "messages in Osaka and in Amsterdam" {
         let board = std.sync.Shared.new(rpc.Board.new(2))
         let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
         let said = provide { evm.NoCurves } { provide { NodeRunner(front, states, board) } {
-            try { "${both_forks(head)?}\nin blocks\n${in_blocks(head)}" } catch { rpc.Unavailable { why } | rpc.Refused { why, .. } => why.clone() }
+            try { "${both_forks(head)?}\nthe longest contract\n${longest(head)?}\nin blocks\n${in_blocks(head)}" } catch { rpc.Unavailable { why } | rpc.Refused { why, .. } => why.clone() }
         } }
         std.sync.Shared.release(move board)
         std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
