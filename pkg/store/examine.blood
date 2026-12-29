@@ -7,52 +7,80 @@ priv fn word_at(bytes: [u8], from: u64) -> uint.U256 {
     uint.U256.from_be_bytes(word)
 }
 
-/// A trie of these leaves, made anew. It says which nodes there are, and what the root is.
-priv fn whole_trie(leaves: Vec<(uint.U256, Vec<u8>)>) -> (uint.U256, Vec<mpt.Written>) fails { mpt.Missing } {
-    let trie = mpt.Trie.new(mpt.EMPTY_ROOT)
-    for (key, value) in leaves {
-        // Nothing can be missing in a trie that began empty.
-        trie.set(key, value.clone())?
-    }
-    let root = trie.seal()
-    (root, trie.take_written())
+/// How many accounts or slots are in memory at once
+priv const LEAVES_AT_ONCE: u64 = 4096
+
+/// A trie that is made anew from its leaves, which come in order, and compared with what the database has
+priv struct Anew { owner: Option<uint.U256>, trie: mpt.Builder, nodes: u64, leaves: u64, is_wrong: bool }
+
+priv fn Anew.new(owner: Option<uint.U256>) -> Anew { Anew { owner, trie: mpt.Builder.new(), nodes: 0, leaves: 0, is_wrong: false } }
+
+priv fn Anew.add(mut a: Anew, s: Store, key: uint.U256, value: Vec<u8>) needs { std.sys.Fs } fails { kv.Error } {
+    a.trie.add(key, value, false)
+    a.leaves += 1
+    a.compare(s)?
 }
 
-/// Compares everything that belongs to the state. Gives what is wrong, or nothing if all is right. It takes as much memory
-/// as the whole state, so it is for tests and small networks.
+/// Compares the nodes that are finished. If a leaf is wrong, so are the nodes above it, and then the root says more.
+priv fn Anew.compare(mut a: Anew, s: Store) needs { std.sys.Fs } fails { kv.Error } {
+    for node in a.trie.done {
+        a.nodes += 1
+        if a.is_wrong { continue }
+        let has = s.db.get(node_key(a.owner, node.place))? ?? []
+        a.is_wrong = !std.slice.eq(has, node.bytes)
+    }
+    a.trie.done.clear()
+}
+
+priv fn Anew.finish(mut a: Anew, s: Store) -> uint.U256 needs { std.sys.Fs } fails { kv.Error } {
+    let root = a.trie.finish()
+    a.compare(s)?
+    root
+}
+
+/// Some leaves of a table from the key `from` on, and where the next ones begin
+priv fn Store.some_leaves(s: Store, from: Vec<u8>, to: Vec<u8>) -> (Vec<(uint.U256, Vec<u8>)>, Option<Vec<u8>>) needs { std.sys.Fs } fails { kv.Error } {
+    let out: Vec<(uint.U256, Vec<u8>)> = []
+    let next = s.db.rows(from, to) { key, value => out.push((word_at(key, key.len - 32), std.slice.to_vec(value))); out.len() < LEAVES_AT_ONCE }?
+    (out, next)
+}
+
+/// Compares everything that belongs to the state. Gives what is wrong, or nothing if all is right. It goes through the state in order, so it
+/// needs little memory however large the state is, but each node takes a lookup.
 pub fn Store.examine(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
-    let accounts: Vec<(uint.U256, Vec<u8>)> = []
-    s.db.each([0x61]) { key, value =>
-        accounts.push((word_at(key, 1), std.slice.to_vec(value)))
-    }?
+    // Lookups pass over some pages of the filters and the indices, so these come first, all of them.
+    s.db.check_ends()?
+    let top = Anew.new(.None)
     let nodes: u64 = 0
     let slots: u64 = 0
-    for (key, bytes) in accounts {
-        let record = try { state.read_record(bytes)? } catch { evm.NotRlp { } => return .Some("an account's bytes") }
-        let own: Vec<(uint.U256, Vec<u8>)> = []
-        s.db.each(word_key(0x73, key)) { place, value =>
-            own.push((word_at(place, 33), std.slice.to_vec(value)))
-        }?
-        slots += own.len()
-        let (root, written) = try { whole_trie(own)? } catch { _ => return .Some("a new trie") }
-        if root != record.root { return .Some("the root of an account's slots") }
-        nodes += written.len()
-        for node in written {
-            let has = s.db.get(node_key(.Some(key), node.place))? ?? []
-            if !std.slice.eq(has, node.bytes) { return .Some("a node of an account's slots") }
-        }
-        if record.code != state.NO_CODE {
-            let code = s.db.get(code_key(record.code))? ?? []
-            if evm.keccak(code) != record.code { return .Some("a code") }
+    let next: Option<Vec<u8>> = .Some([0x61])
+    while next is .Some(from) {
+        let (accounts, after) = s.some_leaves(from.clone(), [0x62])?
+        next = after
+        for (key, bytes) in accounts {
+            let record = try { state.read_record(bytes)? } catch { evm.NotRlp { } => return .Some("an account's bytes") }
+            let own = Anew.new(.Some(key))
+            let first = word_key(0x73, key)
+            let next_slot: Option<Vec<u8>> = .Some(first.clone())
+            while next_slot is .Some(from) {
+                let (some, after) = s.some_leaves(from.clone(), past_all(first))?
+                next_slot = after
+                for (slot, value) in some { own.add(s, slot, value)? }
+            }
+            if own.finish(s)? != record.root { return .Some("the root of an account's slots") }
+            if own.is_wrong { return .Some("a node of an account's slots") }
+            slots += own.leaves
+            nodes += own.nodes
+            if record.code != state.NO_CODE {
+                let code = s.db.get(code_key(record.code))? ?? []
+                if evm.keccak(code) != record.code { return .Some("a code") }
+            }
+            top.add(s, key, bytes)?
         }
     }
-    let (root, written) = try { whole_trie(accounts)? } catch { _ => return .Some("a new trie") }
-    if root != s.head.root { return .Some("the root of the state") }
-    nodes += written.len()
-    for node in written {
-        let has = s.db.get(node_key(.None, node.place))? ?? []
-        if !std.slice.eq(has, node.bytes) { return .Some("a node of the accounts") }
-    }
+    if top.finish(s)? != s.head.root { return .Some("the root of the state") }
+    if top.is_wrong { return .Some("a node of the accounts") }
+    nodes += top.nodes
     // Nothing may be there that nothing leads to.
     let all_nodes: u64 = 0
     let all_slots: u64 = 0
