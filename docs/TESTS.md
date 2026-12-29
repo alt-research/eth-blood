@@ -387,7 +387,7 @@ Clients with one fault each just there, 29 December 2026, 200 cases of each kind
 
 Only a look at everything finds the third one, also in `bad-disk.py`. After it has started, the client goes to the head that was chosen last, and that brings the state there by the block's own changes. So nobody outside can tell, and the start writes the state all the same, since a look at a folder should find it whole.
 
-The right client had 1,400 kills with seeds 1 to 4, and none was wrong. In 888 of them the state wasn't in the log yet, and in 475 the last choice wasn't. In the chains, that was so at 471 answers for the state and at 38 for the choice: whoever names a final block with a choice makes the client write the state first, so the tool leaves it out in six of ten.
+The right client had 1,400 kills with seeds 1 to 4, and none was wrong. In 888 of them the state wasn't in the log yet, and in 475 the last choice wasn't. In the chains, that was so at 471 answers for the state and at 38 for the choice: whoever names a final block with a choice makes the client write the state first, so the tool leaves it out in six of ten. 1,600 more with seeds 101, 102, 104 and 108 were right too.
 
 `pkg/store/late_tests.blood` has the same in small: a kill with one, two and three choices waiting, a start that fails at each of its writes and loses power then, a choice without the block before it, damaged bytes in the file of the choices, and a late write that fails while somebody reads. Of seven faults on purpose, each made some of the package's tests fail.
 
