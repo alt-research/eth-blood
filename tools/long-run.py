@@ -278,9 +278,11 @@ class Run:
             time.sleep(10)
 
     def missed(self):
-        """For each node: how many slots its validators had, and how many of those have no block in the chain of the last node"""
-        slots, there, last = collections.Counter(), collections.Counter(), self.head(self.count)[0]
-        port = self.port(self.count)
+        """For each node: how many slots its validators had, and how many of those have no block in the chain. A node that began with
+        the state of others may not have the first blocks, so somebody else is asked then."""
+        slots, there = collections.Counter(), collections.Counter()
+        node = next(i for i in range(self.count, 0, -1) if ask(self.port(i), "eth_getBlockByNumber", "0x1", False))
+        port, last = self.port(node), self.head(node)[0]
         of = {round((int(ask(port, "eth_getBlockByNumber", hex(n), False)["timestamp"], 16) - self.begin) / self.slot) for n in range(1, last + 1)}
         for epoch in self.proposers.values():
             for slot, node in epoch.items():

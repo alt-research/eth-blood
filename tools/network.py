@@ -343,12 +343,12 @@ class Network:
                 "--listen-address=0.0.0.0", "--port=9000", "--quic-port=9001", "--http", "--http-address=0.0.0.0", "--http-port=5052",
                 "--disable-packet-filter", "--disable-enr-auto-update", "--enr-address=" + ip, "--enr-tcp-port=9000", "--enr-udp-port=9000",
                 "--enr-quic-port=9001", "--enable-private-discovery", "--execution-endpoints=http://127.0.0.1:8551", "--jwt-secrets=/net/jwt.hex",
-                "--suggested-fee-recipient=" + fee, "--supernode", "--allow-insecure-genesis-sync", "--ignore-ws-check",
+                "--suggested-fee-recipient=" + fee, "--supernode", "--ignore-ws-check",
                 # After a cut Lighthouse bans a client for what it sent from its own branch. With so few nodes, that would be another cut.
                 *([] if self.scores else ["--disable-peer-scoring"]),
                 # Without this, Lighthouse gives no block up to the finalized one to its execution client, which should get those by itself.
                 *(["--disable-optimistic-finalized-sync"] if self.alone else []),
-                *self.checkpoint(i, "--checkpoint-sync-url"),
+                *(self.checkpoint(i, "--checkpoint-sync-url") or ["--allow-insecure-genesis-sync"]),
             ] + (["--boot-nodes=" + ",".join(enrs)] if enrs else [])
         if kind == "lighthouse":
             return kind, [
