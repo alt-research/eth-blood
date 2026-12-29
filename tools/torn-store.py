@@ -663,6 +663,9 @@ def replay(logs, first):
     here, there = disk.whole(), files_in(first)
     # That one is mine.
     del there["said.txt"]
+    # The process for other nodes writes the node's key, and what other processes do isn't in the list (`others_in`). It is the only such file.
+    if "data/node.key" not in here:
+        there.pop("data/node.key", None)
     differs = sorted(here.keys() ^ there.keys()) + ["%s: %d and %d bytes, from %d on" % (
         k, len(here[k]), len(there[k]), next((i for i, (a, b) in enumerate(zip(here[k], there[k])) if a != b), min(len(here[k]), len(there[k])))
     ) for k in sorted(here.keys() & there.keys()) if here[k] != there[k]]
