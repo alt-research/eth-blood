@@ -289,6 +289,24 @@ The list and the test changed on the way:
 
 The ideas come from others, the code doesn't: the table of crashes and reorganizations in Geth's `blockchain_repair_test.go`, Reth's tests of its engine tree and its random forks, hive's engine tests, and eth-rattle's `tools/power_cuts`.
 
+## Right blocks with random damage
+
+A wrong block that somebody makes on purpose is nearly right. `tools/damaged-payloads.py` takes the trees above, and before it gives a right block to the client it gives it a thousand others made of that one:
+
+```
+tools/damaged-payloads.py ETHBLOOD COUNT SEED tools/chains/*.json.xz    # COUNT damaged ones before each right block
+tools/damaged-payloads.py ETHBLOOD COUNT SEED blobs                     # COUNT damaged transactions with blobs for the pool
+```
+
+- other values, kinds and characters in any field of the payload, and fields that are missing
+- withdrawals, requests and blob hashes that are changed, added or gone
+- transactions of all types and the access list with changed bytes, or taken apart and put together again with other parts, so that they can still be read; other orders, and transactions of other blocks
+- seven of eight have the block hash that belongs to them now, or else the client would look no further
+
+No answer may be an internal error, and the client may not end. It may call such a block valid only if the parent, state root, receipts root, bloom, number, gas, fees, access list, requests and the accounts and amounts of the withdrawals are those of the right one, and the transactions are the same ones. What is left is free: the coinbase if it gets nothing, the extra data, a time within its limits. After the damaged ones the right block has to be valid.
+
+The same damage in small, on the parsing code itself and without a program around it: `damaged_tests.blood` in `pkg/live` (engine requests) and `pkg/net` (answers of other nodes, as the client reads them behind the [other process](DESIGN.md#other-nodes-in-a-process-of-their-own)), and tests in `pkg/access_list` and `pkg/peers`. They have a constant for the number of rounds and one for the seed.
+
 ## Power cuts, and files that don't belong together
 
 ```
