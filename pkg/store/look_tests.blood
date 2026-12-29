@@ -188,3 +188,61 @@ test "a code gets into the database only under its own hash" {
         assert s.code(evm.keccak(other))? == other && (try { let _ = s.code(word(77))?; false } catch { Broken { what } => what == .Code, e => fail e })
     }
 }
+
+/// How many ready codes there are, whether `size` is what they take, and whether that is more than allowed with one code more
+fn Store.codes_kept(s: Store, longest: u64) -> (u64, bool, bool) {
+    std.sync.Shared.with_mutex(s.codes) { mut c =>
+        let sum: u64 = 0
+        for hash in c.all.keys() { if c.all.get_cloned(hash) is .Some((code, _)) { sum += room_for(code) } }
+        (c.all.len(), sum == c.size, c.size <= c.most + longest + longest / 8 + 128 + BESIDES)
+    }
+}
+
+test "codes leave the memory and come back, over many blocks with new contracts" {
+    provide { std.sys.MemFs } {
+        let all: Vec<(uint.U256, Vec<u8>)> = []
+        {
+            let s = Store.open("/many", kv.Config { })?
+            defer s.close_quiet()
+            std.sync.Shared.with_mutex(s.codes) { mut c => c.most = 50_000 }
+            let model = new_model()
+            step(mut s, mut model, 0, 5)?
+            let most_kept: u64 = 0
+            let emptied: u64 = 0
+            let before: u64 = 0
+            for number in 1..300u64 {
+                // Blocks with new codes, one long one and many short ones
+                let changes = changes_of_block(mut s, number)?
+                for i in 0..6u64 {
+                    let code: Vec<u8> = Vec.filled(if i == 0 { 5000 } else { i }, 0x5b)
+                    for at in 0..8u64 { code.push((number >> 8 * at & 255).to_u8()) }
+                    let hash = evm.keccak(code)
+                    changes.codes.push(state.NewCode { hash, bytes: code.clone() })
+                    all.push((hash, move code))
+                }
+                let root = s.root_after(changes.clone())?
+                let own = header(hash_of(number - 1), root, number)
+                s.put(move changes, Next { hash: hash_of(number), number, root, header: own.clone(), block: move own, receipts: [0xc0] })?
+                // Some new ones and some old ones, by the store and by those that run ahead
+                for k in 0..12u64 {
+                    let (hash, bytes) = all[if k < 6 { all.len() - 1 - k } else { (number * 7919 + k * 104_729) % all.len() }]
+                    if k % 2 == 0 { assert std.slice.eq(s.ready_code(hash)?.view(), bytes); continue }
+                    let said = provide { Now(s.states(), s.ready_codes(), s.extent()) } { state.Source.look(.Code { address: word(1), hash }) }
+                    assert said is .Code { code, .. } && std.slice.eq(code.view(), bytes)
+                }
+                let (kept, is_sum, is_small) = s.codes_kept(5008)
+                assert is_sum && is_small
+                if kept < before { emptied += 1 }
+                before = kept
+                most_kept = std.num.max(most_kept, kept)
+                // Another branch: the last block goes, and what it brought is still there.
+                if number % 50 == 0 { s.back()?; s.again(hash_of(number))? }
+            }
+            assert emptied > 20 && most_kept < 100
+        }
+        // The same after a new start
+        let s = Store.open("/many", kv.Config { })?
+        defer s.close_quiet()
+        for (hash, bytes) in all { assert std.slice.eq(s.ready_code(hash)?.view(), bytes) }
+    }
+}
