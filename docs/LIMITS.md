@@ -101,8 +101,8 @@ The token has to be HS256, and its signature is compared in constant time. The p
 | Notes about old blocks, so that searches and `eth_feeHistory` needn't read them again | 24,576 headers and as many hashes, about 16 MB, and what 800,000 transactions paid, 32 MB. When half of that is full, the older half goes | `pkg/live/notes.blood`, `pkg/rpc/desk.blood` |
 | Nodes of the newest state's trie | 4,194,304 with about 200 bytes each. Beyond that it starts again from the root | `pkg/store/store.blood` |
 | Signers that are kept | 65,536, which take 8 MiB. Those of a transaction and its authorizations get in when the pool takes it, or when it comes in a block from the consensus client or goes into one that is made here. What the pool refuses doesn't get in, and neither does what a contract asks. A new one takes the place of the older one of two | `pkg/senders/table.blood` |
-| Work ahead of the block | A quarter of its time, and three times its gas | `pkg/chain/ahead.blood` |
-| What that costs at worst, measured with blocks made for it | Blocks that take 7 to 20 ms alone take 1.2 to 1.56 times as long, which is 2 to 9 ms. Those of 80 to 160 ms lose a tenth at most ([DESIGN.md](DESIGN.md#what-a-hostile-block-can-do)) | `tools/hostile-blocks.sh` |
+| Work ahead of the block | A quarter of its time and a millisecond, three times its gas, and codes with half a byte for each gas of a full block, 2 MB of them for one transaction | `pkg/chain/ahead.blood` |
+| What that costs at worst, measured with blocks made for it | Blocks that take 7 to 40 ms alone take up to 1.2 times as long, and one kind 1.39 times, which is 8 ms. Those of 70 ms and more lose 13 % at most ([DESIGN.md](DESIGN.md#what-a-hostile-block-can-do)) | `tools/hostile-blocks.sh` |
 
 Until the hash of a payload has been compared, only its own bytes are used: they are read, written as a block and hashed. The rest begins after that: the parent is looked for, the header is checked, then the transactions, and only then something runs. A wrong hash is `INVALID` and isn't remembered, since the hash that was named could be a good block's.
 

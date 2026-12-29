@@ -141,16 +141,24 @@ The block has to compare and take what others have made, and that is only worth 
 
 None of this decides what is right. That is still only `World.agrees`.
 
-Milliseconds from `newPayload` to `VALID` for blocks that the client itself has built, when it knows their transactions, on a server where nothing else ran. "Before" and "now" took turns, the middle of three times five blocks. The two others are from a round six hours earlier with older versions, so they compare only roughly:
+Milliseconds from `newPayload` to `VALID` for blocks that the client itself has built, when it knows their transactions, on 32 cores of a server where nothing else ran. The four programs took turns; each number is the middle one of three times five blocks. "Before" is the version that ran ahead without all of this.
 
 | Block | Before | Now | Without helpers | eth-rattle |
 |---|---:|---:|---:|---:|
-| 2,857 transfers of one sender | 58.8 | 27.6 | 27.2 | 37.8 |
-| 2,857 transfers of as many senders | 106.5 | 74.0 | 85.8 | 89.1 |
-| 550 calls of a token by one sender | 30.1 | 17.5 | 16.4 | 42.8 |
-| 550 calls of a token by as many senders | 34.5 | 34.6 | 26.0 | 26.7 |
+| 2,857 transfers of one sender | 21.9 | 22.1 | 20.3 | 38.4 |
+| 2,857 transfers of as many senders | 59.8 | 48.6 | 63.4 | 93.8 |
+| 550 calls of a token by one sender | 15.1 | 13.9 | 12.9 | 42.4 |
+| 550 calls of a token by as many senders | 30.1 | 20.5 | 21.5 | 26.8 |
 
-The last kind is still slower than without helpers: the block runs each of these transactions in 14 µs itself, and takes about as long to take over what a helper has left. Blocks of the main network stay as they were: the 147 real ones took 44.9 ms on average with 16 cores, and 45.0 before (three rounds in turns). eth-rattle took 35.1 in the same turns.
+One sender alone is no work for helpers, and there they still cost 1 to 2 ms.
+
+Of blocks of the main network, 147 real ones took 36.2 ms on average with 16 cores, and 50.2 before. eth-rattle took 38.5 in the same five rounds. In each round half of the blocks took less than:
+
+| Round | 1 | 2 | 3 | 4 | 5 |
+|---|---:|---:|---:|---:|---:|
+| Before | 50.0 | 49.0 | 48.7 | 51.9 | 47.4 |
+| Now | 34.9 | 36.6 | 35.3 | 36.2 | 35.8 |
+| eth-rattle | 39.0 | 37.7 | 37.3 | 39.2 | 37.2 |
 
 ### What a hostile block can do
 
@@ -165,30 +173,36 @@ The second limit looks at a clock, so it differs from run to run. It can only de
 
 **Nothing of a stopped run counts or stays.** It ends with the error `Halted`, whatever frames are open, and `Machine.run_apart` then gives nothing at all. The next transaction clears the machine as always. `apps/reads` stops each transaction of all official tests at its first question, at its last one and at one between them, on the machine that then runs it for good. The tests in `pkg/chain/ahead_tests.blood` do that with a trap, and `apps/reads/blocks` has blocks full of them.
 
-These blocks were made to lose as much time as possible, by eth-rattle's tool for random blocks with a part for this (`tools/hostile-blocks.sh`). Each has as many transactions as fit into 60 million gas, or 300 for the first three, which need little gas if all goes well. The times are milliseconds from the witness to the root, the middle one of several runs, with 12 helpers and without any, on a server with 32 cores where nothing else ran. "Before" is without the limits and the stops.
+These blocks were made to lose as much time as possible, by eth-rattle's tool for random blocks with a part for this (`tools/hostile-blocks.sh`). Each has as many transactions as fit into 60 million gas, or 300 for the first three, which need little gas if all goes well. The times are milliseconds from the witness to the root without helpers and with 12, on a server with 32 cores where nothing else ran, and how many times as long it took with 12 and with 5. Each is the middle one of three runs.
 
-| What each transaction does | Alone | Before | Now | |
-|---|---|---|---|---|
-| Loops with a hash if the slot isn't what the one before left | 22.7 | 291.6 | 23.7 | 1.05 times |
-| The same with many hashes in a line, without any jump | 22.6 | 488.1 | 24.0 | 1.06 |
-| The same with a long call of a precompiled contract | 22.6 | 888.9 | 22.3 | 0.98 |
-| Adds one to the same slot | 89.5 | 382.5 | 90.2 | 1.01 |
-| Adds one to the same slot of many contracts | 88.7 | 366.9 | 88.3 | 1.00 |
-| Writes one slot very often, and then others | 6.8 | 22.5 | 10.2 | **1.50** |
-| Asks for the sizes of 600 long codes | 12.1 | 39.6 | 17.8 | 1.47 |
-| Reads and writes many slots, a million gas each | 6.8 | 22.3 | 9.0 | 1.33 |
-| The same with 15 million each | 20.2 | 50.3 | 27.5 | 1.36 |
-| Reads the slots that hashes of a common one name | 91.0 | 99.5 | 100.6 | 1.11 |
-| Hashes its own balance, which each one before has raised | 155.2 | 296.3 | 154.1 | 0.99 |
-| Reads much, and at the end the slot that all write | 79.9 | 238.8 | 47.9 | 0.60 |
+| What each transaction does | Alone | 12 helpers | times | 5 helpers, times |
+|---|---:|---:|---:|---:|
+| Loops with a hash if a slot isn't what the one before has left (`trap`) | 19.4 | 20.6 | 1.06 | 1.06 |
+| The same with many hashes in a line, without any jump (`trapline`) | 18.9 | 20.1 | 1.06 | 0.99 |
+| The same with a long call of a precompiled contract (`trapfine`) | 19.4 | 19.1 | 0.98 | 0.98 |
+| Adds one to the same slot (`count`) | 73.8 | 74.6 | 1.01 | 1.01 |
+| Adds one to the same slot, and hashes until its gas is gone (`slot`) | 74.7 | 76.1 | 1.02 | 1.02 |
+| Reads a slot that the hash of a common one names (`path`) | 74.2 | 84.3 | 1.13 | 1.09 |
+| Writes one slot very often, and then others (`writes`) | 7.2 | 8.1 | 1.12 | 1.17 |
+| Reads and writes many slots, a million gas each (`slots`) | 7.1 | 8.3 | 1.17 | 1.19 |
+| The same with 15 million each (`slots`) | 21.5 | 29.7 | 1.39 | 1.38 |
+| Asks for the sizes of 600 long codes (`codes`) | 16.9 | 18.5 | 1.09 | 1.05 |
+| Asks for the sizes of 84 other long codes than the one before (`window`) | 29.4 | 32.0 | 1.09 | - |
+| The same with 300 long codes (`window`) | 17.2 | 19.6 | 1.15 | - |
+| Asks for the balances of many accounts (`accounts`) | 31.6 | 34.1 | 1.08 | 0.92 |
+| Reads slots in a line in the code of a creation (`newread`) | 9.9 | 11.9 | 1.20 | 1.18 |
+| Hashes its own balance, which each one before has raised (`balance`) | 128.2 | 125.2 | 0.98 | 0.97 |
+| Reads much, and at the end the slot that all write (`last`) | 79.8 | 51.8 | 0.65 | 0.46 |
 
-Since transactions that only move ether don't run ahead, these blocks were measured again with 12 and with 5 helpers, in turns with the version before: none of them got slower by more than one round differs from the next. The worst kinds are still those with many slots and long codes, whose transactions have a million gas each: 1.2 to 1.56 times (1.2 to 1.52 before), which is 2 to 9 ms. The block takes about as long to take over what they have left as to run them.
+Without the limits and the stops, the first three had taken 292, 488 and 889 ms. `reads --time` says it for all kinds. Those that aren't in the table take between 0.12 and 1.2 times as long with helpers as alone: where transactions have nothing to do with each other, helpers make a hostile block faster too, up to eight times.
 
-So the longest of these blocks lose a tenth, and short ones up to a third, or a few milliseconds. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
+So blocks of 70 ms and more lose up to 13 %, and shorter ones up to 20 %. One kind goes beyond that: four transactions with 15 million gas each that read and write many slots lose 8 ms of 21.5. That is 2 ms more than the block may wait. Probably the block itself gets slower while four others fill as much memory beside it, but nobody has measured that. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
+
+Before all runs ahead together had a limit for codes, blocks with long codes were the worst: 12 tasks copied 170 MB for transactions that each ask for the sizes of 84 other codes, and that took up to 1.9 times as long as alone.
 
 Without a jump there are fewer chances to stop, so more blocks have one step again and again in a line, as long as the code or the gas allows. On a laptop with 5 helpers these blocks take 12 ms alone. Before EXP and reads of the state asked, 300 transactions with EXP made it 32 ms, and with SLOAD of slots that nobody had read 27 ms. Now all of them, with EXP, SLOAD, CODECOPY, MCOPY, LOG0, MULMOD, additions and growing memory, take at most 13.3 ms. That holds for codes of 24,576 bytes. Amsterdam allows longer ones.
 
-Code that runs in a creation may be twice as long. 21 transactions of 16 million gas, each with 49,152 bytes of EXP, SLOAD or long hashes in a line, take 17 to 18 ms alone and 1.14 to 1.24 times that with 12 helpers. In the same measurement, which is newer than the table, the worst ones were those with sizes of long codes (1.37 to 1.42 times) and with many slots (1.22 to 1.40), all of them under 30 ms.
+Code that runs in a creation may be twice as long. 21 transactions of 16 million gas, each with 49,152 bytes of EXP, SLOAD or long hashes in a line, take 10 to 10.5 ms alone and 1.15 to 1.2 times that with 12 helpers.
 
 ### Calls that hand over much for little gas
 

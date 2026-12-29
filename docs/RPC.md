@@ -249,17 +249,19 @@ What callers can ask for at once has a limit in bytes too, since a few logs can 
 - **All long answers together** have 512 MiB (`rpc.MOST_HELD`). An answer is counted while it grows, and until it has been sent or its caller has gone. If there is no room, the request gets -32005 "too many long answers are on their way, try again later". Answers up to 64 KiB always find room.
 - **An answer is there once.** It is written straight into the bytes that go out. Blood's HTTP server copies a usual answer twice, and forgets it as soon as it has copied it. So an answer of more than 1 MiB of the public port stays here, and the connection fetches 64 KiB whenever it has room. HTTP then sends it in chunks and closes the connection after it.
 - **Proofs of older states** come two at a time. Their nodes are made in memory, which can take 250 MB for one.
-- **Freed memory goes back** (`pkg/heap`). Blood tells glibc to keep all buffers up to 32 MiB in its heaps, and glibc has one for each thread. With 150 threads that had each written a long answer now and then, 5 GB stayed. Now there are 4 heaps, and each gives back what is free at its end above 256 MiB. The client sets this itself, but only glibc has such settings (measured with glibc 2.39 on Linux). With another C library nothing is set, and nobody has measured the memory there.
+- **Freed memory goes back** (`pkg/heap`). Blood tells glibc to keep all buffers up to 32 MiB in its heaps, and glibc has one for each thread. With 150 threads that had each written a long answer now and then, 5 GB stayed. Now there are as many heaps as cores that the client may use, but at least 4 and at most 16, and each gives back what is free at its end above 256 MiB. The client sets this itself, but only glibc has such settings (measured with glibc 2.39 on Linux). With another C library nothing is set, and nobody has measured the memory there.
 
   | 24 callers of all kinds beside blocks (`tools/crowd.py`), on a server | `newPayload`, half under | Beside the callers | Memory at most |
   |---|---:|---:|---:|
-  | 4 heaps, up to 256 MiB kept in each (this is set) | 86 to 100 ms, mostly 88 | 85 to 100 ms, mostly 86 | 0.85 to 0.98 GB |
+  | 4 heaps, up to 256 MiB kept in each | 86 to 100 ms, mostly 88 | 85 to 100 ms, mostly 86 | 0.85 to 0.98 GB |
   | 4 heaps, buffers from 1 MiB on from the system | 92 to 109 ms, mostly 95 | 94 to 108 ms, mostly 95 | 0.55 to 0.66 GB |
   | 8 heaps | 84 to 94 ms | 82 to 91 ms | 0.99 to 1.27 GB |
-  | 16 heaps | 81 to 89 ms | 84 to 94 ms | 1.33 to 1.50 GB |
+  | 16 heaps (this is set with 16 cores or more) | 81 to 89 ms | 84 to 94 ms | 1.33 to 1.50 GB |
   | As glibc does it | 84 to 88 ms | 80 to 83 ms | 5.7 to 5.8 GB |
 
   28 December 2026, 2 to 8 runs of 50 blocks for each, by turns. A buffer that comes from the system has to be cleared page by page each time, which is what the second row pays for.
+
+  More heaps are for the blocks of others: tasks that run transactions ahead make many small pieces, and with 4 heaps they wait for each other ([DESIGN.md](DESIGN.md#what-a-run-ahead-leaves)). Measured again on 29 December 2026 on a server with 32 cores where nothing else ran, two runs each in turns: with 16 heaps 64 and 65 ms beside the callers, 111 ms at most, and 1.57 and 1.65 GB; the version before, with 4 heaps, 65 and 67 ms, 109 ms at most, and 0.98 and 1.0 GB.
 
 What one call takes at its peak beside what the client has anyway, on a server (`tools/crowd.py` has the figures for many callers):
 
