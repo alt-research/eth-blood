@@ -157,7 +157,6 @@ A run ahead has a price beside the transaction's own work: somebody writes down 
 - **What a lock guards is small.** Blood moves all of it out of its place and back at every look ([BLOOD.md](BLOOD.md)), and tasks without work look at all places. What a transaction has left takes some hundred bytes, so it lies in a list of one behind the lock.
 - **Some begin with the largest.** A third of the helpers take the transactions with the highest gas limits first (`large_ones`), since the block waits longest for one of those that has only just begun when its turn comes. Another third looks at the simple ones first. The last helper begins with what every block reads after its transactions: the two queues, and the accounts that get withdrawals.
 
-- **The block begins with its first transaction itself.** Nobody could be done with it by then
 
 ### By the list of accesses
 
