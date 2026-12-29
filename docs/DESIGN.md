@@ -560,16 +560,17 @@ They talk over a Unix socket in the data folder that only this user can open, an
 
 - **Blocks:** the client takes only a wanted block, or one on the way to it. The way is made of headers, each with the hash that the one after it names. The body has to be the one of that header. After that the block is run as any other.
 - **Transactions:** everything, as from any caller.
-- **Headers, old bodies, receipts, lists of accesses, codes, nodes of tries:** everything, against hashes that the client has itself.
-- **Parts of a state:** the order of the keys always, and the proof of one answer in eight. The client picks these at random, so nobody can know which. At the end it makes every trie anew and compares the root. After one wrong answer the process is ended, and from then on every proof is checked.
+- **Parts of a state, headers, old bodies, receipts, lists of accesses, codes, nodes of tries:** everything, with the proofs, against hashes that the client has itself. After an answer that fails there, the process is ended. At the end of a sync the client also makes every trie anew and compares the root.
 - **That a block is invalid:** only if headers lead from it to a block that the client has found invalid itself.
 - **What a node is and has** (its name, version, range) steers whom to ask, and nothing more.
 
-**What a lie can cost.** Time, but not a wrong state. In 60 syncs in memory with 130 false accounts and slots that nobody had looked at, all 60 ended with the right state. The most annoying lie is a false code hash: no node has such a code, so the sync waits until the next state that it goes to, which has the right account again.
+**Why not only some of the proofs.** An earlier form of this checked the proof of one answer in eight, since the root at the end shows any lie. No wrong state came of it in some hundred syncs in memory. But with lists of accesses, as after Amsterdam, nothing repairs a state on the way. There one lie that nobody had looked at cost the whole sync in 57 of 100 cases, and that takes 45 minutes on Hoodi.
 
 **When it ends.** It starts again after 10 ms, and after twice as long each time if that happens again soon, 1 s at most. A process that says nothing for 15 s is ended too. The sync and the wanted head are in the client, so they go on where they were: open questions count as unanswered and all connections as gone. The nodes of `nodes.txt` are called again, first those that the user has named. Only if the very first process says itself that it can't start, for example since the port is taken, does the client end as well.
 
-**Whom to leave alone.** That process notes in a file whose bytes each of its tasks reads. If it ends by a fault, these nodes aren't called for a minute, and twice as long each time after that, one hour at most. They come back one after the other, so that the next end has one name. After a day without another one it counts as the first time again. Two gaps remain:
+**How soon others are back.** After one end, about a second. If it ends again within 30 seconds, it can take half a minute or longer: Geth refuses a second call from one public address in that time, and so does this client. The tests below ran on one machine, where Geth makes an exception, so they don't show that.
+
+**Whom to leave alone.** That process notes in a file whose bytes each of its tasks reads. If it ends by a fault, these nodes aren't called for a minute. They come back one after the other, so that the next end has one name. A node that was the only one noted rests twice as long each time after that, one hour at most. If there were several, the time doesn't grow, since most of them have done nothing. After a day without another one it counts as the first time again. Two gaps remain:
 
 - A packet of discovery that causes a fault has no connection, so nobody is left alone for it.
 - Somebody who comes with a new key each time can end the process again and again. Each time all connections are gone for about half a second or longer. The client itself goes on with the blocks of its consensus client.
