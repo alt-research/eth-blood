@@ -40,6 +40,23 @@ All in [`pkg/net/limits.blood`](../pkg/net/limits.blood), if no other file is na
 
 A frame can't nest: every message has a fixed form, and `pkg/wire` reads it with RLP that has to be the shortest one. A list in the wrong place ends the connection. The length that snappy names is compared with the limit before any memory is taken, and what comes out has to have just that length.
 
+## The process that talks to other nodes
+
+The client doesn't trust it ([DESIGN.md](DESIGN.md#other-nodes-in-a-process-of-their-own)), so these hold also if somebody has taken it over. No other client has such a process. All in `pkg/peers/frontier.blood`, if no other file is named.
+
+| What | Limit |
+|---|---|
+| Message from it | 16 MiB |
+| Its connections to the client (`pkg/peers/outpost.blood`) | 10, with one question at a time on each |
+| Nodes that it can say are connected | 1,000 |
+| Open questions to other nodes, and how long one waits for its answer | 4,096, 2 minutes. After that it counts as unanswered |
+| Wanted blocks whose ways count | The last 16 |
+| Blocks on one way | As many as a node goes back at most (`MOST_STEPS`) |
+| Leaves of a state that it can ask for at once | 4 MiB |
+| Text from it in a log or an answer | 300 characters, only printable ones |
+| How long it can say nothing | 15 s, then it is ended |
+| Nodes that rest after a fault | 1,000, for 1 minute to 1 hour |
+
 ## Discovery
 
 | What | v4 (`pkg/net/table.blood`) | v5 (`vendor/discv5`) | The others, v4 |
