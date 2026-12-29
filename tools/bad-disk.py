@@ -296,7 +296,7 @@ def with_full_pipe(program, top):
             answer, took = client.process.wait(30), time.time() - began
         except subprocess.TimeoutExpired:
             return "it doesn't end in 30 s"
-        return "" if took <= MOST_SECONDS and answer == -signal.SIGALRM else "it took %.1f s, with the answer %d" % (took, answer)
+        return "" if took <= MOST_SECONDS and answer == signal.SIGALRM else "it took %.1f s, with the answer %d" % (took, answer)
     finally:
         client.kill()
         os.close(reader), os.close(writer)
