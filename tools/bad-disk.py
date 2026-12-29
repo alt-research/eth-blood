@@ -261,6 +261,9 @@ def one_case(program, chain, top, number, kind, turn, dice):
         kind += ", and all blocks came through" if is_fine else ""
         how = "%s: %s" % (kind, "right, and the disk lacked bytes before the new start" if gone else "right")
         return ("%s: WRONG: %s" % (kind, "; ".join(wrong)) if wrong else how), not wrong
+    except SystemError as why:
+        wrong.append("it doesn't start: %s" % str(why)[-300:])
+        return "%s: WRONG: %s" % (kind, wrong[-1]), False
     finally:
         if getattr(client, "process", None):
             client.kill()

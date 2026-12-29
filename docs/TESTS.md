@@ -365,7 +365,7 @@ Blocks, receipts and changes lie in files beside the database since format 4, an
 - `pkg/store/old_tests.blood` kills the store at every one of its more than 200 operations while blocks get packed and go, and again while older blocks come from outside. After each kill, a new start has to have all blocks that it says it has, and has to come to the same end.
 - The same with a loss of power before and after every eighth write or sync, and with a disk that fails there. With 16 seeds it is each of them, once with blocks that wait for their sync and once without (`blood test pkg/store -k "a loss of power" --seeds 0:16`).
 - `torn-store.py cuts` does it with the real client, as above.
-- `tools/big-chain.py --old BLOCKS,SLACK,IN_FILE` takes a client through a chain of thousands of blocks with kills, while readers ask for old blocks. In the end each block that has to be there is compared, and those before have to be gone.
+- `tools/big-chain.py --old BLOCKS,SLACK,IN_FILE` takes a client through a chain of thousands of blocks with kills, while readers ask for old blocks. In the end each block that has to be there is compared, with its list of accesses, and those before have to be gone. 29 December 2026, 3,000 blocks on a state of a million accounts and 1.2 million slots, Amsterdam from the third block on, `--old 600,32,64`: 25 kills with SIGKILL, and each start went on from the last block that had been chosen, in 0.13 to 0.69 s. The last 600 blocks were right with their lists, 2,366 of the 2,400 before them were gone, and 200 of 200 accounts and `--examine on` were right. A new block took 43 ms at the median and 108 at most, with 13,500 answers to readers per 500 blocks beside it, and the client had at most 577 MB with its files. The load was 23 to 25 with 32 threads, so these times are no measurement.
 - `tools/old_blocks.py` compares old blocks that came from other nodes with Geth's ([NET.md](NET.md)).
 
 The chain of `torn-store.py` and `bad-disk.py` begins with two blocks of Osaka, and all others are of Amsterdam, so they have lists of accesses. `--examine on` compares each list with the header's hash.
@@ -405,7 +405,7 @@ A cut there costs no more than elsewhere: at most the last 16 blocks. 400 logs t
 | Siblings of a block stay when it is packed | | | fails |
 | A file goes although a row still names it | | | fails |
 
-The first two are hard to hit with cuts, so only the store's tests can be relied on for them. An earlier version of the second was wrong in 15 of 1,500 cuts. `cuts` can't see that packing leaves out a list, because a block that came from others may lack it, and then nobody can tell the two apart.
+The first two are hard to hit with cuts, so only the store's tests can be relied on for them. An earlier version of the second was wrong in 15 of 1,500 cuts. In these runs `cuts` couldn't see that packing leaves out a list, because `--examine` can't either: a block that came from others may lack it. Since then the tool also asks for the lists of the last 20 blocks (`engine_getPayloadBodiesByHashV2`) and compares them with the payloads. That client is now wrong in 28 of 40 cuts, and the right one in none.
 
 Two more had no effect. If the log is synced before the files of its blocks, but nobody counts either until both are done, a start still finds the blocks that are missing. And before a new log begins, the blocks are synced up to three times, of which only the last one counts: the others are there so that it is short.
 
@@ -445,6 +445,57 @@ With seed 67, 600 more cases ran on the client that has a note of how far its lo
 The version before this test still called a block valid after the fault if it had been valid before and was among the last ones, and it said nothing on stderr. A version that doesn't write anything again at its start is wrong in 15 of 100 cases: a loss of power after the new start took up to three blocks that it had gone on from, and one folder didn't open anymore.
 
 `pkg/store/sync_tests.blood` has the same with simulated disks, at each write and sync in turn, at each size of a disk and with each write cut in half, and `pkg/live/fault_tests.blood` with the whole node.
+
+### A full disk
+
+```
+tools/full-disk.py ETHBLOOD COUNT [SEED]
+```
+
+Each client gets a disk of its own that gets full at some moment: when a file with packed blocks is written, a new block, the log, a table, a merge, the list of files or the note, or at any time. Again a small library stands before the C library. It counts the pages of the files in the client's folder, so a write takes what still fits and then fails, a new file may need room too, and what is deleted gives room back. That needs no root and no disk of its own.
+
+No answer may be `VALID` from then on, although some room may come back, and the client has to say once why, and that the disk is full. In half of the cases it starts again while there is hardly any room: it may refuse if it says that the disk is full, or go on as far as it can. Once there is room, it has to start, go on from the last block that it chose, call nothing lost, take all the other blocks and stand `--examine on`.
+
+29 December 2026, 840 cases with seeds 3 and 4, 0 wrong. In 17 the chain ended before the disk was full. 210 more with seed 8 were right too.
+
+| The first write that had no room | Cases |
+|---|---:|
+| A table | 219 |
+| The log | 230 |
+| The file of a new block | 138 |
+| The list of files | 120 |
+| A file with packed blocks | 76 |
+| Something in the first start | 40 |
+
+| A start while the disk was still full | Cases |
+|---|---:|
+| It didn't start, and said why | 86 |
+| It started, and took no more blocks | 233 |
+| It started, and took some more | 62 |
+| It started, and took all | 2 |
+
+Before this test the client only said "a file can't be written to the disk" or `Error.Io`. Now it adds how much room is left, and what to do.
+
+Clients with one fault each, and the same ones with `bad-disk.py`:
+
+| Fault | `full-disk.py`, 140 cases | `bad-disk.py`, 100 cases |
+|---|---:|---:|
+| Doesn't notice that a write to the log failed | 35 | 9 |
+| Doesn't notice that a write of packed blocks failed | 13 | 0 |
+| Doesn't notice that a write of a new block failed | 0 | 14 |
+| Doesn't say that the disk is full | 137 | |
+
+The third is harmless on a full disk, since the log has no room either then, and that write is noticed. If just the one write fails, it isn't, and `bad-disk.py` sees that. The second is the other way round: `bad-disk.py` rarely hits a write of packed blocks.
+
+**Not covered:** what a real file system needs for itself, and quotas. Nobody has filled a real disk with this client yet.
+
+### Folders of another version
+
+```
+tools/formats.py OLD NEW
+```
+
+A client of format 3 makes a folder, and one of format 4 gets it, and the other way round: after a kill, after an orderly end, and without a single block. Each time the second one refuses, also with `--examine on`, and says which format the folder has and which one it needs. No file has changed by then, neither in its bytes nor in its time, and the first client goes on from its head and takes the next block. All of that held on 29 December 2026. Nothing converts an older folder ([DESIGN.md](DESIGN.md#the-database)).
 
 ### Whole files that come in, and ranges that go
 

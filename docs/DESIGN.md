@@ -216,6 +216,8 @@ A block is one batch: accounts, slots, codes, nodes, its header, where the rest 
 
 The file `FORMAT` beside the database has the number of the format. `pkg/store/format.blood` reads it before anything else, and writes it into a new folder before the database is there. A folder with a higher number, or one below the oldest that the program knows, doesn't open: the client says which version it needs, and changes nothing. A folder without the file is from before there was a number. Whoever makes a change that an older program can't read raises `FORMAT`, and also `OLDEST_FORMAT` if the new program can't go on with older folders.
 
+**Format 4 opens no older folder, and doesn't convert one.** The client refuses it in words, also with `--examine on`, and leaves every file as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder ([TESTS.md](TESTS.md#folders-of-another-version)).
+
 ### What is on the disk when
 
 A block has its answer once its batch is in the log's file, before it is synced (`pkg/store/sync.blood`). From then on it outlives the client, however that ends. A loss of power can still take it, until the client has synced the log, which it does right after the answer and beside everything else. Then the client starts with an older head, and gets the lost blocks from the consensus client again. These rules hold:
@@ -244,7 +246,7 @@ A block of the main network has 209 kB, its receipts 219 kB, and what it changed
 - **Old blocks** are copied into a file `FIRST-ID.old`, packed with zstd and without what they changed, once the first number after the file is final and the head is 256 blocks further. That leaves about 111 kB a block. Then the first file goes. Siblings that don't count go with it.
 - **The oldest ones** go with their file and with the places of their transactions. Headers stay for ever, and so do the hashes of all numbers.
 
-As long as nothing is final, nothing is packed or given up. So a network without finality costs 4 GB a day. When the disk has less than 20 GB left, the client says so on stderr, with the last final block, and again after each half of that (`pkg/disk_room`). If it is full all the same, the client takes no more blocks and answers no `VALID`, and goes on after a new start once there is room.
+As long as nothing is final, nothing is packed or given up. So a network without finality costs 4 GB a day. When the disk has less than 20 GB left, the client says so on stderr, with the last final block, and again after each half of that (`pkg/disk_room`). If it is full all the same, the client takes no more blocks, answers no `VALID` and says that the disk is full. It doesn't look for room by itself: somebody has to make some and start it again, and then it goes on from the last block that it chose ([TESTS.md](TESTS.md#a-full-disk)).
 
 How many blocks stay is a rule of the network, not of taste. A consensus client serves the blocks of the last `MIN_EPOCHS_FOR_BLOCK_REQUESTS` epochs, and some of them keep no payloads and ask the execution client for them (`engine_getPayloadBodiesByHash` and `ByRange`).
 

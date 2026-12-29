@@ -85,6 +85,7 @@ def main():
                     drive.check("and takes the next block", head_of(client)[0] == more)
                 finally:
                     client.kill()
+    sys.exit(bool(drive.failed))
 
 
 if __name__ == "__main__":

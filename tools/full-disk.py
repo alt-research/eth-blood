@@ -270,6 +270,9 @@ def one_case(program, chain, top, number, moment, dice):
         where = re.sub(r"^[0-9a-f]{8}-|(?<=-)[0-9a-f]+", "#", where)
         how = "%s: full at %s%s; while it was full: %s" % (moment, where, ", which did no harm" if is_harmless else "", still)
         return ("%s: WRONG: %s" % (how, "; ".join(wrong)) if wrong else how), not wrong
+    except SystemError as why:
+        wrong.append("with room again it doesn't start: %s" % str(why)[-300:])
+        return "%s: WRONG: %s" % (moment, "; ".join(wrong)), False
     finally:
         if getattr(client, "process", None):
             client.kill()
