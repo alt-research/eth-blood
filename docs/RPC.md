@@ -321,6 +321,7 @@ The genesis comes from ethpandaops' generator, with the preset of the main netwo
 |---|---|---|
 | Lighthouse | `sigp/lighthouse:v9.0.0` | `sha256:4f6d24df92686fcaabe0b8e16b84fbbfde652ceec9a3f9c77f835cb801cfb91b` |
 | Teku | `consensys/teku:26.12.1` | `sha256:b93bd5ec93fe5726034fd76b81838a77ddd19b6cbe94e948b395fa8633c44673` |
+| Lodestar | `chainsafe/lodestar:v2.1.1` | `sha256:daec22ea06bd00d254311dd90bb4cecad62f3e79003e0fcfb24c3afc21cd63db` |
 | Geth | `ethereum/client-go:v1.17.12` | `sha256:0574f31f1fa9b8327b59eea5ec347c4d3e9ea9ec63e958c8ed0c7a2c9d0a31e2` |
 | Genesis | `ethpandaops/ethereum-genesis-generator:6.2.15` | `sha256:64873c7e251f419a161e696138d4a7a6fa437797e0b3fc14200288c93c1b7a63` |
 | Keys of the validators | `ethpandaops/eth2-val-tools:latest` | `sha256:8a14f58d4b3d299e1d0c9ae9480c52a3b15983120c086c5baa71430231e6727b` |
@@ -340,6 +341,30 @@ Seen with Lighthouse v9.0.0:
 With Geth as a peer, ethblood recovers from all three by itself, behind Lighthouse and behind Teku. (For Teku, the last one wasn't tried.) With no peer it stays behind in the last two, and answers `SYNCING` all the time. With that option and no peer it was at the head again after about 12 seconds, 124 blocks.
 
 When both folders were lost, the validators have to wait until the consensus client has caught up. Otherwise they make a block on the first one, and the other nodes break off the connection.
+
+### Kills, cuts and memory over 90 minutes
+
+```sh
+tools/network.py make net ethblood/lighthouse/32 ethblood/teku/32 ethblood/lighthouse/0 geth/lighthouse/32 --slot-ms 6000 --ethblood ./ethblood
+tools/network.py start net
+tools/long-run.py net trusted_setup.txt --seconds 9000 --seed 10
+```
+
+`long-run.py` kills clients, cuts nodes off and has one begin with nothing, one after the other, while transactions go to all nodes. After each event it waits until all have the same head. On 29 December 2026 it did this 30 times in 92 minutes, over 735 blocks with 37,802 transactions, 4,773 blobs and 48,664 logs, and node 3 was never killed. All 735 blocks were compared between Geth and each ethblood afterwards, with proofs, calls and traces for the newest ones: no difference.
+
+| What happened | How often | Until all agreed |
+|---|---:|---|
+| ethblood killed for 1 to 20 s | 8 | 6 to 21 s |
+| Both clients of a node killed for 15 or 40 s | 4 | 20 to 24 s |
+| A node cut off for 60 to 150 s | 10 | 6 to 28 s, and three times longer: 117 s with one core for Teku, 111 s since Lighthouse had no peer (see [below](#why-a-small-network-stays-split)), and 67 s when the machine had five times as much to do as it can |
+| Cut off and killed meanwhile | 5 | 10 to 22 s |
+| Both clients of a node begin with nothing | 3 | 184 s, 673 s, and not within 900 s, which ended the run |
+
+The last row is Lighthouse's own time. From the first block it checks the columns of all blobs since then, 128 for each block, so it takes longer with each round. It got one block after the other as it had checked them, and three minutes after the run had ended, it was at the head. Since then `long-run.py` gives it the final state of another node as a start, as most people do, from the second round on.
+
+The two ethblood that build blocks left a branch for another one 9 and 15 times, with up to 18 blocks, and Geth 3 times. The longest `newPayload` of node 3 took 133 ms in 759 calls, of the other two 154 and 188 ms, and of Geth 332 ms, on a machine with up to eight times more to do than it has cores. A second caller asked both ports of node 3 every half second, and the longest answer took 256 ms.
+
+Node 3 needed 150 MB after 11 minutes, 213 after 31, 242 after 61, and 249 after 81 and 91. Geth needed 148, 211, 270, 330 and 317. `tools/memory.py` goes on from there with one ethblood and 40,000 small blocks in 25 minutes, as many as in five days: it grows for about the first 10,000, mostly since the database holds up to 128 MB of what is new before it writes a file. After that it stays as it is if the blocks change what is there already (185 MB), and grows by about 1.5 KB for each block that makes a dozen new accounts and slots (up to 230 MB), since the hashes of the newest state's trie are in memory, up to four million of them.
 
 ### Over the fork to Amsterdam
 
