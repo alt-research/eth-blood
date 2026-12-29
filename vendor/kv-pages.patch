@@ -567,7 +567,7 @@
      if c.it.valid() { return }
 --- a/pages_tests.blood
 +++ b/pages_tests.blood
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,422 @@
 +/// The checksums of a table's pages: which pages there are, and that no lookup and no scan ever goes by a page that isn't as it was written.
 +namespace kv
 +
@@ -819,30 +819,36 @@
 +    (std.sync.Shared.new(LookTable.new(move t, meta, move maps)), raw, ends)
 +}
 +
++/// Keys that are spread in one of six ways, in order
++priv fn pt_spread(kind: u64) -> Vec<Vec<u8>> {
++    let keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
++    for i: u64 in 0u64..3_000u64 {
++        let key: std.bytes.Bytes = std.bytes.Bytes.new()
++        let hash: u64 = key_hash([(i & 255u64).to_u8(), (i >> 8u64).to_u8()])
++        match kind {
++            // As the state has them: one table of hashes, several tables in a file, and the slots of few accounts
++            0u64 => { key.push_byte(97u8); key.push_u64_be(hash); key.push_u64_be(i) }
++            1u64 => { key.push_byte([65u8, 83u8, 97u8, 115u8][i % 4u64]); key.push_u64_be(hash) }
++            2u64 => { key.push_byte(115u8); key.push_u64_be(key_hash([(i % 5u64).to_u8()])); key.push_u64_be(hash) }
++            // Numbers, which lie at one end
++            3u64 => { key.push_byte(104u8); key.push_u64_be(i * i * i) }
++            // Nearly all in one place, and few far away from it
++            4u64 => { key.push_u64_be(if i % 300u64 == 0u64 { hash } else { 0x4242_4242_0000_0000u64 + i }) }
++            // Keys of all lengths
++            _ => { key.push_bytes(b"abcdefghijklmnopqrstuvwxyz"[0u64..hash % 9u64]); key.push_hex(i, 4u64, std.enc.Case.Lower) }
++        }
++        keys.push(owned_vec(key.view_of()))
++    }
++    keys.sort_by({ a, b => std.bytes.cmp(a.view_of(), b.view_of()) })
++    keys
++}
++
 +test "the search from a guess finds the same block as one that halves, however the keys are spread" {
 +    let trouble: str = ""
 +    let kinds: u64 = 0u64
 +    provide { std.sys.MemFs } {
 +        for kind: u64 in 0u64..6u64 {
-+            let keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
-+            for i: u64 in 0u64..3_000u64 {
-+                let key: std.bytes.Bytes = std.bytes.Bytes.new()
-+                let hash: u64 = key_hash([(i & 255u64).to_u8(), (i >> 8u64).to_u8()])
-+                match kind {
-+                    // As the state has them: one table of hashes, several tables in a file, and the slots of few accounts
-+                    0u64 => { key.push_byte(97u8); key.push_u64_be(hash); key.push_u64_be(i) }
-+                    1u64 => { key.push_byte([65u8, 83u8, 97u8, 115u8][i % 4u64]); key.push_u64_be(hash) }
-+                    2u64 => { key.push_byte(115u8); key.push_u64_be(key_hash([(i % 5u64).to_u8()])); key.push_u64_be(hash) }
-+                    // Numbers, which lie at one end
-+                    3u64 => { key.push_byte(104u8); key.push_u64_be(i * i * i) }
-+                    // Nearly all in one place, and few far away from it
-+                    4u64 => { key.push_u64_be(if i % 300u64 == 0u64 { hash } else { 0x4242_4242_0000_0000u64 + i }) }
-+                    // Keys of all lengths
-+                    _ => { key.push_bytes(b"abcdefghijklmnopqrstuvwxyz"[0u64..hash % 9u64]); key.push_hex(i, 4u64, std.enc.Case.Lower) }
-+                }
-+                keys.push(owned_vec(key.view_of()))
-+            }
-+            keys.sort_by({ a, b => std.bytes.cmp(a.view_of(), b.view_of()) })
++            let keys: Vec<Vec<u8>> = pt_spread(kind)
 +            for split_every: u64 in [0u64, 11u64] {
 +                let (t, raw, ends) = pt_table(keys, split_every)?
 +                let found: Option<str> = std.sync.Shared.with(t) { x =>
@@ -870,6 +876,88 @@
 +        }
 +    }
 +    assert trouble == "" && kinds == 12u64
++}
++
++/// What the index has of the first key of each block
++priv fn pt_fences(s: [u8], m: TableMeta) -> Vec<Vec<u8>> fails { Error } {
++    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
++    let rows: u64 = m.index_off + FANOUT_BYTES
++    let pool: u64 = rows + m.block_count.to_u64() * BLOCK_INDEX_ROW_LEN
++    for i: u64 in 0u64..m.block_count.to_u64() {
++        let at: u64 = pool + decode_row_at(s, rows + i * BLOCK_INDEX_ROW_LEN, m.filter_off)?.fence_off.to_u64()
++        out.push(owned_vec(s[at + 4u64..at + 4u64 + std.bytes.load_u32_le(s, at).to_u64()]))
++    }
++    out
++}
++
++test "the index has just so much of a block's first key that it tells the block from the one before, and every key is found" {
++    let trouble: str = ""
++    let asked: u64 = 0u64
++    provide { std.sys.MemFs } {
++        for kind: u64 in 0u64..6u64 {
++            let keys: Vec<Vec<u8>> = pt_spread(kind)
++            for split_every: u64 in [0u64, 11u64] {
++                let (t, raw, _) = pt_table(keys, split_every)?
++                let read: Option<Vec<Vec<u8>>> = std.sync.Shared.with(t) { x => (try pt_fences(raw.view_of(), x.meta)).ok() }
++                std.sync.Shared.release_with(move t) { move it => LookTable.close(move it) }
++                let fences: Vec<Vec<u8>> = read ?? fail Error.Corrupt
++                let dir: str = "/keys-$kind-$split_every"
++                let new: KvDb = KvDb.open_with(dir, PT_CONFIG)?
++                let made: std.Result<(), Error> = try {
++                    for i: u64 in 0u64..keys.len() {
++                        for _v: u64 in 0u64..if split_every > 0u64 && i % split_every == 0u64 { 5u64 } else { 1u64 } {
++                            new.put(keys[i].view_of(), Vec.filled<u8>(90u64, (i & 255u64).to_u8()).view_of())?
++                        }
++                    }
++                    new.flush()?
++                }
++                new.close_quiet()
++                if made is .Err(error) { fail error }
++                let db: KvDb = KvDb.open_mapped(dir, PT_CONFIG)?
++                defer db.close_quiet()
++                for f: u64 in 0u64..fences.len() {
++                    let fence: [u8] = fences[f].view_of()
++                    // The first key that isn't before it
++                    let (lo, hi): (u64, u64) = (0u64, keys.len())
++                    while lo < hi {
++                        let mid: u64 = (lo + hi) / 2u64
++                        if std.bytes.cmp(keys[mid].view_of(), fence) is .Less { lo = mid + 1u64 } else { hi = mid }
++                    }
++                    let is_whole: bool = lo < keys.len() && std.bytes.eq(keys[lo].view_of(), fence)
++                    if lo == keys.len() || std.bytes.common_prefix_len(keys[lo].view_of(), fence) != fence.len { trouble = "$trouble\n$dir: block $f begins with no key" }
++                    // With one byte less, it wouldn't come after the last key of the block before. A key that goes over the end of a block
++                    // needs all of its bytes.
++                    let is_over_the_end: bool = is_whole && split_every > 0u64 && lo % split_every == 0u64
++                    if lo > 0u64 && !is_over_the_end && std.bytes.cmp(fence[0u64..fence.len - 1u64], keys[lo - 1u64].view_of()) is .Greater {
++                        trouble = "$trouble\n$dir: block $f has more of its key than it needs"
++                    }
++                    if f > 0u64 && lo == 0u64 { trouble = "$trouble\n$dir: block $f comes before all keys" }
++                    if (f * 5u64 + kind) % 23u64 != 0u64 { continue }
++                    // Around the end of a block: the bytes themselves, a little before and a little after them, and the keys on both sides
++                    let near: Vec<Vec<u8>> = [owned_vec(fence), owned_vec(fence), owned_vec(fence), keys[lo].clone(), keys[lo.saturating_sub(1u64)].clone()]
++                    near[1u64].push(0u8)
++                    if fence.len > 0u64 { near[2u64].truncate(fence.len - 1u64) }
++                    for key in near {
++                        let at: u64 = lo.saturating_sub(2u64)
++                        if !(std.bytes.cmp(keys[at].view_of(), key.view_of()) is .Less) { at = 0u64 }
++                        while at < keys.len() && std.bytes.cmp(keys[at].view_of(), key.view_of()) is .Less { at += 1u64 }
++                        let is_there: bool = at < keys.len() && std.bytes.eq(keys[at].view_of(), key.view_of())
++                        if key.len() > 0u64 && (db.get(key.view_of())? is .Some(_)) != is_there { trouble = "$trouble\n$dir: a lookup near block $f" }
++                        let first: Option<Vec<u8>> = .None
++                        let .Some(r) = db.rows(key.view_of(), b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff")? else { fail Error.Corrupt }
++                        let _ = r.each { k, _v =>
++                            first = .Some(owned_vec(k))
++                            false
++                        }?
++                        let is_right: bool = match first { .Some(k) => at < keys.len() && std.bytes.eq(k.view_of(), keys[at].view_of()), .None => at == keys.len() }
++                        if !is_right { trouble = "$trouble\n$dir: a range from near block $f" }
++                        asked += 1u64
++                    }
++                }
++            }
++        }
++    }
++    assert trouble == "" && asked > 5_000u64
 +}
 +
 +test "on the way to a block, a lookup reads few pages if the keys begin with hashes" {
@@ -904,7 +992,28 @@
 +}
 --- a/sst/builder.blood
 +++ b/sst/builder.blood
-@@ -335,7 +335,8 @@
+@@ -134,6 +134,7 @@
+     priv rows: Vec<BlockIndexRow>,
+     priv fences: std.bytes.Bytes,
+     priv fanout: [u32; 256],
++    /// The first key of this block, or as much of it as the index gets
+     priv block_first_key: std.bytes.Bytes,
+     priv first_key: std.bytes.Bytes,
+     priv prev_key: std.bytes.Bytes,
+@@ -270,7 +271,11 @@
+     if !block_builder_fits_frame(b.block, cost) { fail Error.Exhausted }
+     // A new block's fence offset is the fence bytes so far, and it adds one index row.
+     if block_builder_is_empty(b.block) && (b.fences.len() > 0xffff_ffffu64 || b.rows.len() >= 0xffff_ffffu64) { fail Error.Exhausted }
+-    if block_builder_is_empty(b.block) { assign_bytes(mut b.block_first_key, user_key) }
++    if block_builder_is_empty(b.block) {
++        // The index needs only so much of the key that it comes after the last one of the block before.
++        let is_whole: bool = same_user_key || b.entries == 0u64
++        assign_bytes(mut b.block_first_key, if is_whole { user_key } else { user_key[0u64..shared + 1u64] })
++    }
+     if !same_user_key { bloom_builder_add(mut b.bloom, user_key) }
+     block_builder_add_lcp(mut b.block, user_key, shared, trailer, val)?
+     if same_user_key { b.has_dup = true }
+@@ -335,7 +340,8 @@
      let index_off: u64 = b.written + b.out.len()
      let block_count: u32 = b.rows.len().to_u32()
      let tail_need: u64 = if block_count > 0u32 {
@@ -914,7 +1023,7 @@
      } else {
          SST_FOOTER_LEN
      }
-@@ -357,6 +358,7 @@
+@@ -357,6 +363,7 @@
              b.out.push_bytes(b.fences.view_of())
          }
      }
@@ -922,7 +1031,7 @@
      let flags: u32 = 0u32
      if b.opts.checksum is ChecksumKind.Blake3 { flags = flags | FLAG_CHECKSUM_BLAKE3 }
      if b.opts.compression is CompressionKind.Zstd { flags = flags | FLAG_COMP_ZSTD }
-@@ -366,7 +368,7 @@
+@@ -366,7 +373,7 @@
      let footer: SstFooter = SstFooter {
          magic: SST_MAGIC, version: SST_VERSION, flags, filter_off,
          entries: b.entries, min_seq: b.min_seq, max_seq: b.max_seq,
@@ -931,7 +1040,7 @@
      }
      sst_footer_encode_body_into(footer, mut b.out)
      let f_crc: u64 = xxh64(b.out.view_range(f_start, b.out.len()))
-@@ -376,7 +378,7 @@
+@@ -376,7 +383,7 @@
          entries: b.entries, min_seq: b.min_seq, max_seq: b.max_seq,
          block_count, filter_blocks, filter_off, index_off, file_len,
          checksum: b.opts.checksum, compression: b.opts.compression,
@@ -1221,6 +1330,63 @@
  
  priv fn sv_make_key_be(i: u64, total_len: u64) -> Vec<u8> {
      let out: Vec<u8> = Vec.filled<u8>(total_len, 0x41u8)
+@@ -297,8 +288,9 @@
+ }
+ 
+ test "large SST index (> 4 MiB) streams in a single pass with bounded scratch in Fast and Full" {
+-    // 3000 blocks -> rows_bytes = 72,000 > 65,536 (so a 24-byte row straddles the 64 KiB boundary).
+-    let n_blocks: u64 = 3000u64
++    // 6000 blocks -> rows_bytes = 144,000 > 65,536 (so a 24-byte row straddles the 64 KiB boundary), and the
++    // fences, 8 of the 25 bytes of each key, have 72,000.
++    let n_blocks: u64 = 6000u64
+     let pad_val: Vec<u8> = Vec.filled<u8>(140u64, 0x5au8)
+     let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+     for i in 0u64..n_blocks {
+@@ -308,7 +300,7 @@
+     let base: Vec<u8> = SstBuilder.finish_vec(move sb)
+     let m0: TableMeta = sst_validate_slice(base.view_of(), VerifyMode.Fast)?
+     let bc: u64 = m0.block_count.to_u64()
+-    assert bc >= 2900u64
++    assert bc >= 5900u64
+     assert bc * BLOCK_INDEX_ROW_LEN > 65536u64
+     assert (m0.file_len - SST_FOOTER_LEN) - (m0.index_off + FANOUT_BYTES + bc * BLOCK_INDEX_ROW_LEN) > 65536u64
+ 
+@@ -542,6 +534,7 @@
+             let nc_base: Vec<u8> = SstBuilder.finish_vec(move sb2)
+             let ncm: TableMeta = sst_validate_slice(nc_base.view_of(), VerifyMode.Full)?
+             assert ncm.block_count == 3u32
++            // The index has "b" for "beta-key", which is enough to come after "alpha".
+             let nc_rows: u64 = ncm.index_off + FANOUT_BYTES
+ 
+             // Shared: row 0 and row 1 both point to fence_off 0 ("alpha").
+@@ -550,13 +543,13 @@
+             sv_reseal_sst(mut shared)
+             sv_assert_sst_parity(path, shared, 13u64, true)?
+ 
+-            // Gapped: 7-byte pad between "alpha" and "beta-key".
++            // Gapped: 7-byte pad between "alpha" and "b".
+             let gpool: std.bytes.Bytes = std.bytes.Bytes.new()
+             gpool.push_u32_le(5u32); gpool.push_bytes(b"alpha")
+             let gap: [u8; 7] = [0xeeu8; 7]
+             gpool.push_bytes(gap)
+             let beta_off: u32 = gpool.len().to_u32()
+-            gpool.push_u32_le(8u32); gpool.push_bytes(b"beta-key")
++            gpool.push_u32_le(1u32); gpool.push_bytes(b"b")
+             let gapped: Vec<u8> = sv_replace_fence_pool(nc_base, ncm, gpool.view_of())
+             std.bytes.store_u32_le(mut gapped.items, nc_rows + 20u64, 0u32)
+             std.bytes.store_u32_le(mut gapped.items, nc_rows + BLOCK_INDEX_ROW_LEN + 20u64, 0u32)
+@@ -564,9 +557,9 @@
+             sv_reseal_sst(mut gapped)
+             sv_assert_sst_parity(path, gapped, 13u64, true)?
+ 
+-            // Reversed: "beta-key" stored at offset 0, "alpha" after it.
++            // Reversed: "b" stored at offset 0, "alpha" after it.
+             let rpool: std.bytes.Bytes = std.bytes.Bytes.new()
+-            rpool.push_u32_le(8u32); rpool.push_bytes(b"beta-key")
++            rpool.push_u32_le(1u32); rpool.push_bytes(b"b")
+             let alpha_off: u32 = rpool.len().to_u32()
+             rpool.push_u32_le(5u32); rpool.push_bytes(b"alpha")
+             let rev: Vec<u8> = sv_replace_fence_pool(nc_base, ncm, rpool.view_of())
 --- a/types.blood
 +++ b/types.blood
 @@ -3,14 +3,14 @@

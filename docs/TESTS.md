@@ -593,6 +593,21 @@ With 400 MB the system killed the client from before four times, since the first
 
 Single lookups say the same, on the smaller state of 2,283 MB, 20,000 at random places with nothing in memory (`apps/bigstate read`). With a limit of 100 MB both need 0.5 ms. With 35 MB, a slot takes 1.15 ms with the version before and 0.56 ms now, and one that isn't there 0.17 and 0.016 ms.
 
+### A look at everything
+
+`ethblood --examine on` reads the whole database: the checksums of all filters and indexes, the accounts and their slots in order, from which it makes all tries anew, the nodes, the codes, and the blocks. The nodes that come out and those in the database come in different orders. So it adds up a hash of each on both sides and compares the sums, and never looks for a node. All accounts whose keys begin with the same byte are a part of their own, and the cores share the 256 parts.
+
+| 29 December 2026 | One thread | All 32 threads |
+|---|---:|---:|
+| 547 MB | 6.3 s | 0.9 s |
+| 17.7 GB | not measured | 36 s |
+
+The version before looked for each node, and took 19.6 s for the smaller one. The new one needs 67 MB of memory of its own, and the answer is the same with a limit of 300 MB in all.
+
+`pkg/store/examine_tests.blood` changes a row, takes one away or adds one, in each table of accounts, slots and their nodes, and lets two nodes change places. Each time the look has to say so, with one task and with many. Nine faults on purpose in the look itself, each of which left out one comparison or one step, all failed these tests.
+
+The sums are of 64 bits and no protection against somebody who changes the database on purpose. That isn't their task: the root is computed from the accounts and slots alone, with Keccak.
+
 ### Lists that are made to cost time
 
 ```
