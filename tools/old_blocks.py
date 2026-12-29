@@ -149,6 +149,9 @@ def show(times):
 def compare(digger, geth, what):
     node = digger.node
     head, same, dice = node.number(), 0, random.Random(5)
+    # The client looks a few times a second whether blocks have become too old. Until then there may be more than have to be here.
+    steady = wait(lambda: digger.earliest() == digger.wanted(), 20)
+    check("%s: the oldest block is where the window begins, %d" % (what, digger.wanted()), steady is not None, digger.earliest())
     begin = max(digger.earliest(), 1)
     for first in range(begin, head + 1, 256):
         count = min(256, head + 1 - first)
@@ -162,7 +165,8 @@ def compare(digger, geth, what):
     names = hashes(geth, some)
     ours = [it for i in range(0, 400, 100) for it in node.engine("engine_getPayloadBodiesByHashV1", names[i : i + 100])]
     theirs = [it for i in range(0, 400, 100) for it in geth.engine("engine_getPayloadBodiesByHashV1", names[i : i + 100])]
-    check("%s: 400 of them by their hashes, too" % what, ours == theirs and None not in ours)
+    wrong = [(n, a is None) for n, a, b in zip(some, ours, theirs) if a is None or a != b]
+    check("%s: 400 of them by their hashes, too" % what, len(ours) == 400 and not wrong, (begin, head, digger.earliest(), wrong))
     same = sum(node.public("eth_getBlockReceipts", hex(n)) == geth.public("eth_getBlockReceipts", hex(n)) for n in some)
     check("%s: the receipts of 400 blocks are Geth's" % what, same == 400, same)
     same = 0
