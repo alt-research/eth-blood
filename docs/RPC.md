@@ -339,6 +339,29 @@ With Geth as a peer, ethblood recovers from all three by itself, behind Lighthou
 
 When both folders were lost, the validators have to wait until the consensus client has caught up. Otherwise they make a block on the first one, and the other nodes break off the connection.
 
+### Over the fork to Amsterdam
+
+```sh
+tools/network.py make net ethblood/lighthouse/22 geth/lighthouse/21 rattle/lighthouse/21 ethblood/lighthouse/0/snap/40 \
+    --amsterdam 4 --slot-ms 6000 --gas-limit 150000000 --ethblood ./ethblood --rattle ./rattle
+tools/network.py start net
+tools/fork-run.py net trusted_setup.txt --first 1 --kill-in-first 1 --anew 4 --minutes 66 --trouble
+```
+
+Lighthouse 9.0.0 and Lodestar 2.1.1 know Gloas, the consensus side of the fork. `fork-run.py` sends transactions to all nodes before, during and after the fork: 18 kinds as above, and with the fork those with new prices, calls that make new state, and codes of the new largest size if the gas limit has room for one (150 million). It lets a chosen node build the first block (`--first`), kills a client right before the fork (`--kill-before`) or in its first block (`--kill-in-first`), cuts a node off across it (`--cut`), and has a node begin with nothing, so that its state sync starts before the fork and ends after it (`--anew`). A listener in each node's box notes each answer of the Engine API. If a client calls a block invalid, all containers stop at once and nothing is deleted.
+
+What came of it on 29 December 2026, with ethblood, Geth 1.17.12 and eth-rattle v0.3.1, each behind Lighthouse, and a second ethblood that only follows:
+
+| Run | Who built the first block of Amsterdam | What happened to the others | Blocks compared, of those in Amsterdam |
+|---|---|---|---:|
+| 1 | Geth | Nothing | 103, 40 |
+| 2 | ethblood: 164 transactions, 21 blobs | A state sync from a block before the fork to one after it, over a line of 20 KB/s | 215, 88 |
+| 3 | eth-rattle | ethblood killed 2 s before the fork, answers again after 1.1 s. The other ethblood killed in the first block, after 0.8 s | 125, 62 |
+| 4 | Geth | ethblood cut off from 2 slots before the fork to 8 after it. All agreed after 4 s | 131, 68 |
+| 5 | eth-rattle, on a branch of its own while it was cut off. The others had to leave their first block for it | All agreed after 18 s | 121, 58 |
+
+No client called a block invalid that another one had built. In all runs together, ethblood and Geth said the same of each block, header, receipt, log, proof, call, estimate and trace that `traffic.py compare` asked for, but for the gas of a call that uses up all it gets, since both have other limits if nobody names one. The access lists of Geth and eth-rattle are the same bytes, and they fit the hashes in the headers. ethblood makes the same list when it checks a block, or the block would be invalid, but it doesn't keep it.
+
 ### Why a small network stays split
 
 If one of four nodes is cut off for a minute or two and comes back, all agree again after 4 to 30 s. It didn't start like that. In the first runs it took two to eight minutes, or never happened, and each time the consensus clients and the limits of my own network were the reason. With only a few nodes there is nobody else to hear a block from. ethblood answered all the while: a second caller on the port of the Engine API had each answer within 13 ms while Lighthouse said that this port had timed out, and a listener on the line saw no call longer than 0.3 s.

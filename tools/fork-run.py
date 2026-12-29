@@ -21,6 +21,7 @@ It ends with 0 if all is the same, 1 if a comparison found a difference, and 3 i
 SETUP is the file trusted_setup.txt of c-kzg-4844.
 """
 import argparse
+import collections
 import importlib.util
 import json
 import os
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -229,6 +231,36 @@ class Run(long_run.Run):
         self.say("  %d lists hashed, %d don't fit their header" % (checked, wrong))
         return not wrong and not any(c[1] for c in counts.values())
 
+    def old_payloads(self, most=100):
+        """Asks each Lighthouse for the payloads of final blocks since the fork. It has deleted them, and asks its execution client for the
+        body and the access list (`engine_getPayloadBodiesByHashV2`), as it does when another node wants them."""
+        fetch = lambda i, what: json.load(urllib.request.urlopen("http://127.0.0.1:%d/eth/v1/beacon/%s" % (self.ports + 52 + 1000 * i, what), timeout=20))
+        asked = [i for i, k in enumerate(self.kinds, 1) if k.endswith("/lighthouse")]
+        last = min(int(fetch(i, "states/head/finality_checkpoints")["data"]["finalized"]["epoch"]) for i in asked) * 32
+        if last <= self.first_slot:
+            self.say("payloads of final blocks: NOT CHECKED, since no block after the fork is final yet")
+            return True
+        slots = range(self.first_slot, last, max(1, (last - self.first_slot) // most))
+        counts, why, all_same = {i: collections.Counter() for i in asked}, {}, True
+        for slot in slots:
+            said = {}
+            for i in asked:
+                try:
+                    said[i] = json.dumps(fetch(i, "execution_payload_envelopes/%d" % slot)["data"], sort_keys=True)
+                    counts[i]["given"] += 1
+                except urllib.error.HTTPError as e:
+                    if e.code == 404:
+                        counts[i]["no payload in this slot"] += 1
+                    else:
+                        counts[i]["fails"] += 1
+                        why.setdefault(i, e.read().decode(errors="replace")[:300])
+            all_same = all_same and len(set(said.values())) < 2
+        self.say("payloads of final blocks, slots %d to %d, from the consensus clients: %s; those given are %s" % (
+            self.first_slot, last, "; ".join("node %d: %s" % (i, dict(c)) for i, c in counts.items()), "the same" if all_same else "DIFFERENT"))
+        for i, text in why.items():
+            self.say("  node %d: %s" % (i, text))
+        return all_same and not why
+
 
 def main():
     p = argparse.ArgumentParser(usage=__doc__)
@@ -258,6 +290,7 @@ def main():
         sys.exit(3)
     run.report()
     is_good = run.lists()
+    is_good = run.old_payloads() and is_good
     geth = next(i for i, k in enumerate(run.kinds, 1) if k.startswith("geth"))
     for i in range(1, run.count + 1):
         if i != geth:
