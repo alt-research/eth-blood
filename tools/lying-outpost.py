@@ -7,7 +7,6 @@
     LIAR_HOW       how to lie, with commas between several:
         slot       changes the value of one slot, once in each life
         account    leaves out one account, once in each life
-        more       says once in each life that there is nothing after an answer with accounts, though there is
         bytes      changes a random byte in one of 20 messages
         numbers    gives answers other numbers, or gives them twice
         verdicts   says of random blocks that they are here, or invalid, and that nodes come and go
@@ -112,8 +111,8 @@ def once(what):
 
 def change_answer(m):
     """One small lie about a state"""
-    has_more, raw = m[9], m[11:]
-    if len(raw) < 5000 or not how & {"slot", "account", "more"} or how & {"slot", "account", "more"} <= done or dice.random() < 0.7:
+    raw = m[9:]
+    if len(raw) < 5000 or not how & {"slot", "account"} or how & {"slot", "account"} <= done or dice.random() < 0.7:
         return m
     try:
         x, _ = read(raw)
@@ -122,15 +121,13 @@ def change_answer(m):
     if len(x) != 3 or not isinstance(x[1], list) or not x[1]:
         return m
     if is_leaf(x[1][0]) and len(x[1]) > 10:
-        if "more" in how and has_more and once("more"):
-            return m[:9] + b"\0" + m[10:]
         if "account" in how and once("account"):
             del x[1][len(x[1]) // 2]
-            return m[:11] + write(x)
+            return m[:9] + write(x)
     if isinstance(x[1][0], list) and x[1][0] and is_leaf(x[1][0][0]) and "slot" in how and once("slot"):
         leaf = x[1][0][len(x[1][0]) // 2]
         leaf[1] = leaf[1][:-1] + bytes([leaf[1][-1] ^ 1 or 1])
-        return m[:11] + write(x)
+        return m[:9] + write(x)
     return m
 
 

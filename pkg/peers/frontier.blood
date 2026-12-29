@@ -10,8 +10,6 @@ priv const MOST_CONNECTED: u64 = 1000
 priv const MOST_OPEN: u64 = 4096
 /// For how long a question waits for its answer at most. The node itself gives up long before. In milliseconds
 priv const LONGEST_WAIT: u64 = 120_000
-/// One answer of so many about a state is checked with its proof. Which ones, nobody else can know.
-priv const ONE_IN: u64 = 8
 /// Names and notes from there are cut here.
 priv const MOST_TEXT: u64 = 300
 /// How long that process may say nothing, and how long its start may take
@@ -49,10 +47,6 @@ struct Frontier {
     conns: Vec<Conn> = []
     open: Vec<Open> = []
     last_number: u64 = 0
-    /// For the choice of answers that are checked as a whole
-    dice: u64 = 1
-    /// From now on each of them is.
-    checks_all: bool = false
     way: Option<Way> = .None
     /// What this client has wanted last
     wanted: Vec<[u8; 32]> = []
@@ -71,13 +65,6 @@ struct Frontier {
 priv fn Frontier.name(f: Frontier, conn: u64) -> Option<u64> { if conn == 0 || conn >> CONN_BITS != 0 { .None } else { .Some(f.life << CONN_BITS | conn) } }
 
 fn Frontier.find(f: Frontier, conn: u64) -> Option<u64> { f.conns.find_index { it => it.conn == conn } }
-
-priv fn Frontier.roll(mut f: Frontier) -> u64 {
-    f.dice = f.dice ^ f.dice << 13
-    f.dice = f.dice ^ f.dice >> 7
-    f.dice = f.dice ^ f.dice << 17
-    f.dice
-}
 
 /// Text from there, for a log or for a user
 priv fn clean(text: str) -> str {
@@ -243,13 +230,8 @@ fn Office.blame(o: Office, nodes: Vec<[u8; 64]>, now: u64) {
     }
 }
 
-/// The process has said something that can't be. It has to go, and from now on each answer is checked as a whole.
-fn Office.catch_lie(o: Office, what: str) {
-    o.at_desk { d =>
-        d.frontier.lies = .Some(what.clone())
-        d.frontier.checks_all = true
-    }
-}
+/// The process has said something that can't be. It has to go.
+fn Office.catch_lie(o: Office, what: str) { o.at_desk { d => d.frontier.lies = .Some(what.clone()) } }
 
 fn said<T: apart.Goes>(x: T) -> Vec<u8> {
     let m = apart.begin(apart.FINE)
@@ -374,31 +356,22 @@ fn Office.hear_gone(o: Office, b: [u8], mut at: u64, life: u64) needs { std.sys.
     o.hear(net.News.Gone { conn: known, why: wire.Reason.from_number(why), note: clean(note), is_theirs, client: clean(client) }, 0)
 }
 
-/// Reads an answer once more, with the client's own question.
+/// Reads an answer once more, with the client's own question, and checks all of it.
 priv fn Office.hear_answer(o: Office, b: [u8]) fails { apart.Garbled } {
     let at: u64 = 0
     let number: u64 = apart.Goes.take(b, mut at)?
-    let (has_more, is_torn): (bool, bool) = (apart.Goes.take(b, mut at)?, apart.Goes.take(b, mut at)?)
-    let (found, can, is_whole): (Option<Open>, snap.Skill, bool) = o.at_desk { d =>
+    let (found, can): (Option<Open>, snap.Skill) = o.at_desk { d =>
         let none = snap.Skill { eth: 0, snap: 0 }
-        let .Some(it) = d.take_open(number) else { return (.None, none, true) }
+        let .Some(it) = d.take_open(number) else { return (.None, none) }
         let can = if d.frontier.find(it.conn) is .Some(i) { d.frontier.conns[i].can } else { none }
-        let is_whole = d.frontier.checks_all || is_torn || d.frontier.roll() % ONE_IN == 0
-        (.Some(move it), can, is_whole)
+        (.Some(move it), can)
     }
     // It may have taken too long, or its node is gone.
     let .Some(asked) = move found else { return }
     let version = if asked.question.protocol() == .Eth { can.eth } else { can.snap }
     let body: [u8] = b[at..]
-    let reply: Option<net.Reply> = try {
-        .Some(if is_whole { net.read_reply(asked.question, version, body)? } else { net.read_unproved(asked.question, version, body, has_more)? })
-    } catch { wire.Bad { .. } => .None }
-    let is_lie = match reply {
-        .None => true
-        .Some(.Accounts { has_more: really, .. }) | .Some(.Slots { has_more: really, .. }) => is_whole && really != has_more
-        _ => false
-    }
-    if is_lie {
+    let reply: Option<net.Reply> = try { .Some(net.read_reply(asked.question, version, body)?) } catch { wire.Bad { .. } => .None }
+    if reply is .None {
         o.catch_lie("an answer that another node can't have given")
         o.at_desk { d => d.took(asked.conn, number, .None) }
     } else { o.desk.with_mutex { d => d.took(asked.conn, number, move reply) } }
