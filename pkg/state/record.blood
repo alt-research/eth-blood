@@ -17,12 +17,49 @@ pub struct Record {
 }
 
 pub fn Record.encode(r: Record) -> Vec<u8> {
-    let fields: Vec<u8> = []
-    evm.push_number(mut fields, uint.U256.from_u64(r.nonce))
-    evm.push_number(mut fields, r.balance)
-    evm.push_word(mut fields, r.root)
-    evm.push_word(mut fields, r.code)
-    evm.as_list(fields)
+    let out: Vec<u8> = Vec.with_capacity(MOST_BYTES)
+    r.push_into(mut out)
+    out
+}
+
+/// How long the bytes of an account are at most
+const MOST_BYTES: u64 = 110
+
+/// Adds the account's bytes to others. A block writes thousands of them, so nothing is copied twice here.
+fn Record.push_into(r: Record, mut out: Vec<u8>) {
+    // The two hashes alone have 66 bytes, and all four fields have 108 at most. So the length has one byte of its own.
+    let from = out.len()
+    out.push(0xf8)
+    out.push(0)
+    push_number(mut out, uint.U256.from_u64(r.nonce))
+    push_number(mut out, r.balance)
+    push_word(mut out, r.root)
+    push_word(mut out, r.code)
+    out[from + 1] = (out.len() - from - 2).to_u8()
+}
+
+/// The same bytes as those of `evm.push_number` and `evm.push_word`
+fn push_number(mut out: Vec<u8>, x: uint.U256) {
+    let size = 32 - x.leading_zeros() / 8
+    let bytes = x.to_be_bytes()
+    if size != 1 || bytes[31] >= 0x80 { out.push(0x80 + size.to_u8()) }
+    out.push_bytes(bytes[32 - size..])
+}
+
+fn push_word(mut out: Vec<u8>, x: uint.U256) {
+    out.push(0xa0)
+    out.push_bytes(x.to_be_bytes())
+}
+
+/// The head of a list with this many bytes in it
+fn push_list_head(mut out: Vec<u8>, len: u64) { push_head(mut out, len, 0xc0) }
+
+/// The head of a list (`kind` 0xc0) or of a string (0x80) with this many bytes in it. A string of a single byte below 0x80 has none.
+pub fn push_head(mut out: Vec<u8>, len: u64, kind: u8) {
+    if len < 56 { out.push(kind + len.to_u8()); return }
+    let size = 8 - len.leading_zeros() / 8
+    out.push(kind + 55 + size.to_u8())
+    for i in 0..size { out.push((len >> 8 * (size - 1 - i)).to_u8()) }
 }
 
 pub fn read_record(bytes: [u8]) -> Record fails { evm.NotRlp } {
@@ -35,8 +72,8 @@ pub fn read_record(bytes: [u8]) -> Record fails { evm.NotRlp } {
 }
 
 pub fn encode_value(value: uint.U256) -> Vec<u8> {
-    let out: Vec<u8> = []
-    evm.push_number(mut out, value)
+    let out: Vec<u8> = Vec.with_capacity(33)
+    push_number(mut out, value)
     out
 }
 
@@ -53,6 +90,34 @@ pub fn account_key(address: uint.U256) -> uint.U256 { evm.keccak(evm.address_byt
 
 /// Where a slot is in the trie of its account's slots
 pub fn slot_key(key: uint.U256) -> uint.U256 { evm.keccak(key.to_be_bytes()) }
+
+test "numbers and accounts have the bytes that the EVM's library gives them" {
+    let numbers: Vec<uint.U256> = [uint.U256.ZERO, uint.U256.MAX]
+    for k in 0u64..256 { for d in [0u64, 1] { numbers.push(uint.U256.ONE.shl(k).wrapping_sub(uint.U256.from_u64(d))) } }
+    for x in numbers {
+        let (own, theirs): (Vec<u8>, Vec<u8>) = ([], [])
+        push_number(mut own, x)
+        evm.push_number(mut theirs, x)
+        push_word(mut own, x)
+        evm.push_word(mut theirs, x)
+        assert own == theirs
+        for nonce in [0u64, 1, 0x7f, 0x80, 0xffff, std.u64.MAX] {
+            let r = Record { nonce, balance: x, root: mpt.EMPTY_ROOT, code: x }
+            let fields: Vec<u8> = []
+            evm.push_number(mut fields, uint.U256.from_u64(nonce))
+            evm.push_number(mut fields, x)
+            evm.push_word(mut fields, r.root)
+            evm.push_word(mut fields, r.code)
+            assert r.encode() == evm.as_list(fields) && r.encode().len() <= MOST_BYTES
+        }
+    }
+    for len in [0u64, 1, 55, 56, 255, 256, 65_535, 65_536, 1_000_000] {
+        let own: Vec<u8> = []
+        push_list_head(mut own, len)
+        let list = evm.as_list(Vec.zeroed_u8(len))
+        assert own.len() + len == list.len() && std.slice.eq(own, list[0..own.len()])
+    }
+}
 
 test "an account's bytes" {
     let r = Record { nonce: 3, balance: uint.U256.from_u64(1_000_000), root: mpt.EMPTY_ROOT, code: NO_CODE }
