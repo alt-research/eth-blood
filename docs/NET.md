@@ -411,7 +411,12 @@ In memory, 100 empty blocks and then 150 of about 20 KB each come from three nod
 | 20 KB/s | 158 s, 1 ended | 138 s, 0 ended |
 | 40 KB/s | 69 s, 0 ended | 69 s, 0 ended |
 
-`tools/snap_sync.sh FOLDER long 40 200` puts 40 long blocks and then 200 empty ones onto the chain. Over 80 KB/s from Geth and eth-rattle, all old blocks were there 108 seconds after the state, both before and now, and all of them were Geth's.
+`tools/snap_sync.sh FOLDER long 40 200` puts 40 long blocks and then 200 empty ones onto the chain. This is how long all of them took from Geth and eth-rattle, one run each. Whatever came was the same as Geth's:
+
+| Line | Before | Now |
+|---|---|---|
+| 80 KB/s, a block every 6 s | 108 s after the state | 108 s after the state |
+| 25 KB/s, a block every 12 s | Not finished after 25 minutes, and 18 connections to eth-rattle ended as silent | 480 s after the state, and none ended |
 ### Beside eth-rattle and Geth
 
 `tools/net_beside_others.py` starts `apps/peer` and up to three other clients on 127.0.0.1, with the private chain that go-ethereum has for its own tests: 600 blocks with the rules from Shanghai to Amsterdam. Its beginning says how to use it. The first client has the chain, and is eth-rattle 0.3.0 or Geth 1.17.12. `--eth N` lets our node offer versions of `eth` only up to N. On 29 December 2026:
