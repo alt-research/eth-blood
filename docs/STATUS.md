@@ -61,7 +61,7 @@ All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work and 
 | 10, KZG point evaluation | 122 of 122 cases of `verify_kzg_proof` (consensus-specs v1.6.1), and the same answers as c-kzg-4844 for 200,000 inputs |
 | 11 to 17, BLS12-381 | 473 of 473 cases in the files of EIP-2537 |
 | 0x100, signatures on P-256 | 782 of 782 cases of Geth, which hold those of Wycheproof |
-| Comparison with eth-rattle | 480,000 random inputs, 100,000 for each of 6, 7 and 0x100 and 20,000 for each of the others, about a third of them damaged on purpose: the same output and gas for all |
+| Comparison with eth-rattle | 480,000 random inputs, 100,000 for each of 6, 7 and 0x100 and 20,000 for each of the others, about a third of them damaged on purpose: the same output and gas for all. For contract 1 300,000 inputs through both clients: the same output |
 | Comparison of 6, 7 and 0x100 with the EVM's own plain code | The same 300,000 inputs: the same output and gas for all |
 | Speed on mainnet's inputs, before and after | A multiple on bn254 187 and 34 µs, a sum 21 and 2.2 µs, a signature on P-256 499 and 59 µs. All three are faster than eth-rattle's |
 | Signers of transactions and authorizations | Each is found out once, and then taken from a table. All official tests above pass with the table and without it. If the table's key leaves out any one of its four values, a test fails |
