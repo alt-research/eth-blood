@@ -253,16 +253,16 @@ class Run:
         name = "%s-%d-look" % (self.name, i)
         subprocess.run(["docker", "stop", name], capture_output=True)
         lines = subprocess.run(["docker", "logs", name], capture_output=True, text=True).stdout.split("\n")
-        longest, statuses, others = collections.Counter(), {}, []
+        times, statuses, others = {}, {}, []
         for line in lines:
-            for method, _, most in re.findall(r"(\w+):\d+/(\d+)/(\d+)", line):
-                longest[method] = max(longest[method], int(most))
+            if line.startswith("in all "):
+                times = {method: "%s calls, half of them within %s, the longest %s" % (n, half, most) for method, n, half, most in re.findall(r"(\w+):(\d+)/(\d+)/(\d+)", line)}
             if re.fullmatch(r" *\d+ \w+ .*", line):
                 n, method, status = line.split(None, 2)
                 statuses[method + " " + status] = int(n)
             elif "{" in line and "SYNCING" not in line:
                 others.append(line)
-        return longest, statuses, others
+        return times, statuses, others
 
     def ask_who_proposes(self):
         """Notes for each slot which node has to propose. Consensus clients forget that once the epoch is final."""
@@ -374,8 +374,10 @@ class Run:
         except (OSError, TypeError, ValueError, KeyError) as why:
             self.say("slots without a block: not known (%s)" % why)
         for i in range(1, self.count + 1):
-            longest, statuses, others = self.heard(i)
-            self.say("node %d (%s) said %s; longest calls in ms %s" % (i, self.kinds[i - 1], statuses, dict(longest)))
+            times, statuses, others = self.heard(i)
+            self.say("node %d (%s) said %s" % (i, self.kinds[i - 1], statuses))
+            for method, them in times.items():
+                self.say("    %s, times in ms: %s" % (method, them))
             for line in others[:40]:
                 self.say("    " + line[:300])
         found = self.rebuilt()

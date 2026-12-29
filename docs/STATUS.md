@@ -116,18 +116,22 @@ Lighthouse, Teku and Lodestar drive ethblood on private networks that begin with
 | The public port with 24 callers who never stop asking for what costs most, one block right after the other (`tools/crowd.py`), on a server | `newPayload` took 88 to 117 ms at the median beside them and 211 ms at most, against 77 to 103 ms without them, in four runs of 50 blocks each on a machine that others used too. Memory got to 0.97 GB, with the settings for glibc's heaps that the client makes itself (measured with glibc 2.39; with another C library nothing is set, and nobody has measured it). Somebody else's block number took 2 ms at the median and 88 ms at most. Two proofs of old states are made at once and four wait; the others are told to ask again. Before, it was 646 ms, 8.1 s and 5.4 GB |
 | `eth_createAccessList`, `eth_simulateV1`, the traces, and calls and estimates with changes, against Geth 1.17.12 on random blocks (`tools/beside-geth.py`) | With the rules of Osaka and Amsterdam, 57,258 answers for 520 blocks: 57,231 the same, 25 errors in other words, 2 different, both on purpose. After the last changes again 39,637 for 360 blocks: 39,621 the same, 16 in other words, 0 different ([RPC.md](RPC.md#traces-access-lists-and-simulated-blocks)) |
 | Official tests of states and blocks, Osaka to Amsterdam, with every message watched as for a trace | 76,503 passed, 0 failed, 0 skipped, on the EVM alone and through the import. With a fault put into the watcher on purpose, 2,545 failed |
-| The real program over its two ports (`tools/drive.py`), on macOS and Linux, also with 2 and 4 cores | 80 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, 5 kills with SIGKILL, and a state that has lost its last blocks |
-| Tests of the packages `rpc`, `rpc_server`, `live`, `chain`, `store`, `peers`, `blob_proofs` and `evm` | 306 passed, 0 failed |
+| The real program over its two ports (`tools/drive.py`), on macOS and Linux, also with 2 and 4 cores | 150 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, 5 kills with SIGKILL, and a state that has lost its last blocks |
+| Tests of the packages `rpc`, `rpc_server`, `live`, `chain`, `store`, `peers`, `blob_proofs` and `evm` | 312 passed, 0 failed |
 | ethblood behind Lighthouse 9.0.0 with all validators, alone on its network | It built every block. After SIGKILL it went on, and the chain was finalized |
 | Three nodes on one network, with transactions to each: ethblood behind Lighthouse, ethblood behind Teku 26.12.1, and Geth 1.17.12 behind Lighthouse | 271 blocks, of which the two ethblood have built 131, with 5,386 transactions of all five types, 854 blobs and 7,118 logs. Blocks, headers and receipts as JSON and as bytes, logs, 549 transactions, 260 proofs, balances and codes, 15 calls and estimates: no difference between either ethblood and Geth |
 | Four nodes for 92 minutes, with 30 kills, cuts and nodes that begin with nothing ([RPC.md](RPC.md#kills-cuts-and-memory-over-90-minutes)) | 735 blocks with 37,802 transactions. No difference between Geth and any of the three ethblood, which left a branch for another one 24 times. All agreed within half a minute after most events. The slow ones had their reasons in the consensus clients and in the machine, and once Lighthouse needed 18 minutes to check all blobs again, which ended the run |
-| Memory over 40,000 small blocks, a dozen new accounts and slots in each (`tools/memory.py`) | 182 MB after 6,000 blocks, 210 after 20,000, 245 after 40,000. What still grows then has limits ([RPC.md](RPC.md#kills-cuts-and-memory-over-90-minutes)) |
+| Four nodes over the fork to Amsterdam, and 66 minutes beyond it: two ethblood, Geth 1.17.12 and eth-rattle v0.3.1, each behind Lighthouse, with kills, cuts and three starts from nothing ([RPC.md](RPC.md#over-the-fork-to-amsterdam)) | 775 blocks with 24,997 transactions. No client called a block invalid. No difference between ethblood and Geth, and the access lists of all three clients are the same |
+| The same behind Lodestar 2.1.1 and Teku 26.12.1 | 387 blocks with 13,948 transactions, no difference to Geth. Lodestar and Lighthouse got all payloads of final blocks back from ethblood |
+| Memory over 60,000 small blocks, a dozen new accounts and slots in each (`tools/memory.py`) | 150 MB after 6,000 blocks, 192 after 20,000, 217 after 40,000, 229 after 60,000. With 150,000 empty ones it stayed below 200 MB. What still grows then has limits ([RPC.md](RPC.md#kills-cuts-and-memory-over-90-minutes)) |
 | Two nodes before that: ethblood behind Lighthouse, and behind Teku, beside Geth | 243 blocks with 3,625 transactions, and 186 with 2,104. No difference, but 4 calls and 4 estimates in the first run asked ethblood for a state more than 128 blocks back, which it doesn't have |
 | ethblood killed, both stopped, its folder lost, both folders lost | Comes back to the head by itself each time, in 5 to 30 seconds for up to 157 blocks. If a folder is lost, it needs another node to fetch from |
 | Requests while a block of 50 million gas is built and imported, which takes 0.35 s on a laptop | Blocks, receipts, logs, waiting transactions, `getBlobs`, balances, codes, slots, proofs, calls, estimates and new transactions: 13 ms at most on the laptop, 3 to 6 ms on a server with 2, 4 and 32 threads |
 | Whether each answer comes from one state | 6 callers while 300 blocks came, 3,500 to 4,000 looks: always. A call took 0.7 ms at the median and 14 ms at most |
 | Blocks that write about 2,200 new slots each, 400 in a row, on a server that keeps 128 states | 1 of 100 `eth_getBalance` took longer than 12 ms, and before this 306 ms. The longest took 2.2 s, while the database put its files together |
 | A network with another deposit contract than the main network's, against Geth (`tools/beside-geth.py`) | Works since 29 December 2026. Before, the client would have called the first block with a deposit there invalid |
+| A fork in the genesis file that this client doesn't know | It says so at the start, and answers `SYNCING` for blocks from then on |
+| SIGTERM as the first process of a container, where the kernel ignores signals that nobody handles | Ends the client cleanly |
 
 A block that needs something that this client lacks gets `SYNCING`, never `VALID`.
 
@@ -139,7 +143,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 ### Not tested
 
 - Prysm and Nimbus
-- Slots of 12 s, more than four nodes, and more than about 750 blocks at a stretch
+- Slots of 12 s, more than four nodes, and more than about 890 blocks at a stretch
 - A large state
 
 ## Runner of the official tests

@@ -374,7 +374,7 @@ The last row is Lighthouse's own time. From the first block it checks the column
 
 The two ethblood that build blocks left a branch for another one 9 and 15 times, with up to 18 blocks, and Geth 3 times. The longest `newPayload` of node 3 took 133 ms in 759 calls, of the other two 154 and 188 ms, and of Geth 332 ms, on a machine with up to eight times more to do than it has cores. A second caller asked both ports of node 3 every half second, and the longest answer took 256 ms.
 
-Node 3 needed 150 MB after 11 minutes, 213 after 31, 242 after 61, and 249 after 81 and 91. Geth needed 148, 211, 270, 330 and 317. `tools/memory.py` goes on from there with one ethblood and 40,000 small blocks in 24 minutes, as many as in five days. It got to 182 MB after 6,000 blocks, mostly since the database holds up to 128 MB of what is new before it writes a file. Then it grew more slowly, to 210 MB after 20,000 blocks and 245 MB after 40,000. What still grows has limits: the hashes of the newest state's trie (up to four million nodes), and notes about old blocks for searches and fees (48 MB at most, [LIMITS.md](LIMITS.md#blocks)).
+Node 3 needed 150 MB after 11 minutes, 213 after 31, 242 after 61, and 249 after 81 and 91. Geth needed 148, 211, 270, 330 and 317. `tools/memory.py` goes on from there with one ethblood and 40,000 small blocks in 24 minutes, as many as in five days. It got to 150 MB after 6,000 blocks, mostly since the database holds up to 128 MB of what is new before it writes a file. Then it grew more slowly, to 192 MB after 20,000 blocks, 217 MB after 40,000 and 229 MB after 60,000. With empty blocks it had 172 MB after 40,000 and stayed below 200 from there to 150,000. What still grows has limits: the hashes of the newest state's trie (up to four million nodes), and notes about old blocks for searches and fees (48 MB at most, [LIMITS.md](LIMITS.md#blocks)).
 
 ### Over the fork to Amsterdam
 
@@ -398,6 +398,28 @@ What came of it on 29 December 2026, with ethblood, Geth 1.17.12 and eth-rattle 
 | 5 | eth-rattle, on a branch of its own while it was cut off. The others had to leave their first block for it | All agreed after 18 s | 121, 58 |
 
 No client called a block invalid that another one had built. In all runs together, ethblood and Geth said the same of each block, header, receipt, log, proof, call, estimate and trace that `traffic.py compare` asked for, but for the gas of a call that uses up all it gets, since both have other limits if nobody names one. The access lists of Geth and eth-rattle are the same bytes, and they fit the hashes in the headers. At that time ethblood kept no lists.
+
+These two runs came after it, on the same day, with the lists:
+
+| | 66 minutes after the fork, the four nodes from above | Ethblood behind Lodestar 2.1.1 and behind Teku 26.12.1, and Geth behind Lighthouse, 25 minutes after the fork |
+|---|---|---|
+| First block of Amsterdam | ethblood: 184 transactions, 21 blobs. It was killed in it and answered again after 1.9 s | ethblood behind Lodestar, killed in it, 0.8 s |
+| What happened | 6 kills, two of them during a cut, and 3 cuts. Node 4 began three times with nothing: 58 s before the fork, and 16 and 37 minutes after it | 2 kills and 1 cut. The validators of Geth's node stood still for half a minute, by a fault of the tool |
+| Until all agreed | 4 s after the fork, then 4 to 10 s. It took 49 s after both clients of a node were killed | 4 s after the fork, then 4 to 8 s |
+| Blocks compared with Geth afterwards | 775 of node 1: 24,997 transactions, 3,690 blobs, 28,940 logs. No difference | 387: 13,948 transactions, 2,034 blobs, 17,374 logs. No difference |
+| Built by ethblood, Geth and the third one | 259, 255, 261 | 125, 128, 134 (Lodestar, Geth, Teku) |
+| Access lists, against each other and the headers | 634 blocks: ethblood, Geth and eth-rattle have the same bytes. 552 lists were hashed, and all of them fit | 251 blocks, the same in all three. 209 hashed, all fit |
+| Payloads of final blocks from the consensus clients, which delete them and ask the execution client again | All of 95 that were asked for, from each of the three nodes | All of 188, from Lodestar and Lighthouse |
+| Longest `newPayload` | ethblood 255 ms, Geth 383, eth-rattle 338 | ethblood 40 and 41 ms, Geth 153 |
+| Slots without a block in the chain, after the fork | 32: 6 since the tool held validators back so that ethblood had the first block, 7 of ethblood's, 6 of Geth's, 13 of eth-rattle's, nearly all of them during cuts and kills | 9 in the whole run: 3 of ethblood's behind Lodestar, 1 of Geth's, 5 of ethblood's behind Teku |
+| Memory | ethblood 175 MB after 10 minutes, 198 after 21, and 231 at the end, 16 minutes after a kill. Geth 175, 224, and 373 at the end, after 70 minutes without one | ethblood 173 after 20 minutes, 185 after 30. Geth 224, 277 |
+
+No client called a block invalid. Four things from these runs that aren't ethblood's, or were:
+
+- **A Lighthouse that starts before the first slot never looks for its execution client again.** It starts the task for that only if the clock is past genesis (`beacon_node/client/src/builder.rs`, version 9.0.0). If such a node has no validators, one lost connection is enough: it stays "execution engine offline" for good, until Lighthouse starts again. So `long-run.py` starts those Lighthouses once more after the first slot.
+- **A slow line.** Over 40 KB/s node 4 took 18 minutes to come back, with help: its own limits for an answer ended the connection to each peer after half a minute. Since `df458e5` it comes back by itself: in the same network two hours later, with a state of about 124,000 slots, it was at the head after 517 s, and no connection ended. The blocks from before the state don't get through yet over such a line: the questions for them are still too large, and each connection ends after a minute. With 200 KB/s they were there within a minute ([NET.md](NET.md)).
+- **Weights, not faults.** Once three nodes left ten blocks for the branch of the one that had been cut off, and I looked for a fault there. By then both had about as many votes, 11 against 12 at most, since each validator votes once in an epoch. So the consensus clients had chosen, and all execution clients followed.
+- **A start from another node's final state** works with Lighthouse, Lodestar and Teku (`network.py go NET N cl --checkpoint`), with both folders empty: all were at the head after 27 to 140 s. ethblood then fetches the old blocks with their lists from the others, so its consensus client gets the payloads of those, too.
 
 ### Why a small network stays split
 

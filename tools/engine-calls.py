@@ -6,7 +6,8 @@
 It has to run in the same network as both clients, as root (Docker does that), and sees the plain HTTP on port 8551 there. So it shows what the
 clients said to each other, and not what either of them writes into its log. It asks nothing by itself. Each minute it prints one line with
 METHOD:CALLS/MEDIAN/LONGEST in milliseconds, from the last byte of a request to the first one of the answer. A line of its own have: every answer
-to a payload with another status than VALID, with its block, and every call over 250 ms. When it ends, it prints how often each status came.
+to a payload with another status than VALID, with its block, and every call over 250 ms. When it ends, it prints how often each status
+came, and once more METHOD:CALLS/MEDIAN/LONGEST for all of the time, behind "in all".
 """
 import collections
 import re
@@ -41,15 +42,20 @@ def segments():
 
 class Calls:
     def __init__(self):
-        self.open, self.took, self.statuses = {}, collections.defaultdict(list), collections.Counter()
+        self.open, self.took, self.statuses, self.all = {}, collections.defaultdict(list), collections.Counter(), collections.defaultdict(list)
         self.minute = int(time.time() // 60)
 
     def say(self, now, *words):
         print(time.strftime("%H:%M:%S", time.gmtime(now)), *words, flush=True)
 
+    def row(self, took):
+        return " ".join("%s:%d/%.0f/%.0f" % (m, len(v), sorted(v)[len(v) // 2], max(v)) for m, v in sorted(took.items()))
+
     def table(self):
         if self.took:
-            self.say(60 * self.minute, " ".join("%s:%d/%.0f/%.0f" % (m, len(v), sorted(v)[len(v) // 2], max(v)) for m, v in sorted(self.took.items())))
+            self.say(60 * self.minute, self.row(self.took))
+        for method, took in self.took.items():
+            self.all[method] += took
         self.took.clear()
 
     def asked(self, now, port, body):
@@ -106,6 +112,7 @@ def main():
         calls.table()
         for (kind, status), n in sorted(calls.statuses.items()):
             print("%6d %s %s" % (n, kind, status), flush=True)
+        print("in all " + calls.row(calls.all), flush=True)
 
 
 if __name__ == "__main__":
