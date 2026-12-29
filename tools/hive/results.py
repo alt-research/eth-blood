@@ -17,7 +17,8 @@ import sys
 
 NOT_COVERED = "this client can only run networks that begin with Osaka"
 
-FORKS = {"Osaka", "BPO1", "BPO2", "OsakaToBPO1AtTime15k", "BPO1ToBPO2AtTime15k", "Amsterdam", "BPO2ToAmsterdamAtTime15k"}
+FORKS = {"Osaka", "BPO1", "BPO2", "OsakaToBPO1AtTime15k", "BPO1ToBPO2AtTime15k", "Amsterdam", "BPO2ToAmsterdamAtTime15k",
+         "AmsterdamBPOIncrease", "AmsterdamBPODecrease", "AmsterdamToBPOIncreaseAtTime15k", "AmsterdamToBPODecreaseAtTime15k"}
 
 
 def reason(folder, test):

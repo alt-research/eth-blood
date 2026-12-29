@@ -800,17 +800,44 @@ tools/hive/results.py HIVE/workspace/logs
 
 `results.py` counts tests as "not covered", apart from passed and failed, if the client said that it can't run their network. It can run those that begin with Osaka.
 
-On 28 December 2026, with hive at 28abc34d and tests@v21.0.3:
+With hive at 28abc34d and tests@v21.0.3, on 28 and 29 December 2026:
 
 | Simulator | Passed | Failed | Not covered |
 |---|---:|---:|---:|
-| `eels/consume-engine`, the tests of Osaka's EIPs | 1,464 | 0 | 0 |
-| `eels/consume-enginex`, all tests for Osaka, BPO1 and BPO2, with clients that go on from test to test | 17,911 | 0 | 0 |
-| `eels/consume-reorg` for Osaka | 83 | 0 | 0 |
-| `eels/consume-sync` for Osaka, where one client gets the blocks from another | 9 | 0 | 0 |
-| `eels/consume-rlp`, where the client gets the blocks from files, for five of Osaka's EIPs | 301 | 0 | 0 |
+| `eels/consume-rlp`, where the client gets the blocks from files: all tests for Osaka, BPO1, BPO2 and Amsterdam, and the changes between them and after them | 44,932 | 0 | 0 |
+| `eels/consume-engine`: ENGINEALL | | | |
+| `eels/consume-enginex`, the same with clients that go on from test to test: Osaka, BPO1 and BPO2 | 17,911 | 0 | 0 |
+| The same for Amsterdam and the changes to it and after it | 27,085 | 0 | 0 |
+| `eels/consume-reorg`, Osaka to Amsterdam | 169 | 0 | 0 |
+| `eels/consume-sync`, Osaka to Amsterdam, where one client gets the blocks from another | 18 | 0 | 0 |
+| `ethereum/sync`, with Geth, each from each: with the state from the other one, and with all blocks | 12 | 0 | 0 |
+| `devp2p`: discovery v4 | 16 | 0 | 0 |
+| `devp2p`: discovery v5 | 8 | 2 | 0 |
+| `devp2p`: `eth` | 25 | 1 | 0 |
+| `devp2p`: `snap/1` | 3 | 2 | 0 |
+| `devp2p`: `snap/2` | 4 | 0 | 0 |
 | `ethereum/engine` | 0 | 0 | 378: they begin with older forks |
 | `ethereum/rpc-compat` | 0 | 0 | all: its chain begins with older forks |
+
+For `devp2p`, the numbers have each start of the client as a test, and a start whose tests didn't all pass isn't counted as one more failure.
+
+### The network, with chains that this client can run
+
+```
+tools/hive/chains.sh HIVE [osaka|amsterdam]
+./hive --client eth-blood,go-ethereum --sim devp2p
+./hive --client eth-blood,go-ethereum --sim ethereum/sync
+```
+
+The chains of these two simulators begin with older forks. So `chains.sh` puts new ones in, made by hive's own `hivechain`: 600 blocks for `devp2p` and 3,000 for `ethereum/sync`. Both ran with a chain that begins with Osaka and with one that begins with Amsterdam, with the same results. Geth ran beside this client.
+
+| What failed | With Geth |
+|---|---|
+| `PingMultiIP` and `FindnodeWrongIP` of discovery v5 | Fail too. The test sends from an address in a second network of Docker, and no answer comes back. In containers with one network this client and Geth [pass both](NET.md#go-ethereums-own-tests) |
+| `AccountRange` and `GetTrieNodes` of `snap/1` | Fail too. They have values of go-ethereum's own chain in them, which begins with older forks. Both clients give the same answers |
+| `BlobTxWithInvalidCells` of `eth` | Passes. This client refuses the transaction [for another reason](NET.md#go-ethereums-own-tests) before it looks at the cells, and it passes the test alone |
+
+A comparison of the answers of both clients showed one fault that no test counts by itself, since `AccountRange` fails in any case. After an import of 600 blocks from a file, this client still gave others the state of the first block. It held that state until the import was over, with all that the blocks had written over since. Now a long import chooses its head every 128 blocks.
 
 The simulators don't know the names of this client's errors. So they only look whether a block is refused, and not why. `ethtest` compares the reasons.
 
