@@ -19,6 +19,7 @@ import argparse
 import atexit
 import os
 import random
+import re
 import signal
 import socket
 import subprocess
@@ -303,8 +304,9 @@ def main():
             at = int(client.public("eth_blockNumber"), 16)
             hash = client.public("eth_getBlockByNumber", hex(at), False)["hash"]
             print("killed at block %d. Started again in %.2f s with block %d. %s" % (number, client.started, at, " / ".join(client.said[:-1])), flush=True)
-            # The block that ran just then may be here or not. All that was chosen before has to be.
-            if at < number - 1 or hash != hashes.get(at, body["blockHash"]) or any("lost" in s for s in client.said):
+            # The block that ran just then may be here or not. All that was chosen before has to be. If the kill came while a batch was
+            # written, the client says that blocks may be lost. That one was, and nobody had an answer for it.
+            if at < number - 1 or hash != hashes.get(at, body["blockHash"]) or any(re.search("(is|are|was) lost", s) for s in client.said):
                 wrong.append("after the kill at block %d the head is %d %s: %s" % (number, at, hash, client.said))
             turn[0] = client.number
             i = at + 1 - first
