@@ -17,7 +17,8 @@ Blocks of Osaka, BPO1, BPO2 and Amsterdam. Those from before are "not checked". 
 | A start on a large state | 0.12 s with 17.7 GB of which nothing is in the system's memory, instead of 3.3 s. A page of a filter or an index is compared with its checksum when a lookup first needs it. One changed bit anywhere in these pages is noticed there, and no answer is ever wrong (`vendor/kv/pages_tests.blood`): seven faults on purpose, in each of which some page wasn't compared, all fail that test |
 | Little memory | The client needs no more memory of its own for a larger state: 300 to 400 MB after 200 blocks on 17.7 GB. With a limit of 800 MB in all, blocks with 2,000 reads at random places take about twice as long as without one, and with 400 MB three times, right each time. **Whether 8 GB are enough for the main network isn't tested** ([DESIGN.md](DESIGN.md#what-grows-with-the-state)) |
 | `--examine on` | Reads everything once and in order, on all cores, with about 70 MB of memory of its own: 17.7 GB in 36 s on 32 threads. A row that is changed, gone or one too many in any table of the state is noticed, and nine faults in the look itself on purpose all fail its tests ([TESTS.md](TESTS.md#a-look-at-everything)) |
-| Power cuts while the chain changes its branch (`tools/torn-store.py branches`) | 2,700 cuts, 0 wrong. A client that never syncs its log fails 31 of 300 |
+| Power cuts while the chain changes its branch, and files of two moments and cut logs of such a chain (`tools/torn-store.py branches`, `mixed-branches`, `logs-branches`) | 3,500 cuts, 1,200 folders and 1,200 logs, 0 wrong. A client that never syncs its log fails 31 of 300 cuts, and one that keeps silent about lost blocks 15 of 200 logs |
+| Many tasks that read codes (`tools/heavy-blocks.py --cold codes`) | A block that calls 800 contracts with 64 KB of code each takes 376 ms with all of it on the disk, and 65 ms with all in memory. Before the lock around these reads went, 772 and 100 ms ([TESTS.md](TESTS.md#many-long-codes)) |
 | A database with something wrong in it | `Broken`, never an invalid block and never a built block with a wrong root. Tried with single wrong entries in the tables of accounts, slots and nodes |
 | Import of blocks | All official tests of blocks for Osaka, BPO1 and BPO2 (tests@v21.0.3) on a database in memory: 17,867 passed, 0 failed, 0 skipped. After each test the whole database was compared with tries made anew, and the head went back to the first block and on again |
 | Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes. In 9 tests with a block of the largest size a transaction is left out, since the builder keeps a few bytes free |
@@ -174,7 +175,6 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 ### Next
 
 1. The rest of hive: all of `eels/consume-rlp`, and `devp2p` with a chain that begins with Osaka
-2. Files from different moments of a chain with branches. `tools/torn-store.py` has cuts for such a chain, but its other two ways only know a line
 
 ### Not tested
 

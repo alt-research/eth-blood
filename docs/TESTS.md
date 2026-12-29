@@ -292,6 +292,7 @@ tools/torn-store.py cuts ETHBLOOD COUNT [SEED]
 tools/torn-store.py branches ETHBLOOD COUNT [SEED]
 tools/torn-store.py logs ETHBLOOD COUNT [SEED]
 tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
+tools/torn-store.py logs-branches|mixed-branches ETHBLOOD COUNT [SEED]
 ```
 
 `cuts` has strace write down every call of a client that changes a file: its first start, 64 blocks, a kill, stops and more starts, with small tables, so that the database saves and merges its files all the time. That is about 10,000 calls, 180 of them in the first start. Then it picks a call, and makes the folder as a disk could have it if the power went away right there: what was synced is there, and of all else any part, by pages of 4 KiB or sectors of 512 bytes. Of the changes of names in a folder that weren't synced any number of the last ones may be missing. Every fourth cut is in the first start, and another fourth right before or after a call that makes, renames or removes a file. After it, a client has to start, know the right state, go on with six blocks, and look at everything with `--examine on`. A block has to be there if two syncs that began after its choice as the head had ended before the cut: one of the log, and one of the file with the block itself ([DESIGN.md](DESIGN.md#old-blocks)). The tool sees that in the calls and doesn't ask the client. Others may be missing, but never more than 16 ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)), and at no call of all may more than 16 wait for a sync. A sixth of the cuts leaves out one write in the middle of what wasn't synced and keeps all after it (`hole`), and then the client also has to say that something is lost. So it has to whenever its note of what was written last (`last`) speaks of later blocks than it has. Another sixth (`names`) lets any of the changes of names be missing, not only the last ones. ext4 isn't that bad, but nothing promises it. Most disks sync faster than blocks come here, so nearly nothing would be waiting: strace holds each sync of the log back by 0, 0.1, 0.7 and 3 seconds, one of these for each start, and every fourth cut is where blocks wait. The start with 3 seconds gets 28 blocks and no table that becomes a file, so that a client without a limit has more than 16 waiting. Before that, the tool checks itself: all calls, one after the other, have to give the folder that the real client left.
@@ -303,6 +304,8 @@ The client keeps only 20 blocks there, in files of 4, or of 16 if the seed is ev
 `logs` cuts the end off one of the database's logs or removes it, at any byte that was synced, too. A power cut can't do that. The client may start with an older head if it says so, wherever the cut is, or refuse. The older blocks have to be there all the same, although such a log can say which file they moved to.
 
 `mixed` puts files of two moments into one folder, all of them or just one, or changes two files. The client may refuse to start if it says why, and it may come back with an older head.
+
+`logs-branches` and `mixed-branches` do the same with the chain of `branches`.
 
 29 December 2026, 1,200 cuts with seeds 11 to 13, of a client whose blocks have their answer before they are synced:
 
@@ -341,6 +344,8 @@ With blocks that also run ahead on several cores, 900 more with seeds 41 to 43 w
 The right client had 4,000 cuts with seeds 701 to 704 later that day, 673 of them with `names`, and none was wrong. In 850 the last blocks were gone: one in 331, 2 to 4 in 174, and 5 to 16 in 345. 900 cut logs and 300 mixed folders were right too. With the longer start, 1,000 more cuts, 300 logs and 100 mixed folders were right.
 
 **With branches**, 2,400 cuts with seeds 21 to 23 were right too. In 515 of them the head was on another branch afterwards. 2,078 lost nothing, 154 lost one block, 135 lost 2 to 4 and 33 lost 5 to 16. A client that never syncs its log and believes it has was wrong in 31 of 300.
+
+The same day, with the reads of long values without a lock (seeds 41 to 53): 800 cuts of a chain with branches and 400 of one without, 1,200 folders with files of two moments of a chain with branches, and 1,200 logs of such a chain that were cut or removed, all right. Of 200 such logs, a client that keeps silent about lost blocks was wrong in 15. The logs found a fault: if the head had gone to another branch, and the safe block that was named before wasn't on it, the client said after a new start that this block was lost. It wasn't. Now the client says that only if it doesn't have the block (`pkg/live/index_tests.blood`).
 
 500 cut or missing logs gave no wrong answer either (seed 63):
 
@@ -573,7 +578,7 @@ The programs take turns on linked copies of the folder, once with nothing of it 
 | 18 million accounts, 72 million slots: about 290 tables, 17,736 MB | before | 3.27 s | 0.88 s | 628 MB | 104 MB | 352 ms | 34 ms |
 | | now | 0.12 s | 0.11 s | 7 MB | 14 MB | 424 ms | 38 ms |
 
-The times are those of half of all turns or blocks, with a load of 10 to 35 on 32 threads. So a start doesn't wait for the size of the state anymore. The first blocks pay for a part of it: each one has to read those pages of the filters and indexes that no block before it needed, and to compare them. That is over soon. From cold on, 200 blocks took, 50 at a time and at the median of two turns:
+The times are those of half of all turns or blocks, with a load of 10 to 35 on 32 threads. Three later builds that differ in nothing of this gave 32 to 36 ms for the warm blocks, so the difference there means nothing. So a start doesn't wait for the size of the state anymore. The first blocks pay for a part of it: each one has to read those pages of the filters and indexes that no block before it needed, and to compare them. That is over soon. From cold on, 200 blocks took, 50 at a time and at the median of two turns:
 
 | Blocks | 1 to 50 | 51 to 100 | 101 to 150 | 151 to 200 | Memory after that, with files |
 |---|---:|---:|---:|---:|---:|
@@ -591,7 +596,18 @@ The times are those of half of all turns or blocks, with a load of 10 to 35 on 3
 
 With 400 MB the system killed the client from before four times, since the first keys of all blocks were memory of its own that nobody can drop. The second turn of the last row ran beside a load of up to 230 from others.
 
-Single lookups say the same, on the smaller state of 2,283 MB, 20,000 at random places with nothing in memory (`apps/bigstate read`). With a limit of 100 MB both need 0.5 ms. With 35 MB, a slot takes 1.15 ms with the version before and 0.56 ms now, and one that isn't there 0.17 and 0.016 ms.
+**Single lookups** on the large state, 20,000 at random places in turns of four kinds, with nothing of it in memory at first (`apps/bigstate read`). The mean of each kind, and all that the disk gave:
+
+| | Accounts | Slots | Accounts that aren't there | Slots that aren't there | Read |
+|---|---:|---:|---:|---:|---:|
+| before | 0.74 ms | 0.76 ms | 0.01 ms | 0.01 ms | 74 MB, after 628 MB at the start |
+| now | 0.77, 0.84 ms | 1.03, 1.12 ms | 0.04, 0.05 ms | 0.12 ms | 296 MB |
+| before, with a limit of 100 MB | 2.0 ms | 4.6 ms | 2.0 ms | 1.3 ms | 4,314 MB |
+| now, with a limit of 100 MB | 1.5 ms | 3.1 ms | 0.5 ms | 0.8 ms | 2,198 MB |
+
+So a lookup costs a little more as long as its pages of the filters and indexes were never read, and less as soon as memory is short. "Now" has the short first keys in the index: with whole ones, the same lookups read 349 MB, and 2,495 MB with the limit, and took between nothing and a tenth longer.
+
+The same on the smaller state of 2,283 MB, 20,000 at random places with nothing in memory (`apps/bigstate read`). With a limit of 100 MB both need 0.5 ms. With 35 MB, a slot takes 1.15 ms with the version before and 0.56 ms now, and one that isn't there 0.17 and 0.016 ms.
 
 ### A look at everything
 

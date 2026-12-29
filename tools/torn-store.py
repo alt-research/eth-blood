@@ -5,6 +5,7 @@
     tools/torn-store.py branches ETHBLOOD COUNT [SEED]
     tools/torn-store.py logs ETHBLOOD COUNT [SEED]
     tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
+    tools/torn-store.py logs-branches|mixed-branches ETHBLOOD COUNT [SEED]
 
 First a client builds a chain that goes over the fork to Amsterdam, with kills and starts on the way, and with small tables, so that the database saves and merges its
 files all the time.
@@ -42,10 +43,14 @@ there may not be gone: the blocks have to be there and right here too.
 `mixed` puts files of two moments together, or changes two files. Then the client may refuse to start if it says why, and it may
 come back with an older head. What it may never do is to give a wrong answer or to call a right block invalid.
 
+`logs-branches` and `mixed-branches` do the same with the chain of `branches`. So a log can end where the head has just gone back, and files
+from before that can lie beside those from after it.
+
 THREADS says how many clients run at once (8). The end is 1 if anything was wrong, and KEEP=1 keeps the folders of such cases.
 """
 import collections
 import concurrent.futures
+import functools
 import glob
 import http.client
 import itertools
@@ -756,8 +761,8 @@ def cuts(program, count, dice, top, forks=False):
     return tell(counts, wrong)
 
 
-def logs(program, count, dice, top):
-    chain, calls, _ = watched(program, dice, top)
+def logs(program, count, dice, top, forks=False):
+    chain, calls, _ = watched(program, dice, top, forks)
     first = top + "/first"
     # Which moments have two logs? And where does each batch end? Each is one write.
     # And how long was each log when the list of files was written last? The list says how far the log goes.
@@ -790,7 +795,7 @@ def logs(program, count, dice, top):
     def one(number, which, name, at, had, is_listed):
         folder = top + "/log%d" % number
         before = files_in(folder)
-        what, first = chain.judge(program, folder, 6)
+        what, first = chain.judge(program, folder, 6, had + 1)
         said, now = open(folder + "/said.txt").read(), files_in(folder)
         lost = had - first if first is not None else 0
         speaks = re.search(r"lost|put aside|damaged", said) is not None
@@ -848,7 +853,7 @@ def logs(program, count, dice, top):
     return tell(counts, wrong)
 
 
-def mixed(program, count, dice, top):
+def mixed(program, count, dice, top, forks=False):
     client = Quiet.__new__(Quiet)
     os.mkdir(top + "/first")
     client.program, client.folder, client.genesis = program, top + "/first", GENESIS
@@ -861,7 +866,7 @@ def mixed(program, count, dice, top):
             copies.append(files_in(top + "/first/data"))
             client.start()
 
-    chain = Chain(client, 60, dice, after)
+    chain = Chain(client, 60, dice, after, forks)
     client.stop(signal.SIGKILL)
     counts, wrong = collections.Counter(), 0
 
@@ -922,6 +927,7 @@ def mixed(program, count, dice, top):
 
 def main():
     runs = {"cuts": cuts, "branches": branches, "logs": logs, "mixed": mixed}
+    runs |= {name + "-branches": functools.partial(runs[name], forks=True) for name in ("logs", "mixed")}
     if len(sys.argv) not in (4, 5) or sys.argv[1] not in runs:
         sys.exit(__doc__.strip())
     seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(10**6)
