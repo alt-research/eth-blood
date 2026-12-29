@@ -180,6 +180,15 @@ priv fn new_work() -> std.sync.Shared<Asked> { std.sync.Shared.new(Asked { asked
 
 priv fn asked(work: std.sync.Shared<Asked>) -> u64 { std.sync.Shared.with(work) { w => w.asked.load(.Acquire) } }
 
+/// Waits until the chain was asked more often than this, for 10 seconds at most. A busy machine needs a while.
+priv fn goes_past(work: std.sync.Shared<Asked>, count: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if asked(work) > count { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
 test "work ends when its caller has gone" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let work = new_work()
@@ -188,7 +197,7 @@ test "work ends when its caller has gone" {
             for body in [LONG, "[$LONG,$LONG]", RUN, "[$RUN,$RUN]"] {
                 let before = asked(work)
                 let fd = send_to(public, body)?
-                std.sys.Clock.sleep(std.time.millis(100))
+                assert goes_past(work, before)
                 std.sys.Net.close_quiet(move fd)
                 std.sys.Clock.sleep(std.time.millis(200))
                 // All of it would take 5 seconds.
@@ -229,19 +238,18 @@ test "long requests rest while a block is at work, and short ones go on" {
         defer std.sync.Shared.release(move work)
         with_server(work, Times { most_ms: 3_000 }) { public, _, board =>
             for body in [LONG, RUN] {
+                let old = asked(work)
                 let fd = send_to(public, body)?
                 defer std.sys.Net.close_quiet(move fd)
-                std.sys.Clock.sleep(std.time.millis(150))
+                assert goes_past(work, old)
                 std.sync.Shared.with(board) { b => b.begin_block() }
                 std.sys.Clock.sleep(std.time.millis(100))
                 let before = asked(work)
-                assert before > 0
                 for _ in 0..10 { assert ask(public, SHORT).contains(SHORT_ANSWER) }
                 std.sys.Clock.sleep(std.time.millis(300))
                 assert asked(work) == before
                 std.sync.Shared.with(board) { b => b.end_block() }
-                std.sys.Clock.sleep(std.time.millis(150))
-                assert asked(work) > before + 5
+                assert goes_past(work, before + 5)
             }
             // If blocks never stop to come, a request goes on after a while, and it still has its time limit.
             std.sync.Shared.with(board) { b => b.begin_block() }
@@ -257,6 +265,16 @@ test "long requests rest while a block is at work, and short ones go on" {
 
 priv fn held(board: std.sync.Shared<rpc.Board>) -> u64 { std.sync.Shared.with(board, { b => b.held_bytes() }) }
 
+/// Waits until answers with this many bytes are held, and fewer than `end`, for 10 seconds at most. A busy machine needs a while.
+priv fn comes_to(board: std.sync.Shared<rpc.Board>, least: u64, end: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        let now = held(board)
+        if now >= least && now < end { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
 test "the long answers together have a limit" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let work = new_work()
@@ -266,11 +284,9 @@ test "the long answers together have a limit" {
             // One is counted until its caller has read it, and also until he has gone without that.
             for reads in [true, false] {
                 let fd = send_to(public, code)?
-                std.sys.Clock.sleep(std.time.millis(500))
-                assert held(board) > 2 * LONG_CODE && held(board) < 2 * LONG_CODE + 4096
+                assert comes_to(board, 2 * LONG_CODE + 1, 2 * LONG_CODE + 4096)
                 if reads { assert hear(move fd)?.len() > 2 * LONG_CODE } else { std.sys.Net.close_quiet(move fd) }
-                std.sys.Clock.sleep(std.time.millis(300))
-                assert held(board) == 0
+                assert comes_to(board, 0, 1)
             }
             // While others take almost all, short ones and those that fit get their answers. The last connection stands for the others.
             let others = rpc.Ticket { place: MOST_CONNECTIONS - 1, number: 1 }
@@ -278,8 +294,7 @@ test "the long answers together have a limit" {
             assert ask(public, code).len() > 2 * LONG_CODE
             let two = ask(public, "[$code,$code,$SHORT]")
             assert two.contains("too many long answers are on their way") && two.contains(SHORT_ANSWER) && two.len() > 2 * LONG_CODE && two.len() < 3 * LONG_CODE
-            std.sys.Clock.sleep(std.time.millis(300))
-            assert held(board) == rpc.MOST_HELD - 3 * LONG_CODE
+            assert comes_to(board, rpc.MOST_HELD - 3 * LONG_CODE, rpc.MOST_HELD - 3 * LONG_CODE + 1)
             std.sync.Shared.with(board) { b => b.close(others) }
             assert ask(public, "[$code,$code]").len() > 4 * LONG_CODE
         }?
