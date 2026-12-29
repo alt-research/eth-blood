@@ -264,7 +264,7 @@ except FileNotFoundError:
     pass
 door.bind(own_path)
 door.listen(64)
-open(own_path + ".reads", "w").close()
+open(own_path.replace(".sock", "") + ".reads", "w").close()
 real = subprocess.Popen([os.environ["LIAR_REAL"], "--others", own_path])
 signal.signal(signal.SIGTERM, lambda *_: end())
 threading.Thread(target=lambda: (real.wait(), end()), daemon=True).start()
