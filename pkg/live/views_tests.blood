@@ -1,0 +1,36 @@
+/// Whoever still reads in a state that somebody else closes reads it to the end. The last one lets go of it.
+namespace live
+
+priv fn check_views(states: std.sync.Shared<std.sync.Mutex<store.Database>>, head: uint.U256) needs { std.sys.Fs } fails { store.Broken, store.NoState } {
+    let opened: std.sync.Shared<std.sync.Mutex<Opened>> = std.sync.Shared.new_mutex(Opened { all: [], next: 1 })
+    defer close_all(states, move opened)
+    let contract = uint.U256.from_u64(0xbb)
+    let ids: Vec<u64> = []
+    for _ in 0..3 { ids.push(put_view(states, opened, std.sync.Shared.new(store.open_view(states, head)?))) }
+    assert ids == [1u64, 2, 3]
+    let nonces = in_view(states, opened, 2) { v =>
+        try {
+            let before = store.account_in(states, v, contract)?
+            if move std.sync.Shared.with_mutex(opened, { mut o => o.take(2) }) is .Some(it) { close_one(states, move it) }
+            [before, store.account_in(states, v, contract)?]
+        }
+    }?
+    assert nonces[0] is .Some(_) && nonces[0] == nonces[1]
+    // It is gone for everybody else, and the next one gets its place, but not its number.
+    assert (try { let _ = in_view(states, opened, 2) { v => try store.account_in(states, v, contract) }?; false } catch { store.Broken { .. } => true })
+    assert put_view(states, opened, std.sync.Shared.new(store.open_view(states, head)?)) == 4
+    assert std.sync.Shared.with_mutex(opened) { mut o => o.all.len() } == 3
+}
+
+test "a state stays for whoever reads in it when somebody closes it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+        let (node, front, states) = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?.share()
+        let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+        let failed = try { check_views(states, head)?; "" } catch { store.Broken { what } => "broken: $what", store.NoState { } => "no state" }
+        std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        assert failed == ""
+    }
+}
