@@ -672,6 +672,8 @@ With 800 MB for the client and 1,050 blocks, it read 68 MB for each block instea
 
 **With format 6** and the lower limit, on a state of the same size made anew: 1,500 blocks with 12 SIGKILLs and two readers. All blocks were right with their lists, 200 of 200 accounts with their proofs, and `--examine on` found nothing wrong. Nothing that had been chosen was gone after a kill, and the client was ready again after 0.28 to 1.09 s. Its own memory was 413 MB at most at the ends of the ten parts. The load from others was 90 to 260 on 32 threads, so its times say nothing about format 6.
 
+The same with 1 GB and no kill: all right again. The client's own memory stayed below 590 MB at the ends of the ten parts, where it had come to 753, and it read 63 MB for a block on average instead of 73. Half of the last 150 blocks took less than 468 ms, 573 before, but the load was another one (16 to 65).
+
 ### A look at everything
 
 `ethblood --examine on` reads the whole database: the checksums of all filters and indexes, the accounts and their slots in order, from which it makes all tries anew, the nodes, the codes, and the blocks. The nodes that come out and those in the database come in different orders. So it adds up a hash of each on both sides and compares the sums, and never looks for a node. All accounts whose keys begin with the same byte are a part of their own, and the cores share the 256 parts.
