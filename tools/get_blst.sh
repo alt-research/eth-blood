@@ -13,7 +13,9 @@ if [ "$(git rev-parse HEAD)" != "$commit" ]; then
     echo "blst v0.3.17 isn't the commit that was tested: $(git rev-parse HEAD)" >&2
     exit 1
 fi
-./build.sh -O2 > /dev/null
+# Without the second setting, the library only runs on processors with all that this one has (ADX).
+# With it, it looks at its start.
+./build.sh -O2 -D__BLST_PORTABLE__ > /dev/null
 ls libblst.a
 
 # What pkg/bls12 takes for granted. This doesn't compile if blst's header says something else.
