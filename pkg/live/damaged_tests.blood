@@ -1,0 +1,230 @@
+/// Engine requests with random damage, through the real handlers to the real chain. After each change the block mostly gets the hash that it has now,
+/// since nobody looks further than that at a block with the wrong one.
+///
+/// For a run with some millions, `ROUNDS` and `SEED` are set to something else, with more time: `blood test pkg/live --timeout=..`.
+namespace live
+
+priv const ROUNDS: u64 = 3_000
+priv const SEED: u64 = 1
+
+priv struct Luck { state: u64 }
+
+@overflow(wrap)
+priv fn Luck.next(mut l: Luck, count: u64) -> u64 requires count > 0 {
+    l.state += 0x9e37_79b9_7f4a_7c15
+    let z = l.state
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    (z ^ z >> 31) % count
+}
+
+/// What stands in a request's place instead: numbers and data at their limits, and other kinds of values
+priv const ODD: [str; 20] = [
+    "null", "0", "-1", "1e400", "true", "[]", "{}", "\"\"", "\"0x\"", "\"0x0\"", "\"0x00\"", "\"0x1\"", "\"0xffffffffffffffff\"", "\"0x10000000000000000\"",
+    "\"0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"", "\"0xc0\"", "\"0xf90000\"", "\"0x03f8\"", "\"latest\"", "[[[[[]]]]]",
+]
+
+/// Where the values of this text are: each string, number or list without its key
+priv fn values_of(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] != 34 { i += 1; continue }
+        let from = i
+        i += 1
+        while i < text.len() && text[i] != 34 { i += 1 }
+        i += 1
+        // A key has a colon behind it.
+        if i < text.len() && text[i] != 58 { out.push((from, i)) }
+    }
+    out
+}
+
+priv fn put(mut b: Vec<u8>, from: u64, to: u64, new: [u8]) {
+    let rest = std.slice.to_vec(b[to..])
+    b.truncate(from)
+    b.push_bytes(new)
+    b.append_move(move rest)
+}
+
+priv fn hex_digit(l: Luck, n: u64) -> u8 { std.bytes.of_str("0123456789abcdef")[(n ^ l.state) % 16] }
+
+/// Changes one to three things in the text of a request.
+priv fn damaged(right: [u8], mut l: Luck) -> Vec<u8> {
+    let b = std.slice.to_vec(right)
+    for _ in 0..1 + l.next(3) {
+        let values = values_of(b)
+        if values.is_empty() { return b }
+        let (from, to) = values[l.next(values.len())]
+        let len = to - from
+        match l.next(12) {
+            0 => put(mut b, from, to, std.bytes.of_str(ODD[l.next(20)]))
+            1 => {
+                // Another value of the same request
+                let (a, z) = values[l.next(values.len())]
+                let other = std.slice.to_vec(b[a..z])
+                put(mut b, from, to, other)
+            }
+            2 => {
+                // The same once more, in lists
+                let same = std.slice.to_vec(b[from..to])
+                same.push(44)
+                same.append_copy(std.slice.to_vec(b[from..to]))
+                put(mut b, from, to, same)
+            }
+            3 => if len > 6 { put(mut b, from + 3 + l.next(len - 5), to - 1, []) }
+            4 => if len > 6 {
+                let at = from + 3 + 2 * l.next((len - 4) / 2)
+                let some: Vec<u8> = []
+                for _ in 0..2 * (1 + l.next(40)) { some.push(hex_digit(l, l.next(16))) }
+                put(mut b, at, at, some)
+            }
+            5 => { let at = l.next(b.len()); b[at] = (l.next(95) + 32).to_u8() }
+            6 => if len > 8 {
+                // A whole byte that means something in RLP
+                let at = from + 3 + 2 * l.next((len - 6) / 2)
+                let pair = std.bytes.of_str(["00", "80", "81", "a0", "b8", "bf", "c0", "c1", "f7", "f8", "fb", "ff"][l.next(12)])
+                b[at] = pair[0]
+                b[at + 1] = pair[1]
+            }
+            _ => if len > 4 { let at = from + 3 + l.next(len - 4); b[at] = hex_digit(l, l.next(16)) }
+        }
+    }
+    b
+}
+
+/// The block in a request, as the handlers read it
+priv fn block_in(text: str, version: u64) -> Option<rpc.Assembled> needs { rpc.Chain } {
+    let v = std.json.Value.parse(text) ?? return .None
+    let params = v.get_view("params") ?? return .None
+    let (payload, root, all) = (params.at_view(0) ?? return .None, params.at_view(2) ?? return .None, params.at_view(3) ?? return .None)
+    let word = rpc.read_word(root, "root") ?? return .None
+    let requests = rpc.read_requests(all) ?? return .None
+    .Some(rpc.read_payload(payload, version, .Some(word), .Some(rpc.hash_requests(requests))) ?? return .None)
+}
+
+/// What each account gets from a block's withdrawals. Their own numbers don't change anything, so whoever builds a block could write anything there.
+priv fn given(text: str) -> str {
+    let sums: std.BTreeMap<uint.U256, u64> = std.BTreeMap.new()
+    let v = std.json.Value.parse(text) ?? return "not JSON"
+    let payload = (v.get_view("params") ?? return "no params").at_view(0) ?? return "no payload"
+    let all = rpc.read_withdrawals(payload.get_view("withdrawals") ?? return "none") ?? return "not withdrawals"
+    if !all.is_empty() { for it in all { sums.insert(it.address, (sums.get_cloned(it.address) ?? 0).saturating_add(it.amount)) } }
+    let lines: Vec<str> = []
+    for it in sums.keys_cloned() { lines.push("$it ${sums.get_cloned(it) ?? 0}") }
+    std.text.join(lines, ",")
+}
+
+/// What another block of the same height has that isn't the same. Only what whoever builds a block may choose can make it another valid one.
+priv fn differences(a: rpc.Assembled, b: rpc.Assembled, given_a: str, given_b: str) -> str {
+    let (x, y): (view rpc.Header, view rpc.Header) = (a.header, b.header)
+    let out: Vec<str> = []
+    if x.coinbase != y.coinbase { out.push("coinbase") }
+    if x.extra != y.extra { out.push("extra") }
+    if x.random != y.random { out.push("random") }
+    if x.gas_limit != y.gas_limit { out.push("gas limit") }
+    if x.timestamp != y.timestamp { out.push("time") }
+    if x.slot != y.slot { out.push("slot") }
+    if x.parent_hash != y.parent_hash { out.push("PARENT") }
+    if x.state_root != y.state_root { out.push("STATE") }
+    if x.receipts_root != y.receipts_root || x.bloom != y.bloom { out.push("RECEIPTS") }
+    if x.number != y.number { out.push("NUMBER") }
+    if x.gas_used != y.gas_used || x.blob_gas_used != y.blob_gas_used || x.excess_blob_gas != y.excess_blob_gas { out.push("GAS") }
+    if x.base_fee != y.base_fee { out.push("BASE FEE") }
+    // This network has no contract for it.
+    if x.beacon_root != y.beacon_root { out.push("beacon root") }
+    if x.requests_hash != y.requests_hash { out.push("REQUESTS") }
+    if x.access_list_hash != y.access_list_hash || a.accesses != b.accesses { out.push("ACCESSES") }
+    if a.transactions != b.transactions { out.push("TRANSACTIONS") }
+    if given_a != given_b { out.push("WITHDRAWALS") } else if x.withdrawals_root != y.withdrawals_root { out.push("numbers of withdrawals") }
+    if out.is_empty() { "the same" } else { std.text.join(out, "+") }
+}
+
+/// The same request, whose block has the hash that it should have, if it can be read at all
+priv fn with_right_hash(body: [u8], version: u64) -> Option<Vec<u8>> needs { rpc.Chain } {
+    let text = std.text.from_utf8_slice(body) ?? return .None
+    let it = block_in(text, version) ?? return .None
+    let (claimed, hash) = (it.claimed, it.hash)
+    .Some(std.slice.to_vec(std.bytes.of_str(text.replace("\"blockHash\":\"${rpc.word(claimed)}\"", "\"blockHash\":\"${rpc.word(hash)}\""))))
+}
+
+/// The status in an answer, or that there is an error
+priv fn status_of(answer: [u8]) -> str {
+    let text = std.text.from_utf8_slice(answer) ?? return "no text"
+    for it in ["INVALID", "VALID", "SYNCING", "ACCEPTED"] { if text.contains("\"status\":\"$it\"") { return it.clone() } }
+    if text.contains("\"code\":-32603") { return "internal: $text" }
+    if text.contains("\"error\"") { "error" } else { "other" }
+}
+
+/// Two blocks of Amsterdam, with withdrawals, as `newPayload` gets them. The second one is damaged, and never the right one again.
+priv fn try_all(head: uint.U256, mut l: Luck) -> str
+    needs { rpc.Chain, rpc.Runner, rpc.Desk, rpc.Feeds, rpc.Caller } fails { rpc.Unavailable, evm.NotRlp }
+{
+    let (parent, right): (uint.U256, Vec<Vec<u8>>) = (head, [])
+    for time in [1000u64, 1012] {
+        let gifts = [evm.Withdrawal { index: i, validator: i, address: uint.U256.from_u64(0xb0 + i), amount: 1 + i } for i in 0..5]
+        let built = rpc.Chain.build(parent, rpc.Attributes {
+            timestamp: time, random: uint.U256.ZERO, coinbase: uint.U256.from_u64(0xc0), withdrawals: .Some(move gifts),
+            beacon_root: .Some(uint.U256.from_u64(5)), slot: .Some(time / 12), gas_target: .Some(60_000_000),
+        })?
+        parent = evm.keccak(rpc.header_bytes(built.block)?)
+        let w = std.json.Writer.new()
+        rpc.show_payload(mut w, built.block, built.accesses, 4)?
+        let payload = std.text.from_utf8_slice(w.view_of()) ?? ""
+        let requests = std.text.join(["\"${rpc.data(it)}\"" for it in built.requests], ",")
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV5\",\"params\":[$payload,[],\"${rpc.word(uint.U256.from_u64(5))}\",[$requests]]}"
+        right.push(std.slice.to_vec(std.bytes.of_str(body)))
+        if time == 1000 { assert status_of(rpc.answer(right[0], .Engine, rpc.Limits { }).view_of()) == "VALID" }
+    }
+    let choice = "{\"headBlockHash\":\"${rpc.word(parent)}\",\"safeBlockHash\":\"${rpc.word(head)}\",\"finalizedBlockHash\":\"${rpc.word(uint.U256.ZERO)}\"}"
+    let others = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[$choice,null]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_getBlobsV3\",\"params\":[[\"${rpc.word(head)}\",\"${rpc.word(parent)}\"]]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_getPayloadBodiesByHashV2\",\"params\":[[\"${rpc.word(head)}\",\"${rpc.word(parent)}\"]]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x03f8b1\"]}",
+    ]
+    let own = std.text.from_utf8_slice(right[1]) ?? ""
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..ROUNDS {
+        let is_other = l.next(10) == 0
+        let from = if is_other { std.slice.to_vec(std.bytes.of_str(others[l.next(4)])) } else { right[1].clone() }
+        let body = damaged(from, mut l)
+        if !is_other && l.next(8) > 0 && with_right_hash(body, 4) is .Some(it) { body = move it }
+        let status = status_of(rpc.answer(body, .Engine, rpc.Limits { }).view_of())
+        if status.starts_with("internal") { return "$i: $status after ${std.text.from_utf8_slice(body) ?? ""}" }
+        if is_other { status = "other: $status" } else if status == "VALID" {
+            let text = std.text.from_utf8_slice(body) ?? ""
+            let it = block_in(text, 4) ?? return "$i: a block that can't be read is valid"
+            let what = differences(it, block_in(own, 4) ?? return "the right block can't be read", given(text), given(own))
+            // Capitals are for what has to follow from the block before.
+            for c in std.bytes.of_str(what) { if c >= 65 && c <= 90 { return "$i: VALID with another $what: $text" } }
+        }
+        let count = counts.get_cloned(status) ?? 0
+        counts.insert(status, count + 1)
+    }
+    // All that is over, and the right one is as right as before.
+    assert status_of(rpc.answer(right[1], .Engine, rpc.Limits { }).view_of()) == "VALID"
+    // All kinds have to come, or the damage is too much or too little.
+    for name in ["INVALID", "VALID", "SYNCING", "error", "other: error"] { if (counts.get_cloned(name) ?? 0) < ROUNDS / 200 { return "only ${counts.get_cloned(name) ?? 0} times $name" } }
+    ""
+}
+
+test "engine requests with random damage" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(genesis_of_two()), [7; 32])?
+        let (node, front, states) = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?.share()
+        let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+        let board = std.sync.Shared.new(rpc.Board.new(1))
+        let l = Luck { state: SEED }
+        let said = provide { evm.NoCurves, NoBlobs } { provide { NodeChain(node, front, states, board), OwnViews(states), rpc.Desk.Live, rpc.Unwatched, rpc.Patient } {
+            provide { NodeRunner(basis_of(front), board) } {
+                try { try_all(head, mut l)? } catch { rpc.Unavailable { why } => why.clone(), evm.NotRlp { } => "not RLP" }
+            }
+        } }
+        std.sync.Shared.release(move board)
+        std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        std.r#test.assert_eq_str("what came of them", said, "")
+    }
+}

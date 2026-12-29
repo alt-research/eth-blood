@@ -1,0 +1,142 @@
+/// Answers with random damage, read as the client reads what the other process gives it. Right or wrong, each has to come to an end, and what is
+/// checked by a hash has to be right if it is taken.
+///
+/// For a run with some millions, `ROUNDS` and `SEED` are set to something else, with more time: `blood test pkg/net --timeout=..`.
+namespace net
+
+priv const ROUNDS: u64 = 20_000
+priv const SEED: u64 = 1
+
+/// Mostly a few other bytes at the same places, so that the lengths still fit, and now and then something longer or shorter
+priv fn damage(right: [u8], mut seed: u64) -> Vec<u8> {
+    let b = std.slice.to_vec(right)
+    for _ in 0..1 + next(mut seed) % 3 {
+        if b.is_empty() { return b }
+        let at = next(mut seed) % b.len()
+        match next(mut seed) % 10 {
+            // The first bytes hold the lengths of the outer lists.
+            0 => b[at % 12 % b.len()] = (next(mut seed) & 0xff).to_u8()
+            1 => b[at] = [0u8, 0x7f, 0x80, 0x81, 0xb7, 0xb8, 0xbf, 0xc0, 0xc1, 0xf7, 0xf8, 0xff][next(mut seed) % 12]
+            2 => b.truncate(at)
+            3 => {
+                // A part of it once more, at another place
+                let from = next(mut seed) % b.len()
+                let some = std.slice.to_vec(b[from..std.num.min(b.len(), from + 1 + next(mut seed) % 100)])
+                for i in 0..some.len() { if at + i < b.len() { b[at + i] = some[i] } }
+            }
+            4 => {
+                let more = std.slice.to_vec(b[at..])
+                b.truncate(at)
+                b.append_move(some_bytes(mut seed, 1 + next(mut seed) % 40))
+                b.append_move(move more)
+            }
+            5 => { for i in 0..8 { if at + i < b.len() { b[at + i] = 0xff } } }
+            _ => b[at] ^= (1u64 << next(mut seed) % 8).to_u8()
+        }
+    }
+    b
+}
+
+/// What a reply has besides what `read` has checked. Those that name a hash or a root have to fit to it, whatever was damaged.
+priv fn is_sound(q: Question, r: Reply) -> bool {
+    match r {
+        .Codes(all) => {
+            let .Codes { hashes, .. } = q else { return false }
+            for i in 0..all.len() { if all[i] is .Some(it) && std.crypto.keccak256(it) != hashes[i] { return false } }
+            all.len() <= hashes.len()
+        }
+        .Nodes(all) => {
+            let .Nodes { hashes, .. } = q else { return false }
+            for i in 0..all.len() { if all[i] is .Some(it) && std.crypto.keccak256(it) != hashes[i] { return false } }
+            all.len() <= hashes.len()
+        }
+        .Headers(all) => {
+            for i in 1..all.len() {
+                let (Some(a), Some(b)) = (try_facts(all[i - 1]), try_facts(all[i])) else { return false }
+                // They are asked for from the last one back.
+                if a.parent != b.hash { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn try_facts(header: [u8]) -> Option<Facts> { try { .Some(read_facts(header)?) } catch { wire.Bad { .. } => .None } }
+
+/// Whether all these are among the right ones
+priv fn are_among(some: Vec<wire.Leaf>, right: Vec<wire.Leaf>) -> bool {
+    let k: u64 = 0
+    for it in some {
+        while k < right.len() && right[k].key != it.key { k += 1 }
+        if k == right.len() || right[k].value != it.value { return false }
+    }
+    true
+}
+
+test "answers with random damage" {
+    let seed = SEED
+    let chain = some_chain(SEED, 12, 4)?
+    chain.states.push(some_state(mut seed, 40))
+    let state = chain.states[0].clone()
+    let zero: [u8; 32] = [0; 32]
+    let facts = [it.facts for it in chain.blocks[3..9]]
+    let hashes = [it.hash for it in facts]
+    let gas = [it.gas for it in facts]
+    let people = [it.account for it in state.slots]
+    let roots = [root_of(it.leaves) for it in state.slots]
+    let codes = [std.crypto.keccak256(it) for it in state.codes]
+    let (whole, half) = (some_transaction(mut seed, 3), some_transaction(mut seed, 2))
+    let sent: Vec<[u8; 32]> = [(announce(whole) ?? fail wire.Bad { why: "no transaction" }).hash, (announce(half) ?? fail wire.Bad { why: "no transaction" }).hash]
+    for it in [whole.clone(), move half] { chain.pool.push(Pooled { it: announce(it) ?? fail wire.Bad { why: "no transaction" }, bytes: it.clone() }) }
+    let all: Vec<Question> = [
+        .Headers(wire.GetHeaders { id: 1, start: .Hash(facts[5].hash), limit: 6, skip: 0, is_reverse: true }),
+        .Bodies { hashes: hashes.clone(), gas: gas.clone() },
+        .Receipts { hashes: hashes.clone(), first: 0 },
+        .OldBodies(facts.clone()),
+        .OldReceipts { blocks: facts.clone(), part: Part { } },
+        .Pooled([sent[1]]),
+        .Pooled(sent.clone()),
+        .Accounts { root: state.root, from: zero, to: [0xff; 32], size: 1500 },
+        .Accounts { root: state.root, from: state.accounts[7].key, to: state.accounts[20].key, size: 100_000 },
+        .Slots { root: state.root, accounts: people.clone(), roots: roots.clone(), from: zero, to: [0xff; 32], size: 4000 },
+        .Slots { root: state.root, accounts: [people[0]], roots: [roots[0]], from: [0x40; 32], to: [0xff; 32], size: 600 },
+        .Codes { hashes: move codes, size: 100_000 },
+        .Nodes { root: state.root, paths: [[[0x00]]], hashes: [state.root], size: 100_000 },
+    ]
+    let b = std.sync.Shared.new_mutex<Memory>(move chain)
+    defer std.sync.Shared.release_mutex(move b)
+    let right: Vec<Vec<u8>> = []
+    for q in all {
+        let answer = provide { Chain.Memory(b.share()) } { answer_from_memory(q)? }
+        right.push(answer.body.clone())
+    }
+    for k in 0..all.len() { assert is_sound(all[k], read_from_memory(all[k], right[k])?) }
+    let (taken, refused) = (0u64, 0u64)
+    for i in 0..ROUNDS {
+        let k = next(mut seed) % all.len()
+        let body = damage(right[k], mut seed)
+        // As the client reads one in eight of them, and as it reads the others
+        let reply: Option<Reply> = try { .Some(read_from_memory(all[k], body)?) } catch { wire.Bad { .. } => .None }
+        if reply is .Some(it) {
+            taken += 1
+            assert is_sound(all[k], it)
+            // With the proof, there is nothing that isn't in the state.
+            if it is .Accounts { leaves, .. } { assert are_among(leaves, state.accounts) }
+            if it is .Slots { accounts, .. } {
+                let .Slots { accounts: names, .. } = all[k] else { assert false }
+                for j in 0..accounts.len() {
+                    let n = state.slots.find_index({ it => it.account == names[j] }) ?? 0
+                    assert are_among(accounts[j], state.slots[n].leaves)
+                }
+            }
+        } else { refused += 1 }
+        let _: Option<Reply> = try { .Some(read_unproved(all[k], test_lane(all[k]).version, body, i % 2 == 0)?) } catch { wire.Bad { .. } => .None }
+        // What the client reads of blocks that the other process brings
+        if i % 4 == 0 {
+            let _ = try_facts(body)
+            let _: Option<Option<Roots>> = try { .Some(roots_of_body(body, 100)?) } catch { wire.Bad { .. } => .None }
+        }
+    }
+    assert taken > ROUNDS / 100 && refused > ROUNDS / 2
+}
