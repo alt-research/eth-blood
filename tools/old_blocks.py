@@ -8,8 +8,8 @@
 state is here, the client is killed or stopped KILLS times at random moments. From then on there is a new block each PACE seconds, and how long the client
 takes for each is measured, both while old blocks come and afterwards.
 
-In the end each block from the first one on has to be the same as Geth's: its payload body by number and by hash, and for some also the
-receipts and the whole block. `earliest` may never name a block that isn't here. Then a second client fetches everything from the first.
+In the end each block from the first one on has to be the same as Geth's: its payload body by number and by hash, with the list of accesses
+if it is of Amsterdam, and for some also the receipts and the whole block. `earliest` may never name a block that isn't here. Then a second client fetches everything from the first.
 
 FROM can end with a plus and a number, like geth+2500: then only so many blocks have to be here, and the files have 64 blocks each. So there
 are many more of them, and the oldest ones go again while new blocks come.
@@ -152,12 +152,16 @@ def compare(digger, geth, what):
     # The client looks a few times a second whether blocks have become too old. Until then there may be more than have to be here.
     steady = wait(lambda: digger.earliest() == digger.wanted(), 20)
     check("%s: the oldest block is where the window begins, %d" % (what, digger.wanted()), steady is not None, digger.earliest())
-    begin = max(digger.earliest(), 1)
+    begin, lists = max(digger.earliest(), 1), 0
     for first in range(begin, head + 1, 256):
         count = min(256, head + 1 - first)
-        ours = node.engine("engine_getPayloadBodiesByRangeV1", hex(first), hex(count))
-        same += sum(a == b and a is not None for a, b in zip(ours, geth.engine("engine_getPayloadBodiesByRangeV1", hex(first), hex(count))))
+        ours = node.engine("engine_getPayloadBodiesByRangeV2", hex(first), hex(count))
+        same += sum(a == b and a is not None for a, b in zip(ours, geth.engine("engine_getPayloadBodiesByRangeV2", hex(first), hex(count))))
+        lists += sum(a is not None and a["blockAccessList"] is not None for a in ours)
     check("%s: the bodies of blocks %d to %d are Geth's" % (what, begin, head), same == head + 1 - begin, (same, head))
+    config = json.load(open(net_sync.GENESIS))["config"]
+    first = (config["amsterdamTime"] - snap_sync.START) // 12 if "amsterdamTime" in config else head + 1
+    check("%s: %d of them have a list of accesses" % (what, lists), lists == head + 1 - max(first, begin), (first, lists))
     if begin > 1:
         older = node.engine("engine_getPayloadBodiesByRangeV1", hex(begin - 1), "0x1") + node.engine("engine_getPayloadBodiesByRangeV1", "0x1", "0x1")
         check("%s: none from before them" % what, older == [None, None], older)

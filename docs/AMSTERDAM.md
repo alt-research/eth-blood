@@ -86,4 +86,4 @@ One rule makes this safe: **the list of a payload is only a claim until the bloc
 
 - **Lists of older blocks.** EIP-7928 says that the client MUST keep them for at least 14,299 epochs, about 64 days, and give them to the consensus client (`engine_getPayloadBodiesByHashV2`). The store doesn't keep them yet, so the answer has null in their place. That does harm: by its source, Lighthouse 9.0.0 deletes the payloads of final blocks and gets them back with this call when another node wants the block, and without the list it has only an error (`PayloadBodyMissingBlockAccessList`). No official test shows this.
 - **Several cores** for one block, see above.
-- **`eth/71` and `snap/2`** with lists between nodes ([NET.md](NET.md)).
+- **`snap/2`** with lists between nodes ([NET.md](NET.md)).

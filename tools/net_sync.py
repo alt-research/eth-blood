@@ -101,7 +101,8 @@ class Node(Client):
     def give(self, built):
         """What the client says to a new payload"""
         parts = built["executionPayload"], built["hashes"], built["root"], built["executionRequests"]
-        return self.engine("engine_newPayloadV4", *parts)["status"]
+        # Only payloads of Amsterdam have a slot.
+        return self.engine("engine_newPayloadV5" if "slotNumber" in parts[0] else "engine_newPayloadV4", *parts)["status"]
 
     def number(self):
         return int(self.public("eth_blockNumber"), 16)

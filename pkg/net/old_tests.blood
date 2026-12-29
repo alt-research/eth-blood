@@ -141,3 +141,92 @@ test "the receipts of one block in several answers" {
     wire.push_string(mut long, filled)
     assert is_bad(whole, 70, [wire.as_list(long)], true)
 }
+
+/// A list of accesses with one account, or with none
+priv fn some_accesses(seed: u64) -> Vec<u8> {
+    if seed == 0 { return [0xc0] }
+    let account: Vec<u8> = []
+    wire.push_string(mut account, Vec.filled(20, seed.to_u8()))
+    account.push_bytes([0xc0, 0xc1, (seed & 0x7f).to_u8(), 0xc0, 0xc0, 0xc0])
+    wire.as_list(wire.as_list(account))
+}
+
+/// The header with all that Amsterdam wants to have in it
+priv fn in_amsterdam(header: [u8], accesses: [u8; 32]) -> Vec<u8> fails { wire.Bad } {
+    let l = wire.List.open(header)?
+    let items: Vec<u8> = []
+    for _ in 0..15 { items.push_bytes(l.raw()?) }
+    wire.push_number(mut items, 7)
+    wire.push_string(mut items, [3; 32])
+    for n in [0u64, 0] { wire.push_number(mut items, n) }
+    for it in [[4u8; 32], [5; 32], accesses] { wire.push_string(mut items, it) }
+    wire.push_number(mut items, 1234)
+    wire.as_list(items)
+}
+
+test "a header says which list of accesses belongs to its block" {
+    let s = some_old(24)?
+    let header = in_amsterdam(s.chain.blocks[1].header, [6; 32])?
+    let facts = read_facts(header)?
+    assert facts.accesses == .Some([6; 32]) && facts.withdrawals == .Some([3; 32]) && facts.number == 1
+    assert facts.receipts == s.chain.blocks[1].facts.receipts
+    // Blocks from before have fewer fields.
+    assert s.facts[0].accesses is .None
+}
+
+/// What an answer with these lists says, one by one
+priv fn read_lists(q: Question, items: Vec<Vec<u8>>) -> Vec<Option<Vec<u8>>> fails { wire.Bad } {
+    let reply = read_reply(q, 71, wire.Answer { id: 1, is_cut: false, items: items.clone() }.encode(false))?
+    if move reply is .OldAccesses(all) { all } else { fail wire.Bad { why: "another kind of answer" } }
+}
+
+test "old lists of accesses belong to their blocks, or are said to be missing" {
+    let s = some_old(25)?
+    let (blocks, lists): (Vec<Facts>, Vec<Vec<u8>>) = ([], [])
+    // The lists of 0 and 3 are empty, and 4 is from before Amsterdam.
+    for i in 0..5u64 {
+        lists.push(some_accesses(i % 3))
+        blocks.push(s.facts[i])
+        blocks[i].accesses = if i == 4 { .None } else { .Some(std.crypto.keccak256(lists[i])) }
+    }
+    let q = Question.OldAccesses(blocks.clone())
+    let none: Vec<u8> = [0x80]
+    let all = read_lists(q, some_of(lists, [0, 1, 2, 3]))?
+    assert all.len() == 4
+    for i in 0..4 { assert all[i] == .Some(lists[i].clone()) }
+    // An empty string is one that isn't there, and an empty list is one that is.
+    let some = read_lists(q, [none.clone(), lists[1].clone(), none.clone(), lists[3].clone(), none.clone()])?
+    assert some == [.None, .Some(lists[1].clone()), .None, .Some(lists[3].clone()), .None]
+    assert read_lists(q, [none.clone(), none.clone()])? == [.None, .None] && read_lists(q, [])?.is_empty()
+    // Whoever leaves something out without a word lacks it, too.
+    assert read_lists(q, some_of(lists, [2]))? == [.None, .None, .Some(lists[2].clone())]
+    // Another order, one twice, one that nobody asked for, and more than asked for
+    assert is_bad(q, 71, some_of(lists, [2, 1]), false) && is_bad(q, 71, some_of(lists, [1, 1]), false)
+    assert is_bad(q, 71, [some_accesses(9)], false) && is_bad(q, 71, some_of(lists, [0, 1, 2, 3, 0]), false)
+    assert is_bad(q, 71, Vec.filled(6, none.clone()), false)
+    for k in 0..lists[1].len() {
+        let changed = lists[1].clone()
+        changed[k] ^= 1
+        assert is_bad(q, 71, [move changed], false)
+    }
+}
+
+test "lists of accesses are served to those who can ask for them" {
+    let s = some_old(26)?
+    let hashes: Vec<[u8; 32]> = [s.facts[0].hash, s.facts[1].hash, [9; 32], s.facts[2].hash]
+    for i in 0..s.chain.blocks.len() {
+        if s.chain.blocks[i].facts.hash == s.facts[0].hash { s.chain.blocks[i].accesses = .Some(some_accesses(1)) }
+        if s.chain.blocks[i].facts.hash == s.facts[2].hash { s.chain.blocks[i].accesses = .Some([0xc0]) }
+    }
+    let world = std.sync.Shared.new_mutex<Memory>(move s.chain)
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Chain.Memory(world.share()) } {
+        let lane = wire.Lane { protocol: .Eth, version: 71, at: 16, count: 20 }
+        assert is_question(lane, wire.GET_ACCESS_LISTS)
+        assert !is_question(wire.Lane { protocol: .Eth, version: 70, at: 16, count: 18 }, wire.GET_ACCESS_LISTS)
+        let message = serve(lane, wire.GET_ACCESS_LISTS, wire.GetByHash { id: 5, first: 0, hashes: move hashes }.encode(false))?
+        assert message.id == wire.ACCESS_LISTS
+        let answer = wire.Answer.decode(message.body, false, 4)?
+        assert answer.id == 5 && answer.items == [some_accesses(1), [0x80], [0x80], [0xc0]]
+    }
+}

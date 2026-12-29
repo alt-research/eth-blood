@@ -43,7 +43,7 @@ provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, secp256k1.Native, curv
 ## What it speaks
 
 - **RLPx** with the handshake of EIP-8, and with version 5 of the basic protocol, so with Snappy. An older handshake without EIP-8 is refused.
-- **`eth/69` to `eth/72`**, the highest that both know. Status, headers, bodies, receipts (from 70 on also in parts), announced and asked transactions with their blobs, and the range of blocks. From 69 on, blocks aren't announced any more. `eth/71` can ask for access lists. This node has none and says so. With `eth/72`, [blobs go around in cells](#blobs-in-cells-eth72).
+- **`eth/69` to `eth/72`**, the highest that both know. Status, headers, bodies, receipts (from 70 on also in parts), announced and asked transactions with their blobs, and the range of blocks. From 69 on, blocks aren't announced any more. `eth/71` has the lists of accesses of Amsterdam's blocks (EIP-7928, EIP-8159), both ways, and an empty string for one that isn't here. With `eth/72`, [blobs go around in cells](#blobs-in-cells-eth72).
 - **`snap/1`**, all four questions, both ways. Each answer is checked against the root of the state with its proofs.
 - **Discovery v4** with node records (EIP-778, EIP-868). The records have the fork identifier (EIP-2124), so that nobody calls a node of another chain.
 - **Discovery v5.1**, at the same port and with the same record.
@@ -205,11 +205,14 @@ After such a sync, the client has no block from before the pivot. A consensus cl
 
 - The first block that was run names the hash of the one before it, and so on. So each header is right or it isn't, and at the end block 1 has to lead to the network's first block.
 - The body has to give the header's roots of transactions, ommers and withdrawals, and the receipts its root of receipts. `net.Question.OldBodies` and `OldReceipts` have the headers' facts in them, so a wrong answer ends the connection before anybody else sees it. A block whose header names nothing but empty lists is never asked for.
+- **The list of accesses** of a block of Amsterdam has to have the hash in its header.
 - **The requests** of a block (EIP-7685) can't be checked, since `eth` doesn't carry them. Only their hash in the header is known to be right.
 
 **In stretches.** The blocks go in stretches of up to 2,048 numbers, each of which is one file of the store. A stretch is there as a whole or not at all, and only right below the lowest block that is here. So there is never a gap, and `earliest`, which other nodes hear, moves only when a stretch is safe on the disk. Up to four are under way at once, each with a task that writes. After a kill only those begin anew.
 
 **Whom it asks.** Only nodes that say they have the block (EIP-7642), with two questions for each and 32 in all. The first ones are for about 256 KiB, by the length of the last blocks. After a quick answer it is twice as much the next time, up to 1 MiB, and after none a quarter, down to 32 KiB. At most 64 MiB are here or on the way. If the receipts of one block don't fit into an answer, the same node is asked for the rest (EIP-7975), for at most 64 parts. A node that gives nothing rests for 10 seconds, and after three times in a row the connection ends. One that lies has to go at once, as everywhere.
+
+**Lists that nobody has.** Nodes keep lists of accesses for 14,299 epochs, and some have none from before their own sync. So to lack one is no fault, and a node that lacks a list isn't asked for older ones. If other nodes have a block, but none of them its list, this waits a minute for one that does. Then the block goes to the store without, and so do those before it. `engine_getPayloadBodiesByHashV2` has null for such a list, as it may, and the log says at the end how many are missing. Nothing brings them later.
 
 **New blocks go first.** While a block after the head is missing, nobody is asked for old ones, and before each block the tasks that write wait until the consensus client has its answer.
 
@@ -302,7 +305,7 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 
 ## What the client still needs
 
-1. **Access lists** for `eth/71`, once Amsterdam is there.
+1. **`snap/2`** (EIP-8189), which heals a state with lists of accesses instead of nodes of tries. Geth has both versions by now.
 2. **Parts of blobs** in the pool, so that `eth/72` saves what it is made for.
 
 ## Tests

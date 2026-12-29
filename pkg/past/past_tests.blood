@@ -28,10 +28,16 @@ priv enum Manner {
     Dripper,
     /// Says that there is more of a block's receipts, and then gives it all once more
     Repeater,
+    /// Changes a byte of a list of accesses
+    ListForger,
+    /// Has given up the lists of accesses of all blocks before number 120, and says so
+    Pruned,
+    /// Has no list of accesses at all, and says so
+    Listless,
 }
 
 priv fn Manner.is_liar(m: Manner) -> bool {
-    match m { .HeaderForger => true, .BodyForger => true, .ReceiptForger => true, .Swapper => true, .Repeater => true, _ => false }
+    match m { .HeaderForger => true, .BodyForger => true, .ReceiptForger => true, .Swapper => true, .Repeater => true, .ListForger => true, _ => false }
 }
 
 priv struct Chain { blocks: Vec<net.MemoryBlock> }
@@ -68,8 +74,9 @@ priv fn some_receipt(mut seed: u64, size: u64) -> Vec<u8> {
     wire.as_list(items)
 }
 
-/// Every seventh block has nothing in it, and the receipts of each twentieth one come in several answers, above all those of block 40.
-priv fn some_chain(seed: u64, count: u64) -> Chain fails { wire.Bad } {
+/// Every seventh block has nothing in it, and the receipts of each twentieth one come in several answers, above all those of block 40. From
+/// number `amsterdam` on, all have a list of accesses, and that of every ninth block is empty.
+priv fn some_chain(seed: u64, count: u64, amsterdam: u64 = 100_000) -> Chain fails { wire.Bad } {
     let (s, parent) = (seed, [0u8; 32])
     let c = Chain { blocks: [] }
     for number in 0..count + 1 {
@@ -107,7 +114,17 @@ priv fn some_chain(seed: u64, count: u64) -> Chain fails { wire.Bad } {
         wire.push_string(mut h, [0; 8])
         wire.push_number(mut h, 7)
         wire.push_string(mut h, withdrawals_root)
+        let accesses: Option<Vec<u8>> = .None
+        if number >= amsterdam {
+            let inner: Vec<u8> = if number % 9 == 0 { [] } else { some_bytes(mut s, 1 + next(mut s) % 300).map({ it => it & 0x7f }) }
+            let list = wire.as_list(inner)
+            for n in [0u64, 0] { wire.push_number(mut h, n) }
+            for it in [[4u8; 32], [5; 32], std.crypto.keccak256(list)] { wire.push_string(mut h, it) }
+            wire.push_number(mut h, number)
+            accesses = .Some(move list)
+        }
         let block = net.MemoryBlock.new(wire.as_list(h), wire.as_list(items), receipts)?
+        block.accesses = move accesses
         parent = block.facts.hash
         c.blocks.push(move block)
     }
@@ -119,6 +136,7 @@ priv fn number_of(q: net.Question) -> u64 {
         .Headers(_) => wire.GET_HEADERS
         .OldBodies(_) => wire.GET_BODIES
         .OldReceipts { .. } => wire.GET_RECEIPTS
+        .OldAccesses(_) => wire.GET_ACCESS_LISTS
         _ => 0
     }
 }
@@ -128,6 +146,7 @@ priv fn is_for(q: net.Question, other: Other) -> bool {
     match q {
         .OldBodies(blocks) => !blocks.is_empty() && blocks.all { it => other.has(it.number) }
         .OldReceipts { blocks, .. } => !blocks.is_empty() && blocks.all { it => other.has(it.number) }
+        .OldAccesses(blocks) => other.knows_accesses && !blocks.is_empty() && blocks.all { it => other.has(it.number) && it.accesses is .Some(_) }
         _ => true
     }
 }
@@ -136,12 +155,12 @@ priv struct Post { order: Order, manner: Manner, due: u64 }
 
 /// What happened
 @derive(Show)
-priv struct Tally { stuck: str, answers: u64, blocks: u64, lies: u64, kills: u64, parts: u64, useless: Vec<u64>, most_held: u64, seconds: u64 }
+priv struct Tally { stuck: str, answers: u64, blocks: u64, lies: u64, kills: u64, parts: u64, useless: Vec<u64>, most_held: u64, seconds: u64, skipped: u64 }
 
 priv struct Scene { seed: u64, manners: Vec<Manner>, kills: u64, version: u64, wanted: u64, room: u64 = MOST_HELD }
 
-/// What a node of this kind makes of the right answer
-priv fn spoil(mut seed: u64, manner: Manner, id: u64, version: u64, body: Vec<u8>) -> Vec<u8> fails { wire.Bad, std.NotFound } {
+/// What a node of this kind makes of the right answer. `lists` has the numbers of the blocks whose lists of accesses it was asked for.
+priv fn spoil(mut seed: u64, manner: Manner, id: u64, version: u64, body: Vec<u8>, lists: Vec<u64>) -> Vec<u8> fails { wire.Bad, std.NotFound } {
     let has_cut = id == wire.GET_RECEIPTS && version >= 70
     let a = wire.Answer.decode(body, has_cut, 1024)?
     match manner {
@@ -163,6 +182,13 @@ priv fn spoil(mut seed: u64, manner: Manner, id: u64, version: u64, body: Vec<u8
             let last = a.items[k].len() - 1
             a.items[k][last] ^= 1
         }
+        .ListForger => if id == wire.GET_ACCESS_LISTS && !a.items.is_empty() {
+            let k = a.items.len() - 1
+            let last = a.items[k].len() - 1
+            a.items[k][last] ^= 1
+        }
+        .Listless => if id == wire.GET_ACCESS_LISTS { a.items = Vec.filled(a.items.len(), [0x80]) }
+        .Pruned => if id == wire.GET_ACCESS_LISTS { for k in 0..a.items.len() { if lists[k] < 120 { a.items[k] = [0x80] } } }
         .Swapper => if id != wire.GET_HEADERS && a.items.len() > 2 {
             let first = a.items[0].clone()
             a.items[0] = a.items[1].clone()
@@ -189,18 +215,22 @@ priv fn spoil(mut seed: u64, manner: Manner, id: u64, version: u64, body: Vec<u8
 priv fn play(s: Scene, chain: Chain, count: u64) -> (Loft, Tally) fails { wire.Bad, NoAttic, std.NotFound } {
     let seed = s.seed * 7919 + 13
     let copies: Vec<net.MemoryBlock> = []
-    for it in chain.blocks { copies.push(net.MemoryBlock.new(it.header, it.body, it.receipts)?) }
+    for it in chain.blocks {
+        let one = net.MemoryBlock.new(it.header, it.body, it.receipts)?
+        one.accesses = it.accesses.clone()
+        copies.push(move one)
+    }
     let first = net.MemoryBlock.new(chain.blocks[0].header, chain.blocks[0].body, [])?
     let memory = net.Memory.new(1, move first)
     memory.blocks = move copies
     let world = std.sync.Shared.new_mutex<net.Memory>(move memory)
     defer std.sync.Shared.release_mutex(move world)
     let l = Loft.new(count, chain.blocks[count].facts.parent, s.wanted, 32, 2)
-    let t = Tally { stuck: "", answers: 0, blocks: 0, lies: 0, kills: 0, parts: 0, useless: [], most_held: 0, seconds: 0 }
+    let t = Tally { stuck: "", answers: 0, blocks: 0, lies: 0, kills: 0, parts: 0, useless: [], most_held: 0, seconds: 0, skipped: 0 }
     let others: Vec<(Other, Manner)> = []
     for i in 0..s.manners.len() {
         let earliest: u64 = if s.manners[i] == .Young { count - 40 } else { 0 }
-        others.push((Other { conn: i + 1, earliest, latest: count + 100 }, s.manners[i]))
+        others.push((Other { conn: i + 1, earliest, latest: count + 100, knows_accesses: s.version >= 71 }, s.manners[i]))
     }
     let last_conn = s.manners.len()
     let lane = wire.Lane { protocol: .Eth, version: s.version, at: 16, count: 20 }
@@ -241,12 +271,13 @@ priv fn play(s: Scene, chain: Chain, count: u64) -> (Loft, Tally) fails { wire.B
                     if manner == .Fickle && next(mut seed) % 3 == 0 {
                         others.retain { it => it.0.conn != conn }
                         last_conn += 1
-                        others.push((Other { conn: last_conn, earliest: 0, latest: count + 100 }, manner))
+                        others.push((Other { conn: last_conn, earliest: 0, latest: count + 100, knows_accesses: s.version >= 71 }, manner))
                         continue
                     }
                     let q = number_of(question)
                     let right = net.serve(lane, q, net.encode_question(question, id, s.version))?.body
-                    let said = spoil(mut seed, manner, q, s.version, right)?
+                    let lists: Vec<u64> = if question is .OldAccesses(blocks) { blocks.map({ it => it.number }) } else { [] }
+                    let said = spoil(mut seed, manner, q, s.version, right, lists)?
                     if manner == .Repeater && question is .OldReceipts { blocks, part } && part.count > 0 {
                         // The first receipts once more, as if they were the next ones
                         let again = wire.GetByHash { id, first: 0, hashes: [blocks[0].hash] }
@@ -300,6 +331,7 @@ priv fn play(s: Scene, chain: Chain, count: u64) -> (Loft, Tally) fails { wire.B
                 }
                 if p.is_over(l.wanted) {
                     if p.held() != 0 { t.stuck = "${p.held()} bytes are still held" }
+                    t.skipped += p.skipped()
                     t.seconds = now / 1000
                     return (move l, move t)
                 }
@@ -329,8 +361,20 @@ priv fn has_all(l: Loft, chain: Chain, from: u64, to: u64) -> bool fails { wire.
             if full[0] >= 0xc0 { list.append_copy(full) } else { wire.push_string(mut list, full) }
         }
         if it.receipts != wire.as_list(list) { return false }
+        if one.accesses is .None && !it.accesses.is_empty() { return false }
     }
     true
+}
+
+/// The numbers of the blocks that went into the attic without their list of accesses. One that has a wrong list counts as number 0.
+priv fn without_list(l: Loft, chain: Chain) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for it in l.blocks {
+        let right = chain.blocks[it.number].accesses.clone() ?? continue
+        if it.accesses.is_empty() { out.push(it.number) } else if it.accesses != right { out.push(0) }
+    }
+    out.sort()
+    out
 }
 
 test "old blocks from honest nodes, down to the first one" {
@@ -350,22 +394,143 @@ test "only what is wanted comes, in whole stretches" {
     assert t.stuck == "" && t.useless.is_empty() && has_all(l, chain, 96, 180)?
 }
 
+test "blocks of Amsterdam come with their lists of accesses" {
+    let chain = some_chain(10, 200, 50)?
+    for (version, manners) in [
+        (71u64, [Manner.Honest, .Honest]), (72, [.Honest, .Slow]), (72, [.Listless, .Honest]), (71, [.Pruned, .Honest]), (72, [.Stingy, .Pruned]),
+    ] {
+        let (l, t) = play(Scene { seed: version, manners: manners.to_vec(), kills: 0, version, wanted: 0 }, chain, 180)?
+        assert t.stuck == "" && t.lies == 0 && t.useless.is_empty() && t.skipped == 0 && t.blocks == 179
+        assert has_all(l, chain, 0, 180)? && without_list(l, chain).is_empty()
+        // Nobody had to wait for a list.
+        assert t.seconds < 40
+    }
+}
+
+test "lists of accesses that no node has are waited for once, and then the blocks go without" {
+    let chain = some_chain(11, 200, 50)?
+    for (version, manners, end) in [
+        (70u64, [Manner.Honest, .Honest], 180u64), (72, [.Listless, .Slow], 0), (72, [.Listless, .Listless], 180), (71, [.Pruned, .Listless], 120),
+        (72, [.Pruned, .Pruned], 120),
+    ] {
+        let (l, t) = play(Scene { seed: 3, manners: manners.to_vec(), kills: 0, version, wanted: 0 }, chain, 180)?
+        assert t.stuck == "" && t.lies == 0 && t.useless.is_empty() && has_all(l, chain, 0, 180)?
+        let missing: Vec<u64> = []
+        for i in 50..end { if i % 9 != 0 { missing.push(i) } }
+        assert without_list(l, chain) == missing && t.skipped == missing.len()
+        assert if end == 0 { t.seconds < 40 } else { t.seconds >= PATIENCE / 1000 && t.seconds < PATIENCE / 1000 + 20 }
+    }
+}
+
+priv fn lists_in(orders: Vec<Order>) -> u64 { orders.count({ it => it.question is .OldAccesses(_) }) }
+
+test "a node that comes in time still brings the lists, and one that goes away is waited for" {
+    let chain = some_chain(12, 100, 1)?
+    let headers: Vec<Vec<u8>> = []
+    for i in 0..50 { headers.push(chain.blocks[49 - i].header.clone()) }
+    let p = Past.new(50, chain.blocks[50].facts.parent, chain.blocks[0].facts.hash, Frame { places: 1, size: 512 })
+    let (old, new) = (Other { conn: 1, earliest: 0, latest: 60 }, Other { conn: 2, earliest: 0, latest: 60, knows_accesses: true })
+    p.know([old])
+    p.take(p.ask(1, 0)[0].id, .Headers(headers[0..49].to_vec()), 0)?
+    assert lists_in(p.ask(1, 0)) == 0 && lists_in(p.ask(1, PATIENCE - 1)) == 0 && p.skipped() == 0
+    p.know([old, new])
+    let orders = p.ask(1, PATIENCE)
+    assert lists_in(orders) > 0 && p.skipped() == 0 && orders.all({ it => it.conn == 2 || !(it.question is .OldAccesses(_)) })
+    // It goes away. This waits again, and then the 44 lists that aren't empty are given up at once.
+    p.know([old])
+    assert lists_in(p.ask(1, 2 * PATIENCE)) == 0 && p.skipped() == 0
+    let _ = p.ask(1, 3 * PATIENCE - 1)
+    assert p.skipped() == 0
+    let _ = p.ask(1, 3 * PATIENCE)
+    assert p.skipped() == 44
+    // The next ones go without at once, but not after a node with lists was here again. Then this waits once more.
+    let r = Past.new(50, chain.blocks[50].facts.parent, chain.blocks[0].facts.hash, Frame { places: 1, size: 512 })
+    let (now, orders): (u64, Vec<Order>) = (0, [])
+    for (from, others, skipped) in [(0u64, [old].to_vec(), 9u64), (10, [old], 18), (20, [old, new], 18), (30, [old], 18)] {
+        r.know(others)
+        // A question for headers is always under way, but not if the node is gone that had it.
+        let first = only_lists(mut r, now)?
+        if first.any({ it => it.question is .Headers(_) }) { orders = move first }
+        let i = orders.find_index({ it => it.question is .Headers(_) }) ?? fail std.NotFound {}
+        r.take(orders[i].id, .Headers(headers[from..from + 10].to_vec()), now)?
+        orders = only_lists(mut r, now)?
+        // Only the first time it takes a while.
+        if from == 0 { now += PATIENCE }
+        let _ = r.ask(1, now)
+        assert r.skipped() == skipped
+    }
+    let _ = r.ask(1, now + PATIENCE)
+    assert r.skipped() == 36
+    // As long as nobody has the blocks at all, nothing is given up.
+    let q = Past.new(50, chain.blocks[50].facts.parent, chain.blocks[0].facts.hash, Frame { places: 1, size: 512 })
+    q.know([old])
+    q.take(q.ask(1, 0)[0].id, .Headers(headers[0..49].to_vec()), 0)?
+    q.know([])
+    for i in 0..5 { let _ = q.ask(1, i * PATIENCE) }
+    assert q.skipped() == 0
+}
+
+/// Answers all questions for bodies and receipts, and gives those for lists.
+priv fn only_lists(mut p: Past, now: u64) -> Vec<Order> fails { NoAttic } {
+    let out: Vec<Order> = []
+    loop {
+        let orders = p.ask(1, now)
+        if orders.is_empty() { return out }
+        for it in move orders {
+            let Order { conn, id, question } = move it
+            match question {
+                .OldBodies(blocks) => p.take(id, .OldBodies(Vec.filled(blocks.len(), .Some([0xc2, 0xc0, 0xc0]))), now)?
+                .OldReceipts { blocks, .. } => p.take(id, .OldReceipts { lists: Vec.filled(blocks.len(), .Some([0xc0])), part: .None }, now)?
+                _ => out.push(Order { conn, id, question })
+            }
+        }
+    }
+}
+
+priv fn numbers_of(q: net.Question) -> Vec<u64> { if q is .OldAccesses(blocks) { blocks.map({ it => it.number }) } else { [] } }
+
+test "a list that isn't there holds nothing else up, and nobody is asked for what it lacks" {
+    let chain = some_chain(13, 100, 1)?
+    let headers: Vec<Vec<u8>> = []
+    for i in 0..50 { headers.push(chain.blocks[49 - i].header.clone()) }
+    let p = Past.new(50, chain.blocks[50].facts.parent, chain.blocks[0].facts.hash, Frame { places: 1, size: 512 })
+    let (old, new) = (Other { conn: 1, earliest: 0, latest: 60 }, Other { conn: 2, earliest: 0, latest: 60, knows_accesses: true })
+    p.know([old])
+    p.take(p.ask(1, 0)[0].id, .Headers(headers[0..49].to_vec()), 0)?
+    // All bodies and receipts come, though no list does.
+    assert only_lists(mut p, 0)?.is_empty()
+    for it in p.stretches[0].steps { assert !it.sides[0].is_empty() && !it.sides[1].is_empty() }
+    // Two questions for lists. The first answer is cut, and in the second one the first two lists are missing.
+    p.know([old, new])
+    let orders = only_lists(mut p, 1)?
+    assert orders.len() == 2 && orders.all { it => it.conn == 2 }
+    let (a, b) = (numbers_of(orders[0].question), numbers_of(orders[1].question))
+    assert a == [49, 48, 47, 46] && b == [44, 43, 42, 41]
+    p.take(orders[0].id, .OldAccesses([.Some([0xc1, 1])]), 1)?
+    p.take(orders[1].id, .OldAccesses([.None, .None]), 1)?
+    // What the first answer lacked comes from there, and nothing from number 44 on down.
+    let orders = only_lists(mut p, 1)?
+    assert orders.len() == 1 && numbers_of(orders[0].question) == [48, 47, 46]
+}
+
 test "old blocks among nodes of all kinds, and with kills" {
-    let chain = some_chain(7, 200)?
+    let chain = some_chain(7, 200, 60)?
     let all: Vec<Manner> = [
         .Honest, .Slow, .Stingy, .Gappy, .Young, .Empty, .Silent, .Fickle, .HeaderForger, .BodyForger, .ReceiptForger, .Swapper, .Repeater,
+        .ListForger, .Pruned, .Listless,
     ]
-    let (lies, useless, kills) = (0u64, 0u64, 0u64)
+    let (lies, kills) = (0u64, 0u64)
     for seed in 1..25u64 {
         let manners: Vec<Manner> = []
         for i in 0..all.len() { if i == 0 || (seed + i) % 3 > 0 { manners.push(all[i]) } }
         let (l, t) = play(Scene { seed, manners: move manners, kills: seed % 4, version: 69 + seed % 4, wanted: 0 }, chain, 180)?
         assert t.stuck == "" && has_all(l, chain, 0, 180)?
+        // The honest node always has the lists, if it can be asked for them.
+        assert without_list(l, chain).len() == (if seed % 4 < 2 { 107 } else { 0 })
         lies += t.lies
-        useless += t.useless.len()
         kills += t.kills
     }
-    assert lies > 30 && kills > 30 && useless == 0
+    assert lies > 30 && kills > 30
 }
 
 test "little room, and nodes that don't have what they say" {

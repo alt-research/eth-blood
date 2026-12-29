@@ -1,7 +1,7 @@
 /// The task that fetches old blocks, with a store in memory and nodes that answer from a chain
 namespace peers
 
-/// A chain whose blocks each have a transaction and a receipt
+/// A chain whose blocks each have a transaction and a receipt, and from number 40 on a list of accesses, too
 priv fn busy_chain(count: u64) -> net.Memory fails { wire.Bad } {
     let zero = uint.U256.ZERO
     let none: Vec<Vec<u8>> = []
@@ -11,17 +11,21 @@ priv fn busy_chain(count: u64) -> net.Memory fails { wire.Bad } {
         let receipts: Vec<Vec<u8>> = if number == 0 { [] } else { [[0xc4, 2, 1, (number & 0x7f).to_u8(), 0xc0]] }
         let full: Vec<Vec<u8>> = []
         for it in receipts { full.push(net.full_receipt(it)?) }
+        let accesses: Option<Vec<u8>> = if number < 40 { .None } else { .Some([0xc2, (number & 0x7f).to_u8(), 5]) }
         let header = rpc.Header {
             parent_hash: parent, ommers_hash: rpc.NO_OMMERS, coinbase: zero, state_root: zero, transactions_root: evm.ordered_root(transactions),
             receipts_root: evm.ordered_root(full), bloom: Vec.zeroed_u8(256), difficulty: zero, number, gas_limit: 30_000_000,
             gas_used: 21_000 * receipts.len(), timestamp: 1000 + number, extra: [1], random: zero, nonce: 0,
             base_fee: .Some(uint.U256.from_u64(7)), withdrawals_root: .Some(rpc.NO_TRIE), blob_gas_used: .Some(0), excess_blob_gas: .Some(0),
-            beacon_root: .Some(zero), requests_hash: .Some(rpc.hash_requests([])), access_list_hash: .None, slot: .None,
+            beacon_root: .Some(zero), requests_hash: .Some(rpc.hash_requests([])),
+            access_list_hash: if accesses is .Some(it) { .Some(evm.keccak(it)) } else { .None }, slot: if number < 40 { .None } else { .Some(number) },
         }
         let bytes = header.encode()
         parent = evm.keccak(bytes)
         let (_, _, body) = split(rpc.as_block(bytes, transactions, .Some(none.clone())))?
-        blocks.push(net.MemoryBlock.new(bytes, body, receipts)?)
+        let block = net.MemoryBlock.new(bytes, body, receipts)?
+        block.accesses = move accesses
+        blocks.push(move block)
     }
     let m = net.Memory.new(1, net.MemoryBlock.new(blocks[0].header, blocks[0].body, [])?)
     m.blocks = move blocks
@@ -30,7 +34,9 @@ priv fn busy_chain(count: u64) -> net.Memory fails { wire.Bad } {
 
 /// The highest block that a question is about
 priv fn highest_of(q: net.Question) -> u64 {
-    let blocks: Vec<net.Facts> = match q { .OldBodies(all) => all.clone(), .OldReceipts { blocks, .. } => blocks.clone(), _ => [] }
+    let blocks: Vec<net.Facts> = match q {
+        .OldBodies(all) => all.clone(), .OldReceipts { blocks, .. } => blocks.clone(), .OldAccesses(all) => all.clone(), _ => []
+    }
     if blocks.is_empty() { std.u64.MAX } else { blocks[0].number }
 }
 
@@ -88,7 +94,7 @@ test "old blocks are fetched beside the rest, and others hear of each stretch" {
                 d.goal = .Some(named(uint.U256.from_u64(1)))
             }
             let others: Vec<past.Other> = [
-                past.Other { conn: 1, earliest: 0, latest: 100 }, past.Other { conn: 2, earliest: 0, latest: 100 },
+                past.Other { conn: 1, earliest: 0, latest: 100, knows_accesses: true }, past.Other { conn: 2, earliest: 0, latest: 100 },
                 past.Other { conn: 3, earliest: 0, latest: 100 },
             ]
             provide { past.Attic.Loft(loft.share()), net.Chain.Memory(world.share()) } {
@@ -115,6 +121,7 @@ test "old blocks are fetched beside the rest, and others hear of each stretch" {
         loft.with_mutex { l =>
             assert l.lowest == 0 && l.blocks.len() == 89 && l.finished == 6 && l.refused == 0
             assert l.places[0] is .None && l.places[1] is .None
+            for it in l.blocks { assert it.accesses == (if it.number < 40 { [] } else { [0xc2, (it.number & 0x7f).to_u8(), 5] }) }
         }
     }
 }
@@ -144,7 +151,7 @@ test "a store that doesn't take the old blocks isn't asked forever, and one that
                             office.dig(room)
                             is_over.with { s => s.release(1) }
                         }
-                        play_sockets(office, [past.Other { conn: 1, earliest: 0, latest: 100 }], is_over, asked)?
+                        play_sockets(office, [past.Other { conn: 1, earliest: 0, latest: 100, knows_accesses: true }], is_over, asked)?
                         {
                             std.sys.Clock.sleep(std.time.millis(30))
                             loft.with_mutex { l =>

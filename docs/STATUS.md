@@ -187,8 +187,9 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 | Speed of such a sync, without a network in between (`apps/syncspeed`) | 90 million accounts and slots in 278 to 358 seconds with 14 tasks, also with only 6 GB of memory. The client's own memory doesn't grow with the state. [More](NET.md#how-fast-a-large-state-comes) |
 | Finding each other, beside Geth 1.17.12 (`tools/discovery.sh`) | Three or four clients that know only one record are all connected with all in 24 of 24 ways, with discovery v4, v5 and both, over IPv4 and IPv6, after 0.5 to 6.6 seconds |
 | go-ethereum's own tests of devp2p, on a chain that begins with Osaka (`tools/devp2p.sh`) | With both kinds of discovery at one port, v4: 15 passed, v5: 10 passed. `eth`: 25 passed, 1 failed, which passes alone and [has a reason](NET.md#go-ethereums-own-tests). `snap/1`: 3 passed, 2 not possible because they have values of another chain in them; Geth 1.17.12 and eth-rattle 0.3.0 give the same answers there |
+| Lists of accesses (`eth/71`, EIP-8159) | Asks for them with old blocks and gives them, by tests in memory. The store doesn't keep any yet |
 | Beside Geth 1.17 behind Lighthouse 9 on a private network (`tools/network.py`) | Comes back to the head from an empty folder in about 30 seconds, 101 blocks, with Geth as its only peer. 137 blocks compared afterwards: no difference |
-| Tests of the packages `keys`, `wire`, `net`, `curve`, `peers`, `snap` and `seek` | 169 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
+| Tests of the packages `keys`, `wire`, `net`, `curve`, `peers`, `past`, `snap` and `seek` | 193 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
 | Hostile nodes | Tests for bad starts, floods, silence, false answers and random changes. All limits are in one file |
 | Secrets | libsecp256k1 does the work with the key. AES has no branches or places that depend on secrets in its source, nor [in the machine code of one build](NET.md#the-machine-code-of-aes). Nobody has measured times |
 

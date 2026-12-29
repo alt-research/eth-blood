@@ -47,7 +47,8 @@ fn Office.pass_old_mail(o: Office, mut h: net.Host) {
     if conns.is_empty() { return }
     let others: Vec<past.Other> = []
     for conn in conns {
-        if h.node.range_of(conn) is .Some(it) { others.push(past.Other { conn, earliest: it.earliest, latest: it.latest }) }
+        let it = h.node.range_of(conn) ?? continue
+        others.push(past.Other { conn, earliest: it.earliest, latest: it.latest, knows_accesses: h.node.knows_accesses(conn) })
     }
     o.desk.with_mutex { d => d.old.others = move others }
 }
@@ -89,7 +90,7 @@ priv fn do_work(place: u64, move work: Work, bench: std.sync.Shared<std.sync.Mut
     match move work {
         .Begin(first) => past.Attic.begin(place, first)?
         .Add(it) => {
-            past.Attic.add(place, it.number, it.hash, it.header, it.block, it.receipts)?
+            past.Attic.add(place, it.number, it.hash, it.header, it.block, it.receipts, it.accesses)?
             let size = it.size
             bench.with_mutex { b => b.written += size }
         }
@@ -104,14 +105,15 @@ priv fn do_work(place: u64, move work: Work, bench: std.sync.Shared<std.sync.Mut
 /// so and stops until the client starts again. No state may be on its way from others then. `room` says how many bytes may be in memory.
 pub fn Office.dig(o: Office, room: u64) needs { past.Attic, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     try {
-        let has_begun = false
+        let (has_begun, skipped) = (false, 0u64)
         while !std.tasks.scope_cancelled() {
             let (lowest, parent) = past.Attic.lowest()?
             let wanted = past.Attic.wanted()
             let bottom = past.begin_of(wanted, past.Attic.size())
             o.at_desk { d => d.oldest = lowest }
             if lowest <= bottom {
-                if has_begun { std.sys.Stdio.eprintln("all old blocks that are wanted are here, from $lowest on") }
+                let but = if skipped > 0 { ", but no node had the lists of accesses of $skipped blocks" } else { "" }
+                if has_begun { std.sys.Stdio.eprintln("all old blocks that are wanted are here, from $lowest on$but") }
                 return
             }
             if !has_begun { std.sys.Stdio.eprintln("fetching the blocks from ${lowest - 1} back to $bottom from other nodes") }
@@ -119,6 +121,7 @@ pub fn Office.dig(o: Office, room: u64) needs { past.Attic, std.sys.Clock, std.s
             let frame = past.Frame { places: past.Attic.places(), size: past.Attic.size(), room }
             let p = past.Past.new(lowest, parent, o.at_desk { d => d.first_block }, frame)
             o.dig_and_write(mut p)?
+            skipped += p.skipped()
             // A stretch may not count because fewer blocks are wanted by now. If nothing has changed, it would go on like this forever.
             if past.Attic.lowest()?.0 == lowest && past.Attic.wanted() == wanted && !std.tasks.scope_cancelled() {
                 fail past.NoAttic { why: "the store doesn't take them" }

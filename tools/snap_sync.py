@@ -2,6 +2,7 @@
 """Syncs ethblood by snapshots from Geth and eth-rattle, on a private chain with a large state whose head moves on all the time.
 
     tools/snap_sync.py make FOLDER                                      builds the chain on a Geth that has just begun
+    tools/snap_sync.py more FOLDER COUNT                                puts so many blocks onto the chain
     tools/snap_sync.py run FOLDER ETHBLOOD FROM KILLS PACE [CLIENT]     FROM is geth, other or both, and CLIENT is eth-rattle's
 
 `tools/snap_sync.sh` starts Geth and this in containers without a network. FOLDER has `genesis.json`, `jwt.hex` and, after `make`,
@@ -9,7 +10,7 @@
 
 The chain begins with Prague, which ethblood doesn't know, and comes to Osaka after some blocks. So nobody can follow it from its first
 block without a sync. Its state has a million accounts, three contracts with 150,000 slots each, and 20,000 small contracts, each with a
-code of its own. While ethblood syncs, there is a new block each PACE seconds, which changes, adds and removes accounts and slots. KILLS
+code of its own. With `amsterdam` as one more word for `genesis`, it comes to that fork 40 blocks after Osaka. While ethblood syncs, there is a new block each PACE seconds, which changes, adds and removes accounts and slots. KILLS
 is how often the program is killed on its way, and with commas between several numbers so many programs sync at the same time.
 
 After the sync the client has to say VALID to the newest blocks, which it can only if it runs them on the right state. Then it is stopped,
@@ -37,6 +38,8 @@ GAS = 1_000_000_000
 # Prague's blocks: for the accounts, for the contracts with many slots, for the small ones, and a few more
 EARLY = ACCOUNTS // WITHDRAWN + LARGE * 4 + 6 + 10
 LATE = 120
+# Blocks of Osaka, if the chain goes on to Amsterdam
+OSAKA = 40
 START = 1_700_000_000
 
 
@@ -114,15 +117,19 @@ class Geth:
 
     point, give = Node.point, Node.give
 
-    def build(self, parent, at, withdrawals, osaka, seconds):
+    def build(self, parent, at, withdrawals, osaka, amsterdam, seconds):
         root = "0x%064x" % at
         attributes = {"timestamp": hex(at), "prevRandao": root, "suggestedFeeRecipient": "0x" + "aa" * 20}
         attributes |= {"withdrawals": withdrawals, "parentBeaconBlockRoot": root}
         state = {"headBlockHash": parent, "safeBlockHash": ZERO, "finalizedBlockHash": ZERO}
-        out = self.engine("engine_forkchoiceUpdatedV3", state, attributes)
+        is_new = at >= amsterdam
+        if is_new:
+            attributes |= {"slotNumber": hex((at - START) // 12), "targetGasLimit": hex(GAS)}
+        out = self.engine("engine_forkchoiceUpdatedV4" if is_new else "engine_forkchoiceUpdatedV3", state, attributes)
         assert out["payloadStatus"]["status"] == "VALID", out
         time.sleep(seconds)
-        built = self.engine("engine_getPayloadV5" if at >= osaka else "engine_getPayloadV4", out["payloadId"])
+        version = 6 if is_new else 5 if at >= osaka else 4
+        built = self.engine("engine_getPayloadV%d" % version, out["payloadId"])
         built = {k: built[k] for k in ("executionPayload", "executionRequests")} | {"hashes": [], "root": root}
         assert self.give(built) == "VALID"
         assert self.point(built["executionPayload"]["blockHash"]) == "VALID"
@@ -133,7 +140,8 @@ class Chain:
     """What is built on Geth, and what the blocks do"""
 
     def __init__(self, geth, folder, last=None):
-        self.geth, self.osaka = geth, json.load(open(folder + "/genesis.json"))["config"]["osakaTime"]
+        config = json.load(open(folder + "/genesis.json"))["config"]
+        self.geth, self.osaka, self.amsterdam = geth, config["osakaTime"], config.get("amsterdamTime", 2**64)
         self.nonce = self.next_nonce()
         self.taken, self.dice, self.children = 0, random.Random(7), SMALL
         first = geth.public("eth_getBlockByNumber", "latest", False)
@@ -160,27 +168,31 @@ class Chain:
 
     def block(self, withdrawals=(), seconds=0.0):
         self.at += 12
-        built = self.geth.build(self.parent, self.at, list(withdrawals), self.osaka, seconds)
+        built = self.geth.build(self.parent, self.at, list(withdrawals), self.osaka, self.amsterdam, seconds)
         self.parent, self.number = built["executionPayload"]["blockHash"], self.number + 1
         used = int(built["executionPayload"]["gasUsed"], 16)
         return built, used
 
-    def traffic(self):
+    def traffic(self, seconds=0.15):
         """A block that changes a little of everything"""
         d = self.dice
+        # New state costs much more in Amsterdam.
+        gas, more = (16_000_000, 4_000_000) if self.at + 12 >= self.amsterdam else (6_000_000, 1_000_000)
         for k in range(3):
             large, first = contract(d.randrange(LARGE)), d.randrange(SLOTS + 5000)
             count = d.randrange(1, 200)
-            self.send(large, words(first, first + count, d.choice([0, 0, 1, 2, 3, 12345])), 6_000_000)
-        self.send(contract(LARGE), words(self.children, self.children + 3), 1_000_000)
+            self.send(large, words(first, first + count, d.choice([0, 0, 1, 2, 3, 12345])), gas)
+        self.send(contract(LARGE), words(self.children, self.children + 3), more)
         self.children += 3
         some = [d.randrange(ACCOUNTS) for _ in range(30)] + [ACCOUNTS + d.randrange(10**9) for _ in range(20)]
-        return self.block(self.withdrawals(some), 0.15)
+        return self.block(self.withdrawals(some), seconds)
 
 
-def make_genesis(folder):
-    base = json.load(open(drive.GENESIS))
+def make_genesis(folder, fork=""):
+    base = json.load(open(drive.NEWER if fork == "amsterdam" else drive.GENESIS))
     base["config"]["osakaTime"] = START + 12 * EARLY
+    if fork == "amsterdam":
+        base["config"]["amsterdamTime"] = START + 12 * (EARLY + OSAKA)
     base["timestamp"], base["gasLimit"] = hex(START), hex(GAS)
     json.dump(base, open(folder + "/genesis.json", "w"))
 
@@ -214,6 +226,15 @@ def make(folder):
         for _ in range(LATE):
             assert note(chain.traffic()) > 0
     print("%d blocks in %d seconds, Osaka since block %d" % (chain.number, time.time() - begun, EARLY))
+
+
+def more(folder, count):
+    chain = Chain(Geth(folder), folder)
+    begun = time.time()
+    for i in range(count):
+        # Right after its start, Geth takes longer to have the transactions ready.
+        assert chain.traffic(0.05 if i else 1)[1] > 0
+    print("%d blocks more, up to %d, in %d s" % (count, chain.number, time.time() - begun))
 
 
 def bring_up(other, folder):
@@ -366,9 +387,11 @@ def examine(program, folder, new):
 if __name__ == "__main__":
     what, folder = sys.argv[1], os.path.abspath(sys.argv[2])
     if what == "genesis":
-        make_genesis(folder)
+        make_genesis(folder, *sys.argv[3:4])
     elif what == "make":
         make(folder)
+    elif what == "more":
+        more(folder, int(sys.argv[3]))
     else:
         run(folder, sys.argv[3], sys.argv[4], sys.argv[5], float(sys.argv[6]), *sys.argv[7:8])
         sys.exit(1 if drive.failed else 0)

@@ -3,6 +3,7 @@
 /// The hash of the first of them comes from the first block that this client has checked itself, and each header names the one before it. A
 /// header names the roots of its block's transactions, withdrawals and receipts, so nothing has to be believed, and no block runs again. This
 /// goes back stretch by stretch. The headers of a stretch come one after the other, and then its bodies and receipts from many nodes at once.
+/// Blocks of Amsterdam have a list of accesses, too. Nodes may give those up earlier, so a block can go without it if nobody has it.
 namespace past
 
 /// A question for the node on this connection. What comes of it goes to `Past.take` or `Past.miss` with the same number.
@@ -10,7 +11,13 @@ pub struct Order { pub conn: u64, pub id: u64, pub question: net.Question }
 
 /// Another node, and the blocks that it says it has
 @derive(Copy, Eq)
-pub struct Other { pub conn: u64, pub earliest: u64, pub latest: u64 }
+pub struct Other {
+    pub conn: u64
+    pub earliest: u64
+    pub latest: u64
+    /// Whether it can be asked for lists of accesses
+    pub knows_accesses: bool = false
+}
 
 /// A block with all that belongs to it, checked against its header
 pub struct Whole {
@@ -19,6 +26,8 @@ pub struct Whole {
     pub header: Vec<u8>
     pub block: Vec<u8>
     pub receipts: Vec<u8>
+    /// Its list of accesses. Nothing if it is from before Amsterdam, or if no node had the list.
+    pub accesses: Vec<u8> = []
     /// What it counts as until it is written
     pub size: u64
 }
@@ -43,6 +52,8 @@ pub const MOST_HELD: u64 = 0x400_0000
 /// has the blocks.
 priv const REST_TIME: u64 = 10_000
 priv const MOST_LACKED: u64 = 3
+/// How long this waits for a node that has a list of accesses which nobody here has, in milliseconds
+priv const PATIENCE: u64 = 60_000
 /// In how many parts the receipts of one block may come. Others send 2 MiB or more at a time.
 priv const MOST_PARTS: u64 = 64
 /// How long a block is before any has come
@@ -58,12 +69,16 @@ priv const NO_OMMERS: [u8; 32] = [
     0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47,
 ]
 
-/// One half of a block besides its header: its body, or its receipts
+/// A part of a block besides its header: its body, its receipts, or its list of accesses
 @derive(Copy, Eq)
-priv enum Side { Body, Receipts }
+priv enum Side { Body, Receipts, Accesses }
 
-/// A block on the way. A side is empty as long as it isn't here, and then `asked` says at which connection it is, or 0.
-priv struct Step { facts: net.Facts, header: Vec<u8>, sides: [Vec<u8>; 2], asked: [u64; 2] }
+/// The number of the last of the three
+priv const LIST: u64 = 2
+
+/// A block on the way. A side is empty as long as it isn't here, and then `asked` says at which connection it is, or 0. `has_list` says
+/// whether the block has a list of accesses that this still wants.
+priv struct Step { facts: net.Facts, header: Vec<u8>, sides: [Vec<u8>; 3], asked: [u64; 3], has_list: bool }
 
 /// Blocks that go away as one, the last one first
 priv struct Stretch {
@@ -71,7 +86,7 @@ priv struct Stretch {
     last: u64
     steps: Vec<Step>
     /// Before these steps, no side is missing that nobody has been asked for.
-    from: [u64; 2]
+    from: [u64; 3]
     /// The steps that have been given away
     given: u64
     is_closed: bool
@@ -84,6 +99,8 @@ priv struct Hand {
     lacked: u64
     /// How many bytes it is asked for
     size: u64
+    /// It has said that it lacks the list of accesses of this block, and then nobody asks it for older ones.
+    lacks: u64
     /// Blocks of whose receipts this node has given only the first ones
     begun: Vec<Begun>
 }
@@ -114,19 +131,24 @@ pub struct Past {
     last_id: u64
     turn: u64
     held: u64
-    /// How long bodies and receipts of a block mostly are
-    guess: [u64; 2]
+    /// How long each side of a block mostly is
+    guess: [u64; 3]
     /// Nodes that say they have these blocks and don't give them
     useless: Vec<u64>
+    /// Since when nobody here has the next list of accesses, and the block for whose list this has waited long enough. It doesn't wait again
+    /// for those before it.
+    alone_since: Option<u64>
+    waited_for: u64
+    skipped: u64
 }
 
-priv fn index_of(s: Side) -> u64 { match s { .Body => 0, .Receipts => 1 } }
+priv fn index_of(s: Side) -> u64 { match s { .Body => 0, .Receipts => 1, .Accesses => LIST } }
 
 /// Begins with the block before the lowest one that is here. `first_block` is the hash of the chain's first block.
 pub fn Past.new(lowest: u64, parent: [u8; 32], first_block: [u8; 32], frame: Frame) -> Past requires frame.places > 0 && frame.size > 0 {
     Past {
         next: if lowest <= 1 { .None } else { .Some((lowest - 1, parent)) }, first_block, frame, stretches: [], hands: [], tickets: [],
-        last_id: 0, turn: 0, held: 0, guess: [FIRST_GUESS, FIRST_GUESS], useless: [],
+        last_id: 0, turn: 0, held: 0, guess: [FIRST_GUESS; 3], useless: [], alone_since: .None, waited_for: 0, skipped: 0,
     }
 }
 
@@ -138,6 +160,9 @@ pub fn Past.at(p: Past) -> u64 { if p.next is .Some(it) { it.0 } else { 0 } }
 
 /// Bytes that are here and not written yet
 pub fn Past.held(p: Past) -> u64 { p.held }
+
+/// How many blocks go without their list of accesses, since no node had it
+pub fn Past.skipped(p: Past) -> u64 { p.skipped }
 
 /// Nodes to say goodbye to
 pub fn Past.take_useless(mut p: Past) -> Vec<u64> { std.mem.take(mut p.useless) }
@@ -155,13 +180,18 @@ priv fn Past.lowest_missing(p: Past) -> Option<u64> {
 
 fn Other.has(o: Other, number: u64) -> bool { o.earliest <= number && number <= o.latest }
 
+/// Whether this node may have one side of a block
+priv fn Hand.may_have(h: Hand, number: u64, k: u64) -> bool {
+    h.other.has(number) && (k != LIST || h.other.knows_accesses && number > h.lacks)
+}
+
 /// Who is connected now, and which blocks they have. This has to come before anything that happened since then.
 pub fn Past.know(mut p: Past, others: Vec<Other>) {
     for it in others {
         if p.hands.find_index({ h => h.other.conn == it.conn }) is .Some(i) {
             p.hands[i].other = it
         } else {
-            p.hands.push(Hand { other: it, asked: 0, rests_until: 0, lacked: 0, size: FIRST_SIZE, begun: [] })
+            p.hands.push(Hand { other: it, asked: 0, rests_until: 0, lacked: 0, size: FIRST_SIZE, lacks: 0, begun: [] })
         }
     }
     let gone: Vec<u64> = []
@@ -175,7 +205,7 @@ priv fn Past.leave(mut p: Past, conn: u64) {
     p.tickets.retain { it => it.conn != conn }
     for s in mut p.stretches {
         for i in s.given..s.steps.len() {
-            for k in 0..2 { if s.steps[i].asked[k] == conn { s.free(i, k) } }
+            for k in 0..3 { if s.steps[i].asked[k] == conn { s.free(i, k) } }
         }
     }
 }
@@ -185,7 +215,9 @@ priv fn Stretch.free(mut s: Stretch, i: u64, k: u64) {
     s.from[k] = std.num.min(s.from[k], i)
 }
 
-priv fn Stretch.is_missing(s: Stretch, i: u64, k: u64) -> bool { s.steps[i].asked[k] == 0 && s.steps[i].sides[k].is_empty() }
+priv fn Stretch.is_missing(s: Stretch, i: u64, k: u64) -> bool {
+    s.steps[i].asked[k] == 0 && s.steps[i].sides[k].is_empty() && (k != LIST || s.steps[i].has_list)
+}
 
 /// The first step whose side is missing and that nobody has been asked for. Those that were given away are empty, too, but not missing.
 priv fn Stretch.seek(mut s: Stretch, k: u64) -> Option<u64> {
@@ -198,7 +230,7 @@ priv fn Stretch.seek(mut s: Stretch, k: u64) -> Option<u64> {
 pub fn Past.ask(mut p: Past, wanted: u64, now: u64) -> Vec<Order> {
     let out: Vec<Order> = []
     if p.wants_headers(wanted) && !p.tickets.any({ it => it.asked is .Headers }) && p.next is .Some((number, hash)) {
-        if p.choose(number, now) is .Some(i) {
+        if p.choose(number, 0, now) is .Some(i) {
             let start = wire.Start.Hash(hash)
             let most = std.num.min(HEADERS_AT_ONCE, p.hands[i].size / HEADER_SIZE)
             let limit = std.num.min(most, number + 1 - begin_of(number, p.frame.size))
@@ -206,6 +238,7 @@ pub fn Past.ask(mut p: Past, wanted: u64, now: u64) -> Vec<Order> {
             out.push(p.order(i, move question, Asked.Headers, 0, now))
         }
     }
+    p.skip_lists(now)
     // A cut answer goes on where it began.
     for i in 0..p.hands.len() {
         while !p.hands[i].begun.is_empty() {
@@ -219,42 +252,85 @@ pub fn Past.ask(mut p: Past, wanted: u64, now: u64) -> Vec<Order> {
     out
 }
 
-/// Asks for some bodies or receipts, whichever are missing further up, and says whether it did.
+/// Lets blocks go without their list of accesses if other nodes have the block, but none of them the list. It waits a while for one that
+/// does, and once that was in vain, not again for older blocks, since nodes give up the oldest lists first.
+priv fn Past.skip_lists(mut p: Past, now: u64) {
+    let is_alone = false
+    for j in 0..p.stretches.len() {
+        while p.stretches[j].seek(LIST) is .Some(i) {
+            let number = p.stretches[j].last - i
+            if p.hands.any({ h => h.may_have(number, LIST) }) {
+                if number <= p.waited_for { p.waited_for = 0 }
+                break
+            }
+            if !p.hands.any({ h => h.other.has(number) }) { break }
+            is_alone = true
+            let since = p.alone_since ?? now
+            p.alone_since = .Some(since)
+            if number > p.waited_for && now < since + PATIENCE { break }
+            p.waited_for = std.num.max(p.waited_for, number)
+            p.stretches[j].steps[i].has_list = false
+            p.skipped += 1
+        }
+    }
+    if !is_alone { p.alone_since = .None }
+}
+
+/// Asks for some bodies, receipts or lists, whichever are missing further up, and says whether it did.
 priv fn Past.ask_side(mut p: Past, mut out: Vec<Order>, now: u64) -> bool {
     if p.tickets.len() >= ASKED_OF_ALL { return false }
     let is_first = true
     for j in 0..p.stretches.len() {
-        let (a, b) = (p.stretches[j].seek(0), p.stretches[j].seek(1))
-        let side: Side = if a is .Some(x) && (b is .None || b is .Some(y) && x <= y) { .Body } else { .Receipts }
-        let k = index_of(side)
-        let from = (if k == 0 { a } else { b }) ?? continue
-        // The first block that is missing may always be asked for, or else all others could wait for it forever.
-        let is_next = is_first && from == p.stretches[j].given
-        is_first = false
-        let is_full = p.held + p.tickets.len() * ANSWER_SIZE >= p.frame.room
-        if is_full && !is_next { return false }
-        let i = p.choose(p.stretches[j].last - from, now) ?? return false
-        let most = if is_full { 1 } else { std.num.clamp(p.hands[i].size / p.guess[k], 1, BLOCKS_AT_ONCE) }
-        let (numbers, blocks): (Vec<u64>, Vec<net.Facts>) = ([], [])
-        let at = from
-        while at < p.stretches[j].steps.len() && numbers.len() < most {
-            let number = p.stretches[j].last - at
-            if p.stretches[j].is_missing(at, k) {
-                if !p.hands[i].other.has(number) { break }
-                p.stretches[j].steps[at].asked[k] = p.hands[i].other.conn
-                numbers.push(number)
-                blocks.push(p.stretches[j].steps[at].facts)
+        let missing: [Option<u64>; 3] = [p.stretches[j].seek(0), p.stretches[j].seek(1), p.stretches[j].seek(LIST)]
+        if missing == [.None; 3] { continue }
+        for _ in 0..3 {
+            let side = first_of(missing) ?? break
+            let k = index_of(side)
+            let from = missing[k] ?? break
+            missing[k] = .None
+            // The first block that is missing may always be asked for, or else all others could wait for it forever.
+            let is_next = is_first && from == p.stretches[j].given
+            let is_full = p.held + p.tickets.len() * ANSWER_SIZE >= p.frame.room
+            if is_full && !is_next { return false }
+            let found = p.choose(p.stretches[j].last - from, k, now)
+            // Not everyone who has the block has its list, so the others can still be asked for something else.
+            if found is .None && side == .Accesses { continue }
+            let i = found ?? return false
+            let most = if is_full { 1 } else { std.num.clamp(p.hands[i].size / p.guess[k], 1, BLOCKS_AT_ONCE) }
+            let (numbers, blocks): (Vec<u64>, Vec<net.Facts>) = ([], [])
+            let at = from
+            while at < p.stretches[j].steps.len() && numbers.len() < most {
+                let number = p.stretches[j].last - at
+                if p.stretches[j].is_missing(at, k) {
+                    if !p.hands[i].may_have(number, k) { break }
+                    p.stretches[j].steps[at].asked[k] = p.hands[i].other.conn
+                    numbers.push(number)
+                    blocks.push(p.stretches[j].steps[at].facts)
+                }
+                at += 1
             }
-            at += 1
+            let question = match side {
+                .Body => net.Question.OldBodies(move blocks)
+                .Receipts => net.Question.OldReceipts { blocks: move blocks, part: net.Part { } }
+                .Accesses => net.Question.OldAccesses(move blocks)
+            }
+            out.push(p.order(i, move question, Asked.Side { side, numbers: move numbers }, 0, now))
+            return true
         }
-        let question = match side {
-            .Body => net.Question.OldBodies(move blocks)
-            .Receipts => net.Question.OldReceipts { blocks: move blocks, part: net.Part { } }
-        }
-        out.push(p.order(i, move question, Asked.Side { side, numbers: move numbers }, 0, now))
-        return true
+        is_first = false
     }
     false
+}
+
+/// The side that is missing for the newest block, if there is any
+priv fn first_of(missing: [Option<u64>; 3]) -> Option<Side> {
+    let best: Option<(u64, Side)> = .None
+    for side in [Side.Body, Side.Receipts, Side.Accesses] {
+        let at = missing[index_of(side)] ?? continue
+        if best is .Some((least, _)) && least <= at { continue }
+        best = .Some((at, side))
+    }
+    if best is .Some((_, side)) { .Some(side) } else { .None }
 }
 
 priv fn Past.order(mut p: Past, i: u64, move question: net.Question, move asked: Asked, answers: u64, now: u64) -> Order {
@@ -265,14 +341,14 @@ priv fn Past.order(mut p: Past, i: u64, move question: net.Question, move asked:
     Order { conn, id: p.last_id, question: move question }
 }
 
-/// Someone who has this block and room for a question, each in turn, and those with the fewest questions first
-priv fn Past.choose(mut p: Past, number: u64, now: u64) -> Option<u64> {
+/// Someone who has this side of a block and room for a question, each in turn, and those with the fewest questions first
+priv fn Past.choose(mut p: Past, number: u64, side: u64, now: u64) -> Option<u64> {
     if p.tickets.len() >= ASKED_OF_ALL { return .None }
     for asked in 0..ASKED_OF_ONE {
         for k in 0..p.hands.len() {
             let i = (p.turn + k) % p.hands.len()
             let h: view Hand = p.hands[i]
-            if h.asked != asked || h.rests_until > now || !h.other.has(number) { continue }
+            if h.asked != asked || h.rests_until > now || !h.may_have(number, side) { continue }
             p.turn = i + 1
             return .Some(i)
         }
@@ -343,6 +419,12 @@ pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64) fails { 
             given = headers.len()
         }
         .OldBodies(all) => given = p.take_sides(t, .Body, all)
+        .OldAccesses(all) => {
+            let _ = p.take_sides(t, .Accesses, all)
+            p.note_lacking(t, all)
+            // To say that a list isn't there is an answer, too.
+            given = all.len()
+        }
         .OldReceipts { lists, part } => {
             given = p.take_sides(t, .Receipts, lists)
             if move part is .Some(it) {
@@ -378,6 +460,15 @@ pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64) fails { 
     for number in numbers { if side != .Receipts || keeps != .Some(number) { p.free(number, index_of(side), t.conn) } }
 }
 
+/// Remembers up to which block a node lacks the lists of accesses.
+priv fn Past.note_lacking(mut p: Past, t: Ticket, all: Vec<Option<Vec<u8>>>) {
+    let .Side { numbers, .. } = t.asked else { return }
+    let i = p.hands.find_index({ h => h.other.conn == t.conn }) ?? return
+    for n in 0..std.num.min(all.len(), numbers.len()) {
+        if all[n] is .None { p.hands[i].lacks = std.num.max(p.hands[i].lacks, numbers[n]) }
+    }
+}
+
 /// The header that was wanted next
 priv fn Past.take_header(mut p: Past, header: Vec<u8>) fails { NoAttic } {
     let (number, hash) = p.next ?? return
@@ -389,15 +480,16 @@ priv fn Past.take_header(mut p: Past, header: Vec<u8>) fails { NoAttic } {
         let s: view Stretch = p.stretches[p.stretches.len() - 1]
         s.steps.len() == s.last + 1 - s.first
     }
-    if is_new { p.stretches.push(Stretch { first: begin_of(number, p.frame.size), last: number, steps: [], from: [0, 0], given: 0, is_closed: false }) }
-    let step = Step { facts, header: header.clone(), sides: [[], []], asked: [0, 0] }
+    if is_new { p.stretches.push(Stretch { first: begin_of(number, p.frame.size), last: number, steps: [], from: [0; 3], given: 0, is_closed: false }) }
+    let step = Step { facts, header: header.clone(), sides: [[], [], []], asked: [0; 3], has_list: facts.accesses is .Some(_) }
     // Nobody has to be asked for nothing.
     let has_withdrawals = facts.withdrawals is .Some(root) && root != NO_TRIE
     if facts.transactions == NO_TRIE && facts.ommers == NO_OMMERS && !has_withdrawals {
         step.sides[0] = if facts.withdrawals is .Some(_) { [0xc3, 0xc0, 0xc0, 0xc0] } else { [0xc2, 0xc0, 0xc0] }
     }
     if facts.receipts == NO_TRIE { step.sides[1] = [0xc0] }
-    p.held += step.sides[0].len() + step.sides[1].len()
+    if facts.accesses == .Some(NO_OMMERS) { step.sides[LIST] = [0xc0] }
+    for it in step.sides { p.held += it.len() }
     p.stretches[p.stretches.len() - 1].steps.push(move step)
     if number > 1 {
         p.next = .Some((number - 1, facts.parent))
@@ -436,15 +528,17 @@ pub fn Past.give(mut p: Past, first: u64) -> Option<Whole> {
     let j = p.stretches.find_index({ s => s.first == first }) ?? return .None
     let i = p.stretches[j].given
     if i == p.stretches[j].steps.len() { return .None }
-    if p.stretches[j].steps[i].sides[0].is_empty() || p.stretches[j].steps[i].sides[1].is_empty() { return .None }
+    let step: view Step = p.stretches[j].steps[i]
+    if step.sides[0].is_empty() || step.sides[1].is_empty() || step.has_list && step.sides[LIST].is_empty() { return .None }
     p.stretches[j].given += 1
     let body = std.mem.take(mut p.stretches[j].steps[i].sides[0])
     let receipts = std.mem.take(mut p.stretches[j].steps[i].sides[1])
+    let accesses = std.mem.take(mut p.stretches[j].steps[i].sides[LIST])
     let header = std.mem.take(mut p.stretches[j].steps[i].header)
     let facts = p.stretches[j].steps[i].facts
-    let size = body.len() + receipts.len()
+    let size = body.len() + receipts.len() + accesses.len()
     let block = net.join_block(header, body) ?? return .None
-    .Some(Whole { number: facts.number, hash: facts.hash, header: move header, block: move block, receipts: move receipts, size })
+    .Some(Whole { number: facts.number, hash: facts.hash, header: move header, block: move block, receipts: move receipts, accesses: move accesses, size })
 }
 
 /// A block of this size that `give` gave isn't in memory any more.
