@@ -167,6 +167,7 @@ Since Amsterdam a block comes with a list of all that its transactions look at a
 What is different from a run with the guesses of the others:
 
 - It begins at once, also after others of the same sender, and tells nobody what it has written. It doesn't run again either: the list doesn't change.
+- The block also waits for a run that began while it was at the transaction before. By the guesses of others it doesn't, since such a run mostly began anew with what that transaction has left. Without this, four transactions of 15 million gas took 171 ms on four threads instead of 99.
 - **Once the block has come to a transaction, its run goes by what the block has** (`Asked.is_here`). It compares what it has read so far, and ends if something is wrong. What it reads from then on comes from the block and no longer from the list.
 - **The first lie that shows ends it** (`Signals.was_misled`): when the block can't take a run that went by the list to its end, or when it has asked for more than 64 accounts or slots that the list doesn't name. From then on nobody reads ahead by the list, and everything runs by the guesses of the others, as in Osaka.
 - Some lies show before a run even begins. An account without a nonce and without a code can't have slots, so if the list says otherwise, nobody runs with that. A code that the block itself sets isn't guessed, with a list or without one.

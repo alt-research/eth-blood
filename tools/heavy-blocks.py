@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Blocks of 60 million gas that are as slow as anybody could make them, and how long a client takes for each.
 
-    tools/heavy-blocks.py ETHBLOOD [--beside RATTLE] [--rounds N] [--forks osaka,amsterdam] [--cores 16,4] [KIND...]
+    tools/heavy-blocks.py ETHBLOOD [--beside RATTLE] [--rounds N] [--forks osaka,amsterdam] [--cores 16,4] [--quiet CORES] [KIND...]
 
 The client builds each block itself, on a state made for it, by the rules of Osaka and then by those of Amsterdam. After that a client
 that has never seen it, with an empty folder, gets it over the Engine API, N times (5). The time is that of `engine_newPayload` over
 HTTP, with all that belongs to it: reading the payload, the signers, the run, the roots, the access list and the file. RATTLE is
 eth-rattle's client, which gets the same payloads in turns with ours. Without a KIND all of them run. `--list` names them.
-Each number of cores is a measurement of its own (Linux), and it says how many of them the client kept busy.
+Each number of cores is a measurement of its own (Linux), and it says how many of them the client kept busy. With `--quiet`, a time only
+counts if all other programs together kept fewer CORES than that busy right before and right after it. Otherwise it waits and tries again.
 
 The state is small and in memory, so what a disk would add isn't in these times.
 """
@@ -319,6 +320,19 @@ def spent(process):
     return total / 1e9
 
 
+def others(process):
+    """How many cores all programs but this one keep busy, for a third of a second (Linux)"""
+
+    def busy():
+        with open("/proc/stat") as f:
+            fields = [int(x) for x in f.readline().split()[1:9]]
+        return (sum(fields) - fields[3] - fields[4]) / os.sysconf("SC_CLK_TCK") - spent(process)
+
+    before, start = busy(), time.perf_counter()
+    time.sleep(0.33)
+    return (busy() - before) / (time.perf_counter() - start)
+
+
 def processors(count):
     """So many hardware threads, each of another core as long as there are any"""
     seen, first, more = set(), [], []
@@ -330,8 +344,18 @@ def processors(count):
     return (first + more)[:count]
 
 
-def time_of(kind, program, path, is_new, before, built, cores):
-    """How many milliseconds the last block takes, how many MB more the client has at most meanwhile, and how many cores it keeps busy"""
+def quiet_time_of(most, *rest):
+    """`time_of` in a moment when others need less than so many cores, or whenever it is if `most` is 0"""
+    while True:
+        *found, noise = time_of(most > 0, *rest)
+        if noise <= most:
+            return found
+        time.sleep(5)
+
+
+def time_of(looks, kind, program, path, is_new, before, built, cores):
+    """How many milliseconds the last block takes, how many MB more the client has at most meanwhile, how many cores it keeps busy, and how
+    many others do if somebody `looks`"""
     with tempfile.TemporaryDirectory() as folder:
         client = chains.Client(kind, program, path, os.path.join(folder, "data"))
         if cores:
@@ -349,6 +373,7 @@ def time_of(kind, program, path, is_new, before, built, cores):
             for one in before + [built]:
                 method = "engine_newPayloadV5" if is_new else "engine_newPayloadV4"
                 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": [one["executionPayload"], one["hashes"], one["root"], one["executionRequests"]]})
+                noise = others(client.process) if looks and one is built else 0
                 had, used = memory(client.process, "VmRSS"), spent(client.process)
                 start = time.perf_counter()
                 status, answer = client.engine.post(body)
@@ -360,7 +385,8 @@ def time_of(kind, program, path, is_new, before, built, cores):
                     hash = one["executionPayload"]["blockHash"]
                     client.engine("engine_forkchoiceUpdatedV3", {"headBlockHash": hash, "safeBlockHash": drive.ZERO, "finalizedBlockHash": drive.ZERO}, None)
                     settle(client.process)
-            return took * 1000, max(0, memory(client.process, "VmHWM") - had), used / took
+            more = max(0, memory(client.process, "VmHWM") - had)
+            return took * 1000, more, used / took, max(noise, others(client.process) if looks else 0)
         finally:
             client.process.kill()
             client.process.wait()
@@ -375,6 +401,7 @@ def main():
     a.add_argument("--rounds", type=int, default=5)
     a.add_argument("--forks", default="osaka,amsterdam")
     a.add_argument("--cores", default="0", help="how many a client gets, such as 16,4 for two measurements; all if 0")
+    a.add_argument("--quiet", type=float, default=0, metavar="CORES", help="wait while others keep that many cores busy (Linux)")
     a.add_argument("--list", action="store_true")
     o = a.parse_intermixed_args()
     if o.list:
@@ -413,7 +440,7 @@ def main():
                     took = {n: [] for n, _ in programs}
                     for _ in range(o.rounds):
                         for n, program in programs:
-                            took[n].append(time_of("rattle" if n == "rattle" else "ethblood", program, path, is_new, blocks[:i], built, cores))
+                            took[n].append(quiet_time_of(o.quiet, "rattle" if n == "rattle" else "ethblood", program, path, is_new, blocks[:i], built, cores))
                     payload = built["executionPayload"]
                     text = "%-18s %-9s %6d %11d %10d %10d %5s" % (
                         name + (", lie" if "wrong" in built else ", then" if i > is_new else ""), fork, len(payload["transactions"]), int(payload["gasUsed"], 16),
