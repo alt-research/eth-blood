@@ -242,6 +242,8 @@ def free_port():
 
 
 class Client:
+    more = []  # Options for the program
+
     def __init__(self, program, folder, genesis=None):
         self.program, self.folder, self.genesis = program, folder, genesis or GENESIS
         # From when on the blocks are of Amsterdam, and the gas limit that they should have then
@@ -252,7 +254,7 @@ class Client:
         engine, public, secret = free_port(), free_port(), self.folder + "/jwt.hex"
         self.process = subprocess.Popen(
             [self.program, "--genesis", self.genesis, "--folder", self.folder + "/data", "--jwt-secret", secret]
-            + ["--engine-port", str(engine), "--port", str(public)],
+            + ["--engine-port", str(engine), "--port", str(public), *self.more],
             stderr=subprocess.PIPE,
             text=True,
         )

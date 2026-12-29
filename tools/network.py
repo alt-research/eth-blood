@@ -4,7 +4,7 @@
     tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM] [--rattle PROGRAM] [--amsterdam EPOCH] [--gas-limit 60000000]
                                [--cores 3]
     tools/network.py start FOLDER [NUMBER...]        # all of a node, or of all nodes
-    tools/network.py stop | kill | go FOLDER NUMBER PART      # PART is el, cl or vc
+    tools/network.py stop | kill | go FOLDER NUMBER PART [--checkpoint]      # PART is el, cl or vc
     tools/network.py wipe FOLDER NUMBER PART          # stops it and deletes its data
     tools/network.py split FOLDER NUMBER...           # cuts these nodes off from all others, but not from each other
     tools/network.py join FOLDER                      # ends all cuts
@@ -22,6 +22,9 @@ their ethereum-package.
 Each consensus client gets up to 3 processor cores. With one, Teku and Lighthouse stay behind for minutes after a cut, since they check the
 columns of blobs of all blocks that they have missed, and that looks like a fault of the execution client. `make` says so if the machine
 has fewer than all of them may want together.
+
+A consensus client with an empty folder begins with the first block, and checks the columns of all blobs since then. With --checkpoint it
+begins with the final state of another node, as most people have it, and its execution client gets the older blocks from other nodes.
 
 It needs Docker. Every container and the network have names that begin with "ebl-", and ports are open on 127.0.0.1 only. The parts of a
 node share the network of a small container (`box`), since ethblood listens on 127.0.0.1 only. So each part can be stopped by itself.
@@ -227,7 +230,7 @@ class Network:
         self.folder = os.path.abspath(folder)
         self.scores, self.second, self.gas_limit, self.cores = False, False, 60_000_000, CORES
         self.__dict__.update(json.load(open(folder + "/net.json")))
-        self.name = name_of(self.second)
+        self.name, self.from_checkpoint = name_of(self.second), False
         self.net = self.name + "-net"
 
     def port(self, i, own):
@@ -236,6 +239,16 @@ class Network:
 
     def ip(self, i):
         return docker("inspect", "-f", '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % self.net, "%s-%d-box" % (self.name, i))
+
+    def checkpoint(self, i, option):
+        """The option for a start with the final state of another node, if somebody has one"""
+        for k in range(1, len(self.nodes) + 1) if self.from_checkpoint else ():
+            try:
+                if k != i and int(fetch("http://127.0.0.1:%d/eth/v1/beacon/states/head/finality_checkpoints" % self.port(k, 52))["data"]["finalized"]["epoch"]):
+                    return ["%s=http://%s:5052" % (option, self.ip(k))]
+            except (OSError, ValueError):
+                pass
+        return []
 
     def box(self, i):
         if docker("ps", "-aq", "-f", "name=^%s-%d-box$" % (self.name, i)):
@@ -335,6 +348,7 @@ class Network:
                 *([] if self.scores else ["--disable-peer-scoring"]),
                 # Without this, Lighthouse gives no block up to the finalized one to its execution client, which should get those by itself.
                 *(["--disable-optimistic-finalized-sync"] if self.alone else []),
+                *self.checkpoint(i, "--checkpoint-sync-url"),
             ] + (["--boot-nodes=" + ",".join(enrs)] if enrs else [])
         if kind == "lighthouse":
             return kind, [
@@ -354,6 +368,7 @@ class Network:
                 # Teku doesn't listen to a node below 0, and after a cut each has too few points for what it couldn't pass on. It hears no
                 # blocks from it for minutes then, until the bad points have faded.
                 *([] if self.scores else ["--Xp2p-gossip-scoring-enabled=false"]),
+                *self.checkpoint(i, "--checkpoint-sync-url"),
             ] + (keys if node["validators"] else []) + (["--p2p-discovery-bootnodes=" + ",".join(enrs)] if enrs else [])
         if kind == "lodestar" and part == "cl":
             ip, enrs = self.ip(i), self.enrs(i)
@@ -364,6 +379,7 @@ class Network:
                 "--rest=true", "--rest.address=0.0.0.0", "--rest.namespace=*", "--rest.port=5052", "--execution.urls=http://127.0.0.1:8551",
                 "--jwt-secret=/net/jwt.hex", "--suggestedFeeRecipient=" + fee, "--supernode",
                 *([] if self.scores else ["--disablePeerScoring"]),
+                *self.checkpoint(i, "--checkpointSyncUrl"),
             ] + (["--bootnodes=" + ",".join(enrs)] if enrs else [])
         if kind == "lodestar":
             return kind, [
@@ -439,6 +455,7 @@ def main():
     p.add_argument("--gas-limit", type=int, default=60_000_000)
     p.add_argument("--cores", type=float, default=CORES, help="for each consensus client at most")
     p.add_argument("--alone", action="store_true", help="the execution clients don't know each other")
+    p.add_argument("--checkpoint", action="store_true", help="with `go`: a new consensus client begins with the final state of another node")
     p.add_argument("--scores", action="store_true", help="Lighthouse and Teku have no fixed peers and ban others for what they find wrong with them, as they do by themselves")
     p.add_argument("--second", action="store_true", help="another name and ports 3N545, 3N551 and 3N052, so that it can run beside a first one")
     a = p.parse_args()
@@ -446,6 +463,7 @@ def main():
     if a.what == "make":
         return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.second, a.gas_limit, a.cores)
     net = Network(folder)
+    net.from_checkpoint = a.checkpoint
     if a.what == "start":
         for i in range(1, len(net.nodes) + 1):
             net.box(i)

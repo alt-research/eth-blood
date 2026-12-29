@@ -306,17 +306,18 @@ class Run:
         for part in reversed(parts):
             self.net("go", i, part)
 
-    def anew(self, i, has_validators):
+    def anew(self, i, has_validators, from_checkpoint):
+        """From the first block, the consensus client checks all columns again, which takes longer with each round."""
         if self.only_cuts:
             return
-        self.say("node %d begins anew, with nothing" % i)
+        self.say("node %d begins anew, with %s" % (i, "the final state of another consensus client" if from_checkpoint else "nothing"))
         if has_validators:
             self.net("stop", i, "vc")
         self.net("stop", i, "cl")
         self.net("wipe", i, "el")
         self.net("wipe", i, "cl")
         self.net("go", i, "el")
-        self.net("go", i, "cl")
+        self.net("go", i, "cl", *["--checkpoint"] * from_checkpoint)
         self.settle("a node begins anew")
         if has_validators:
             self.net("go", i, "vc")
@@ -324,7 +325,7 @@ class Run:
     def play(self):
         others = [("cut off", lambda: self.cut(1, 60)), ("client killed", lambda: self.kill(1, 5, "el")), ("client killed", lambda: self.kill(2, 20, "el")),
                   ("cut off and killed", lambda: self.cut(1, 60, True)), ("cut off", lambda: self.cut(2, 90)),
-                  ("a node begins anew", lambda: self.anew(1, self.has_validators)),
+                  ("a node begins anew", lambda: self.anew(1, self.has_validators, around > 1)),
                   ("cut off", lambda: self.cut(self.count, 60)), ("both killed", lambda: self.kill(1, 15, "cl", "el")), ("client killed", lambda: self.kill(2, 1, "el")),
                   ("cut off", lambda: self.cut(1, 150)), ("cut off and killed", lambda: self.cut(2, 60, True)), ("both killed", lambda: self.kill(2, 40, "cl", "el"))]
         self.settle("the begin")
