@@ -566,6 +566,10 @@ def abuse(client):
     ]:
         got = Port(engine).post(one, {"Authorization": "Bearer " + header} if header else {})[0]
         check(what, got == want, got)
+    twice = [b"Authorization: Bearer %s\r\n" % it.encode() for it in (token(key), token(b"x" * 32))]
+    for what, lines in [("a right token and a wrong one", twice), ("a wrong token and a right one", twice[::-1]), ("the same token twice", twice[:1] * 2)]:
+        got = raw(engine, b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n" % len(one) + b"".join(lines) + b"\r\n" + one)
+        check(what, got == 400, got)
 
     size = b"Content-Length: %d\r\n" % len(one)
     usual = b"Host: localhost\r\nContent-Type: application/json\r\n"
@@ -581,6 +585,10 @@ def abuse(client):
         ("another type", send(b"Host: localhost\r\nContent-Type: text/plain\r\n" + size, one), [415]),
         ("a body that is too long", send(usual + b"Content-Length: 5242881\r\n"), [413]),
         ("a length beyond 64 bits", send(usual + b"Content-Length: 99999999999999999999999\r\n"), [400, 413]),
+        ("two hosts", send(b"Host: localhost\r\n" + usual + size, one), [400]),
+        ("two types", send(usual + b"Content-Type: application/json\r\n" + size, one), [400]),
+        ("two origins", send(usual + b"Origin: http://localhost\r\nOrigin: https://evil.example\r\n" + size, one), [400]),
+        ("the same length twice", send(usual + size + size, one), [400]),
         ("two lengths", send(usual + size + b"Content-Length: 5\r\n", one), [400]),
         ("a length and chunks", send(usual + size + b"Transfer-Encoding: chunked\r\n", one), [400]),
         ("chunks", send(usual + b"Transfer-Encoding: chunked\r\n", b"%x\r\n%s\r\n0\r\n\r\n" % (len(one), one)), [200]),
@@ -1099,20 +1107,27 @@ def faults(client):
         os.kill(child, signal.SIGKILL)
     check("it comes back after SIGKILL", answers("eth_getBlockByNumber", "latest", False)[0]["hash"] == parent)
     check("the client has told of each end", sum("public port has ended" in x for x in heard) >= 5, heard[-3:])
-    left = children(client.process.pid)
     client.kill()
+
+    def is_closed():
+        try:
+            socket.create_connection(("127.0.0.1", client.public.number), timeout=1).close()
+            return False
+        except OSError:
+            return True
+
+    # Its first thread can be gone while others still end, and the system closes the port only after the last one.
     until = time.time() + 5
-    while time.time() < until and any(os.path.isdir("/proc/%d" % x) and "Z" not in open("/proc/%d/stat" % x).read().split()[2] for x in left):
+    while not (closed := is_closed()) and time.time() < until:
         time.sleep(0.01)
-    try:
-        socket.create_connection(("127.0.0.1", client.public.number), timeout=1).close()
-        closed = False
-    except OSError:
-        closed = True
     check("without the client, its other process ends too", closed)
     client.start()
     check("after that the chain is whole", client.public("eth_getBlockByNumber", "latest", False)["hash"] == parent)
-    check("the door between the two processes leaves no file", not [x for x in os.listdir(client.folder + "/data") if "sock" in x], os.listdir(client.folder + "/data"))
+    # The client hears a moment later than callers that the port is open.
+    until = time.time() + 5
+    while (doors := [x for x in os.listdir(client.folder + "/data") if "sock" in x]) and time.time() < until:
+        time.sleep(0.01)
+    check("the door between the two processes leaves no file", not doors, doors)
     # What isn't held: the engine port is in the client itself.
     try:
         client.engine.full("test_fault", "0x0")
@@ -1271,6 +1286,9 @@ def sockets(client):
     check("pages of other origins stay outside", [refused(origin=x) for x in ("http://evil.com", "null", "https://localhost", "http://dapp.org")] == ["403"] * 4)
     check("those that are named, and programs, don't", [refused(origin=x) for x in ("http://localhost:3000", "https://dapp.org", None)] == ["it is open"] * 3)
     check("another host", refused(host="evil.com") == "403")
+    twice = ["Host: localhost", "Origin: https://evil.example", "Origin: http://localhost", "Sec-WebSocket-Key: " + "A" * 22 + "==", "Sec-WebSocket-Version: 13", "Content-Length: 0"]
+    seen = [refused(origin="http://localhost", extra=[it] + ["Content-Length: 0"] * (it[:7] == "Content")) for it in twice]
+    check("a handshake with a line twice", seen == ["400"] * len(twice), seen)
     plain = [raw(number, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"), raw(number, b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")]
     check("requests without a WebSocket", plain == [400, 405], plain)
     ws = Socket(number)
@@ -1566,8 +1584,8 @@ def numbers(client):
         time.sleep(0.01)
     check("a fault of the public port is counted once", page()["public_ends_total"] == 1)
     # Who asks for something else
-    seen = [raw(number, it.encode() + b"\r\n\r\n") for it in ("GET / HTTP/1.1\r\nHost: localhost", "GET /metrics HTTP/1.1\r\nHost: evil.com", "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0", "nonsense")]
-    check("other paths, hosts and methods", seen == [404, 403, 405, 400], seen)
+    seen = [raw(number, it.encode() + b"\r\n\r\n") for it in ("GET / HTTP/1.1\r\nHost: localhost", "GET /metrics HTTP/1.1\r\nHost: evil.com", "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0", "nonsense", "GET /metrics HTTP/1.1\r\nHost: localhost\r\nHost: localhost", "GET /metrics HTTP/1.1\r\nHost: localhost\r\nOrigin: a\r\nOrigin: b")]
+    check("other paths, hosts and methods, and lines that are there twice", seen == [404, 403, 405, 400, 400, 400], seen)
     idle = [socket.create_connection(("127.0.0.1", number)) for _ in range(50)]
     begun = time.time()
     head = client.make(other["blockHash"], at + 37)["executionPayload"]["blockHash"]

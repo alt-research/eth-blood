@@ -145,7 +145,7 @@ def wait(holds, seconds):
 
 
 def tail(node):
-    return open(node.folder + "/log.txt").read()[-1500:]
+    return open(node.folder + "/log.txt").read()[-20_000:]
 
 
 def hash_of(built):
