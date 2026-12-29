@@ -1405,6 +1405,8 @@ def sockets(client):
     check("those who never read take little memory", after - before < 400, (before, after))
     # The places. Those who take nothing for 30 s lose theirs.
     time.sleep(max(0, begun_lazy + 40 - time.time()))
+    # The others have only listened, and who says nothing for 90 s has to go as well.
+    check("those who read are still there", all(it("eth_chainId") == hex(CHAIN) for it in busy))
     more = []
     try:
         for _ in range(200):
