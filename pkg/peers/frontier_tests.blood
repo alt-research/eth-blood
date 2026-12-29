@@ -1,0 +1,317 @@
+/// The client beside a process that may say anything
+namespace peers
+
+/// Random numbers, always the same
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    d.state
+}
+
+priv fn Dice.hash(mut d: Dice) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = (d.next() & 0xff).to_u8() }
+    out
+}
+
+priv fn Dice.key(mut d: Dice) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 { out[i] = (d.next() & 0xff).to_u8() }
+    out
+}
+
+priv fn Dice.hashes(mut d: Dice) -> Vec<[u8; 32]> { [d.hash() for _ in 0..d.next() % 4] }
+
+priv fn Dice.bytes(mut d: Dice, most: u64) -> Vec<u8> { [(d.next() & 0xff).to_u8() for _ in 0..d.next() % most] }
+
+/// Whether it comes back as it went, and whether nothing that is too short or too long passes for it
+priv fn comes_over<T: apart.Goes>(x: T) -> bool {
+    let bytes: Vec<u8> = []
+    x.put(mut bytes)
+    let back: T = apart.take_all(bytes) ?? return false
+    let again: Vec<u8> = []
+    back.put(mut again)
+    if again != bytes { return false }
+    for len in 0..bytes.len() { if (try apart.take_all<T>(bytes[..len])) is .Ok(_) { return false } }
+    bytes.push(0)
+    (try apart.take_all<T>(bytes)) is .Err(_)
+}
+
+priv fn some_facts(mut d: Dice) -> net.Facts {
+    net.Facts {
+        hash: d.hash(), parent: d.hash(), number: d.next(), gas: d.next(), time: d.next(), state: d.hash(), ommers: d.hash(), transactions: d.hash(),
+        receipts: d.hash(), withdrawals: .Some(d.hash()), accesses: if d.next() % 2 == 0 { .Some(d.hash()) } else { .None },
+    }
+}
+
+/// One question of each kind that the client asks
+priv fn some_questions(mut d: Dice) -> Vec<net.Question> {
+    let size = d.next()
+    [
+        .Headers(wire.GetHeaders { id: 0, start: .Number(d.next()), limit: d.next(), skip: d.next(), is_reverse: false }),
+        .Headers(wire.GetHeaders { id: 0, start: .Hash(d.hash()), limit: 5, skip: 0, is_reverse: true }),
+        .Bodies { hashes: d.hashes(), gas: [d.next()] }, .Receipts { hashes: d.hashes(), first: d.next() }, .OldBodies([some_facts(mut d)]),
+        .OldReceipts { blocks: [some_facts(mut d), some_facts(mut d)], part: net.Part { count: d.next(), items: d.bytes(40) } }, .OldAccesses([some_facts(mut d)]),
+        .Lists { blocks: [some_facts(mut d)], size }, .Accounts { root: d.hash(), from: d.hash(), to: d.hash(), size },
+        .Slots { root: d.hash(), accounts: d.hashes(), roots: d.hashes(), from: d.hash(), to: d.hash(), size }, .Codes { hashes: d.hashes(), size },
+        .Nodes { root: d.hash(), paths: [[d.bytes(33)], [d.bytes(33), d.bytes(33)]], hashes: d.hashes(), size },
+    ]
+}
+
+priv fn some_status(mut d: Dice) -> wire.Status {
+    wire.Status {
+        network: d.next(), first_block: d.hash(), fork: wire.ForkId { hash: d.next().to_u32(), next: d.next() },
+        range: wire.Range { earliest: d.next(), latest: d.next(), hash: d.hash() },
+    }
+}
+
+priv fn some_tidings(mut d: Dice) -> Tidings {
+    let some = wire.Announced { kind: 3, size: d.next(), short: d.next(), hash: d.hash() }
+    let at = wire.Endpoint { ip: std.sys.IpAddr.parse("10.1.2.3") ?? std.sys.SocketAddr.localhost(0).ip(), udp: 30303, tcp: 30304 }
+    let questions: Vec<Sent> = []
+    for it in some_questions(mut d) { questions.push(Sent { conn: d.next(), number: d.next(), question: it.clone() }) }
+    Tidings {
+        status: some_status(mut d), number: d.next(), time: d.next(), is_deaf: true, added: [some, some], gone: d.hashes(), fresh: [some],
+        wish: .Some(Wish { hash: d.hash(), number: .Some(d.next()) }), named: [wire.Neighbor { at, public: d.key() }], questions: move questions, useless: [d.next()],
+    }
+}
+
+test "whatever one side says comes to the other as it is, and never in part" {
+    let d = Dice { state: 0x1234_5678_9abc_def1 }
+    for _ in 0..20 {
+        assert comes_over(some_tidings(mut d))
+        for it in some_questions(mut d) { assert comes_over(Sent { conn: d.next(), number: d.next(), question: it.clone() }) }
+        let row = net.Row { leaves: [wire.Leaf { key: d.hash(), value: d.bytes(50) }, wire.Leaf { key: d.hash(), value: [] }], is_cut: true }
+        assert comes_over(Found { row: .Some(move row) }) && comes_over(Found { row: .None })
+        assert comes_over(Resting { public: d.key(), time: d.next() })
+        let node = rpc.OtherNode { public: d.bytes(70), client: "c", name: "n", address: "a", protocols: ["eth/70", "snap/1"], is_inbound: true, is_static: false }
+        let seen: Vec<Seen> = [Seen { conn: d.next(), node: move node, range: wire.Range { earliest: 1, latest: d.next(), hash: d.hash() } }]
+        let own = rpc.OwnNode { public: d.bytes(70), name: "enode", record: "enr:", ip: "1.2.3.4", port: 65535, discovery: 7 }
+        assert comes_over(Sight { own: move own, others: move seen, callable: d.next(), number: d.next() })
+    }
+}
+
+/// The process says this. Nothing if it makes no sense.
+priv fn hears(o: Office, what: u8, bytes: [u8]) -> Option<Vec<u8>> needs { rpc.Chain, net.Chain, std.sys.Clock, std.sys.Stdio } {
+    let plan = Plan { folder: "", listen: std.sys.SocketAddr.localhost(0), outside: .None, named: [], first: [], is_finding: false, is_open: false, client: "t" }
+    try { .Some(o.serve_there(what, bytes, plan, o.at_desk { d => d.frontier.life })?) } catch { apart.Garbled { } => .None }
+}
+
+/// The answer's one byte
+priv fn verdict(said: Option<Vec<u8>>) -> u64 { if said is .Some(it) && it.len() > 9 { it[9].to_u64() } else { 99 } }
+
+priv fn raw_block(block: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    apart.Raw { bytes: std.slice.to_vec(block) }.put(mut out)
+    out
+}
+
+/// The way from the last of these blocks back
+priv fn way_to(target: uint.U256, blocks: Vec<Told>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bytes_of(target).put(mut out)
+    let headers: Vec<Vec<u8>> = []
+    for i in 0..blocks.len() { headers.push(std.slice.to_vec(rpc.header_bytes(blocks[blocks.len() - 1 - i].block) ?? [])) }
+    apart.put_list(headers, mut out)
+    out
+}
+
+priv fn bad_news(hash: uint.U256) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bytes_of(hash).put(mut out)
+    out.push(number_of_fault(.Bad))
+    out
+}
+
+/// What there is for the process now
+priv fn tidings(o: Office, now: u64) -> Option<Tidings> { o.desk.with_mutex { d => d.tidings(now) } }
+
+test "only blocks on the way to a wanted one come in, and only with their own bodies" {
+    provide { std.sys.Host } { with_tale { office, tale, first => provide { Telling(tale), NoStates } { provide { Served(office) } {
+        let blocks = tale_blocks(first, 1, 6, 1)
+        let others = tale_blocks(first, 1, 6, 2)
+        let goal = blocks[5].hash
+        // Nobody wants a block yet.
+        assert verdict(hears(office, Q_ADD, raw_block(blocks[0].block))) == NOT_YET.to_u64()
+        assert hears(office, Q_WAY_TO, way_to(goal, blocks)) is .Some(_)
+        assert verdict(hears(office, Q_ADD, raw_block(blocks[0].block))) == NOT_YET.to_u64()
+        assert choose(office, goal)? == "syncing"
+        assert tidings(office, 1000) is .Some(it) && it.wish == .Some(Wish { hash: bytes_of(goal), number: .None })
+        // A way that belongs to other blocks, or has a gap
+        assert hears(office, Q_WAY_TO, way_to(goal, others)) is .Some(_)
+        assert verdict(hears(office, Q_ADD, raw_block(others[0].block))) == NOT_YET.to_u64()
+        let gap = tale_blocks(first, 1, 6, 1)
+        let _ = gap.remove(3)?
+        assert hears(office, Q_WAY_TO, way_to(goal, gap)) is .None
+        // The right one. Others still don't come in, and neither does a block before its parent.
+        assert hears(office, Q_WAY_TO, way_to(goal, blocks)) is .Some(_)
+        let imports = tale.with_mutex { m => m.imports }
+        assert verdict(hears(office, Q_ADD, raw_block(others[0].block))) == NOT_YET.to_u64() && verdict(hears(office, Q_ADD, raw_block(blocks[1].block))) == NOT_YET.to_u64()
+        // A right header with a body that isn't its own: one withdrawal more
+        let (_, header, _) = split(blocks[0].block)?
+        let withdrawal = evm.as_list([1u8, 1, 0x94, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 1])
+        let three: Vec<u8> = [0xc0, 0xc0, 0xd9]
+        three.append_copy(withdrawal)
+        let wrong = net.join_block(header, wire.as_list(three))?
+        assert hears(office, Q_ADD, raw_block(wrong)) is .None && hears(office, Q_ADD, raw_block([1, 2, 3])) is .None
+        assert (tale.with_mutex { m => m.imports }) == imports && office.at_desk { d => d.bad.is_empty() }
+        for it in blocks { assert verdict(hears(office, Q_ADD, raw_block(it.block))) == 0 }
+        assert hears(office, Q_FETCHED, bytes_of(goal)) is .Some(_)
+        office.arrive()?
+        assert choose(office, goal)? == "valid"
+    } } }? }
+}
+
+test "a right block never becomes an invalid one by what that process says" {
+    provide { std.sys.Host } { with_tale { office, tale, first => provide { Telling(tale), NoStates } { provide { Served(office) } {
+        tale.with_mutex { m => m.bad_from = 4 }
+        let blocks = tale_blocks(first, 1, 6, 1)
+        let goal = blocks[5].hash
+        assert choose(office, goal)? == "syncing" && tidings(office, 1000) is .Some(_)
+        // Only said, and then with a way on which nothing is wrong as far as the client knows
+        assert hears(office, Q_NOT_FETCHED, bad_news(goal)) is .Some(_) && choose(office, goal)? == "syncing"
+        assert hears(office, Q_WAY_TO, way_to(goal, blocks)) is .Some(_)
+        assert hears(office, Q_NOT_FETCHED, bad_news(goal)) is .Some(_) && choose(office, goal)? == "syncing"
+        // The client asks again after a while.
+        let later = std.sys.Clock.now() / 1_000_000 + WANT_AGAIN + 100
+        assert tidings(office, later) is .Some(it) && it.wish is .Some(_)
+        // Now the client has found the fourth one invalid itself.
+        for i in 0..3 { assert verdict(hears(office, Q_ADD, raw_block(blocks[i].block))) == 0 }
+        assert verdict(hears(office, Q_ADD, raw_block(blocks[3].block))) == 1
+        assert hears(office, Q_NOT_FETCHED, bad_news(goal)) is .Some(_)
+        assert choose(office, goal)? == "invalid after ${rpc.word(blocks[2].hash)}"
+        // What isn't here can be called fetched as often as anybody likes.
+        let other = uint.U256.from_u64(77)
+        assert choose(office, other)? == "syncing" && hears(office, Q_FETCHED, bytes_of(other)) is .Some(_)
+        office.arrive()?
+        assert choose(office, other)? == "syncing"
+    } } }? }
+}
+
+/// The process says that a node is connected.
+priv fn comes(o: Office, conn: u64, public: [u8; 64], snap_version: u64) -> bool needs { rpc.Chain, net.Chain, std.sys.Clock, std.sys.Stdio } {
+    let m: Vec<u8> = []
+    conn.put(mut m)
+    public.put(mut m)
+    70u64.put(mut m)
+    snap_version.put(mut m)
+    hears(o, Q_CAME, m) is .Some(_)
+}
+
+/// Asks this node something about a state. Gives the number that the question has over there.
+priv fn asks(o: Office, conn: u64, id: u64, question: net.Question) -> Option<u64> {
+    let q = question.clone()
+    o.desk.with_mutex { d => d.mail.out.push(snap.Order { conn, id, question: move q }) }
+    let it = tidings(o, 1000) ?? return .None
+    if it.questions.is_empty() { .None } else { .Some(it.questions[0].number) }
+}
+
+priv fn letters(o: Office) -> Vec<Letter> { o.desk.with_mutex { d => std.mem.take(mut d.mail.letters) } }
+
+priv fn answer_of(number: u64, has_more: bool, body: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    number.put(mut m)
+    has_more.put(mut m)
+    false.put(mut m)
+    m.push_bytes(body)
+    m
+}
+
+test "each answer counts once, for the question that the client has asked, and its bytes are read again" {
+    provide { std.sys.Host } { with_tale { office, tale, first => provide { Telling(tale), NoStates } { provide { Served(office) } {
+        assert !first.is_zero()
+        office.at_desk { d => d.mail.is_on = true }
+        assert comes(office, 1, [1; 64], 1) && comes(office, 2, [2; 64], 1)
+        // The same again, one without a number, and one with a version that doesn't exist
+        assert !comes(office, 1, [1; 64], 1) && !comes(office, 0, [3; 64], 1) && !comes(office, 5, [3; 64], 9) && !comes(office, 1 << 50, [3; 64], 1)
+        let conn = office.at_desk { d => d.frontier.conns[0].conn }
+        let code: Vec<u8> = [0x60, 1, 2]
+        let question = net.Question.Codes { hashes: [std.crypto.keccak256(code)], size: 1000 }
+        let right: Vec<u8> = [0xc5, 0x80, 0xc4, 0x83, 0x60, 1, 2]
+        let _ = letters(office)
+        let number = asks(office, conn, 100, question) ?? 0
+        assert hears(office, Q_ANSWER, answer_of(number + 1, false, right)) is .Some(_) && letters(office).is_empty()
+        assert hears(office, Q_ANSWER, answer_of(number, false, right)) is .Some(_)
+        let got = letters(office)
+        assert got.len() == 1 && got[0] is .Reply { id: 100, reply: .Some(.Codes(all)) } && all.len() == 1 && all[0] == .Some(code)
+        assert hears(office, Q_ANSWER, answer_of(number, false, right)) is .Some(_) && letters(office).is_empty()
+        assert office.at_desk { d => d.frontier.lies } is .None
+        // Bytes that no node can have given for this, since the other process has looked at them
+        let next = asks(office, conn, 101, question) ?? 0
+        assert hears(office, Q_ANSWER, answer_of(next, false, [0xc5, 0x80, 0xc4, 0x83, 0x60, 1, 3])) is .Some(_)
+        let all = letters(office)
+        assert all.len() == 1 && all[0] is .Reply { id: 101, reply: .None }
+        assert office.at_desk { d => d.frontier.lies.is_some() && d.frontier.checks_all }
+        // When the process ends, whatever it still had to answer is missed, and its nodes are gone.
+        let _ = asks(office, conn, 102, question) ?? 0
+        let life = office.end_life()
+        let left = letters(office)
+        assert left.any({ it => it is .Reply { id: 102, reply: .None } }) && left.any({ it => it is .Left(c) && c == conn })
+        assert office.at_desk { d => d.frontier.conns.is_empty() && d.connections.is_empty() && d.frontier.open.is_empty() && d.frontier.lies is .None }
+        // Nobody asks a node of the last process.
+        assert asks(office, conn, 103, question) is .None && letters(office).any({ it => it is .Reply { id: 103, reply: .None } })
+        assert comes(office, 1, [1; 64], 1) && office.at_desk { d => d.frontier.conns[0].conn } == (life << CONN_BITS | 1)
+        // A question that nobody ever answers ends too.
+        let _ = asks(office, life << CONN_BITS | 1, 104, question) ?? 0
+        let _ = tidings(office, 1000 + LONGEST_WAIT + 1)
+        assert letters(office).any({ it => it is .Reply { id: 104, reply: .None } })
+    } } }? }
+}
+
+test "whatever the process says, the client goes on, and no block changes its verdict" {
+    provide { std.sys.Host } { with_tale { office, tale, first => provide { Telling(tale), NoStates } { provide { Served(office) } {
+        let blocks = tale_blocks(first, 1, 8, 1)
+        for i in 0..4 { assert office.take_given(blocks[i].block)? is .Valid }
+        assert choose(office, blocks[3].hash)? == "valid" && choose(office, blocks[7].hash)? == "syncing"
+        let _ = tidings(office, 1)
+        let known: Vec<Vec<u8>> = [way_to(blocks[7].hash, blocks), bad_news(blocks[7].hash), raw_block(blocks[4].block), answer_of(1, true, [0xc2, 0x80, 0xc0])]
+        let d = Dice { state: 99 }
+        for i in 0..20_000 {
+            // Half of it is something that makes sense, with a few bytes changed.
+            let bytes = if i % 2 == 0 { d.bytes(200) } else { known[d.next() % 4].clone() }
+            if i % 2 == 1 { for _ in 0..d.next() % 4 { bytes[d.next() % bytes.len()] = (d.next() & 0xff).to_u8() } }
+            let _ = hears(office, (d.next() % 34).to_u8(), bytes)
+            if i % 1000 == 0 { let _ = tidings(office, i) }
+        }
+        for i in 0..4 { assert office.known(blocks[i].hash)? is .Valid }
+        for i in 4..8 { assert !(office.known(blocks[i].hash)? is .Invalid(_)) }
+        assert office.at_desk { d => d.frontier.conns.len() <= MOST_CONNECTED && d.frontier.wanted.len() <= MOST_WANTED && d.recent.len() <= 9 && d.bad.is_empty() }
+    } } }? }
+}
+
+test "nodes whose bytes were being read when the process ended rest, longer each time, and come back one after the other" {
+    let notes: Vec<u8> = Vec.filled(NOTE_SIZE, 0u8)
+    assert noted_nodes(notes).is_empty() && noted_nodes([]).is_empty()
+    // Three tasks: one reads 5, one 1029, which has the same place as 5, and one a connection without a key
+    std.bytes.store_u64_le_slice(mut notes, 0, 5)
+    std.bytes.store_u64_le_slice(mut notes, 8, 1029)
+    std.bytes.store_u64_le_slice(mut notes, 16, 7)
+    std.bytes.store_u64_le_slice(mut notes, KEYS_AT + 72 * 5, 1029)
+    for i in 0..64 { notes[KEYS_AT + 72 * 5 + 8 + i] = 9 }
+    assert noted_nodes(notes) == [[9; 64]]
+    provide { std.sys.Host } { with_tale { office, tale, first => provide { Telling(tale) } {
+        assert !first.is_zero()
+        let plan = Plan { folder: "", listen: std.sys.SocketAddr.localhost(0), outside: .None, named: [], first: [], is_finding: false, is_open: false, client: "t" }
+        let now = std.sys.Clock.now() / 1_000_000
+        office.blame([[1; 64], [2; 64]], now)
+        let rest = office.outset(plan).resting
+        assert rest.len() == 2 && rest[0].time <= FIRST_BLAME && rest[1].time > FIRST_BLAME && rest[1].time <= 2 * FIRST_BLAME
+        for _ in 0..9 { office.blame([[2; 64]], now) }
+        let more = office.outset(plan).resting
+        assert more.len() == 2 && more[1].public == [2; 64] && more[1].time > LONGEST_BLAME - 10_000 && more[1].time <= LONGEST_BLAME
+        // After an hour it may come back, and after a day all is as at the first time.
+        office.blame([[2; 64]], now + LONGEST_BLAME + FORGET_BLAME + 1)
+        assert office.at_desk { d => d.frontier.blamed[1].count } == 1
+        for i in 0..2000u64 {
+            let public: [u8; 64] = [3; 64]
+            public[0] = (i & 0xff).to_u8()
+            public[1] = (i >> 8).to_u8()
+            office.blame([public], now)
+        }
+        assert office.at_desk { d => d.frontier.blamed.len() } == MOST_BLAMED
+    } }? }
+}

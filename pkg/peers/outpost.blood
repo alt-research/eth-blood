@@ -35,13 +35,16 @@ const Q_ANSWER: u8 = 24
 const Q_NO_ANSWER: u8 = 25
 const Q_FETCHED: u8 = 26
 const Q_NOT_FETCHED: u8 = 27
-const Q_BAD_WAY: u8 = 28
+const Q_WAY_TO: u8 = 28
 const Q_SIGHT: u8 = 29
 /// From here on, only what the client has to say comes on this connection.
 const Q_FOLLOW: u8 = 30
 
-/// How many headers of the way from a bad block go into one message
-const HEADERS_AT_ONCE: u64 = 1024
+/// What the client says of a block that isn't on a way that it knows, or whose parent isn't there: the way may be on its way to it.
+const NOT_YET: u8 = 9
+/// How often to say it again then, and how long to wait between, in milliseconds
+priv const MOST_AGAIN: u64 = 2000
+priv const AGAIN_AFTER: i64 = 5
 
 /// A first look at what came from others, before it goes to the client. It does what the client will do with the bytes, so that a fault
 /// there ends this process first.
@@ -130,7 +133,7 @@ priv fn message<T: apart.Goes>(kind: u8, x: T) -> Vec<u8> {
 priv fn bytes_in(move it: Option<apart.Raw>) -> Option<Vec<u8>> { if move it is .Some(raw) { .Some(raw.bytes) } else { .None } }
 
 /// The client's chain, seen from here. If the client is gone, there is nothing, and this process ends.
-pub layer Beyond(p: Outpost): net.Chain needs { std.sys.Net, std.os.Libc, std.sys.Poll, Examiner } {
+pub layer Beyond(p: Outpost): net.Chain needs { std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Poll, Examiner } {
     fn status() -> wire.Status { p.with_copy { c => c.status } }
     fn accepts(fork: wire.ForkId) -> bool { p.with_copy { c => c.forks.accepts(c.number, c.time, fork) } }
     fn pending(most: u64) -> Vec<wire.Announced> {
@@ -151,8 +154,16 @@ pub layer Beyond(p: Outpost): net.Chain needs { std.sys.Net, std.os.Libc, std.sy
     fn accesses(hash: [u8; 32]) -> Option<Vec<u8>> { bytes_in(apart.hear_or(p.lines, message(Q_ACCESSES, hash), Option<apart.Raw>.None)) }
     fn add_block(block: Vec<u8>) -> net.Added {
         Examiner.block(block)
-        let said = apart.hear_or(p.lines, message(Q_ADD, apart.Raw { bytes: block.clone() }), 2u8)
-        match said { 0 => .Fine, 1 => .Bad, _ => .NotChecked }
+        let m = message(Q_ADD, apart.Raw { bytes: block.clone() })
+        for _ in 0..MOST_AGAIN {
+            match apart.hear_or(p.lines, m.clone(), 2u8) {
+                0 => return .Fine
+                1 => return .Bad
+                NOT_YET => std.sys.Clock.sleep(std.time.millis(AGAIN_AFTER))
+                _ => return .NotChecked
+            }
+        }
+        .NotChecked
     }
     fn has(hash: [u8; 32]) -> bool { apart.hear_or(p.lines, message(Q_HAS, hash), false) }
     fn pooled(hash: [u8; 32]) -> Option<Vec<u8>> {
@@ -386,15 +397,12 @@ priv fn Outpost.pass(p: Outpost, h: net.Host, mut l: Log, move it: net.News) {
         }
         .Unanswered { conn, id } => if l.took(conn, id) is .Some(number) { p.say_news(message(Q_NO_ANSWER, number)) }
         .Fetched(hash) => p.say_news(message(Q_FETCHED, hash))
-        .NotFetched { hash, why, headers } => {
-            for from in 0..(headers.len() + HEADERS_AT_ONCE - 1) / HEADERS_AT_ONCE {
-                let m = message(Q_BAD_WAY, hash)
-                (from == 0).put(mut m)
-                let some: Vec<Vec<u8>> = []
-                for i in from * HEADERS_AT_ONCE..std.num.min(headers.len(), (from + 1) * HEADERS_AT_ONCE) { some.push(headers[i].clone()) }
-                apart.put_list(some, mut m)
-                p.say_news(move m)
-            }
+        .Way { hash, headers } => {
+            let m = message(Q_WAY_TO, hash)
+            apart.put_list(headers, mut m)
+            p.say_news(move m)
+        }
+        .NotFetched { hash, why } => {
             let m = message(Q_NOT_FETCHED, hash)
             number_of_fault(why).put(mut m)
             p.say_news(move m)

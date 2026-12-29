@@ -24,8 +24,8 @@ priv const FORGET_BLAME: u64 = 86_400_000
 priv const MOST_BLAMED: u64 = 1000
 /// The connections of each process have numbers of their own: the number of the process stands above these bits.
 priv const CONN_BITS: u64 = 40
-/// The way from an invalid block to the wanted one has no more headers than the walk that found it.
-priv const LONGEST_BAD_WAY: u64 = 100_000
+/// The ways to so many of the last wanted blocks count, since that process first ends the one that it is on.
+priv const MOST_WANTED: u64 = 16
 
 /// A question that this client has asked, as it asked it
 priv struct Open { number: u64, conn: u64, question: net.Question, until: u64 }
@@ -35,8 +35,8 @@ priv struct Conn { conn: u64, public: [u8; 64], can: snap.Skill, range: Option<w
 /// A node that has to rest until some time, and how often that has been so
 priv struct Blamed { public: [u8; 64], count: u64, until: u64 }
 
-/// Headers from a block that is invalid on, as far as they have come: the wanted block, the last hash, and what the chain said
-priv struct BadWay { target: [u8; 32], last: [u8; 32], latest_valid: Option<uint.U256>, count: u64 }
+/// The blocks from a wanted one back, as far as their headers have come. Each is certain, since the one after it has its hash.
+priv struct Way { target: [u8; 32], blocks: std.BTreeMap<uint.U256, bool>, next: [u8; 32] }
 
 struct Frontier {
     /// The number of the process. What an older one says doesn't count.
@@ -53,7 +53,9 @@ struct Frontier {
     dice: u64 = 1
     /// From now on each of them is.
     checks_all: bool = false
-    bad_way: Option<BadWay> = .None
+    way: Option<Way> = .None
+    /// What this client has wanted last
+    wanted: Vec<[u8; 32]> = []
     blamed: Vec<Blamed> = []
     /// The nodes that a user has named, for the next process
     named: Vec<wire.Neighbor> = []
@@ -109,7 +111,12 @@ fn Desk.tidings(mut d: Desk, now: u64) -> Option<Tidings> {
     t.named = std.mem.take(mut d.named)
     d.frontier.named.append_copy(t.named)
     // Without a state there is nothing to run blocks on.
-    if !d.mail.is_on && std.mem.replace(mut d.is_new_want, false) && d.want is .Some(hash) { t.wish = .Some(Wish { hash, number: d.want_number }) }
+    if !d.mail.is_on && std.mem.replace(mut d.is_new_want, false) && d.want is .Some(hash) {
+        t.wish = .Some(Wish { hash, number: d.want_number })
+        d.frontier.wanted.retain { it => it != hash }
+        d.frontier.wanted.push(hash)
+        if d.frontier.wanted.len() > MOST_WANTED { let _ = d.frontier.wanted.remove(0) ?? hash }
+    }
     if d.mail.is_on {
         let orders = std.mem.take(mut d.mail.out)
         for order in move orders {
@@ -169,7 +176,7 @@ priv fn Desk.list_others(mut d: Desk) {
 }
 
 /// All that a new process needs to begin. What the last one was told counts no more.
-priv fn Office.outset(o: Office, p: Plan) -> Outset needs { rpc.Chain, std.sys.Clock } {
+fn Office.outset(o: Office, p: Plan) -> Outset needs { rpc.Chain, std.sys.Clock } {
     let network = rpc.Chain.network()
     let now = std.sys.Clock.now() / 1_000_000
     o.at_desk { d =>
@@ -200,7 +207,7 @@ fn Office.end_life(o: Office) -> u64 {
         d.frontier.life += 1
         d.frontier.is_ready = false
         d.frontier.lies = .None
-        d.frontier.bad_way = .None
+        d.frontier.way = .None
         for it in std.mem.take(mut d.frontier.open) { d.took(it.conn, it.number, .None) }
         for it in std.mem.take(mut d.frontier.conns) { d.forget_conn(it.conn) }
         d.nodes.others = []
@@ -276,7 +283,7 @@ fn Office.serve_there(o: Office, what: u8, b: [u8], p: Plan, life: u64) -> Vec<u
         Q_ACCESSES => said(raw_of(net.Chain.accesses(apart.take_all(b)?)))
         Q_ADD => {
             let it: apart.Raw = apart.take_all(b)?
-            said(number_of_added(net.Chain.add_block(it.bytes)))
+            said(o.add_from_there(it.bytes)?)
         }
         Q_HAS => said(net.Chain.has(apart.take_all(b)?))
         Q_POOLED => said(raw_of(net.Chain.pooled(apart.take_all(b)?)))
@@ -315,7 +322,7 @@ fn Office.serve_there(o: Office, what: u8, b: [u8], p: Plan, life: u64) -> Vec<u
         }
         Q_FETCHED => { o.hear(net.News.Fetched(apart.take_all(b)?), now); said(apart.Silence { }) }
         Q_NOT_FETCHED => { o.hear_not_fetched(b, mut at, now)?; said(apart.Silence { }) }
-        Q_BAD_WAY => { o.hear_bad_way(b, mut at)?; said(apart.Silence { }) }
+        Q_WAY_TO => { o.hear_way(b, mut at)?; said(apart.Silence { }) }
         Q_SIGHT => { o.hear_sight(apart.take_all(b)?, now); said(apart.Silence { }) }
         _ => fail apart.Garbled { }
     }
@@ -394,43 +401,60 @@ priv fn Office.hear_answer(o: Office, b: [u8]) fails { apart.Garbled } {
     o.ring_mail()
 }
 
-/// A block can't be had. That one is invalid is believed only with the way to it.
+/// Adds a block from there, if it is one that this client wants, or one on the way to that. Others would only fill the disk.
+priv fn Office.add_from_there(o: Office, block: [u8]) -> u8 needs { rpc.Chain, net.Chain } fails { apart.Garbled } {
+    let (facts, _, body) = split(block) ?? fail apart.Garbled { }
+    let is_wanted = o.at_desk { d => if d.frontier.way is .Some(it) { it.blocks.contains(word_of(facts.hash)) } else { false } }
+    if !is_wanted { return NOT_YET }
+    // A right header with a wrong body says nothing of the block, but the chain would take it for that block, and never want it again.
+    let roots = net.roots_of_body(body, net.most_transactions(facts.gas)) ?? fail apart.Garbled { }
+    if !(roots is .Some(it) && facts.has_body(it)) { fail apart.Garbled { } }
+    if (o.at_desk { d => d.bad_of(facts.parent) }) is .None && !((rpc.Chain.known(word_of(facts.parent)) ?? return 2) is .Valid) { return NOT_YET }
+    number_of_added(net.Chain.add_block(std.slice.to_vec(block)))
+}
+
+/// A block can't be had. That it is invalid is believed only if this client knows an invalid one on the way to it.
 priv fn Office.hear_not_fetched(o: Office, b: [u8], mut at: u64, now: u64) needs { std.sys.Stdio } fails { apart.Garbled } {
     let hash: [u8; 32] = apart.Goes.take(b, mut at)?
     let number: u8 = apart.Goes.take(b, mut at)?
     let why = fault_of(number) ?? fail apart.Garbled { }
-    if why == .Bad {
-        o.at_desk { d =>
-            let way = std.mem.replace(mut d.frontier.bad_way, .None)
-            if way is .Some(it) && it.target == hash && it.last == hash { d.condemn(hash, it.latest_valid) } else if d.want == .Some(hash) { d.again = .Some(now + WANT_AGAIN) }
+    if why != .Bad { return o.hear(net.News.NotFetched { hash, why }, now) }
+    o.at_desk { d =>
+        if d.frontier.way is .Some(it) && it.target == hash {
+            for bad in d.bad {
+                if !it.blocks.contains(word_of(bad.hash)) { continue }
+                d.condemn(hash, bad.latest_valid)
+                return
+            }
         }
-        return
+        if d.want == .Some(hash) { d.again = .Some(now + WANT_AGAIN) }
     }
-    o.hear(net.News.NotFetched { hash, why, headers: [] }, now)
 }
 
-/// Goes along headers from a block that this client has found invalid itself. Each has to be the next one of the last.
-priv fn Office.hear_bad_way(o: Office, b: [u8], mut at: u64) fails { apart.Garbled } {
+/// Goes along headers from a wanted block back. Each has to be the one that the last one names as its parent.
+priv fn Office.hear_way(o: Office, b: [u8], mut at: u64) fails { apart.Garbled } {
     let target: [u8; 32] = apart.Goes.take(b, mut at)?
-    let is_first: bool = apart.Goes.take(b, mut at)?
     let headers = apart.take_list(b, mut at)?
-    // Only the block that is wanted now is worth the work.
-    if o.at_desk({ d => d.want != .Some(target) }) { return }
-    let way: Option<BadWay> = if is_first { .None } else { o.at_desk { d => std.mem.replace(mut d.frontier.bad_way, .None) } }
-    if way is .Some(it) && it.target != target { return }
+    if headers.is_empty() { return }
+    let is_first = std.crypto.keccak256(headers[0]) == target
+    let way: Option<Way> = o.at_desk { d =>
+        if !is_first {
+            // The way to a block that nobody wants anymore wasn't kept.
+            if !(d.frontier.way is .Some(it) && it.target == target) { return .None }
+            return std.mem.replace(mut d.frontier.way, .None)
+        }
+        if !d.frontier.wanted.any({ it => it == target }) { return .None }
+        .Some(Way { target, blocks: std.BTreeMap.new(), next: target })
+    }
+    let .Some(it) = move way else { return }
     for header in headers {
         let facts = net.read_facts(header) ?? fail apart.Garbled { }
-        if way is .Some(it) {
-            if facts.parent != it.last || it.count >= LONGEST_BAD_WAY { return }
-            way = .Some(BadWay { target, last: facts.hash, latest_valid: it.latest_valid, count: it.count + 1 })
-        } else {
-            if !is_first { return }
-            let latest_valid = o.at_desk({ d => d.bad_of(facts.hash) }) ?? return
-            way = .Some(BadWay { target, last: facts.hash, latest_valid, count: 1 })
-        }
+        if facts.hash != it.next || it.blocks.len() >= net.MOST_STEPS { fail apart.Garbled { } }
+        it.blocks.insert(word_of(facts.hash), true)
+        it.next = facts.parent
     }
-    let kept = move way
-    o.desk.with_mutex { d => d.frontier.bad_way = move kept }
+    let kept: Option<Way> = .Some(move it)
+    o.desk.with_mutex { d => d.frontier.way = move kept }
 }
 
 /// How things are over there, for users and for those who look for blocks
@@ -462,7 +486,7 @@ priv fn Office.hear_sight(o: Office, move s: Sight, now: u64) {
             if d.frontier.find(name) is .Some(i) { d.frontier.conns[i].range = .Some(range) }
         }
         // It only says how far there is to go, and nobody goes further than the blocks lead.
-        if d.goal is .Some(_) && number < d.tip.number + LONGEST_BAD_WAY { d.goal_number = std.num.max(d.goal_number, number) }
+        if d.goal is .Some(_) && number < d.tip.number + net.MOST_STEPS { d.goal_number = std.num.max(d.goal_number, number) }
         d.now = std.num.max(d.now, now)
     }
 }
