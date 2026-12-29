@@ -240,6 +240,15 @@ class Chain:
                 errors += must
             elif (answer["result"]["blockHash"], int(answer["result"]["transactionIndex"], 16)) != (own[0], len(sent) - 1):
                 return "WRONG: another receipt in block %d" % (k + 1), first
+        # The same as payloads, with their lists of accesses
+        recent = range(max(0, i + 1 - WINDOW), i + 1)
+        answer = client.engine.full("engine_getPayloadBodiesByHashV2", [self.blocks[k][0] for k in recent])
+        errors += "error" in answer
+        for k, body in zip(recent, answer.get("result") or []):
+            sent = self.blocks[k][1]["executionPayload"]
+            errors += body is None
+            if body and (body["transactions"], body["blockAccessList"]) != (sent["transactions"], sent.get("blockAccessList")):
+                return "WRONG: another body or list of accesses of block %d" % (k + 1), first
         client.kill()
         args = [client.program, "--genesis", GENESIS, "--folder", client.folder + "/data", "--jwt-secret", client.folder + "/jwt.hex", "--test-history", HISTORY]
         out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
