@@ -53,6 +53,80 @@ priv fn new_slots(it: AccountChange) -> Option<(uint.U256, Vec<mpt.Written>)> ne
     .Some((root, slots.take_written()))
 }
 
+/// An account with as many changed slots is work for more than one task: each of the 16 parts of its trie by itself. The block waits for all
+/// tries of slots, and one task takes 10 to 15 µs for each slot.
+const MANY_SLOTS: u64 = 32
+
+/// What one task does: the whole trie of slots of the account at `at`, or part `part` of it if that is split. Then it is the one at `big`.
+priv struct Job { at: u64, big: u64 = 0, part: Option<u64> = .None }
+
+priv enum JobDone { Whole { root: uint.U256, written: Vec<mpt.Written> }, Part { trie: mpt.Trie } }
+
+/// The trie of an account that is split, and what has become of its parts
+priv struct Big { at: u64, parts: mpt.Parts }
+
+/// Which jobs there are for these accounts. Those that get split come first.
+priv fn split_up(accounts: Vec<AccountChange>, todo: Vec<u64>, mut bigs: Vec<Big>) -> Vec<Job> needs { std.tasks.Tasks, Source } {
+    let jobs: Vec<Job> = []
+    let whole: Vec<Job> = []
+    for at in todo {
+        let it: view AccountChange = accounts[at]
+        let parts: Option<mpt.Parts> = if it.slots.len() >= MANY_SLOTS && it.before is .Some(r) && std.tasks.Tasks.width() > 1 {
+            // It isn't split if its root is no branch.
+            mpt.Parts.new(r.root) { m => Source.node(.Some(it.key), m) }
+        } else { .None }
+        let .Some(own) = move parts else { whole.push(Job { at }); continue }
+        let has: [bool; 16] = [false; 16]
+        for slot in it.slots { has[mpt.part_of(slot.key)] = true }
+        for i in 0u64..16 { if has[i] { jobs.push(Job { at, big: bigs.len(), part: .Some(i) }) } }
+        bigs.push(Big { at, parts: move own })
+    }
+    for it in move whole { jobs.push(move it) }
+    jobs
+}
+
+/// Does one job, or gives nothing if a node is missing or isn't one.
+priv fn do_job(job: Job, accounts: Vec<AccountChange>, bigs: Vec<Big>) -> Option<JobDone> needs { Source } {
+    let it: view AccountChange = accounts[job.at]
+    let .Some(part) = job.part else {
+        let (root, written) = new_slots(it) ?? return .None
+        return .Some(JobDone.Whole { root, written: move written })
+    }
+    let trie = bigs[job.big].parts.copy_of(part)
+    let own: Vec<SlotChange> = []
+    for slot in it.slots { if mpt.part_of(slot.key) == part { own.push(slot) } }
+    try { change_slots(mut trie, own) { m => Source.node(.Some(it.key), m) ?? fail NoNode { } }? } catch {
+        NoNode { } | mpt.BadNode { } => return .None
+    }
+    let _ = trie.seal()
+    .Some(JobDone.Part { trie: move trie })
+}
+
+/// The roots of the slots of these accounts after the changes, and what the database has to change. The largest one comes first in `todo`.
+/// Gives nothing if a node is missing or isn't one.
+fn all_new_slots(accounts: Vec<AccountChange>, todo: Vec<u64>) -> Option<Vec<(u64, uint.U256, Vec<mpt.Written>)>> needs { std.tasks.Tasks, Source } {
+    let bigs: Vec<Big> = []
+    let jobs = split_up(accounts, todo, mut bigs)
+    let results = {
+        let all: view Vec<Big> = bigs
+        std.tasks.par_map_dynamic(jobs, 1) { job => do_job(job, accounts, all) }
+    }
+    let out: Vec<(u64, uint.U256, Vec<mpt.Written>)> = []
+    for i in 0..jobs.len() {
+        let .Some(done) = std.mem.replace(mut results[i], .None) else { return .None }
+        match move done {
+            .Whole { root, written } => out.push((jobs[i].at, root, move written))
+            .Part { trie } => if jobs[i].part is .Some(k) { bigs[jobs[i].big].parts.all[k] = move trie }
+        }
+    }
+    for i in 0..bigs.len() {
+        // If only one part is left, the root isn't a branch anymore. That is rare, and then one task does it all.
+        let (root, written) = bigs[i].parts.join() ?? new_slots(accounts[bigs[i].at]) ?? return .None
+        out.push((bigs[i].at, root, move written))
+    }
+    .Some(move out)
+}
+
 /// Does what `Changes.apply` does, or gives nothing if it can't. Then nothing has happened, but for some roots of slots in
 /// the changes, and `Changes.apply` finds out what is wrong.
 ///
@@ -78,14 +152,7 @@ pub fn Changes.apply_with_tasks(
     for it in move ready { if move it is .Some(own) { drafts.push(move own) } }
     // The largest first, so that nobody is left with it at the end
     todo.sort_by { a, b => c.accounts[b].slots.len().cmp(c.accounts[a].slots.len()) }
-    let new = {
-        let accounts: view Vec<AccountChange> = c.accounts
-        std.tasks.par_map_dynamic(todo, 1) { i => new_slots(accounts[i]) }
-    }
-    for i in 0..todo.len() {
-        let .Some((own, written)) = std.mem.replace(mut new[i], .None) else { return .None }
-        done.push((todo[i], own, move written))
-    }
+    for it in move (all_new_slots(c.accounts, todo) ?? return .None) { done.push(move it) }
     let out: Vec<NodeChanges> = []
     for (at, own, written) in move done {
         if c.accounts[at].after is .Some(r) {

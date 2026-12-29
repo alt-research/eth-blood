@@ -1,0 +1,131 @@
+/// Blocks that change many slots of a few accounts: several tasks against one
+namespace state
+
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+priv fn shelf_key(owner: Option<uint.U256>, place: mpt.Place) -> Vec<u8> {
+    let key: Vec<u8> = []
+    if owner is .Some(it) { key.push_bytes(it.to_be_bytes()) }
+    place.push_to(mut key)
+    key
+}
+
+/// What a database would have
+priv layer Shelf(nodes: std.sync.Shared<Map<Vec<u8>, Vec<u8>>>): Source {
+    fn look(_want: evm.Want) -> Found { Found.Unknown }
+    fn give_back(move all: Vec<evm.Code>) { let _ = move all }
+    fn node(owner: Option<uint.U256>, what: mpt.Missing) -> Option<Vec<u8>> {
+        std.sync.Shared.with(nodes) { it => it.get_cloned(shelf_key(owner, what.place)) }
+    }
+}
+
+priv fn store(mut nodes: Map<Vec<u8>, Vec<u8>>, all: Vec<NodeChanges>) {
+    for one in all {
+        for it in one.nodes {
+            let key = shelf_key(one.owner, it.place)
+            if it.bytes.is_empty() { let _ = nodes.remove(key) } else { nodes.insert(move key, it.bytes.clone()) }
+        }
+    }
+}
+
+priv fn is_same(a: Map<Vec<u8>, Vec<u8>>, b: Map<Vec<u8>, Vec<u8>>) -> bool {
+    if a.len() != b.len() { return false }
+    for key in a.keys_view() { if a.get_cloned(key) != b.get_cloned(key) { return false } }
+    true
+}
+
+priv fn copy_of(c: Changes) -> Changes {
+    let out = Changes { accounts: [], codes: [] }
+    for it in c.accounts { out.accounts.push(AccountChange { key: it.key, before: it.before, after: it.after, slots: it.slots.clone() }) }
+    out
+}
+
+/// Changes up to 120 slots, or takes out all but a few. `held` has what the account's slots have, and is brought up to date.
+priv fn some_slots(mut seed: u64, mut held: Vec<(uint.U256, uint.U256)>) -> Vec<SlotChange> {
+    let out: Vec<SlotChange> = []
+    let kind = next(mut seed) % 8
+    if kind == 0 {
+        // One, two or three are left, or none. Mostly the trie's root isn't a branch then.
+        let left = next(mut seed) % 4
+        while held.len() > left {
+            let (key, before) = held.pop() ?? (uint.U256.ZERO, uint.U256.ZERO)
+            out.push(SlotChange { key, before, after: uint.U256.ZERO })
+        }
+        return out
+    }
+    let many = if kind < 3 { 1 + next(mut seed) % 8 } else { 20 + next(mut seed) % 100 }
+    // At times all new keys begin in one or two ways.
+    let spread = if kind == 3 { 1 + next(mut seed) % 2 } else { 16 }
+    let old = held.len()
+    for k in 0..many {
+        let after = uint.U256.from_limbs([next(mut seed), if next(mut seed) % 2 == 0 { next(mut seed) } else { 0 }, 0, 0])
+        if k < old && next(mut seed) % 2 == 0 {
+            let (key, before) = held[k]
+            if next(mut seed) % 3 == 0 { after = uint.U256.ZERO }
+            held[k] = (key, after)
+            out.push(SlotChange { key, before, after })
+        } else {
+            let first = next(mut seed) % spread
+            let key = uint.U256.from_limbs([next(mut seed), next(mut seed), next(mut seed), next(mut seed) >> 4 | first << 60])
+            held.push((key, after))
+            out.push(SlotChange { key, before: uint.U256.ZERO, after })
+        }
+    }
+    let kept: Vec<(uint.U256, uint.U256)> = []
+    for it in held { if !it.1.is_zero() { kept.push(it) } }
+    held = move kept
+    out
+}
+
+test "several tasks make the same tries as one, also of accounts with many slots" (seed: u64) {
+    let seed = seed
+    let split: u64 = 0
+    for _ in 0..6 {
+        let nodes: Map<Vec<u8>, Vec<u8>> = Map.new()
+        let root = mpt.EMPTY_ROOT
+        let held: Vec<Vec<(uint.U256, uint.U256)>> = [[], [], [], []]
+        let records: Vec<Option<Record>> = [.None, .None, .None, .None]
+        for round in 0u64..12 {
+            let changes = Changes { accounts: [], codes: [] }
+            for i in 0u64..4 {
+                if round > 0 && next(mut seed) % 3 == 0 { continue }
+                let slots = some_slots(mut seed, mut held[i])
+                let after = Record { nonce: round, balance: uint.U256.from_u64(i), root: mpt.EMPTY_ROOT, code: NO_CODE }
+                if slots.is_empty() && records[i] is .Some(it) { after.root = it.root }
+                // The first half-bytes differ, so that the trie of accounts has a branch at its root.
+                let key = uint.U256.from_limbs([i, 7, 7, i << 60])
+                if slots.len() >= MANY_SLOTS && round > 0 { split += 1 }
+                changes.accounts.push(AccountChange { key, before: records[i], after: .Some(after), slots: move slots })
+            }
+            let own: Vec<NodeChanges> = []
+            let one = copy_of(changes)
+            let trie = mpt.Trie.new(root)
+            let wanted = one.apply(mut trie, mut own) { owner, m => nodes.get_cloned(shelf_key(owner, m.place)) ?? fail NoNode { } }?
+            let (known, drafts, written): (Option<mpt.Parts>, Vec<Draft>, Vec<NodeChanges>) = (.None, [], [])
+            let shared = std.sync.Shared.new(nodes.clone())
+            defer std.sync.Shared.release(move shared)
+            let found = provide { Shelf(shared), std.tasks.PoolTasks } { changes.apply_with_tasks(root, mut known, mut drafts, mut written) }
+            // Before the first block there is no branch that could be split.
+            assert found == .Some(wanted) || round == 0 && found is .None
+            let next_nodes = nodes.clone()
+            store(mut next_nodes, own)
+            if found is .Some(_) {
+                let other = nodes.clone()
+                store(mut other, written)
+                assert is_same(next_nodes, other)
+            }
+            for it in one.accounts { records[it.key.limbs[0]] = it.after }
+            for it in changes.accounts { if found is .Some(_) { assert it.after == records[it.key.limbs[0]] } }
+            root = wanted
+            nodes = move next_nodes
+        }
+    }
+    assert split > 10
+}
