@@ -406,7 +406,13 @@ def compare(one_url, other_url, start, last, states):
 
     types, builders, accounts, places = collections.Counter(), collections.Counter(), collections.Counter(), {}
     transactions, blobs, requests, logs = 0, 0, 0, 0
+    missing = collections.Counter()
     for n in range(start, last + 1):
+        # A node that began with the state of others may not have the old blocks yet.
+        without = [i for i, u in enumerate(urls) if ask(u, ("eth_getBlockReceipts", hex(n)))[0].get("result") is None]
+        if without:
+            missing.update(without)
+            continue
         block, _ = both("blocks", "eth_getBlockByNumber", hex(n), True)
         for what, method in (("blocks as bytes", "debug_getRawBlock"), ("headers as bytes", "debug_getRawHeader"), ("receipts as bytes", "debug_getRawReceipts")):
             both(what, method, hex(n))
@@ -428,6 +434,8 @@ def compare(one_url, other_url, start, last, states):
             if dice.random() < 0.1:
                 both("transactions", "eth_getTransactionByHash", t["hash"])
                 both("single receipts", "eth_getTransactionReceipt", t["hash"])
+    for i, many in sorted(missing.items()):
+        print("NOT COMPARED: %d blocks that %s doesn't have" % (many, names[i]))
     some = [a for a, _ in accounts.most_common(60)] + dice.sample(list(accounts), min(states, len(accounts)))
 
     def lately():
