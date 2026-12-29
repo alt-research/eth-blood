@@ -55,7 +55,7 @@ priv fn let_in(mut child: std.sys.IoChild, path: str, came: std.sync.Channel<std
 }
 
 /// One life of the process. Says how it has ended, and whether its port was open, or nothing if the tasks around this were cancelled.
-priv fn live_once(p: Program, path: str, came: std.sync.Channel<std.os.Fd>, guest: std.sync.Shared<std.sync.Mutex<Guest>>) -> Option<(str, bool)>
+priv fn live_once(p: Program, path: str, came: std.sync.Channel<std.os.Fd>, guest: std.sync.Shared<std.sync.Mutex<Guest>>, board: std.sync.Shared<rpc.Board>) -> Option<(str, bool)>
     needs { live.Views, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let ended: Option<str> = .None
     let child = {
@@ -65,6 +65,7 @@ priv fn live_once(p: Program, path: str, came: std.sync.Channel<std.os.Fd>, gues
         let child = start(p)?
         errdefer child.abort()
         ended = let_in(mut child, path, came, door, guest)?
+        std.sync.Shared.with(board) { b => b.tally.begin_other(child.pid().to_u64()) }
         child
     }
     while ended is .None && !std.tasks.scope_cancelled() {
@@ -76,19 +77,20 @@ priv fn live_once(p: Program, path: str, came: std.sync.Channel<std.os.Fd>, gues
     }
     let was_ready = is_ready(guest)
     child.abort()
+    if ended is .Some(_) { std.sync.Shared.with(board) { b => b.tally.end_other() } }
     end_round(guest)
     if ended is .Some(how) { .Some((how.clone(), was_ready)) } else { .None }
 }
 
 /// Starts the process, and again whenever it has ended, until the tasks around this are cancelled. Says so each time. This fails only
 /// if the first one ends before its port is open.
-priv fn keep(p: Program, path: str, came: std.sync.Channel<std.os.Fd>, guest: std.sync.Shared<std.sync.Mutex<Guest>>)
+priv fn keep(p: Program, path: str, came: std.sync.Channel<std.os.Fd>, guest: std.sync.Shared<std.sync.Mutex<Guest>>, board: std.sync.Shared<rpc.Board>)
     needs { live.Views, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { NoPort } {
     defer std.sync.Channel.close(came)
     let (is_first, pause): (bool, u64) = (true, 0)
     while !std.tasks.scope_cancelled() {
         let begun = std.sys.Clock.now()
-        match (try live_once(p, path, came, guest)) {
+        match (try live_once(p, path, came, guest, board)) {
             .Ok(.None) => return
             .Ok(.Some((how, was_ready))) => {
                 if is_first && !was_ready { fail NoPort { why: "the public port can't be opened" } }
@@ -114,7 +116,7 @@ pub fn serve(p: Program, path: str, board: std.sync.Shared<rpc.Board>)
     defer std.sync.Shared.release_mutex(move guest)
     let came: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(LINES)
     let failed = try {
-        let _ = all { keep(p, path, came, guest)?, answer_many(LINES, came, guest, board) }
+        let _ = all { keep(p, path, came, guest, board)?, answer_many(LINES, came, guest, board) }
         Option<str>.None
     } catch { NoPort { why } => .Some(why.clone()) }
     std.sync.Channel.close_drain(move came) { move fd => std.sys.Net.close_quiet(move fd) }

@@ -93,6 +93,7 @@ The token has to be HS256, and its signature is compared in constant time. The p
 | Messages of a WebSocket that wait, and bytes that it hasn't read, until it gets no more | 16 or 1 MiB, 64 KiB | `pkg/rpc_server/rooms.blood` | - |
 | Subscriptions of a WebSocket, and addresses, topics and hashes in them | 128, 10,000 | `pkg/rpc_server/rooms.blood` | eth-rattle the same |
 | Time to open a WebSocket, for a message, without taking a byte, for a long answer, silent | 10 s, 60 s, 30 s, 120 s, 90 s | `pkg/rpc_server/socket.blood` | Geth pings after 30 s and has 5 s for a write |
+| Connections of the page for Prometheus | 8 | `pkg/rpc_server/numbers.blood` | - |
 | Slots of a proof | 1,024 | `pkg/rpc/eth.blood` | - |
 | `eth_simulateV1`: blocks, calls in one, calls in all, bytes of transfers | 256, 5,000, 10,000, 64 MiB | `pkg/rpc/simulate.blood`, `pkg/live/simulate.blood` | 256 blocks |
 | A trace: bytes in memory, bytes of the answer | 64 MiB, 128 MiB | `pkg/rpc/traces.blood` | - |

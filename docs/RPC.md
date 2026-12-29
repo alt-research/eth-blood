@@ -185,6 +185,31 @@ What a caller may cost:
 | Time without taking a byte of what is sent | 30 s, and 120 s for one long answer |
 | Silence until the client asks with a ping, and until it ends | 30 s, 90 s |
 
+## Numbers for Prometheus
+
+`--metrics-port N` opens a port with `http://127.0.0.1:N/metrics`, in the text format 0.0.4. Without the option there is none. It is at 127.0.0.1 even if `--address` names another address for the two ports for requests. `--metrics-address` changes that, and then everybody who reaches it can read the page. It has no secrets, and nothing of what callers ask.
+
+| Name, after `ethblood_` | What it says |
+|---|---|
+| `head_block`, `safe_block`, `finalized_block` | Numbers of these blocks. The last two are missing until the consensus client has named one |
+| `head_timestamp_seconds`, `head_gas_used`, `head_gas_limit` | From the head's header. `time() - ethblood_head_timestamp_seconds` is how old the head is |
+| `highest_block` | Where the client is on its way to. It is missing if it isn't behind |
+| `oldest_block` | The oldest block with transactions and receipts |
+| `peers` | Other nodes that this one is connected with |
+| `pool_transactions{state="pending"}`, `{state="queued"}` | Those that a block could have by now, and those that others have to come before |
+| `pool_blob_transactions`, `pool_bytes` | Those with blobs, and the size of all with their blobs |
+| `block_seconds` | A histogram: how long each valid block took, from the call to the answer, also one that came from another node. Steps from 5 ms to 8 s |
+| `last_block_seconds` | The same for the last one |
+| `invalid_blocks_total` | Blocks that were run and are invalid. On a public network this is most likely a fault of this client. A payload with a wrong hash was no block, so it isn't counted |
+| `unchecked_blocks_total` | Blocks that couldn't be checked, mostly for want of a parent. It grows while the client is behind |
+| `branch_changes_total` | How often the old head wasn't on the new head's chain |
+| `memory_bytes{process="client"}`, `{process="public"}` | What the system says that the two processes have in memory, with the parts of files there. Only on Linux |
+| `public_up`, `public_ends_total` | Whether the process of the public port is there, and how often it has ended by itself. If this grows, somebody has found a fault |
+
+Worth an alarm: the head is older than a few minutes, `invalid_blocks_total` or `public_ends_total` grows, `peers` is 0 for minutes on a public network, and blocks beyond the step of 2 s.
+
+The page is made in the client itself, so that it is there when the other process isn't. It has 8 connections. All counts begin with 0 at each start.
+
 ## Transactions that wait
 
 A transaction with blobs has to come with its blobs, commitments and 128 proofs for each blob (version 1 of EIP-7594). The commitments are compared with the hashes in the transaction, and the proofs are checked before it gets into the pool. A block that is built takes the blobs along in `blobsBundle`. Used blobs stay for a while, for `getBlobs` and in case their block doesn't count in the end.
@@ -384,7 +409,7 @@ tools/news-beside-geth.py ./ethblood --seed 1                       # with Docke
 - `--examples` compares each answer with the one in execution-apis. The example chain begins before Osaka, and this client can't run those blocks. So Ethereum's specification in Python runs them first (`example_states.py`), and the client gets the changed accounts of each block, whose roots it checks.
 - `tools/news-beside-geth.py` gives ethblood and Geth the same blocks and heads on many branches, and compares what filters and subscriptions tell, also in which order.
 - `tools/listeners.py` measures `newPayload` and `forkchoiceUpdated` while many WebSockets are told of each block, and while they don't read.
-- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, asks for old blocks and states, reads while a block with 50 million gas is built and imported, makes faults on purpose (`faults`), looks at what filters say over branches (`filters`), reads and doesn't read what WebSockets tell (`sockets`), and kills the client with SIGKILL.
+- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, asks for old blocks and states, reads while a block with 50 million gas is built and imported, makes faults on purpose (`faults`), looks at what filters say over branches (`filters`), reads and doesn't read what WebSockets tell (`sockets`), compares the page for Prometheus with what has happened (`numbers`), and kills the client with SIGKILL.
 
 `tools/network.py` and `tools/traffic.py` are for a network with real consensus clients, see below. [STATUS.md](STATUS.md) has the results.
 

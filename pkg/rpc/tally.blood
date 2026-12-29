@@ -1,0 +1,91 @@
+/// What has happened since the start, for those who watch the client (`rpc_server/numbers.blood`). Whoever does something counts it here, and
+/// nobody waits for that.
+namespace rpc
+
+/// The times up to which blocks are counted, in milliseconds. A consensus client wants an answer within a few seconds.
+pub const BLOCK_STEPS: [u64; 11] = [5, 10, 25, 50, 100, 250, 500, 1000, 2000, 4000, 8000]
+
+pub struct Tally {
+    /// How many valid blocks took so long, but longer than the step before. The last one is for those beyond all steps.
+    priv steps: Vec<std.sync.Atomic<u64>>
+    priv ns: std.sync.Atomic<u64>
+    priv last_ns: std.sync.Atomic<u64>
+    priv invalid: std.sync.Atomic<u64>
+    priv unchecked: std.sync.Atomic<u64>
+    priv branches: std.sync.Atomic<u64>
+    /// The number that the system gives the process of the public port, or 0 while there is none
+    priv other: std.sync.Atomic<u64>
+    priv ends: std.sync.Atomic<u64>
+}
+
+/// All of it at one time
+@derive(Eq, Show)
+pub struct Counts {
+    /// As many as there are steps, and one more. Each only has the blocks that aren't in one before it.
+    pub steps: Vec<u64>
+    pub ns: u64
+    pub last_ns: u64
+    pub invalid: u64
+    pub unchecked: u64
+    pub branches: u64
+    pub other: u64
+    pub ends: u64
+}
+
+priv fn zero() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0u64) }
+
+pub fn Tally.new() -> Tally {
+    Tally {
+        steps: [zero() for _ in 0..BLOCK_STEPS.len() + 1], ns: zero(), last_ns: zero(), invalid: zero(), unchecked: zero(), branches: zero(), other: zero(),
+        ends: zero(),
+    }
+}
+
+/// A block has been run, or it was found out that it can't be. Only valid ones count for the times, since a wrong one can end anywhere.
+pub fn Tally.block(t: Tally, how: Imported, ns: u64) {
+    match how {
+        .Valid => {
+            let at: u64 = 0
+            while at < BLOCK_STEPS.len() && ns > BLOCK_STEPS[at] * 1_000_000 { at += 1 }
+            let _ = t.ns.fetch_add(ns, .Relaxed)
+            t.last_ns.store(ns, .Relaxed)
+            let _ = t.steps[at].fetch_add(1, .Release)
+        }
+        .Invalid { .. } => { let _ = t.invalid.fetch_add(1, .Relaxed) }
+        .NotChecked(_) | .Kept => { let _ = t.unchecked.fetch_add(1, .Relaxed) }
+    }
+}
+
+/// The head has gone to another branch.
+pub fn Tally.branch(t: Tally) { let _ = t.branches.fetch_add(1, .Relaxed) }
+
+/// The process of the public port is there.
+pub fn Tally.begin_other(t: Tally, process: u64) { t.other.store(process, .Release) }
+
+/// It has ended by itself.
+pub fn Tally.end_other(t: Tally) {
+    t.other.store(0, .Release)
+    let _ = t.ends.fetch_add(1, .Relaxed)
+}
+
+pub fn Tally.counts(t: Tally) -> Counts {
+    Counts {
+        steps: [t.steps[i].load(.Acquire) for i in 0..t.steps.len()], ns: t.ns.load(.Relaxed), last_ns: t.last_ns.load(.Relaxed), invalid: t.invalid.load(.Relaxed),
+        unchecked: t.unchecked.load(.Relaxed), branches: t.branches.load(.Relaxed), other: t.other.load(.Acquire), ends: t.ends.load(.Relaxed),
+    }
+}
+
+test "each block is in one step" {
+    let t = Tally.new()
+    for ms in [0u64, 5, 6, 8000, 8001, 100_000] { t.block(.Valid, ms * 1_000_000) }
+    t.block(.Invalid { latest_valid: .None, why: "" }, 1)
+    t.block(.NotChecked(""), 1)
+    t.block(.NotChecked(""), 1)
+    let c = t.counts()
+    assert c.steps == [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]
+    assert c.ns == 116_012 * 1_000_000 && c.last_ns == 100_000 * 1_000_000 && c.invalid == 1 && c.unchecked == 2
+    t.begin_other(7)
+    assert t.counts().other == 7
+    t.end_other()
+    assert t.counts().other == 0 && t.counts().ends == 1
+}

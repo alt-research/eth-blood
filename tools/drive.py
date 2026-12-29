@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes] [faults] [filters] [sockets]
+    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes] [faults] [filters] [sockets] [numbers]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1. For the part amsterdam it is
@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
 GENESIS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "apps", "ethblood", "dev-genesis.json")
 NEWER = os.path.join(os.path.dirname(GENESIS), "amsterdam-genesis.json")
@@ -1482,7 +1483,108 @@ def memory_of(client):
     return total
 
 
-PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes, faults, filters, sockets)}
+def numbers(client):
+    """The page for Prometheus says what has happened, in the format that it reads."""
+    client.kill()
+    number = free_port()
+    client.more = ["--metrics-port", str(number), "--test-faults", "on"]
+    client.start()
+    # What a Prometheus takes: a name, labels, and a number
+    line = re.compile(r'ethblood_([a-z_]+)(\{[a-z]+="[^"\\\n]*"\})? ([0-9]+(\.[0-9]+)?)')
+
+    def page():
+        with urllib.request.urlopen("http://127.0.0.1:%d/metrics" % number, timeout=10) as answer:
+            kind, text = answer.headers["Content-Type"], answer.read().decode()
+        out, about = {}, {}
+        for it in text.splitlines():
+            if it.startswith("# "):
+                _, what, name, rest = it.split(" ", 3)
+                assert (name, what) not in about, it
+                about[name, what] = rest
+                continue
+            found = line.fullmatch(it)
+            assert found, it
+            family = re.sub(r"_(bucket|sum|count)$", "", found[1]) if "block_seconds_" in it else found[1]
+            assert ("ethblood_" + family, "TYPE") in about and ("ethblood_" + family, "HELP") in about, it
+            assert found[1] + (found[2] or "") not in out, it
+            out[found[1] + (found[2] or "")] = float(found[3])
+        assert text.endswith("\n") and kind == "text/plain; version=0.0.4; charset=utf-8", kind
+        return out
+
+    until = time.time() + 10
+    while raw(number, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n") != 200 and time.time() < until:
+        time.sleep(0.02)
+    ask = client.public
+    first, at = client.first()
+    seen = page()
+    check("nothing has happened yet", [seen[k] for k in ("head_block", "peers", "block_seconds_count", "invalid_blocks_total", "branch_changes_total", "public_ends_total", "public_up", 'pool_transactions{state="pending"}')] == [0, 0, 0, 0, 0, 0, 1, 0], seen)
+    for i in (0, 1, 3):
+        ask("eth_sendRawTransaction", transaction(i, value=5))
+    seen = page()
+    check("what waits", (seen['pool_transactions{state="pending"}'], seen['pool_transactions{state="queued"}'], seen["pool_blob_transactions"]) == (2, 1, 0) and 300 < seen["pool_bytes"] < 400, seen)
+    one = client.make(first, at + 12)["executionPayload"]
+    other = client.build(first, at + 13)["executionPayload"]
+    seen = page()
+    check("the head is back at the first block, which counts as a change", seen["head_block"] == 0 and seen["branch_changes_total"] == 1, seen)
+    client.choose(one["blockHash"])
+    seen = page()
+    check("two blocks", seen["block_seconds_count"] == 2 == seen['block_seconds_bucket{le="+Inf"}'] and 0 < seen["last_block_seconds"] < seen["block_seconds_sum"] < 5, seen)
+    check("the head", (seen["head_block"], seen["head_timestamp_seconds"], seen["head_gas_used"], seen["head_gas_limit"]) == (1, at + 12, int(one["gasUsed"], 16), int(one["gasLimit"], 16)), seen)
+    steps = [v for k, v in seen.items() if k.startswith("block_seconds_bucket")]
+    check("each step has those before it", len(steps) == 12 and steps == sorted(steps), steps)
+    client.choose(other["blockHash"])
+    client.choose(other["blockHash"], safe=other["blockHash"], finalized=other["blockHash"])
+    seen = page()
+    check("another branch, which is final now", (seen["branch_changes_total"], seen["safe_block"], seen["finalized_block"]) == (2, 1, 1), seen)
+    # A block that is wrong only in what comes out of it, and one without its parent
+    good = client.build(other["blockHash"], at + 25)
+    block = client.engine("eth_getBlockByHash", good["executionPayload"]["blockHash"], False)
+    block["stateRoot"] = "0x" + "12" * 32
+    bad = good["executionPayload"] | {"stateRoot": block["stateRoot"], "blockHash": header_hash(block)}
+    said = client.engine("engine_newPayloadV4", bad, [], good["root"], good["executionRequests"])["status"]
+    block["parentHash"] = "0x" + "34" * 32
+    lost = bad | {"parentHash": block["parentHash"], "blockHash": header_hash(block)}
+    also = client.engine("engine_newPayloadV4", lost, [], good["root"], good["executionRequests"])["status"]
+    seen = page()
+    check("an invalid block, and one that couldn't be checked", (said, also, seen["invalid_blocks_total"], seen["unchecked_blocks_total"], seen["block_seconds_count"]) == ("INVALID", "SYNCING", 1, 1, 3), (said, also, seen))
+    # The memory, and the other process
+    if os.path.isdir("/proc/self"):
+        both = seen['memory_bytes{process="client"}'], seen['memory_bytes{process="public"}']
+        check("the memory of both processes", all(10 << 20 < it < 2 << 30 for it in both) and abs(sum(both) / (1 << 20) - memory_of(client)) < 30, (both, memory_of(client)))
+    client.is_quiet = False
+    try:
+        Port(client.public.number).full("test_fault", "0x0")
+    except (OSError, http.client.HTTPException):
+        pass
+    until = time.time() + 10
+    while page()["public_ends_total"] < 1 or not page()["public_up"]:
+        assert time.time() < until, "nobody has counted the fault"
+        time.sleep(0.01)
+    check("a fault of the public port is counted once", page()["public_ends_total"] == 1)
+    # Who asks for something else
+    seen = [raw(number, it.encode() + b"\r\n\r\n") for it in ("GET / HTTP/1.1\r\nHost: localhost", "GET /metrics HTTP/1.1\r\nHost: evil.com", "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0", "nonsense")]
+    check("other paths, hosts and methods", seen == [404, 403, 405, 400], seen)
+    idle = [socket.create_connection(("127.0.0.1", number)) for _ in range(50)]
+    begun = time.time()
+    head = client.make(other["blockHash"], at + 37)["executionPayload"]["blockHash"]
+    check("callers who say nothing hold up no block", time.time() - begun < 1 and ask_again(client) == head)
+    for it in idle:
+        it.close()
+    until = time.time() + 10
+    while time.time() < until:
+        try:
+            seen = page()
+            break
+        except OSError:
+            time.sleep(0.05)
+    check("and the page is there again", seen["head_block"] == 2, seen)
+
+
+def ask_again(client):
+    return Port(client.public.number)("eth_getBlockByNumber", "latest", False)["hash"]
+
+
+PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes, faults, filters, sockets, numbers)}
 
 
 def main():

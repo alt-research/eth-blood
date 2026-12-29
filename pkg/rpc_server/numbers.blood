@@ -1,0 +1,186 @@
+/// The page with numbers for Prometheus (text format 0.0.4), on a port of its own: `GET /metrics`.
+///
+/// It is made anew for each question, from what the chain says at that time and from what was counted since the start (`rpc.Tally`). Blood's
+/// `metrics` has counters and a histogram with the same text. Each of those has to be closed once, and there are none that only show what
+/// somebody else has counted. So only the text is written here.
+namespace rpc_server
+
+/// The port for that page. Nobody needs a token there, and it only says how the client is, never what anybody has asked.
+pub struct NumbersPort {
+    pub number: u16
+    pub address: u32 = http.LOOPBACK
+}
+
+/// Two Prometheus, and somebody who looks by hand
+const MOST_READERS: u64 = 8
+
+/// The type of that text
+const TEXT: str = "text/plain; version=0.0.4; charset=utf-8"
+
+priv struct Page { text: std.bytes.Bytes }
+
+priv fn Page.line(mut p: Page, text: str) {
+    p.text.push_bytes(std.bytes.of_str(text))
+    p.text.push_bytes(['\n'])
+}
+
+/// What it is about, before its lines
+priv fn Page.about(mut p: Page, name: str, kind: str, help: str) {
+    p.line("# HELP ethblood_$name $help")
+    p.line("# TYPE ethblood_$name $kind")
+}
+
+priv fn Page.gauge(mut p: Page, name: str, help: str, value: u64) {
+    p.about(name, "gauge", help)
+    p.line("ethblood_$name $value")
+}
+
+priv fn Page.counter(mut p: Page, name: str, help: str, value: u64) {
+    p.about(name, "counter", help)
+    p.line("ethblood_$name $value")
+}
+
+/// Nanoseconds as seconds
+fn seconds(ns: u64) -> str {
+    let rest = "${ns % 1_000_000_000}"
+    let out = "${ns / 1_000_000_000}."
+    for _ in rest.len()..9 { out.push("0") }
+    out.push(rest)
+    out
+}
+
+/// The number of kB behind a name in the lines of `/proc/PID/status`
+fn kilobytes(status: str, name: str) -> Option<u64> {
+    for line in std.text.split(status, "\n") {
+        if !line.starts_with(name) { continue }
+        let (value, has): (u64, bool) = (0, false)
+        for c in std.bytes.of_str(line[name.len()..]) {
+            if c >= '0' && c <= '9' && value < 1 << 50 { value = value * 10 + (c - '0').to_u64(); has = true } else if has { break }
+        }
+        return if has { .Some(value) } else { .None }
+    }
+    .None
+}
+
+/// How much memory a process has, or nothing where the system has no such files
+priv fn memory_of(process: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$process/status") ?? return .None
+    .Some((kilobytes(text, "VmRSS:") ?? return .None) << 10)
+}
+
+priv fn show_block_times(mut p: Page, c: rpc.Counts) {
+    p.about("block_seconds", "histogram", "How long valid blocks took, from the call to the answer. The first one after a start may be slower")
+    let sum: u64 = 0
+    for i in 0..rpc.BLOCK_STEPS.len() {
+        sum += c.steps[i]
+        p.line("ethblood_block_seconds_bucket{le=\"${short(seconds(rpc.BLOCK_STEPS[i] * 1_000_000))}\"} $sum")
+    }
+    sum += c.steps[rpc.BLOCK_STEPS.len()]
+    p.line("ethblood_block_seconds_bucket{le=\"+Inf\"} $sum")
+    p.line("ethblood_block_seconds_sum ${seconds(c.ns)}")
+    p.line("ethblood_block_seconds_count $sum")
+}
+
+/// Without zeros at the end, since this is a name there
+fn short(number: str) -> str {
+    let end = number.len()
+    let bytes: [u8] = std.bytes.of_str(number)
+    while end > 1 && bytes[end - 1] == '0' { end -= 1 }
+    if bytes[end - 1] == '.' { end -= 1 }
+    number[..end].clone()
+}
+
+priv fn show_chain(mut p: Page) needs { rpc.Chain } {
+    let heads = rpc.Chain.heads()
+    p.gauge("head_block", "The number of the head", heads.head.number)
+    if heads.safe is .Some(it) { p.gauge("safe_block", "The number of the last block that the consensus client calls safe", it.number) }
+    if heads.finalized is .Some(it) { p.gauge("finalized_block", "The number of the last final block", it.number) }
+    let header = try { rpc.Chain.header(heads.head.hash)? } catch { rpc.Unavailable { .. } => .None }
+    if header is .Some(bytes) {
+        let it: Option<rpc.Header> = try { .Some(rpc.read_header(bytes)?) } catch { _ => .None }
+        if it is .Some(h) {
+            p.gauge("head_timestamp_seconds", "The time in the head's header, in seconds since 1970", h.timestamp)
+            p.gauge("head_gas_used", "The gas that the head has used", h.gas_used)
+            p.gauge("head_gas_limit", "The gas that it could have used", h.gas_limit)
+        }
+    }
+    if rpc.Chain.progress() is .Some(it) { p.gauge("highest_block", "The block that this client is on its way to. It is missing at the network's head", it.to) }
+    p.gauge("oldest_block", "The oldest block whose transactions and receipts are here", rpc.Chain.oldest())
+    p.gauge("peers", "How many other nodes this one is connected with", rpc.Chain.peers())
+}
+
+priv fn show_pool(mut p: Page) needs { rpc.Chain } {
+    let (ready, later, bytes, blobs): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for it in rpc.Chain.waits() {
+        if it.has_gap { later += 1 } else { ready += 1 }
+        if it.kind == 3 { blobs += 1 }
+        bytes += it.size
+    }
+    p.about("pool_transactions", "gauge", "Transactions that wait: those that a block could have by now, and those that others have to come before")
+    p.line("ethblood_pool_transactions{state=\"pending\"} $ready")
+    p.line("ethblood_pool_transactions{state=\"queued\"} $later")
+    p.gauge("pool_blob_transactions", "Those of them with blobs", blobs)
+    p.gauge("pool_bytes", "How long all of them are, with their blobs", bytes)
+}
+
+/// The whole page
+fn numbers_page(c: rpc.Counts, build: str) -> std.bytes.Bytes needs { rpc.Chain, std.sys.Fs } {
+    let p = Page { text: std.bytes.Bytes.new() }
+    p.about("info", "gauge", "Which client this is")
+    p.line("ethblood_info{version=\"$build\"} 1")
+    show_chain(mut p)
+    show_pool(mut p)
+    show_block_times(mut p, c)
+    p.about("last_block_seconds", "gauge", "How long the last valid block took")
+    p.line("ethblood_last_block_seconds ${seconds(c.last_ns)}")
+    p.counter("invalid_blocks_total", "Blocks that were run and found invalid. On a public network this is most likely a fault of this client", c.invalid)
+    p.counter("unchecked_blocks_total", "Blocks that couldn't be checked, mostly since one before them is missing", c.unchecked)
+    p.counter("branch_changes_total", "How often the last head was no longer part of the chain after the next one was chosen", c.branches)
+    let own = memory_of("self")
+    let other: Option<u64> = if c.other > 0 { memory_of("${c.other}") } else { .None }
+    if own is .Some(_) || other is .Some(_) {
+        p.about("memory_bytes", "gauge", "The memory of the client, and of its process for the public port, with the parts of files that are in memory")
+        if own is .Some(it) { p.line("ethblood_memory_bytes{process=\"client\"} $it") }
+        if other is .Some(it) { p.line("ethblood_memory_bytes{process=\"public\"} $it") }
+    }
+    p.gauge("public_up", "Whether the process for the public port is there", if c.other > 0 { 1 } else { 0 })
+    p.counter("public_ends_total", "How often that process has ended by a fault. Each time its callers have lost their connections", c.ends)
+    let Page { text } = move p
+    move text
+}
+
+priv layer Numbers(board: std.sync.Shared<rpc.Board>): http.Exchange needs { rpc.Chain, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/metrics", 1)? }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.header("Host") is .Some(host) && !is_own_host(host) { return .Reply(http.Response.text(403, "invalid host specified\n")) }
+        // Requests without a route come here as well.
+        if !std.slice.eq(req.path(), std.bytes.of_str("/metrics")) { return .Reply(http.Response.text(404, "404 page not found\n")) }
+        if req.method() != http.Method.Get { return .Reply(http.Response.text(405, "method not allowed\n").with_header("Allow", "GET")) }
+        .Proceed
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let page = numbers_page(std.sync.Shared.with(board, { b => b.tally.counts() }), rpc.CLIENT)
+        .Reply(http.Response.bytes(200, (move page).into_vec()).with_content_type(TEXT))
+    }
+}
+
+/// Serves the page until the tasks around it are cancelled.
+pub fn serve_numbers(port: NumbersPort, board: std.sync.Shared<rpc.Board>) needs { rpc.Chain, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_on(port.address, port.number)?
+    defer std.sys.Net.close_quiet(move listener)
+    let options = http.ServeOptions {
+        max_conns: MOST_READERS, config: http.Config { max_body: 1024, idle_ms: 120_000, read_progress_ms: 5_000, write_ms: 10_000 }, tick_ms: .Some(500),
+    }
+    provide { Numbers(board), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } { http.serve_exchange_on(listener, options)? }
+}
+
+test "seconds, and names of steps" {
+    assert seconds(0) == "0.000000000" && seconds(1_002_000_003) == "1.002000003"
+    assert [short(seconds(ms * 1_000_000)) for ms in rpc.BLOCK_STEPS] == ["0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2", "4", "8"]
+}
+
+test "what the system says about memory" {
+    let text = "Name:\tethblood\nVmHWM:\t  999 kB\nVmRSS:\t   12345 kB\nRssAnon:\tx kB\n"
+    assert kilobytes(text, "VmRSS:") == .Some(12345) && kilobytes(text, "RssAnon:") is .None && kilobytes(text, "VmSwap:") is .None && kilobytes("", "VmRSS:") is .None
+}
