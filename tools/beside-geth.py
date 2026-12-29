@@ -32,6 +32,9 @@ spec = importlib.util.spec_from_file_location("random_chains", os.path.join(os.p
 chains = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chains)
 
+# A trace can have 1,024 calls inside each other, and each takes two levels here.
+sys.setrecursionlimit(20_000)
+
 IMAGE = "ethereum/client-go:v1.17.12"
 PROGRAMS = 48
 # How much gas transactions and calls have. In Amsterdam a new slot takes 100,000, and what is over 16,777,216 is for new state only.
