@@ -162,7 +162,9 @@ class Chain:
         if "nonce too low" in str(answer.get("error")):
             self.nonce = self.next_nonce()
             return self.send(to, data, gas)
-        assert "error" not in answer or answer["error"]["message"] == "already known", answer
+        # On a busy machine, the last run may also leave some that no block took. Another one with the same nonce does as well.
+        known = ("already known", "replacement transaction underpriced")
+        assert "error" not in answer or answer["error"]["message"] in known, answer
         self.nonce += 1
 
     def next_nonce(self):
