@@ -96,7 +96,7 @@ Now a code moves. Whoever needs one takes it out of the store's memory, the worl
 
 ### Reading ahead by the list of accesses
 
-Since Amsterdam, a payload brings the list of all accounts and slots that its block looks at, with what the block writes there (EIP-7928). While the block runs, up to all helpers read these from the disk, each with the code of its account, and then make the tries of the slots that change (`pkg/chain/listed.blood`). No transaction runs ahead of such a block yet. On a disk of a cloud, where 16 readers get three times as much as one, that halves the time of a block that nothing is in memory for ([TESTS.md](TESTS.md#lists-that-are-made-to-cost-time)).
+Since Amsterdam, a payload brings the list of all accounts and slots that its block looks at, with what the block writes there (EIP-7928). While the block runs, up to all helpers read these from the disk, each with the code of its account, and then make the tries of the slots that change (`pkg/chain/listed.blood`). Its transactions run ahead by the same list, see [below](#by-the-list-of-accesses). On a disk of a cloud, where 16 readers get three times as much as one, that halves the time of a block that nothing is in memory for ([TESTS.md](TESTS.md#lists-that-are-made-to-cost-time)).
 
 **The list is a hint and never decides anything.** The values come from the state itself, and the block makes a list of its own, which has to have the hash of the header in the end. A trie that was made ahead is only taken for the very same changes (`state.Draft`). So a wrong list costs reads that nobody needs, and nothing else.
 
@@ -106,7 +106,7 @@ Since Amsterdam, a payload brings the list of all accounts and slots that its bl
 - `access_list.decode` refuses more than one account or slot for each 2,000 gas, as the rule of the block itself does.
 - The readers stop when the block is over, whether it was valid or not.
 - They also stop once the block has asked for more than 64 things that the list doesn't name (`Helpers.notice`). A right list names all that the block asks for, except what the client reads for itself, or for an instruction that then can't pay.
-- They load at most half a byte of codes for each gas of the block's limit, as all runs ahead of an older block together do.
+- They load at most half a byte of codes for each gas of the block's limit, as much as all runs ahead together may load besides.
 - One task helps for each 4 KB of the list, so a small block doesn't wake all of them.
 
 ## Transactions that run ahead
