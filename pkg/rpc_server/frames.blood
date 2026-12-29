@@ -1,0 +1,110 @@
+/// What comes over a WebSocket: the request that opens it, and then frames that are put together to messages (RFC 6455)
+namespace rpc_server
+
+/// How long the request may be that opens a WebSocket
+const MOST_HEAD: u64 = 8192
+
+/// The answer to a request that wants a WebSocket: the bytes to send, and whether it is one from now on
+struct Opening { answer: std.bytes.Bytes, is_open: bool, used: u64 }
+
+priv fn refuse(status: str, text: str, more: str = "") -> Opening {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len() + 1}\r\n$more\r\n$text\n")
+    Opening { answer: move out, is_open: false, used: 0 }
+}
+
+/// Reads that request, if all of it is there. `scanned` is for the next try.
+fn read_opening(bytes: [u8], mut scanned: u64, origins: Vec<str>) -> Option<Opening> {
+    let end = try { http.scan_head(bytes, mut scanned)? } catch {
+        std.NotFound => return if bytes.len() > MOST_HEAD { .Some(refuse("431 Request Header Fields Too Large", "the request is too long")) } else { .None }
+    }
+    let head = try { http.parse_head(bytes, end, http.ConnLimits { max_head: MOST_HEAD, max_headers: 64 })? } catch {
+        http.Rejected { .. } => return .Some(refuse("400 Bad Request", "this isn't HTTP"))
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(bytes[..end])
+    let r = http.Request.from_wire(http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0 } }, move rx)
+    if r.header("Host") is .Some(host) && !is_own_host(host) { return .Some(refuse("403 Forbidden", "invalid host specified")) }
+    let path = r.path()
+    if path.len() != 1 || path[0] != '/' { return .Some(refuse("404 Not Found", "404 page not found")) }
+    if r.method() != http.Method.Get { return .Some(refuse("405 Method Not Allowed", "this port is for WebSockets", "Allow: GET\r\n")) }
+    let is_websocket = if head.upgrade_protocol(bytes[..end]) is .Some(name) { name.eq_ignore_ascii_case("websocket") } else { false }
+    if !is_websocket || head.chunked || head.content_length != 0 { return .Some(refuse("400 Bad Request", "this port is for WebSockets")) }
+    if (r.header("Sec-WebSocket-Version") ?? "").trim() != "13" { return .Some(refuse("426 Upgrade Required", "only version 13 is here", "Sec-WebSocket-Version: 13\r\n")) }
+    // Programs have no origin, and only a browser says whose page it runs.
+    if r.header("Origin") is .Some(origin) && !may_open(origins, origin) { return .Some(refuse("403 Forbidden", "origin not allowed")) }
+    let key = http.websocket_accept_key(r.header("Sec-WebSocket-Key") ?? "")
+    if key.is_empty() { return .Some(refuse("400 Bad Request", "Sec-WebSocket-Key is missing or wrong")) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n\r\n")
+    .Some(Opening { answer: move out, is_open: true, used: end })
+}
+
+/// What a caller has sent
+enum Came {
+    /// Nothing whole yet
+    Nothing
+    Message { text: Vec<u8> }
+    Ping { data: Vec<u8> }
+    Pong
+    Close
+    /// Something that ends the connection, with the code to say so
+    Wrong { code: u16, why: str }
+}
+
+/// The message that is coming in several frames
+struct Pieces { all: Vec<u8>, has_begun: bool, is_text: bool }
+
+fn Pieces.new() -> Pieces { Pieces { all: [], has_begun: false, is_text: false } }
+
+/// Reads one frame from the start of these bytes. `used` is how many of them it had.
+fn Pieces.next(mut p: Pieces, bytes: [u8], most: u64, mut used: u64) -> Came {
+    used = 0
+    // A frame that isn't masked may be the answer of a server that somebody has tricked into talking to this one.
+    if bytes.len() >= 2 && bytes[1] & 0x80 == 0 { return .Wrong { code: 1002, why: "frames have to be masked" } }
+    let (frame, consumed) = match http.ws_decode_frame(bytes, most) {
+        .Incomplete => return .Nothing
+        .Malformed => return .Wrong { code: 1002, why: "this isn't a frame" }
+        .TooLarge { .. } => return .Wrong { code: 1009, why: "messages have at most $most bytes" }
+        .Frame { frame, consumed } => (frame, consumed)
+    }
+    used = consumed
+    match frame.opcode {
+        8 => return .Close
+        9 => return .Ping { data: frame.payload }
+        10 => return .Pong
+        _ => {}
+    }
+    let is_next = frame.opcode == http.WS_OPCODE_CONTINUATION
+    if is_next != p.has_begun { return .Wrong { code: 1002, why: "the frames of a message are out of order" } }
+    if !is_next && frame.fin { return .Message { text: frame.payload } }
+    if !is_next { p.is_text = frame.opcode == http.WS_OPCODE_TEXT }
+    if p.all.len() + frame.payload.len() > most { return .Wrong { code: 1009, why: "messages have at most $most bytes" } }
+    p.has_begun = !frame.fin
+    p.all.append_copy(frame.payload)
+    if !frame.fin { return .Nothing }
+    let text = std.mem.take(mut p.all)
+    if p.is_text && !std.bytes.is_valid_utf8(text) { return .Wrong { code: 1007, why: "this text isn't UTF-8" } }
+    .Message { text }
+}
+
+/// The start of a text frame with so many bytes behind it
+fn frame_head(len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x81)
+    if len < 126 { out.push_byte(len.to_u8()) } else if len < 0x1_0000 {
+        out.push_byte(126)
+        for i in 0..2 { out.push_byte((len >> 8 * (1 - i) & 0xff).to_u8()) }
+    } else {
+        out.push_byte(127)
+        for i in 0..8 { out.push_byte((len >> 8 * (7 - i) & 0xff).to_u8()) }
+    }
+    out
+}
+
+/// The frame that ends a connection
+fn last_words(code: u16, why: str) -> std.bytes.Bytes {
+    let data: Vec<u8> = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    data.push_bytes(std.bytes.of_str(why))
+    http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, data, .None)
+}

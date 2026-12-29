@@ -1,0 +1,112 @@
+/// Tests of what comes over a WebSocket
+namespace rpc_server
+
+priv const KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="
+
+priv fn opening(start: str, lines: Vec<str>) -> str {
+    let text = "$start HTTP/1.1\r\n"
+    for it in lines { text.push("$it\r\n") }
+    text.push("\r\n")
+    let scanned: u64 = 0
+    let it = read_opening(std.bytes.of_str(text), mut scanned, ["http://localhost"]) ?? return "nothing"
+    let answer = std.bytes.to_str(it.answer.view_of()) ?? return "no text"
+    assert it.is_open == answer.starts_with("HTTP/1.1 101 ") && (!it.is_open || it.used == text.len())
+    if it.is_open { assert answer.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") }
+    answer[9..12].clone()
+}
+
+priv fn usual() -> Vec<str> { ["Host: localhost:8546", "Upgrade: websocket", "Connection: keep-alive, Upgrade", "Sec-WebSocket-Key: $KEY", "Sec-WebSocket-Version: 13"] }
+
+priv fn but(place: u64, line: str) -> Vec<str> {
+    let all = usual()
+    all[place] = line.clone()
+    all
+}
+
+priv fn and(line: str) -> Vec<str> {
+    let all = usual()
+    all.push(line.clone())
+    all
+}
+
+test "who may open a WebSocket" {
+    assert opening("GET /", usual()) == "101"
+    assert opening("GET /", and("Origin: http://localhost:3000")) == "101" && opening("GET /", and("Origin: http://evil.com")) == "403"
+    assert opening("GET /", and("Origin: null")) == "403"
+    assert opening("GET /", but(0, "Host: evil.com")) == "403" && opening("GET /x", usual()) == "404" && opening("POST /", usual()) == "405"
+    assert opening("GET /", but(1, "Upgrade: h2c")) == "400" && opening("GET /", but(2, "Connection: close")) == "400"
+    assert opening("GET /", but(3, "Sec-WebSocket-Key: short")) == "400" && opening("GET /", but(4, "Sec-WebSocket-Version: 8")) == "426"
+    assert opening("GET /", and("Content-Length: 5")) == "400" && opening("nonsense", []) == "400"
+    // Half of it, and then too much
+    let scanned: u64 = 0
+    assert read_opening(std.bytes.of_str("GET / HTTP/1.1\r\nHost: a"), mut scanned, []) is .None
+    let long = Vec.zeroed_u8(MOST_HEAD + 1)
+    for i in 0..long.len() { long[i] = 'a' }
+    scanned = 0
+    let it = read_opening(long, mut scanned, []) ?? fail std.NotFound {}
+    assert !it.is_open
+}
+
+priv fn frame(is_last: bool, kind: u8, data: [u8]) -> Vec<u8> { std.slice.to_vec(http.ws_encode_frame(is_last, kind, data, .Some([1, 2, 3, 4])).view_of()) }
+
+priv fn code_of(it: Came) -> u16 { if it is .Wrong { code, .. } { code } else { 0 } }
+
+priv fn read(mut p: Pieces, bytes: Vec<u8>, most: u64) -> Came {
+    let used: u64 = 0
+    p.next(bytes, most, mut used)
+}
+
+test "frames become messages" {
+    let p = Pieces.new()
+    let used: u64 = 0
+    let one = frame(true, 1, [65, 66])
+    for i in 0..one.len() { assert p.next(one[..i], 100, mut used) is .Nothing && used == 0 }
+    let two = one.clone()
+    two.append_copy([9, 9])
+    assert p.next(two, 100, mut used) is .Message { text } && text == [65, 66] && used == one.len()
+    // In pieces, with a ping between them
+    assert read(mut p, frame(false, 1, [65]), 3) is .Nothing && read(mut p, frame(true, 9, [7]), 3) is .Ping { data } && data == [7]
+    assert read(mut p, frame(false, 0, [66]), 3) is .Nothing && read(mut p, frame(true, 0, [67]), 3) is .Message { text } && text == [65, 66, 67]
+    assert read(mut p, frame(true, 10, []), 3) is .Pong && read(mut p, frame(true, 8, []), 3) is .Close
+}
+
+test "frames that end a connection" {
+    // Not masked, out of order, too long, too long in all, not UTF-8 in one or in two pieces
+    assert code_of(read(mut Pieces.new(), std.slice.to_vec(http.ws_encode_frame(true, 1, [65], .None).view_of()), 9)) == 1002
+    assert code_of(read(mut Pieces.new(), frame(true, 0, [65]), 9)) == 1002
+    assert code_of(read(mut Pieces.new(), frame(true, 1, Vec.zeroed_u8(10)), 9)) == 1009
+    let p = Pieces.new()
+    assert read(mut p, frame(false, 1, [65, 65]), 3) is .Nothing && code_of(read(mut p, frame(true, 0, [65, 65]), 3)) == 1009
+    let p = Pieces.new()
+    assert read(mut p, frame(false, 1, [65]), 3) is .Nothing && code_of(read(mut p, frame(true, 1, [65]), 3)) == 1002
+    assert code_of(read(mut Pieces.new(), frame(true, 1, [0xff]), 9)) != 0
+    let p = Pieces.new()
+    assert read(mut p, frame(false, 1, [0xc3]), 3) is .Nothing && code_of(read(mut p, frame(true, 0, [0x28]), 3)) == 1007
+    // A length that nobody could keep: the first bytes are enough to refuse it.
+    let huge: Vec<u8> = [0x81, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    assert code_of(read(mut Pieces.new(), huge, 0x50_0000)) == 1009
+}
+
+test "any bytes give something, and never use more than there are" {
+    let seed: u64 = 99
+    for _ in 0..20_000 {
+        let bytes: Vec<u8> = []
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        for i in 0..seed % 24 { bytes.push((seed >> i % 40 & 0xff).to_u8()) }
+        if bytes.len() > 1 && seed % 3 != 0 { bytes[1] = 0x80 | bytes[1] % 8 }
+        let p = Pieces.new()
+        let used: u64 = 0
+        let it = p.next(bytes, 1000, mut used)
+        assert used <= bytes.len() && (used > 0 || it is .Nothing || it is .Wrong { .. })
+    }
+}
+
+test "the start of a frame has the length that the others read" {
+    for len in [0u64, 1, 125, 126, 127, 65_535, 65_536, 100_000] {
+        let own = frame_head(len)
+        let theirs = http.ws_encode_frame(true, 1, Vec.zeroed_u8(len), .None)
+        assert std.slice.eq(own.view_of(), theirs.view_of()[..theirs.len() - len])
+    }
+}

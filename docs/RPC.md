@@ -51,7 +51,9 @@ The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 - Calls, estimates, access lists, simulated blocks and traces follow the rules of the block that they name, see [Messages in Amsterdam](#messages-in-amsterdam).
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
-Not there: subscriptions, `txpool_inspect`, `testing_*`, WebSocket.
+- `eth_subscribe`, `eth_unsubscribe`: only over a [WebSocket](#websocket)
+
+Not there: `txpool_inspect`, `testing_*`.
 
 `eth_config` (EIP-7910) is there so that operators can compare clients before a fork. Its answer comes from what the client runs with: the addresses are the constants that blocks are run with, a test compares the list of precompiled contracts with the EVM's, and the name of a fork is computed from the first block. It showed a mistake at once: the client took the deposits of any network from the main network's deposit contract, whatever `depositContractAddress` said. On a network with another one, it would have called the first block with a deposit invalid. The address comes from the genesis file now. If the file names none, it is the main network's.
 
@@ -143,13 +145,45 @@ A block to be built is only noted at `forkchoiceUpdated`, and built at the first
 
 - **One list of news for all filters** (`rpc.Feed`): blocks that came to the chain of the head, blocks that left it, and transactions that a block could have by now, the last 65,536 of them. Each filter only has the number of the next one that it hasn't told. So a filter costs a few hundred bytes, however long nobody asks for it, and a new block costs nothing for each filter.
 - **Another branch**: the logs of the blocks that go come first, with `"removed": true`, and then those of the new ones, oldest block first both times. A block filter only tells the new blocks, since it has no way to say that one is gone. A head that goes back gives only removed logs.
-- **Pending transactions** are told once, as soon as all before them of the same account are there. After a branch has changed they aren't told again. With `true` as parameter come whole transactions instead of hashes.
+- **Pending transactions** are told as soon as all before them of the same account are there. If the block of one goes with its branch, it waits again and is told again, as in Geth. With `true` as parameter come whole transactions instead of hashes.
 - `eth_getFilterLogs` is for log filters only, as in Geth. Others get "filter not found".
 - Names are random numbers, so nobody can guess the filter of somebody else.
 - **They end** 5 minutes after the last question, when 1,024 newer questions are about other filters, or when the process of the public port ends, also with the client. A filter that has missed more than 65,536 pieces of news ends as well, since a list with a gap would look like a whole one. The same goes for one that sees a jump of more than 8,192 blocks. All log filters together may name 100,000 addresses and topics; the ones that nobody has asked for the longest go first then.
 - An answer has at most about 16 MiB. The rest comes with the next question.
-- Two questions for one filter at the same time never get the same news. If a question ends before its answer is whole, since its caller is gone or its time is over, its news come with the next one.
+- Two questions for one filter at the same time never get the same news. If a question ends before its answer is whole, since its caller is gone or its time is over, its news come with the next one, and so may those that another question got meanwhile.
 - News come from the head as the consensus client chooses it. The public process hears of it after the answer to `forkchoiceUpdated`, so a filter may be a few milliseconds behind that answer.
+
+## WebSocket
+
+`--ws-port N` opens a port for WebSockets (RFC 6455), at the same address as the others, without `--address` 127.0.0.1. Without the option there is none. It has all methods of the public port, one request or a batch in each message, and these subscriptions:
+
+| `eth_subscribe` | What comes |
+|---|---|
+| `newHeads` | The header of each block that comes to the chain of the head, oldest first, also if one new head brings several. Geth only names the newest one then |
+| `logs`, with addresses and topics as in `eth_newFilter` | The logs of each such block. If the chain changes its branch, first those of the blocks that go, with `"removed": true` |
+| `newPendingTransactions`, and `true` for whole transactions | Those that a block could have by now, as in [Filters](#filters) |
+| `transactionReceipts`, for all or for up to 200 hashes | The receipts of each new block |
+
+- **The same news as filters have.** All subscriptions read the one list `rpc.Feed`, each from its own place. A slow reader so costs nobody memory: his place stays where it is, and he gets the rest once he has read. If more than 65,536 pieces of news have come meanwhile, the connection ends with code 1013, since a list with a gap would look like a whole one.
+- **One task has all sockets** and never waits for any of them. 16 others write answers, of which 12 at most have long work, and one writes the news: new heads and transactions first for everybody, and then logs and receipts, one connection after the other. So a caller who doesn't read, or who sends half a frame, takes a place and at most his own limits, and nobody else waits for him.
+- **Order**: the answer to `eth_subscribe` always comes before the first news of that subscription. Answers of one connection come in the order of the questions.
+- **Which pages may connect**: a browser lets any page open a WebSocket to 127.0.0.1 and only names it in `Origin`. So a page has to be in `--ws-origins`, which is `http://localhost` without the option. A rule may leave out the scheme or the port, and `*` lets all pages in. A program that isn't a browser sends no `Origin` and may connect. `Host` has to be an address or `localhost`, as for HTTP.
+- **It is part of the public process** ([below](#what-a-fault-in-one-request-ends)). If that ends, all WebSockets end, and their callers have to subscribe again.
+- News come from the head as the consensus client chooses it, after the answer to `forkchoiceUpdated`.
+
+What a caller may cost:
+
+| What | Limit |
+|---|---:|
+| WebSockets | 96, and HTTP has its own 128 connections |
+| Bytes of a message, of all its frames together | 5 MiB. Then it ends with 1009 |
+| All bytes that have come and that nobody has read yet | 128 MiB |
+| Messages of one that wait for an answer | 16, or 1 MiB. After that nothing more is read from him |
+| Bytes that wait for one until he gets no more answers or news | 64 KiB |
+| Subscriptions of one, and addresses, topics and hashes in all of them | 128, 10,000 |
+| Time for the opening request, and for a whole message | 10 s, 60 s |
+| Time without taking a byte of what is sent | 30 s, and 120 s for one long answer |
+| Silence until the client asks with a ping, and until it ends | 30 s, 90 s |
 
 ## Transactions that wait
 
@@ -213,7 +247,7 @@ The gate looks at the head of a request before its body is read. It wants the pa
 
 Blood ends the whole program when an index is too high, a number runs over, a stack is full or an assertion fails. No task can catch that, and Blood has no border inside a program that would (tried with 0.0.25: a task of `all { }`, a pool of tasks, and a function that C calls all end it with exit code 101). Only the operating system has such a border. So **the public port runs in a process of its own** (`pkg/apart`): the same program, which starts itself with `--apart`. It reads requests, runs calls, traces and simulations, and writes the answers. The database, the chain, the pool, the engine port and all other nodes stay in the client.
 
-They talk over a Unix socket in the data folder that only this user can open. It is there only while that process starts: its 32 connections are made at once, and then the socket is closed and its file removed. If the process ends, whatever the reason, the client says so on stderr and starts it again after 10 ms, and after twice as long each time if that happens again soon, 1 s at most. If the client ends, that process ends too.
+They talk over a Unix socket in the data folder that only this user can open. It is there only while that process starts: its 32 connections are made at once, and then the socket is closed and its file removed. If the process ends, whatever the reason, the client says so on stderr and starts it again after 10 ms, and after twice as long each time if that happens again soon, 1 s at most. If the client ends, that process ends too, before it gives any answer without it.
 
 | A fault in | What it ends |
 |---|---|
@@ -228,7 +262,7 @@ So whoever finds such a fault can take the public port away from others again an
 
 `--test-faults on` adds a method `test_fault` that makes such a fault on purpose: an index that is too high (`"0x0"`), or a function that calls itself without an end (`"0x1"`). `tools/drive.py ./ethblood faults` uses it. Without that option the method isn't there.
 
-What this costs: each read of the database is a question to the other process, about 20 to 50 us. So that process keeps what it has read of the last states (32 MiB for each, 64 MiB in all) and of codes (32 MiB). A state never changes, so nothing there can be old. Senders of transactions are asked for 128 at a time.
+What this costs: each read of the database is a question to the other process. So that process keeps what it has read of the last states (32 MiB for each, 64 MiB in all), of codes, and of blocks, headers and receipts (32 MiB each). They are named by their hashes, so nothing there can be wrong, and what the client has given up is given up there too. Senders of transactions are asked for 128 at a time. For a full block with its transactions a caller waits 184 to 264 ms, before 174 to 176, for fees over 1,024 blocks 14 to 15 ms instead of 3, and for most other things as long as before. [STATUS.md](STATUS.md#engine-api-and-json-rpc) has what blocks take beside many callers.
 
 ## Who waits for whom
 
@@ -318,6 +352,7 @@ What one call takes at its peak beside what the client has anyway, on a server (
 
 ## Known gaps
 
+- Logs and receipts for many WebSockets. Each gets a text of its own, and all receipts of a block with 2,857 transfers take about 20 ms for each. With 90 connections that want them, after blocks of that size that came one right after the other, the last one had its news 1.9 s after the head. Heads and transactions go first, so they don't wait for that.
 - Old proofs beside many callers. Two are made at once, and they rest while blocks are at work. With 24 callers who never stop and a block every 0.2 s, 18 of 44 proofs of a state 120 blocks back ran into the limit of 20 s, where nearly each of these blocks changes 2,200 slots of the same contract. One alone takes 2 s. With a block every 12 s, as on the main network, the blocks aren't the reason anymore, but the two places are: the client makes 0.4 to 0.5 of these proofs a second, however many ask. With one caller all 72 came in time, with 4 callers 110 of 111, with 8 111 of 139, and with 24 114 of 345. Since then only four wait, and whoever comes when they do hears at once that there are too many. Then all 119 that were taken had their answer in time beside 24 callers, and 164 were told to come again. `newPayload` took 98 to 109 ms at the median beside them, and 94 to 100 without them.
 - A block still waits when more than 16 of them, or 64 MB, aren't on the disk yet. The client says so once on stderr. With syncs of 3 s and a block every 50 ms the longest answer took 3.0 s.
 - 13 ms of a block that writes 2,200 new slots go into the database's table in memory (6,314 entries, 1 MB), and nobody can read there meanwhile. Making the batch takes 0.7 ms, and the write to the log 0.8 ms. The sync after the answer takes 7 ms (`bigstate writes`, on a server).
@@ -341,12 +376,15 @@ python apps/enginetest/example_states.py execution-apis/tests states.json
 
 tools/drive.py ./ethblood                                           # about a minute
 tools/beside-geth.py ./ethblood --seed 1 --blocks 40 --questions 300  # with Docker, some minutes
+tools/news-beside-geth.py ./ethblood --seed 1                       # with Docker, about a minute
 ```
 
 - The packages' own tests have round trips of headers, blocks and hex over random values, wrong requests of each kind, and 6,000 random requests over all methods, which may fail only with the codes that the specifications have.
 - `enginetest` sends the official tests through the handlers as JSON, with the database on files in memory. After each test it compares the accounts and slots with the expected state, by `eth_getProof`, and checks the proofs against the state root. `--all` says why a test was skipped.
 - `--examples` compares each answer with the one in execution-apis. The example chain begins before Osaka, and this client can't run those blocks. So Ethereum's specification in Python runs them first (`example_states.py`), and the client gets the changed accounts of each block, whose roots it checks.
-- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, asks for old blocks and states, reads while a block with 50 million gas is built and imported, makes faults on purpose (`faults`), looks at what filters say over branches (`filters`), and kills the client with SIGKILL.
+- `tools/news-beside-geth.py` gives ethblood and Geth the same blocks and heads on many branches, and compares what filters and subscriptions tell, also in which order.
+- `tools/listeners.py` measures `newPayload` and `forkchoiceUpdated` while many WebSockets are told of each block, and while they don't read.
+- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, asks for old blocks and states, reads while a block with 50 million gas is built and imported, makes faults on purpose (`faults`), looks at what filters say over branches (`filters`), reads and doesn't read what WebSockets tell (`sockets`), and kills the client with SIGKILL.
 
 `tools/network.py` and `tools/traffic.py` are for a network with real consensus clients, see below. [STATUS.md](STATUS.md) has the results.
 

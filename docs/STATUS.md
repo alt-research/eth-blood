@@ -120,11 +120,14 @@ Lighthouse, Teku and Lodestar drive ethblood on private networks that begin with
 | Official Engine tests through the handlers and the database (tests@v21.0.3) for Osaka, BPO1, BPO2 and the changes between them | 17,911 passed, 0 failed, 0 skipped |
 | The same for reorganizations, Osaka | 83 passed, 0 failed, 0 skipped |
 | Examples of execution-apis (commit 074c220c), 470 files | 330 passed, 0 failed, 140 skipped. Of these, 131 call or trace in blocks of forks before Osaka, and 9 want methods that this client doesn't have: `testing_*` |
-| The public port with 24 callers who never stop asking for what costs most, one block right after the other (`tools/crowd.py`), on a server | `newPayload` took 64 and 65 ms at the median beside them and 111 ms at most, against 62 and 63 ms without them, in two runs of 50 blocks each on 32 cores where nothing else ran. Memory got to 1.65 GB, with the settings for glibc's heaps that the client makes itself: 16 of them with 16 cores or more, and about 1 GB with 4 (measured with glibc 2.39; with another C library nothing is set, and nobody has measured it). Somebody else's block number took 1 ms at the median and 32 ms at most. Two proofs of old states are made at once and four wait; the others are told to ask again. Before, it was 646 ms, 8.1 s and 5.4 GB |
+| The public port with 24 callers who never stop asking for what costs most, one block right after the other (`tools/crowd.py`), on a server with 32 cores | `newPayload` took 68 to 71 ms at the median beside them and 119 ms at most, against 58 to 62 ms without them, in three runs of 50 blocks each. The version before, whose public port was in the same process, took 66 and 69 ms and 121 ms at most in turns with it. Both processes together had 1.8 GB at most, that version 1.8 as well. Somebody else's block number took 1.4 to 1.6 ms at the median and 82 ms at most. These numbers are for 16 heaps of glibc for the client and 4 for the public process, which the client sets itself (glibc 2.39; with another C library nothing is set, and nobody has measured it). Two proofs of old states are made at once and four wait; the others are told to ask again |
 | `eth_createAccessList`, `eth_simulateV1`, the traces, and calls and estimates with changes, against Geth 1.17.12 on random blocks (`tools/beside-geth.py`) | With the rules of Osaka and Amsterdam, 57,258 answers for 520 blocks: 57,231 the same, 25 errors in other words, 2 different, both on purpose. After the last changes again 39,637 for 360 blocks: 39,621 the same, 16 in other words, 0 different ([RPC.md](RPC.md#traces-access-lists-and-simulated-blocks)) |
 | Official tests of states and blocks, Osaka to Amsterdam, with every message watched as for a trace | 76,503 passed, 0 failed, 0 skipped, on the EVM alone and through the import. With a fault put into the watcher on purpose, 2,545 failed |
-| The real program over its two ports (`tools/drive.py`), on macOS and Linux, also with 2 and 4 cores | 154 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, 5 kills with SIGKILL, and a state that has lost its last blocks |
-| Tests of the packages `rpc`, `rpc_server`, `live`, `chain`, `store`, `peers`, `blob_proofs` and `evm` | 342 passed, 0 failed |
+| The real program over its two ports (`tools/drive.py`), on macOS and Linux, before with 2 and 4 cores too | 250 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, faults on purpose, filters, WebSockets, the page for Prometheus, 5 kills with SIGKILL, and a state that has lost its last blocks. These newest ones ran on Linux only |
+| Tests of the packages `rpc`, `rpc_server`, `apart`, `live`, `chain`, `store`, `peers`, `blob_proofs` and `evm` | 390 passed, 0 failed |
+| A fault in a request to the public port ([RPC.md](RPC.md#what-a-fault-in-one-request-ends)) | Ends only the process of that port, which is there again after 13 to 23 ms. Meanwhile 30 blocks took 5 to 10 ms at most. A fault in a request of the consensus client, in a block, or in what other nodes send still ends the client |
+| Filters and subscriptions beside those of Geth 1.17.12, over 120 heads of which 102 were on another branch (`tools/news-beside-geth.py`) | 10,530 logs, removed logs, blocks, headers and waiting transactions: the same, and in the same order but for the transactions, which Geth takes in any order of accounts. If a head brings several blocks, ethblood names all of them, and Geth only the newest |
+| Blocks beside 90 WebSockets with 32 subscriptions each (`tools/listeners.py`) | `newPayload` at the median, for blocks of 2,857 transfers: 35.9 ms with nobody, 36.2 ms if all read, 35.0 ms if nobody reads. For blocks that write 2,200 slots 59.7, 60.4 and 61.8 ms |
 | ethblood behind Lighthouse 9.0.0 with all validators, alone on its network | It built every block. After SIGKILL it went on, and the chain was finalized |
 | Three nodes on one network, with transactions to each: ethblood behind Lighthouse, ethblood behind Teku 26.12.1, and Geth 1.17.12 behind Lighthouse | 271 blocks, of which the two ethblood have built 131, with 5,386 transactions of all five types, 854 blobs and 7,118 logs. Blocks, headers and receipts as JSON and as bytes, logs, 549 transactions, 260 proofs, balances and codes, 15 calls and estimates: no difference between either ethblood and Geth |
 | Four nodes for 92 minutes, with 30 kills, cuts and nodes that begin with nothing ([RPC.md](RPC.md#kills-cuts-and-memory-over-90-minutes)) | 735 blocks with 37,802 transactions. No difference between Geth and any of the three ethblood, which left a branch for another one 24 times. All agreed within half a minute after most events. The slow ones had their reasons in the consensus clients and in the machine, and once Lighthouse needed 18 minutes to check all blobs again, which ended the run |
@@ -144,14 +147,16 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 ### Next
 
-1. Days on a private network, and then a public test network
-2. Prysm and Nimbus
+1. The consensus client's port and what other nodes send in processes of their own, so that a fault there doesn't end the client either
+2. Days on a private network, and then a public test network
+3. Prysm and Nimbus
 
 ### Not tested
 
 - Prysm and Nimbus
 - Slots of 12 s, more than four nodes, and more than about 1,300 blocks at a stretch
 - A large state
+- Filters and WebSockets with real wallets and explorers, and the page with a real Prometheus over days
 
 ## Runner of the official tests
 

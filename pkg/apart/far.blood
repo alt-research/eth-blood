@@ -12,6 +12,10 @@ pub struct Lines {
     priv last: std.sync.Mutex<Option<Line>>
     /// One of them is lost. The client is gone then, or this process and the client don't understand each other.
     priv is_broken: std.sync.Atomic<bool>
+    /// Nobody ever gets this.
+    priv never: std.sync.Semaphore
+    /// The oldest block that the client has
+    priv oldest: std.sync.Atomic<u64>
 }
 
 pub fn Lines.new(path: str) -> std.sync.Shared<Lines> needs { std.sys.Net, std.os.Libc } fails { Lost } {
@@ -21,6 +25,7 @@ pub fn Lines.new(path: str) -> std.sync.Shared<Lines> needs { std.sys.Net, std.o
     let last = dial(path)?
     std.sync.Shared.new(Lines {
         free: std.sync.Mutex.new(move all), room: std.sync.Semaphore.new(LINES - 1), last: std.sync.Mutex.new(.Some(move last)), is_broken: std.sync.Atomic.new(false),
+        never: std.sync.Semaphore.new(0), oldest: std.sync.Atomic.new(0u64),
     })
 }
 
@@ -41,10 +46,13 @@ priv fn Lines.take(all: std.sync.Shared<Lines>) -> Line fails { Lost } {
     fail Lost { }
 }
 
+/// Without the client no answer would be right. So nobody answers anymore: `follow` ends this process within half a second, and whoever loses
+/// his connection knows that he has no answer.
 priv fn Lines.give_up(all: std.sync.Shared<Lines>) {
     std.sync.Shared.with(all) { l =>
         l.is_broken.store(true, .Release)
         l.room.release(1)
+        let _ = l.never.acquire_timeout(1, std.time.seconds(10))
     }
 }
 
@@ -166,7 +174,8 @@ priv fn hear_or<T: Goes>(all: std.sync.Shared<Lines>, move message: Vec<u8>, mov
 /// The same about something that a hash names. If there is such a thing, it is always the same, so nobody asks for it twice.
 priv fn hear_lasting<T: Goes>(all: std.sync.Shared<Lines>, kept: std.sync.Shared<std.sync.Mutex<Lasting>>, move message: Vec<u8>) -> Option<T>
     needs { std.sys.Net, std.os.Libc, std.sys.Poll } fails { rpc.Unavailable } {
-    if std.sync.Shared.with_mutex(kept, { mut k => k.get(message) }) is .Some(bytes) { return take_all(bytes) ?? fail gone() }
+    let oldest = std.sync.Shared.with(all) { l => l.oldest.load(.Acquire) }
+    if std.sync.Shared.with_mutex(kept, { mut k => { k.begin_at(oldest); k.get(message) } }) is .Some(bytes) { return take_all(bytes) ?? fail gone() }
     let it: Rest = hear(all, message.clone())?
     let out: Option<T> = take_all(it.all) ?? fail gone()
     if out is .Some(_) { std.sync.Shared.with_mutex(kept) { mut k => k.put(message.clone(), it.all) } }
@@ -390,34 +399,34 @@ pub fn Latest.close(move l: std.sync.Shared<Latest>) {
 }
 
 /// Hears from the client whenever a block begins or ends, or a transaction has come. This returns only once the client is gone, or if
-/// something is wrong with the connections to it. Then this process has to end.
-pub fn follow(all: std.sync.Shared<Lines>, board: std.sync.Shared<rpc.Board>, latest: std.sync.Shared<Latest>) needs { std.sys.Net } fails { Lost } {
+/// something is wrong with the connections to it. Then this process ends.
+pub fn follow(all: std.sync.Shared<Lines>, board: std.sync.Shared<rpc.Board>, latest: std.sync.Shared<Latest>) needs { std.sys.Net, std.os.Libc } fails { Lost } {
     let found = std.sync.Shared.with(all) { l => l.last.with { mut last => std.mem.replace(mut last, .None) } }
     let .Some(line) = move found else { fail Lost { } }
     defer line.close()
     line.send(mut begin(FOLLOW))?
     let was_busy = false
     while !std.sync.Shared.with(all, { l => l.is_broken.load(.Acquire) }) {
-        line.receive()?
+        if (try line.receive()) is .Err(_) { break }
         let (_, bytes) = line.message()
         let now: Notice = take_all(bytes) ?? fail Lost { }
         if now.is_busy && !was_busy { std.sync.Shared.with(board) { b => b.begin_block() } }
         if !now.is_busy && was_busy { std.sync.Shared.with(board) { b => b.end_block() } }
         was_busy = now.is_busy
+        std.sync.Shared.with(all) { l => l.oldest.store(now.oldest, .Release) }
         std.sync.Shared.with(latest) { l =>
             let had_one = l.notice.with { mut it => std.mem.replace(mut it, .Some(now)) is .Some(_) }
             if !had_one { l.bell.release(1) }
         }
     }
+    // At once, before anybody gets an answer that says something wrong
+    std.os.exit(0)
     fail Lost { }
 }
 
-/// Keeps the feed at what the client has said last, until the tasks around this are cancelled. It never holds up `follow`, since a long way
-/// between two heads has many questions.
-pub fn keep_feed(latest: std.sync.Shared<Latest>, feed: std.sync.Shared<std.sync.Mutex<rpc.Feed>>) needs { rpc.Chain } {
-    while !std.tasks.scope_cancelled() {
-        if !std.sync.Shared.with(latest, { l => l.bell.acquire_timeout(1, std.time.millis(200)) }) { continue }
-        let now = std.sync.Shared.with(latest) { l => l.notice.with { mut it => std.mem.replace(mut it, .None) } }
-        if now is .Some(it) { rpc.catch_up(feed, it.head) }
-    }
+/// Waits for what the client says next, a moment at most. It never holds up `follow`, since whoever asks this then has many questions.
+pub fn next_head(latest: std.sync.Shared<Latest>) -> Option<rpc.Place> {
+    if !std.sync.Shared.with(latest, { l => l.bell.acquire_timeout(1, std.time.millis(200)) }) { return .None }
+    let now = std.sync.Shared.with(latest) { l => l.notice.with { mut it => std.mem.replace(mut it, .None) } }
+    if now is .Some(it) { .Some(it.head) } else { .None }
 }

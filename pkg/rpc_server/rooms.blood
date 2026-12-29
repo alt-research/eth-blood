@@ -1,0 +1,393 @@
+/// Those who have a WebSocket: what they have asked, what waits to be sent to them, and what they want to be told. One task has all the sockets
+/// (`socket.blood`), some answer what is asked, and one tells the news. None of them ever waits for a caller: whoever doesn't read gets no
+/// more answers and no more news until he does, and what he misses only stays in the one list that all share (`rpc.Feed`).
+namespace rpc_server
+
+/// How many WebSockets there may be
+pub const MOST_SOCKETS: u64 = 96
+/// Places in `rpc.Board` for them: one for what a caller asks, and one for what he is told
+pub const SOCKET_PLACES: u64 = 2 * MOST_SOCKETS
+
+/// How many tasks answer
+const ANSWERING: u64 = 16
+/// How many of them may have long work or wait for it, so that others always find one
+const MOST_LONG: u64 = 12
+/// How many messages of one caller wait for their turn, and from how many bytes on. After that nothing more is read from him.
+const MOST_ASKED: u64 = 16
+const MOST_ASKED_BYTES: u64 = 0x10_0000
+/// Whoever has this much waiting for him gets nothing more until he has read it.
+const MOST_UNREAD: u64 = 0x1_0000
+/// How many bytes of news come at once, about
+const NEWS_AT_ONCE: u64 = 0x10_0000
+/// What one connection may subscribe to, and how many addresses, topics and hashes all that may have
+const MOST_SUBSCRIPTIONS: u64 = 128
+const MOST_WANTED_HERE: u64 = 10_000
+
+/// Bytes to send, and for the last ones of an answer whose they are
+struct Piece { bytes: std.bytes.Bytes, whose: Option<rpc.Ticket> }
+
+/// `is_on` once the caller has been sent its name
+struct Subscription { id: uint.U256, want: rpc.Want, next: u64, is_on: bool }
+
+/// A place for one connection after the other
+struct Seat {
+    /// Which connection sits here, or 0
+    number: u64
+    asked: Vec<Vec<u8>>
+    /// Somebody writes an answer. Until he is ready nobody else gets this place.
+    is_answered: bool
+    /// The same for news
+    is_told: bool
+    out: Vec<Piece>
+    /// The bytes that nobody has read yet, also those that the task with the sockets has taken already
+    unread: u64
+    subscriptions: Vec<Subscription>
+    /// Whose turn it is to be told
+    turn: u64
+    /// Numbers for the board. They grow from one connection to the next.
+    last_ask: u64
+    last_news: u64
+    /// The connection has to end with these words.
+    ends: Option<std.bytes.Bytes>
+}
+
+pub struct Room { priv seats: Vec<Seat>, priv last: u64, priv made: u64, priv secret: [u8; 32] }
+
+/// What the tasks share. `first` is the first of their places in the board.
+pub struct Rooms {
+    priv room: std.sync.Mutex<Room>
+    priv asks: std.sync.Semaphore
+    /// Rings when there may be news for somebody
+    priv bell: rpc.Bell
+    priv first: u64
+    /// The port is closed, and the tasks end.
+    priv is_over: std.sync.Atomic<bool>
+}
+
+/// Nobody should know the secret, which is for the names of subscriptions.
+pub fn Rooms.new(first: u64, secret: [u8; 32]) -> Rooms {
+    let seats: Vec<Seat> = []
+    for _ in 0..MOST_SOCKETS {
+        seats.push(Seat {
+            number: 0, asked: [], is_answered: false, is_told: false, out: [], unread: 0, subscriptions: [], turn: 0, last_ask: 0, last_news: 0, ends: .None,
+        })
+    }
+    Rooms { room: std.sync.Mutex.new(Room { seats: move seats, last: 0, made: 0, secret }), asks: std.sync.Semaphore.new(0), bell: rpc.Bell.new(), first, is_over: std.sync.Atomic.new(false) }
+}
+
+pub fn Rooms.close(move r: std.sync.Shared<Rooms>) { std.sync.Shared.release_with(move r) { move it => { let _ = std.sync.Mutex.into_inner(move it.room) } } }
+
+priv fn has_ended(rooms: std.sync.Shared<Rooms>) -> bool { std.tasks.scope_cancelled() || std.sync.Shared.with(rooms, { a => a.is_over.load(.Acquire) }) }
+
+/// There may be news.
+pub fn Rooms.ring(r: Rooms) { r.bell.ring() }
+
+/// Gives a new connection a place, or nothing if all are taken.
+fn Room.enter(mut r: Room) -> Option<(u64, u64)> {
+    for i in 0..r.seats.len() {
+        if r.seats[i].number != 0 || r.seats[i].is_answered || r.seats[i].is_told { continue }
+        r.last += 1
+        r.seats[i].number = r.last
+        return .Some((i, r.last))
+    }
+    .None
+}
+
+/// A connection has ended. Gives the numbers of its last answer and its last news.
+fn Room.leave(mut r: Room, seat: u64) -> (u64, u64) {
+    r.seats[seat].number = 0
+    r.seats[seat].asked = []
+    r.seats[seat].out = []
+    r.seats[seat].unread = 0
+    r.seats[seat].subscriptions = []
+    r.seats[seat].ends = .None
+    (r.seats[seat].last_ask, r.seats[seat].last_news)
+}
+
+priv fn Seat.asked_bytes(s: Seat) -> u64 {
+    let sum: u64 = 0
+    for it in s.asked { sum += it.len() }
+    sum
+}
+
+/// Whether more may be read from this one
+fn Room.wants_more(r: Room, seat: u64) -> bool {
+    r.seats[seat].asked.len() < MOST_ASKED && r.seats[seat].asked_bytes() < MOST_ASKED_BYTES && r.seats[seat].ends is .None
+}
+
+/// The bytes of all questions that wait
+fn Room.asked_bytes(r: Room) -> u64 {
+    let sum: u64 = 0
+    for it in r.seats { sum += it.asked_bytes() }
+    sum
+}
+
+fn Room.ask(mut r: Room, seat: u64, move text: Vec<u8>) { r.seats[seat].asked.push(move text) }
+
+/// Takes what is to be sent.
+fn Room.take_out(mut r: Room, seat: u64) -> Vec<Piece> { std.mem.take(mut r.seats[seat].out) }
+
+fn Room.take_end(mut r: Room, seat: u64) -> Option<std.bytes.Bytes> { r.seats[seat].ends.clone() }
+
+/// So many bytes have been sent. Says whether there is room for answers and news again that there wasn't before.
+fn Room.sent(mut r: Room, seat: u64, count: u64) -> bool {
+    let before = r.seats[seat].unread
+    r.seats[seat].unread = before - std.num.min(before, count)
+    before >= MOST_UNREAD && r.seats[seat].unread < MOST_UNREAD
+}
+
+/// A question that somebody answers now
+struct Job { seat: u64, number: u64, ask: u64, text: Vec<u8> }
+
+/// The next question whose caller has read what he was sent before. After an answer another one gets the next turn, since a caller has one at a time.
+fn Room.next_job(mut r: Room, from: u64) -> Option<Job> {
+    for k in 0..r.seats.len() {
+        let i = (from + k) % r.seats.len()
+        if r.seats[i].asked.is_empty() || r.seats[i].is_answered || r.seats[i].unread >= MOST_UNREAD || r.seats[i].ends is .Some(_) { continue }
+        r.seats[i].is_answered = true
+        r.seats[i].last_ask += 1
+        let text = try { r.seats[i].asked.remove(0)? } catch { _ => continue }
+        return .Some(Job { seat: i, number: r.seats[i].number, ask: r.seats[i].last_ask, text })
+    }
+    .None
+}
+
+/// Adds a text for this connection, if it is still there.
+fn Room.put(mut r: Room, seat: u64, number: u64, move text: std.bytes.Bytes, whose: Option<rpc.Ticket>) -> bool {
+    if r.seats[seat].number != number || r.seats[seat].ends is .Some(_) { return false }
+    let head = frame_head(text.len())
+    r.seats[seat].unread += head.len() + text.len()
+    if text.len() < 1024 {
+        head.push_bytes(text.view_of())
+        r.seats[seat].out.push(Piece { bytes: move head, whose })
+    } else {
+        // Not copied, since it may be long
+        r.seats[seat].out.push(Piece { bytes: move head, whose: .None })
+        r.seats[seat].out.push(Piece { bytes: move text, whose })
+    }
+    true
+}
+
+/// This connection has to end, for this reason.
+fn Room.end(mut r: Room, seat: u64, number: u64, code: u16, why: str) {
+    if r.seats[seat].number == number && r.seats[seat].ends is .None { r.seats[seat].ends = .Some(last_words(code, why)) }
+}
+
+fn Room.subscribe(mut r: Room, seat: u64, number: u64, want: rpc.Want, next: u64) -> uint.U256 fails { jsonrpc.RpcError } {
+    let sum = want.size()
+    for it in r.seats[seat].subscriptions { sum += it.want.size() }
+    if r.seats[seat].subscriptions.len() >= MOST_SUBSCRIPTIONS { fail jsonrpc.RpcError.new(-32005, "one connection may have $MOST_SUBSCRIPTIONS subscriptions") }
+    if sum > MOST_WANTED_HERE { fail jsonrpc.RpcError.new(-32005, "the subscriptions of one connection may have $MOST_WANTED_HERE addresses, topics and hashes") }
+    r.made += 1
+    let id = rpc.name_of(r.secret, r.made)
+    if r.seats[seat].number == number { r.seats[seat].subscriptions.push(Subscription { id, want: want.clone(), next, is_on: false }) }
+    id
+}
+
+fn Room.unsubscribe(mut r: Room, seat: u64, number: u64, id: uint.U256) -> bool {
+    if r.seats[seat].number != number { return false }
+    let before = r.seats[seat].subscriptions.len()
+    r.seats[seat].subscriptions.retain { it => it.id != id }
+    r.seats[seat].subscriptions.len() < before
+}
+
+/// What somebody is to be told now
+struct Turn { number: u64, news: u64, id: uint.U256, want: rpc.Want, from: u64 }
+
+/// Whether its news are short, and nobody has to read a whole block for them
+priv fn is_light(want: rpc.Want) -> bool { !(want is .Logs(_) || want is .Receipts { .. }) }
+
+/// The next subscription of this connection that hasn't read all before `next`, among all of them or only among those with short news
+fn Room.next_turn(mut r: Room, seat: u64, next: u64, only_light: bool = false) -> Option<Turn> {
+    if r.seats[seat].number == 0 || r.seats[seat].is_told || r.seats[seat].unread >= MOST_UNREAD || r.seats[seat].ends is .Some(_) { return .None }
+    let many = r.seats[seat].subscriptions.len()
+    for k in 0..many {
+        let i = (r.seats[seat].turn + k) % many
+        if !r.seats[seat].subscriptions[i].is_on || r.seats[seat].subscriptions[i].next >= next || only_light && !is_light(r.seats[seat].subscriptions[i].want) { continue }
+        r.seats[seat].turn = i + 1
+        r.seats[seat].is_told = true
+        r.seats[seat].last_news += 1
+        return .Some(Turn {
+            number: r.seats[seat].number, news: r.seats[seat].last_news, id: r.seats[seat].subscriptions[i].id, want: r.seats[seat].subscriptions[i].want.clone(),
+            from: r.seats[seat].subscriptions[i].next,
+        })
+    }
+    .None
+}
+
+/// Ends a turn: this subscription has been told all before `to`. Says whether it is still there.
+fn Room.end_turn(mut r: Room, seat: u64, it: Turn, to: u64) -> bool {
+    r.seats[seat].is_told = false
+    if r.seats[seat].number != it.number { return false }
+    for i in 0..r.seats[seat].subscriptions.len() {
+        if r.seats[seat].subscriptions[i].id == it.id {
+            r.seats[seat].subscriptions[i].next = to
+            return true
+        }
+    }
+    false
+}
+
+/// The filters of the port, and the subscriptions of one connection
+priv layer Subscriber(rooms: std.sync.Shared<Rooms>, seat: u64, number: u64): rpc.Feeds needs { rpc.Feeds } {
+    fn next() -> u64 { rpc.Feeds.next() }
+    fn since(from: u64, most: u64) -> Option<Vec<rpc.Event>> { rpc.Feeds.since(from, most) }
+    fn add(want: rpc.Want) -> uint.U256 fails { jsonrpc.RpcError } { rpc.Feeds.add(want)? }
+    fn take(id: uint.U256) -> Option<rpc.Taken> { rpc.Feeds.take(id) }
+    fn want(id: uint.U256) -> Option<rpc.Want> { rpc.Feeds.want(id) }
+    fn give_back(id: uint.U256, from: u64) { rpc.Feeds.give_back(id, from) }
+    fn remove(id: uint.U256) -> bool { rpc.Feeds.remove(id) }
+    fn subscribe(want: rpc.Want) -> uint.U256 fails { jsonrpc.RpcError } {
+        let next = rpc.Feeds.next()
+        let made: std.Result<uint.U256, jsonrpc.RpcError> = std.sync.Shared.with(rooms) { a => a.room.with { mut r => try r.subscribe(seat, number, want, next) } }
+        made?
+    }
+    fn unsubscribe(id: uint.U256) -> bool { std.sync.Shared.with(rooms) { a => a.room.with { mut r => r.unsubscribe(seat, number, id) } } }
+}
+
+/// Answers questions, one after the other, until the tasks around this are cancelled.
+priv fn answer_asks(rooms: std.sync.Shared<Rooms>, waits: std.sync.Shared<Waits>, board: std.sync.Shared<rpc.Board>, limits: rpc.Limits, times: Times, waker: std.sys.Waker)
+    needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, std.sys.Clock } {
+    let from: u64 = 0
+    while !has_ended(rooms) {
+        if !std.sync.Shared.with(rooms, { a => a.asks.acquire_timeout(1, std.time.millis(200)) }) { continue }
+        let .Some(job) = std.sync.Shared.with(rooms, { a => a.room.with { mut r => r.next_job(from) } }) else { continue }
+        from = job.seat + 1
+        let begun = std.sys.Clock.now()
+        let who = rpc.Ticket {
+            place: std.sync.Shared.with(rooms, { a => a.first }) + job.seat, number: job.ask, long_from: begun + times.short_ms * 1_000_000,
+        }
+        std.sync.Shared.with(waits) { w => w.begin(who, begun + times.most_ms * 1_000_000) }
+        std.sync.Shared.with(board) { b => b.begin(who) }
+        let out = provide { Client(waits, board, who, begun, times), Subscriber(rooms, job.seat, job.number) } { rpc.answer(job.text, .Public, limits) }
+        end_job(rooms, board, job, move out, who)
+        waker.wake()
+    }
+}
+
+priv fn end_job(rooms: std.sync.Shared<Rooms>, board: std.sync.Shared<rpc.Board>, job: Job, move out: std.bytes.Bytes, who: rpc.Ticket) {
+    let box: Option<std.bytes.Bytes> = .Some(move out)
+    let (is_sent, has_more, has_new) = std.sync.Shared.with(rooms) { a => a.room.with { mut r =>
+        r.seats[job.seat].is_answered = false
+        let text = std.mem.replace(mut box, .None) ?? std.bytes.Bytes.new()
+        let is_sent = !text.is_empty() && r.put(job.seat, job.number, move text, .Some(who))
+        let has_new = false
+        if r.seats[job.seat].number == job.number {
+            for i in 0..r.seats[job.seat].subscriptions.len() {
+                if !r.seats[job.seat].subscriptions[i].is_on { has_new = true }
+                r.seats[job.seat].subscriptions[i].is_on = true
+            }
+        }
+        (is_sent, !r.seats[job.seat].asked.is_empty(), has_new)
+    } }
+    if !is_sent { std.sync.Shared.with(board) { b => b.close(who) } }
+    std.sync.Shared.with(rooms) { a =>
+        if has_more { a.asks.release(1) }
+        // Something may have happened since.
+        if has_new { a.bell.ring() }
+    }
+}
+
+/// Tells everybody the news, until the tasks around this are cancelled. Each gets a little at a time, so that nobody waits for one who wants much.
+priv fn tell_all(rooms: std.sync.Shared<Rooms>, waits: std.sync.Shared<Waits>, board: std.sync.Shared<rpc.Board>, waker: std.sys.Waker)
+    needs { rpc.Chain, rpc.Feeds, std.sys.Clock } {
+    while !has_ended(rooms) {
+        // Also if it hasn't rung, for whom there was no room before
+        let _ = std.sync.Shared.with(rooms) { a => a.bell.wait(200) }
+        loop {
+            let has_told = false
+            let seen: u64 = 0
+            for seat in 0..MOST_SOCKETS {
+                // All receipts of a full block take 20 ms for each who wants them. Nobody should wait for that who only wants its header, so
+                // whenever there are more news, the short ones come first.
+                let next = rpc.Feeds.next()
+                if next != seen {
+                    seen = next
+                    for other in 0..MOST_SOCKETS { while !has_ended(rooms) && tell_one(rooms, waits, board, other, true) { has_told = true } }
+                    waker.wake()
+                }
+                if has_ended(rooms) { return }
+                if tell_one(rooms, waits, board, seat, false) {
+                    has_told = true
+                    waker.wake()
+                }
+            }
+            if !has_told { break }
+        }
+    }
+}
+
+/// Tells one connection the news of one of its subscriptions. Says whether there were any for it.
+priv fn tell_one(rooms: std.sync.Shared<Rooms>, waits: std.sync.Shared<Waits>, board: std.sync.Shared<rpc.Board>, seat: u64, only_light: bool) -> bool
+    needs { rpc.Chain, rpc.Feeds, std.sys.Clock } {
+    let next = rpc.Feeds.next()
+    let .Some(it) = std.sync.Shared.with(rooms, { a => a.room.with { mut r => r.next_turn(seat, next, only_light) } }) else { return false }
+    let who = rpc.Ticket { place: std.sync.Shared.with(rooms, { a => a.first }) + MOST_SOCKETS + seat, number: it.news }
+    std.sync.Shared.with(board) { b => b.begin(who) }
+    // Nobody stands in a line with news.
+    let times = Times { most_ms: 20_000, short_ms: std.u64.MAX }
+    let begun = std.sys.Clock.now()
+    let failed: Option<str> = .None
+    let texts: Vec<std.bytes.Bytes> = []
+    let to = it.from
+    try { provide { Client(waits, board, who, begun, times) } { to = write_news(it, next, mut texts)? } } catch {
+        // There is no room for long answers now. The same comes again later.
+        jsonrpc.RpcError { code, .. } => if code == -32005 { texts = [] } else { failed = .Some("the news take too long") }
+        rpc.Unavailable { why } => failed = .Some("some news are lost: $why")
+        evm.NotRlp { } => failed = .Some("some news are lost: a block in the database is broken")
+        Gap { } => failed = .Some("some news are lost: they weren't read in time")
+    }
+    let is_sent = std.sync.Shared.with(rooms) { a => a.room.with { mut r =>
+        let is_there = r.end_turn(seat, it, to)
+        if failed is .Some(why) { r.end(seat, it.number, 1013, why) }
+        let is_sent = false
+        if is_there && failed is .None {
+            let many = texts.len()
+            for i in 0..many {
+                let text = std.mem.replace(mut texts[i], std.bytes.Bytes.new())
+                is_sent = r.put(seat, it.number, move text, if i + 1 == many { .Some(who) } else { .None })
+            }
+        }
+        is_sent
+    } }
+    if !is_sent { std.sync.Shared.with(board) { b => b.close(who) } }
+    // If there was no room, this would only ask again and again.
+    to > it.from || failed is .Some(_)
+}
+
+/// Some events aren't there anymore.
+priv struct Gap { }
+
+/// Writes a message for each piece of news, up to a certain length. Gives the number of the next event.
+priv fn write_news(it: Turn, next: u64, mut texts: Vec<std.bytes.Bytes>) -> u64
+    needs { rpc.Chain, rpc.Caller, rpc.Feeds } fails { jsonrpc.RpcError, rpc.Unavailable, evm.NotRlp, Gap } {
+    let to = it.from
+    let bytes: u64 = 0
+    while to < next && bytes < NEWS_AT_ONCE {
+        let events = rpc.Feeds.since(to, std.num.min(next - to, 64)) ?? fail Gap { }
+        for event in events {
+            let ends: Vec<u64> = []
+            let w = std.json.Writer.new()
+            w.begin_array()
+            rpc.show_news(mut w, mut ends, it.want, event)?
+            w.end_array()
+            to += 1
+            if ends.is_empty() { continue }
+            let all = (move w).finish_bytes()
+            let from: u64 = 1
+            for end in ends {
+                let text = std.bytes.Bytes.new()
+                text.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"eth_subscription\",\"params\":{\"subscription\":\"${rpc.quantity(it.id)}\",\"result\":")
+                text.push_bytes(all.view_of()[from..end])
+                text.push_str("}}")
+                bytes += text.len()
+                texts.push(move text)
+                // A comma is between them.
+                from = end + 1
+            }
+            rpc.Caller.holds(bytes)?
+            if bytes >= NEWS_AT_ONCE { break }
+        }
+    }
+    to
+}

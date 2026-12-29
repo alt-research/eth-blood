@@ -17,6 +17,9 @@ pub shareable service Feeds {
     /// It has read those before this one only.
     fn give_back(id: uint.U256, from: u64)
     fn remove(id: uint.U256) -> bool
+    /// Tells whoever asks everything new from now on. Gives the name of that.
+    fn subscribe(_want: Want) -> uint.U256 fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.new(-32601, "notifications not supported") }
+    fn unsubscribe(_id: uint.U256) -> bool { false }
 }
 
 pub struct Taken { pub want: Want, pub from: u64, pub to: u64 }
@@ -25,14 +28,25 @@ pub struct Taken { pub want: Want, pub from: u64, pub to: u64 }
 const MOST_FILTERS: u64 = 1024
 /// How many addresses, topics and hashes all filters together may have. Each takes 32 bytes.
 const MOST_WANTED: u64 = 100_000
+/// How many transactions somebody may name whose receipts he waits for. Geth has the same.
+const MOST_RECEIPTS_OF: u64 = 200
 /// How long nobody has to ask for a filter until it goes. Geth has the same.
 const MOST_IDLE_NS: u64 = 300_000_000_000
+
+/// The name of the one with this number. Nobody can guess those of others: whoever knows one can take its news, or end it.
+pub fn name_of(secret: [u8; 32], number: u64) -> uint.U256 {
+    let bytes = std.slice.to_vec(secret)
+    push_u64(mut bytes, number)
+    let hash = evm.keccak(bytes)
+    uint.U256 { limbs: [hash.limbs[0], hash.limbs[1], 0, 0] }
+}
 
 struct Watch { id: uint.U256, want: Want, next: u64, asked: u64 }
 
 struct Filters { all: Vec<Watch>, made: u64, secret: [u8; 32] }
 
-fn Filters.drop_old(mut f: Filters, now: u64) { f.all.retain { it => now - it.asked < MOST_IDLE_NS } }
+/// `now` can be a little before the last question about one: two tasks look at the clock, and then wait for each other.
+fn Filters.drop_old(mut f: Filters, now: u64) { f.all.retain { it => now < it.asked + MOST_IDLE_NS } }
 
 fn Filters.wanted(f: Filters) -> u64 {
     let sum: u64 = 0
@@ -47,12 +61,8 @@ fn Filters.add(mut f: Filters, want: Want, next: u64, now: u64) -> uint.U256 {
         for i in 0..f.all.len() { if f.all[i].asked < f.all[oldest].asked { oldest = i } }
         let _ = try f.all.swap_remove(oldest)
     }
-    // Nobody can guess the names of others: whoever knows one can take its news, or end it.
     f.made += 1
-    let bytes = std.slice.to_vec(f.secret)
-    push_u64(mut bytes, f.made)
-    let hash = evm.keccak(bytes)
-    let id = uint.U256 { limbs: [hash.limbs[0], hash.limbs[1], 0, 0] }
+    let id = name_of(f.secret, f.made)
     f.all.push(Watch { id, want: want.clone(), next, asked: now })
     id
 }
@@ -66,9 +76,11 @@ fn Filters.take(mut f: Filters, id: uint.U256, to: u64, now: u64) -> Option<Take
     f.drop_old(now)
     let i = f.place(id) ?? return .None
     let from = f.all[i].next
-    f.all[i].asked = now
-    f.all[i].next = to
-    .Some(Taken { want: f.all[i].want.clone(), from, to })
+    // Somebody else may have taken more meanwhile, since `to` is from before that wait as well.
+    let end = std.num.max(from, to)
+    f.all[i].asked = std.num.max(f.all[i].asked, now)
+    f.all[i].next = end
+    .Some(Taken { want: f.all[i].want.clone(), from, to: end })
 }
 
 priv fn drop_filters(move all: std.sync.Shared<std.sync.Mutex<Filters>>) { std.sync.Shared.release_mutex(move all) }
@@ -97,7 +109,7 @@ pub layer Watched(feed: std.sync.Shared<std.sync.Mutex<Feed>>, secret: [u8; 32])
         std.sync.Shared.with_mutex(kept) { mut f =>
             f.drop_old(now)
             match f.place(id) {
-                .Some(i) => { f.all[i].asked = now; .Some(f.all[i].want.clone()) }
+                .Some(i) => { f.all[i].asked = std.num.max(f.all[i].asked, now); .Some(f.all[i].want.clone()) }
                 .None => .None
             }
         }
@@ -166,14 +178,49 @@ priv fn show_changes(mut w: std.json.Writer, id: uint.U256) needs { Chain, Calle
     if at < taken.to { Feeds.give_back(id, at) }
 }
 
-/// Answers the methods for filters, or says that this is none.
+/// Logs from the newest block on
+priv fn read_logs_to_come(v: std.json.Value) -> Want fails { jsonrpc.RpcError } {
+    let query = read_query(v)?
+    if query.hash is .None { query.check_future()? }
+    .Logs { query: move query }
+}
+
+/// `{"transactionHashes": [...]}`, where nothing stands for all of them
+priv fn read_hashes_of(v: std.json.Value) -> Vec<uint.U256> fails { jsonrpc.RpcError } {
+    let out: Vec<uint.U256> = []
+    if member(v, "transactionHashes") is .Some(list) {
+        for i in 0..read_list(list, "transactionHashes", MOST_RECEIPTS_OF)? { out.push(read_word(item(list, i)?, "transaction hash")?) }
+    }
+    out
+}
+
+/// What somebody subscribes to (execution-apis, `eth_subscribe`)
+priv fn read_want(p: Params) -> Want fails { jsonrpc.RpcError } {
+    let kind = p.need(0)?.as_str() ?? fail wrong("the first argument has to be the name of a subscription")
+    match kind {
+        "newHeads" => { p.check(1, 1)?; .Headers }
+        "logs" => {
+            p.check(1, 2)?
+            if p.get(1) is .Some(it) { read_logs_to_come(it)? } else { read_logs_to_come(std.json.Value.Null)? }
+        }
+        "newPendingTransactions" => {
+            p.check(1, 2)?
+            .Transactions { is_whole: if p.get(1) is .Some(it) { read_flag(it, "the second argument")? } else { false } }
+        }
+        "transactionReceipts" => {
+            p.check(1, 2)?
+            .Receipts { of: if p.get(1) is .Some(it) { read_hashes_of(it)? } else { [] } }
+        }
+        _ => fail jsonrpc.RpcError.new(-32601, "no \"${shown(kind)}\" subscription in eth namespace")
+    }
+}
+
+/// Answers the methods for filters and subscriptions, or says that this is none.
 fn answer_filters(mut w: std.json.Writer, method: str, p: Params) -> bool needs { Chain, Caller, Feeds } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
     match method {
         "eth_newFilter" => {
             p.check(1, 1)?
-            let query = read_query(p.need(0)?)?
-            if query.hash is .None { query.check_future()? }
-            w.str(quantity(Feeds.add(.Logs { query: move query })?))
+            w.str(quantity(Feeds.add(read_logs_to_come(p.need(0)?)?)?))
         }
         "eth_newBlockFilter" => {
             p.check(0, 0)?
@@ -196,6 +243,12 @@ fn answer_filters(mut w: std.json.Writer, method: str, p: Params) -> bool needs 
         "eth_uninstallFilter" => {
             p.check(1, 1)?
             w.bool(Feeds.remove(read_amount(p.need(0)?, "filter")?))
+        }
+        "eth_subscribe" => w.str(quantity(Feeds.subscribe(read_want(p)?)?))
+        "eth_unsubscribe" => {
+            p.check(1, 1)?
+            if !Feeds.unsubscribe(read_amount(p.need(0)?, "subscription")?) { fail plain("subscription not found") }
+            w.bool(true)
         }
         _ => return false
     }

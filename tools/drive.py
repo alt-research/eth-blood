@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes] [faults] [filters]
+    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes] [faults] [filters] [sockets]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1. For the part amsterdam it is
@@ -18,6 +18,7 @@ import http.client
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -248,6 +249,7 @@ class Client:
         self.program, self.folder, self.genesis = program, folder, genesis or GENESIS
         # From when on the blocks are of Amsterdam, and the gas limit that they should have then
         self.amsterdam, self.gas_target = json.load(open(self.genesis))["config"].get("amsterdamTime", 2**64), 60_000_000
+        self.is_quiet = True  # Whether no process of the client may end by a fault
         self.start()
 
     def start(self):
@@ -264,6 +266,9 @@ class Client:
             print("        " + line.strip())
             line = self.process.stderr.readline()
         assert "engine on" in line, line
+        # What it says from now on. The process for the public port ends by itself only if it has a fault.
+        self.said = []
+        threading.Thread(target=lambda said, lines: said.extend(lines), args=(self.said, self.process.stderr), daemon=True).start()
         self.key = bytes.fromhex(open(secret).read().strip().removeprefix("0x"))
         # It says so just before the ports are open.
         for port in (engine, public):
@@ -280,6 +285,9 @@ class Client:
     def kill(self):
         self.process.send_signal(signal.SIGKILL)
         self.process.wait()
+        faults = [it.strip() for it in getattr(self, "said", []) if "blood trap" in it or "has ended" in it]
+        if self.is_quiet and faults:
+            check("no process of the client has a fault", False, faults)
 
     def first(self):
         block = self.public("eth_getBlockByNumber", "0x0", False)
@@ -1021,8 +1029,7 @@ def faults(client):
     client.kill()
     client.more = ["--test-faults", "on"]
     client.start()
-    heard = []
-    threading.Thread(target=lambda: heard.extend(client.process.stderr), daemon=True).start()
+    heard, client.is_quiet = client.said, False
     parent, at = client.first()
 
     # A connection that has broken is of no use anymore, so each request gets a new one.
@@ -1180,10 +1187,12 @@ def filters(client):
     check("back again, over two blocks", seen == told_by(client, ["-" + other["blockHash"], "-" + third["blockHash"], "+" + two["blockHash"]], of), seen)
     seen = settled(blocks_, 4)
     check("the blocks that came on all ways", seen == [other["blockHash"], third["blockHash"], two["blockHash"]], seen)
-    check("a transaction isn't told again after its block goes", ask("eth_getTransactionByHash", hashes[0])["blockHash"] == two["blockHash"])
+    changes(waiting)
     client.choose(one["blockHash"])
     seen = settled(all_logs, 3)
     check("the head goes back", seen == told_by(client, ["-" + two["blockHash"]], of), seen)
+    seen = settled(waiting, 3)
+    check("transactions whose block has gone wait again, and are told again", sorted(seen[:3]) == sorted(hashes), (seen, hashes))
     client.choose(third["blockHash"])
     # What a filter is about, from the past
     check("all logs of a filter from block 3 on", ask("eth_getFilterLogs", late) == of[third["blockHash"]])
@@ -1232,8 +1241,248 @@ def filters(client):
     client.start()
     check("after a restart no filter is there", client.public.full("eth_getFilterChanges", survivor)["error"]["message"] == "filter not found")
 
+def sockets(client):
+    """The port for WebSockets: subscriptions over branches, callers who don't read, and callers who send nonsense."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from websocket import Refused, Socket, frame
 
-PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes, faults, filters)}
+    client.kill()
+    number = free_port()
+    client.more = ["--ws-port", str(number), "--ws-origins", "http://localhost,https://dapp.org", "--test-faults", "on"]
+    client.start()
+    ask = client.public
+    first, at = client.first()
+
+    def refused(**more):
+        try:
+            Socket(number, **more).close()
+            return "it is open"
+        except Refused as why:
+            return str(why).split(" ")[1]
+        except OSError:
+            return "closed"
+
+    until = time.time() + 10
+    while refused() != "it is open" and time.time() < until:
+        time.sleep(0.02)
+    check("pages of other origins stay outside", [refused(origin=x) for x in ("http://evil.com", "null", "https://localhost", "http://dapp.org")] == ["403"] * 4)
+    check("those that are named, and programs, don't", [refused(origin=x) for x in ("http://localhost:3000", "https://dapp.org", None)] == ["it is open"] * 3)
+    check("another host", refused(host="evil.com") == "403")
+    plain = [raw(number, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"), raw(number, b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")]
+    check("requests without a WebSocket", plain == [400, 405], plain)
+    ws = Socket(number)
+    check("usual questions", ws("eth_blockNumber") == "0x0" and ws("eth_getBlockByNumber", "0x0", True)["hash"] == first and ws.full("eth_nothing")["error"]["code"] == -32601)
+    ws.send([{"jsonrpc": "2.0", "id": i, "method": "eth_chainId", "params": []} for i in range(3)])
+    check("a batch", [it["id"] for it in ws.message()] == [0, 1, 2])
+    ws.sock.sendall(frame(b"{nonsense"))
+    check("no JSON", ws.message()["error"]["code"] == -32700)
+    check("HTTP has no subscriptions", ask.full("eth_subscribe", "newHeads")["error"]["code"] == -32601)
+    wrong = [ws.full("eth_subscribe", *x)["error"]["code"] for x in (["nothing"], [], ["logs", {"address": "0x1"}], ["newHeads", 1, 2], ["logs", {"fromBlock": "0x5", "toBlock": "0x4"}])]
+    check("wrong subscriptions", wrong == [-32601, -32602, -32602, -32602, -32602], wrong)
+
+    ask("eth_sendRawTransaction", transaction(0, b"", data=CREATE_TELLER, gas=300_000))
+    one = client.make(first, at + 12)["executionPayload"]
+    teller = ask("eth_getTransactionReceipt", ask("eth_getBlockByNumber", "0x1", False)["transactions"][0])["contractAddress"]
+    word = lambda n: "0x%064x" % n
+    call = lambda nonce, topic: transaction(nonce, bytes.fromhex(teller[2:]), data=bytes.fromhex(word(topic)[2:]))
+    time.sleep(0.2)
+    names = [ws("eth_subscribe", *x) for x in (["newHeads"], ["logs", {"address": teller}], ["logs", {"topics": [word(8)]}], ["newPendingTransactions"], ["newPendingTransactions", True], ["transactionReceipts"])]
+    heads, logs, eights, hashes, whole, receipts = names
+    check("no two subscriptions have the same name", len(set(names)) == 6)
+
+    def news(count):
+        out = {name: [] for name in names}
+        for name, it in ws.settled(count):
+            out[name].append(it)
+        return out
+
+    sent = [ask("eth_sendRawTransaction", call(1, 7)), ask("eth_sendRawTransaction", call(2, 8))]
+    seen = news(4)
+    check("new transactions, by hash and whole", seen[hashes] == sent and [it["hash"] for it in seen[whole]] == sent and seen[heads] == [], seen)
+    begun = time.time()
+    two = client.make(one["blockHash"], at + 24)["executionPayload"]
+    seen = news(5)
+    of = {two["blockHash"]: ask("eth_getLogs", {"blockHash": two["blockHash"]})}
+    header = ask("eth_getBlockByHash", two["blockHash"], False)
+    for name in ("transactions", "uncles", "withdrawals", "size"):
+        header.pop(name)
+    shown = seen[heads][0]
+    check("a new head, as its block has it", len(seen[heads]) == 1 and {k: v for k, v in shown.items() if k in header} == header, shown)
+    check("its logs, and those with one topic", seen[logs] == of[two["blockHash"]] and seen[eights] == seen[logs][1:] and len(seen[logs]) == 2, seen[logs])
+    check("its receipts", seen[receipts] == [ask("eth_getBlockReceipts", two["blockHash"])])
+    other = client.build(one["blockHash"], at + 25)["executionPayload"]
+    third = client.build(other["blockHash"], at + 36)["executionPayload"]
+    client.choose(third["blockHash"])
+    of[other["blockHash"]] = ask("eth_getLogs", {"blockHash": other["blockHash"]})
+    seen = news(13)
+    check("another branch: all its heads, the logs that go and come, and the transactions that waited again meanwhile", [it["hash"] for it in seen[heads]] == [other["blockHash"], third["blockHash"]]
+          and seen[logs] == told_by(client, ["-" + two["blockHash"], "+" + other["blockHash"]], of) and seen[hashes] == sent,
+          [[it["hash"][:8] for it in seen[heads]], [(it["blockHash"][:8], it["removed"]) for it in seen[logs]], seen[hashes], other["blockHash"][:8], third["blockHash"][:8]])
+    check("a subscription ends once", ws("eth_unsubscribe", logs) is True and ws.full("eth_unsubscribe", logs)["error"]["message"] == "subscription not found")
+    stranger = Socket(number)
+    check("nobody else can end one", "error" in stranger.full("eth_unsubscribe", heads))
+    parent = client.make(third["blockHash"], at + 48)["executionPayload"]["blockHash"]
+    seen = news(2)
+    check("after that nothing comes for it", seen[logs] == [] and len(seen[heads]) == 1, seen)
+    # Frames
+    for what, data, code in (
+        ("a frame without a mask", frame(b"{}", masked=False), 1002),
+        ("a frame that promises 2^62 bytes", b"\x81\xff" + (1 << 62).to_bytes(8, "big"), 1009),
+        ("a message of many frames that gets too long", frame(b"[" * 3_000_000, last=False) + frame(b"[" * 3_000_000, 0), 1009),
+        ("a frame that goes on with nothing", frame(b"{}", 0), 1002),
+        ("a text that isn't UTF-8", frame(b"\xff\xfe"), 1002),
+        ("an unknown kind", frame(b"", 3), 1002),
+    ):
+        it = Socket(number)
+        try:
+            it.sock.sendall(data)
+            seen = it.message(), it.closed
+        except (ConnectionError, OSError) as why:
+            seen = repr(why)
+        check(what, seen[0] is None and seen[1] and seen[1][0] == code, seen)
+        it.close()
+    it = Socket(number)
+    data = json.dumps({"jsonrpc": "2.0", "id": 5, "method": "eth_chainId", "params": []}).encode()
+    for i, byte in enumerate(data):
+        for piece in frame(bytes([byte]), 0 if i else 1, i + 1 == len(data)):
+            it.sock.sendall(bytes([piece]))
+        if i % 10 == 0:
+            it.sock.sendall(frame(b"x", 9))
+    check("a message in frames of one byte, which come byte by byte, with pings between them", it.message()["result"] == hex(CHAIN))
+    it.sock.sendall(frame((1000).to_bytes(2, "big"), 8))
+    check("goodbye", it.message() is None and it.closed[0] == 1000)
+    # One who only sends pings and never reads
+    flood = Socket(number, small=4096)
+    flood.sock.settimeout(1)
+    try:
+        for _ in range(200):
+            flood.sock.sendall(frame(b"y" * 125, 9) * 1000)
+    except OSError:
+        pass
+    begun = time.time()
+    check("a flood of pings holds up nobody", ws("eth_blockNumber") and time.time() - begun < 1)
+    # Readers that never read, beside others who do. The first one would be one of them.
+    ws.close()
+    ws = Socket(number)
+    lazy = []
+    for _ in range(20):
+        it = Socket(number, small=4096)
+        for kind in (["newHeads"], ["logs", {"address": teller}], ["transactionReceipts"], ["newPendingTransactions", True]) * 8:
+            it("eth_subscribe", *kind)
+        lazy.append(it)
+    busy = [Socket(number) for _ in range(40)]
+    for it in busy:
+        it.heads = it("eth_subscribe", "newHeads")
+        it.logs = it("eth_subscribe", "logs", {"address": teller})
+    before, made, waits, nonce, late = memory_of(client), [], [], 3, {}
+
+    def read(it):
+        got = it.settled(440, 300, 0.01)
+        late[it] = [x["hash"] for name, x in got if name == it.heads] == made, sum(name == it.logs for name, _ in got)
+
+    readers = [threading.Thread(target=read, args=(it,)) for it in busy]
+    for it in readers:
+        it.start()
+    begun_lazy = time.time()
+    for i in range(40):
+        for _ in range(10):
+            ask("eth_sendRawTransaction", transaction(nonce, bytes.fromhex(teller[2:]), data=bytes(20_000), gas=2_000_000))
+            nonce += 1
+        built = client.build(parent, at + 60 + 12 * i)
+        parent = built["executionPayload"]["blockHash"]
+        begun = time.time()
+        client.choose(parent)
+        waits.append(time.time() - begun)
+        made.append(parent)
+        assert len(built["executionPayload"]["transactions"]) == 10
+    for it in readers:
+        it.join()
+    late = list(late.values())
+    after = memory_of(client)
+    check("forty who read get all of 40 blocks and 400 logs beside twenty who never do", all(x == (True, 400) for x in late), late[:3])
+    print("        choosing a head took %d ms at most, and memory went from %d to %d MB" % (max(waits) * 1000, before, after))
+    check("those who never read take little memory", after - before < 400, (before, after))
+    # The places. Those who take nothing for 30 s lose theirs.
+    time.sleep(max(0, begun_lazy + 40 - time.time()))
+    more = []
+    try:
+        for _ in range(200):
+            more.append(Socket(number, timeout=5))
+    except (Refused, OSError):
+        pass
+    check("there are 96 places, and who never reads loses his", len(more) + len(busy) + 3 == 96, len(more))
+    check("and HTTP has its own", ask("eth_blockNumber") == hex(4 + 40))
+    for it in [*more, *lazy, *busy, flood, stranger]:
+        it.close()
+    time.sleep(0.6)
+    check("they are free again", refused() == "it is open")
+    # Thousands who come and go, some in the middle of a question
+    begun = time.time()
+    for i in range(3000):
+        it = socket.create_connection(("127.0.0.1", number), timeout=5)
+        try:
+            if i % 3:
+                it.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgr"[: i % 40])
+        except OSError:
+            pass  # All places were taken.
+        it.close()
+    for _ in range(300):
+        try:
+            it = Socket(number, timeout=5)
+            it.send({"jsonrpc": "2.0", "id": 1, "method": "debug_traceBlockByNumber", "params": [hex(30)]})
+            it.close()
+        except (Refused, OSError):
+            pass
+    check("thousands who come and go", ws("eth_blockNumber") == hex(44), time.time() - begun)
+    room = 0
+    until = time.time() + 5
+    while room != 95 and time.time() < until:
+        more = []
+        try:
+            while True:
+                more.append(Socket(number, timeout=5))
+        except (Refused, OSError):
+            room = len(more)
+        for it in more:
+            it.close()
+        time.sleep(0.3)
+    check("and leave no place taken", room == 95, room)
+    # The answers of one caller come in their order, and one at a time
+    for i in range(100):
+        ws.send({"jsonrpc": "2.0", "id": 1000 + i, "method": "eth_getBlockByNumber", "params": [hex(1 + i % 40), True]})
+    seen = []
+    while len(seen) < 100:
+        it = ws.message()
+        seen += [it["id"]] if "id" in it else []
+    check("a hundred questions at once get their answers in order", seen == list(range(1000, 1100)))
+    # A fault
+    client.is_quiet = False
+    ws.send({"jsonrpc": "2.0", "id": 1, "method": "test_fault", "params": ["0x0"]})
+    try:
+        while ws.message():
+            pass
+        ended = ws.closed is None
+    except (ConnectionError, OSError):
+        ended = True
+    until = time.time() + 10
+    while refused() != "it is open" and time.time() < until:
+        time.sleep(0.01)
+    check("after a fault the port is open again, and the client went on", ended and client.process.poll() is None and refused() == "it is open")
+    client.kill()
+
+
+def memory_of(client):
+    """What the client and its other process have in memory, in MB, or 0 where the system doesn't say"""
+    total = 0
+    for pid in (client.process.pid, *children(client.process.pid)):
+        try:
+            total += int(re.search(r"VmRSS:\s+(\d+)", open("/proc/%d/status" % pid).read())[1]) // 1024
+        except OSError:
+            pass
+    return total
+
+
+PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes, faults, filters, sockets)}
 
 
 def main():

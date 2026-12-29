@@ -209,9 +209,9 @@ def transaction(dice, key, nonce, tried):
 
 
 class Geth:
-    def __init__(self, genesis_file, folder, name, gas_cap=WORK):
+    def __init__(self, genesis_file, folder, name, gas_cap=WORK, sockets=False):
         self.name, self.folder = name, folder
-        engine, public = drive.free_port(), drive.free_port()
+        engine, public, self.sockets = drive.free_port(), drive.free_port(), drive.free_port() if sockets else 0
         self.key = b"\x42" * 32
         os.makedirs(folder)
         with open(folder + "/jwt.hex", "w") as f:
@@ -222,7 +222,9 @@ class Geth:
         subprocess.run(["docker", "run", "--rm", *me, IMAGE, "init", "--datadir", "/data/geth", "--state.scheme", "hash", "/data/genesis.json"], check=True, capture_output=True)
         subprocess.run(["docker", "network", "create", name], check=True, capture_output=True)
         command = ["docker", "run", "-d", "--rm", "--name", name, "--network", name, "--cpus", "4", *me]
+        command += ["-p", "127.0.0.1:%d:8546" % self.sockets] if sockets else []
         command += ["-p", "127.0.0.1:%d:8551" % engine, "-p", "127.0.0.1:%d:8545" % public, IMAGE, "--datadir", "/data/geth"]
+        command += ["--ws", "--ws.addr", "0.0.0.0", "--ws.api", "eth"] if sockets else []
         command += ["--networkid", str(CHAIN), "--nodiscover", "--maxpeers", "0", "--nat", "none", "--syncmode", "full", "--gcmode", "archive"]
         command += ["--state.scheme", "hash", "--http", "--http.addr", "0.0.0.0", "--http.vhosts", "*", "--http.api", "eth,debug,net,web3,txpool"]
         command += ["--authrpc.addr", "0.0.0.0", "--authrpc.vhosts", "*", "--authrpc.jwtsecret", "/data/jwt.hex", "--rpc.txfeecap", "0", "--rpc.gascap", str(gas_cap)]

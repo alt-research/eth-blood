@@ -14,7 +14,7 @@ priv fn door_of(folder: str) -> str needs { std.sys.Process } {
 priv fn public_program(s: Settings, path: str) -> apart.Program needs { std.sys.Process } fails { std.sys.IoError } {
     // What runs now, also if somebody has put another file in its place
     let own = if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path()? }
-    apart.Program { path: move own, args: [APART, path.clone(), "${s.address}", "${s.port}", "${s.has_faults}"] }
+    apart.Program { path: move own, args: [APART, path.clone(), "${s.address}", "${s.port}", "${s.has_faults}", "${s.socket_port}", s.origins.clone()] }
 }
 
 /// How often and how long to try for the port, which the process before may still have
@@ -35,7 +35,7 @@ priv fn listen_at(address: u32, number: u16) -> std.os.Fd needs { std.sys.Net, s
 /// Answers at the public port until the client is gone.
 fn answer_apart(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, evm.Curves } fails { NoStart } {
-    if args.len() != 5 { fail NoStart { why: USAGE } }
+    if args.len() != 7 { fail NoStart { why: USAGE } }
     let lines = apart.Lines.new(args[1]) ?? fail NoStart { why: "there is no client at ${args[1]}" }
     defer apart.Lines.close(move lines)
     let network = apart.network_of(lines) ?? fail NoStart { why: "there is no client at ${args[1]}" }
@@ -50,10 +50,13 @@ fn answer_apart(args: Vec<str>)
     let port = rpc_server.Port.public(number_of("the port", args[3], 65535)?.to_u16())
     port.address = number_of("the address", args[2], 0xffff_ffff)?.to_u32()
     port.limits.has_faults = args[4] == "true"
-    let board = std.sync.Shared.new(rpc.Board.new(rpc_server.MOST_CONNECTIONS))
+    let socket_port = number_of("the port for WebSockets", args[5], 65535)?.to_u16()
+    let board = std.sync.Shared.new(rpc.Board.new(rpc_server.MOST_CONNECTIONS + rpc_server.SOCKET_PLACES))
     defer std.sync.Shared.release(move board)
     // The client has a board too, and its own port has the first places there.
     port.first = rpc_server.MOST_CONNECTIONS - port.connections
+    let rooms = std.sync.Shared.new(rpc_server.Rooms.new(rpc_server.MOST_CONNECTIONS, secret))
+    defer rpc_server.Rooms.close(move rooms)
     let latest = apart.Latest.new()
     defer apart.Latest.close(move latest)
     provide { apart.Far(lines, network, board, map_secret), apart.FarViews(lines, map_secret), rpc.Desk.Live } {
@@ -61,7 +64,10 @@ fn answer_apart(args: Vec<str>)
         defer std.sync.Shared.release_mutex(move feed)
         provide { live.NodeRunner(live.Basis { network: network.clone(), secret }, board), rpc.Watched(feed, secret) } {
             try {
-                let _ = all { apart.follow(lines, board, latest)?, apart.keep_feed(latest, feed), answer_public(lines, port, board)? }
+                let _ = all {
+                    apart.follow(lines, board, latest)?, keep_feed(latest, feed, rooms),
+                    answer_public(lines, port, rpc_server.SocketPort { number: socket_port, origins: origins_in(args[6]), limits: port.limits }, rooms, board)?,
+                }
             } catch {
                 apart.Lost { } => {}
                 NoStart { why } => fail NoStart { why }
@@ -71,11 +77,31 @@ fn answer_apart(args: Vec<str>)
     }
 }
 
-priv fn answer_public(lines: std.sync.Shared<apart.Lines>, port: rpc_server.Port, board: std.sync.Shared<rpc.Board>)
-    needs { rpc.Chain, rpc.Runner, rpc.Desk, rpc.Feeds, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks }
+/// Keeps the feed at what the client has said last, and rings for those who are told.
+priv fn keep_feed(latest: std.sync.Shared<apart.Latest>, feed: std.sync.Shared<std.sync.Mutex<rpc.Feed>>, rooms: std.sync.Shared<rpc_server.Rooms>) needs { rpc.Chain } {
+    while !std.tasks.scope_cancelled() {
+        let head = apart.next_head(latest) ?? continue
+        rpc.catch_up(feed, head)
+        std.sync.Shared.with(rooms) { r => r.ring() }
+    }
+}
+
+/// Opens the ports and then says so. Port 0 for WebSockets means that there is none.
+priv fn answer_public(
+    lines: std.sync.Shared<apart.Lines>, port: rpc_server.Port, sockets: rpc_server.SocketPort, rooms: std.sync.Shared<rpc_server.Rooms>, board: std.sync.Shared<rpc.Board>,
+) needs { rpc.Chain, rpc.Runner, rpc.Desk, rpc.Feeds, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks }
     fails { NoStart, std.sys.IoError, http.RouteConflict } {
     let listener = listen_at(port.address, port.number)?
     defer std.sys.Net.close_quiet(move listener)
+    if sockets.number == 0 {
+        apart.tell_ready(lines)
+        return rpc_server.serve_on(listener, port, board)?
+    }
+    let other = listen_at(port.address, sockets.number)?
+    defer std.sys.Net.close_quiet(move other)
     apart.tell_ready(lines)
-    rpc_server.serve_on(listener, port, board)?
+    let _ = all { rpc_server.serve_on(listener, port, board)?, rpc_server.serve_sockets(other, sockets, rooms, board)? }
 }
+
+/// The list as an argument has it, with commas
+fn origins_in(text: str) -> Vec<str> { [it.trim().clone() for it in text.split(",") if !it.trim().is_empty()] }

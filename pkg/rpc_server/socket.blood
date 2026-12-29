@@ -1,0 +1,355 @@
+/// The sockets of the port for WebSockets. One task has all of them and never waits for one: it reads what has come, puts frames together, and
+/// sends what others have written (`rooms.blood`).
+namespace rpc_server
+
+/// The port for WebSockets
+pub struct SocketPort {
+    pub number: u16
+    /// Which pages in a browser may open one (`may_open`)
+    pub origins: Vec<str>
+    pub limits: rpc.Limits = rpc.Limits { }
+    pub times: Times = Times { }
+    pub waits: SocketTimes = SocketTimes { }
+}
+
+/// How long a caller may take, in milliseconds
+@derive(Copy)
+pub struct SocketTimes {
+    /// To say that he wants a WebSocket
+    pub opening: u64 = 10_000
+    /// For a whole message, from its first byte on
+    pub message: u64 = 60_000
+    /// Until he takes another byte of what is sent, and all of one long answer
+    pub stuck: u64 = 30_000
+    pub sending: u64 = 120_000
+    /// Whoever says nothing for so long is asked whether he is still there, and is gone after that much more.
+    pub quiet: u64 = 30_000
+    pub silent: u64 = 90_000
+    /// To say goodbye
+    pub leaving: u64 = 2_000
+}
+
+/// All bytes together that have come and that nobody has read yet
+const MOST_ARRIVING: u64 = 0x800_0000
+/// How much one read gives, and how many of them one caller has before the next one gets his turn
+const READ_AT_ONCE: u64 = 0x1_0000
+const READS_IN_TURN: u64 = 16
+/// How many new callers come in before the others get their turn
+const ACCEPTED_IN_TURN: u64 = 32
+/// How often somebody looks at the time
+const TICK_MS: u64 = 250
+
+const LISTENER: u64 = 0
+const WAKER: u64 = std.u64.MAX
+
+/// One connection
+priv struct Conn {
+    fd: i32
+    seat: u64
+    number: u64
+    watched: std.sys.Interest
+    /// What has come and isn't read yet
+    into: std.bytes.Bytes
+    scanned: u64
+    is_open: bool
+    pieces: Pieces
+    /// What is to be sent, and how much of the first of them has been
+    out: Vec<Piece>
+    sent: u64
+    /// Nothing more is read, and the connection ends once all is sent.
+    is_leaving: bool
+    is_gone: bool
+    // Since when, in milliseconds: the connection is there, something has come, a message isn't whole (or 0), the first piece is being sent,
+    // a byte has gone out, it is leaving
+    begun: u64
+    heard: u64
+    message: u64
+    sending: u64
+    moved: u64
+    left: u64
+    is_asked: bool
+}
+
+priv struct Desk { poll: std.sys.Poller, conns: Vec<Conn>, events: Vec<std.sys.PollEvent> }
+
+priv fn with_socket<R>(raw: i32, use: (std.os.Fd) -> R) -> R {
+    let fd = std.os.from_raw(raw)
+    let out = use(fd)
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+priv fn close_socket(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 + 1 }
+
+/// Serves WebSockets until the tasks around this are cancelled. `Rooms.ring` says that there are news.
+pub fn serve_sockets(listener: std.os.Fd, port: SocketPort, rooms: std.sync.Shared<Rooms>, board: std.sync.Shared<rpc.Board>)
+    needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let places = std.num.clamp(std.tasks.Tasks.width() / 8, 1, 2)
+    let waits = std.sync.Shared.new(Waits.new(std.sync.Shared.with(rooms, { a => a.first }), SOCKET_PLACES, places, MOST_LONG))
+    defer std.sync.Shared.release(move waits)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let d = Desk { poll: std.sys.Poll.open()?, conns: [], events: Vec.with_capacity(64) }
+    defer { let _ = try std.sys.Poll.close(mut d.poll) }
+    std.sys.Poll.register(mut d.poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let waker = std.sys.Poller.waker(mut d.poll, std.sys.Token { raw: WAKER })?
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..ANSWERING {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { answer_asks(rooms, waits, board, port.limits, port.times, waker) }
+            tasks.push_linear(move task)
+        }
+        let teller: std.tasks.Task<(), std.tasks.NoError> = fork { tell_all(rooms, waits, board, waker) }
+        tasks.push_linear(move teller)
+        d.go_round(listener, port, rooms, waits, board)
+        std.sync.Shared.with(rooms) { a => a.is_over.store(true, .Release) }
+        for task in move tasks { std.tasks.Task.join_ok(move task) }
+    }
+    waker.release()
+}
+
+priv fn Desk.go_round(mut d: Desk, listener: std.os.Fd, port: SocketPort, rooms: std.sync.Shared<Rooms>, waits: std.sync.Shared<Waits>, board: std.sync.Shared<rpc.Board>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let looked = now_ms()
+    while !std.tasks.scope_cancelled() {
+        d.events.clear()
+        let _ = std.sys.Poll.wait(mut d.poll, mut d.events, .Some(TICK_MS * 1_000_000)) ?? 0
+        let now = now_ms()
+        for k in 0..d.events.len() {
+            let e = d.events[k]
+            if e.token.raw == LISTENER { d.accept(listener, rooms, now) } else if e.token.raw != WAKER {
+                for i in 0..d.conns.len() {
+                    if d.conns[i].number == e.token.raw && (e.readable || e.hangup || e.error) { d.read(i, port, rooms, board, now, e.hangup || e.error) }
+                }
+            }
+        }
+        for i in 0..d.conns.len() { d.send(i, rooms, board, now) }
+        if now - looked >= TICK_MS {
+            looked = now
+            for i in 0..d.conns.len() { d.conns[i].look_at_time(port.waits, now) }
+            std.sync.Shared.with(waits) { w => std.sync.Shared.with(board) { b => w.end_late(b, std.sys.Clock.now()) } }
+        }
+        let i: u64 = 0
+        while i < d.conns.len() { if d.conns[i].is_gone { d.drop(i, rooms, board) } else { i += 1 } }
+    }
+    while !d.conns.is_empty() { d.drop(0, rooms, board) }
+}
+
+priv fn Desk.accept(mut d: Desk, listener: std.os.Fd, rooms: std.sync.Shared<Rooms>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..ACCEPTED_IN_TURN {
+        let raw = try { std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => return }
+        let place = std.sync.Shared.with(rooms) { a => a.room.with { mut r => r.enter() } }
+        let .Some((seat, number)) = place else {
+            // All places are taken.
+            close_socket(raw)
+            continue
+        }
+        let watched = std.sys.Interest.of(.Readable)
+        let is_watched = try { std.sys.Poll.register(mut d.poll, raw, std.sys.Token { raw: number }, watched)?; true } catch { std.sys.IoError { .. } => false }
+        d.conns.push(Conn {
+            fd: raw, seat, number, watched, into: std.bytes.Bytes.new(), scanned: 0, is_open: false, pieces: Pieces.new(), out: [], sent: 0, is_leaving: false,
+            is_gone: !is_watched, begun: now, heard: now, message: 0, sending: 0, moved: 0, left: 0, is_asked: false,
+        })
+    }
+}
+
+/// Closes a connection, and frees its place.
+priv fn Desk.drop(mut d: Desk, i: u64, rooms: std.sync.Shared<Rooms>, board: std.sync.Shared<rpc.Board>) needs { std.sys.Net, std.sys.Poll } {
+    let (fd, seat) = (d.conns[i].fd, d.conns[i].seat)
+    let _ = try d.conns.swap_remove(i)
+    let _ = try std.sys.Poll.deregister(mut d.poll, fd)
+    close_socket(fd)
+    let (ask, news) = std.sync.Shared.with(rooms) { a => a.room.with { mut r => r.leave(seat) } }
+    let first = std.sync.Shared.with(rooms) { a => a.first }
+    std.sync.Shared.with(board) { b =>
+        b.close(rpc.Ticket { place: first + seat, number: ask })
+        b.close(rpc.Ticket { place: first + MOST_SOCKETS + seat, number: news })
+    }
+}
+
+/// The bytes of all connections that wait here
+priv fn Desk.arriving(d: Desk, rooms: std.sync.Shared<Rooms>) -> u64 {
+    let sum = std.sync.Shared.with(rooms) { a => a.room.with { mut r => r.asked_bytes() } }
+    for it in d.conns { sum += it.into.len() + it.pieces.all.len() }
+    sum
+}
+
+priv fn Desk.read(mut d: Desk, i: u64, port: SocketPort, rooms: std.sync.Shared<Rooms>, board: std.sync.Shared<rpc.Board>, now: u64, has_ended: bool) needs { std.sys.Net } {
+    for _ in 0..READS_IN_TURN {
+        if d.conns[i].is_gone { return }
+        let seat = d.conns[i].seat
+        let is_full = !std.sync.Shared.with(rooms, { a => a.room.with { mut r => r.wants_more(seat) } })
+        if d.conns[i].is_leaving || is_full {
+            // The other side is gone, and what it has left there doesn't matter.
+            if has_ended { d.conns[i].is_gone = true }
+            return
+        }
+        let got = read_some(d.conns[i].fd, mut d.conns[i].into) ?? return
+        if got == 0 {
+            d.conns[i].is_gone = true
+            return
+        }
+        d.conns[i].heard = now
+        d.conns[i].is_asked = false
+        d.conns[i].take_in(port, rooms, now)
+        if d.conns[i].into.len() + d.conns[i].pieces.all.len() > READ_AT_ONCE && d.arriving(rooms) > MOST_ARRIVING {
+            d.conns[i].say_goodbye(1013, "too many long messages are on their way, try again later", now)
+        }
+    }
+}
+
+/// How many bytes have come, 0 if the connection has ended, or nothing if there are none now
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    with_socket(fd) { it => try { .Some(std.sys.Net.recv_upto(it, mut into, READ_AT_ONCE)?) } catch { why => if why.kind is .WouldBlock { .None } else { .Some(0) } } }
+}
+
+/// Goes through what has come.
+priv fn Conn.take_in(mut c: Conn, port: SocketPort, rooms: std.sync.Shared<Rooms>, now: u64) {
+    if !c.is_open {
+        let .Some(it) = read_opening(c.into.view_of(), mut c.scanned, port.origins) else { return }
+        c.is_open = it.is_open
+        c.push(it.answer.clone(), now)
+        if !it.is_open {
+            c.leave(now)
+            return
+        }
+        c.used(it.used)
+    }
+    let at: u64 = 0
+    while !c.is_leaving {
+        let used: u64 = 0
+        let came = c.pieces.next(c.into.view_of()[at..], port.limits.body, mut used)
+        at += used
+        match came {
+            .Nothing => if used == 0 { break }
+            .Message { text } => {
+                c.message = 0
+                let seat = c.seat
+                std.sync.Shared.with(rooms) { a =>
+                    a.room.with { mut r => r.ask(seat, text.clone()) }
+                    a.asks.release(1)
+                }
+            }
+            // Only the last one of many needs an answer (RFC 6455, 5.5.3), so whoever sends pings and reads nothing costs nothing.
+            .Ping { data } => if c.out.len() < 4 { c.push(http.ws_encode_frame(true, http.WS_OPCODE_PONG, data, .None), now) }
+            .Pong => {}
+            .Close => c.say_goodbye(1000, "", now)
+            .Wrong { code, why } => c.say_goodbye(code, why, now)
+        }
+    }
+    // Whoever leaves has nothing more to be read.
+    if c.is_leaving { return }
+    c.used(at)
+    if c.into.is_empty() && !c.pieces.has_begun { c.message = 0 } else if c.message == 0 { c.message = now }
+}
+
+/// Forgets what has been read.
+priv fn Conn.used(mut c: Conn, count: u64) {
+    if count == 0 { return }
+    let rest = std.slice.to_vec(c.into.view_of()[count..])
+    if c.into.len() > 4 * READ_AT_ONCE { c.into = std.bytes.Bytes.new() } else { c.into.clear() }
+    c.into.push_bytes(rest)
+}
+
+priv fn Conn.push(mut c: Conn, move bytes: std.bytes.Bytes, now: u64) {
+    if c.out.is_empty() { c.start_sending(now) }
+    c.out.push(Piece { bytes: move bytes, whose: .None })
+}
+
+priv fn Conn.start_sending(mut c: Conn, now: u64) {
+    c.sending = now
+    c.moved = now
+}
+
+priv fn Conn.leave(mut c: Conn, now: u64) {
+    c.is_leaving = true
+    c.left = now
+    c.into = std.bytes.Bytes.new()
+    c.pieces = Pieces.new()
+}
+
+priv fn Conn.say_goodbye(mut c: Conn, code: u16, why: str, now: u64) {
+    if c.is_leaving { return }
+    c.push(last_words(code, why), now)
+    c.leave(now)
+}
+
+/// Sends what the socket takes, and says what it waits for next.
+priv fn Desk.send(mut d: Desk, i: u64, rooms: std.sync.Shared<Rooms>, board: std.sync.Shared<rpc.Board>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if d.conns[i].is_gone { return }
+    let seat = d.conns[i].seat
+    let (more, ends, wants_more) = std.sync.Shared.with(rooms) { a => a.room.with { mut r => (r.take_out(seat), r.take_end(seat), r.wants_more(seat)) } }
+    if d.conns[i].out.is_empty() && !more.is_empty() { d.conns[i].start_sending(now) }
+    if !d.conns[i].is_leaving { d.conns[i].out.append_move(move more) }
+    if ends is .Some(bytes) && !d.conns[i].is_leaving {
+        d.conns[i].push(bytes.clone(), now)
+        d.conns[i].leave(now)
+    }
+    d.conns[i].send_out(rooms, board, now)
+    if d.conns[i].is_leaving && d.conns[i].out.is_empty() { d.conns[i].is_gone = true }
+    if d.conns[i].is_gone { return }
+    let want = std.sys.Interest.empty()
+    if wants_more && !d.conns[i].is_leaving { want = want.with(.Readable) }
+    if !d.conns[i].out.is_empty() { want = want.with(.Writable) }
+    if want != d.conns[i].watched {
+        let (fd, token, before) = (d.conns[i].fd, std.sys.Token { raw: d.conns[i].number }, d.conns[i].watched)
+        let is_done = try {
+            if want.is_empty() { std.sys.Poll.deregister(mut d.poll, fd)? } else if before.is_empty() { std.sys.Poll.register(mut d.poll, fd, token, want)? } else {
+                std.sys.Poll.modify(mut d.poll, fd, token, want)?
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if is_done { d.conns[i].watched = want } else { d.conns[i].is_gone = true }
+    }
+}
+
+priv fn Conn.send_out(mut c: Conn, rooms: std.sync.Shared<Rooms>, board: std.sync.Shared<rpc.Board>, now: u64) needs { std.sys.Net } {
+    let done: u64 = 0
+    while done < c.out.len() {
+        let from = c.sent
+        let got: Option<u64> = with_socket(c.fd) { it =>
+            try { .Some(std.sys.Net.send_from(it, c.out[done].bytes, from)?) } catch { why => if why.kind is .WouldBlock { .Some(0) } else { .None } }
+        }
+        let .Some(count) = got else {
+            c.is_gone = true
+            break
+        }
+        if count == 0 && c.sent < c.out[done].bytes.len() { break }
+        c.sent += count
+        c.moved = now
+        let seat = c.seat
+        std.sync.Shared.with(rooms) { a =>
+            if a.room.with({ mut r => r.sent(seat, count) }) {
+                a.asks.release(1)
+                a.bell.ring()
+            }
+        }
+        if c.sent < c.out[done].bytes.len() { continue }
+        if c.out[done].whose is .Some(who) { std.sync.Shared.with(board) { b => b.close(who) } }
+        c.sent = 0
+        c.sending = now
+        done += 1
+    }
+    if done > 0 {
+        let rest: Vec<Piece> = []
+        for k in done..c.out.len() { rest.push(std.mem.replace(mut c.out[k], Piece { bytes: std.bytes.Bytes.new(), whose: .None })) }
+        c.out = move rest
+    }
+}
+
+/// Ends a connection whose caller takes too long, and asks one who is quiet.
+priv fn Conn.look_at_time(mut c: Conn, t: SocketTimes, now: u64) {
+    if c.is_leaving && now - c.left > t.leaving || !c.is_open && now - c.begun > t.opening { c.is_gone = true }
+    if !c.out.is_empty() && (now - c.moved > t.stuck || now - c.sending > t.sending) { c.is_gone = true }
+    if now - c.heard > t.silent { c.is_gone = true }
+    if c.is_gone || c.is_leaving || !c.is_open { return }
+    if c.message != 0 && now - c.message > t.message { c.say_goodbye(1008, "a message has to come within ${t.message / 1000} s", now) }
+    if now - c.heard > t.quiet && !c.is_asked {
+        c.is_asked = true
+        if c.out.is_empty() { c.push(http.ws_encode_frame(true, http.WS_OPCODE_PING, [], .None), now) }
+    }
+}

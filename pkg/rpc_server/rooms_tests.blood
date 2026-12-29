@@ -1,0 +1,114 @@
+/// Tests of the places for WebSockets, without any socket
+namespace rpc_server
+
+priv fn a_room() -> Room {
+    let r = Rooms.new(0, [7; 32])
+    let Rooms { room, .. } = move r
+    std.sync.Mutex.into_inner(move room)
+}
+
+priv fn long(bytes: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(Vec.zeroed_u8(bytes))
+    out
+}
+
+priv fn sum_of(all: Vec<Piece>) -> u64 {
+    let sum: u64 = 0
+    for it in all { sum += it.bytes.len() }
+    sum
+}
+
+priv fn code_of_error(it: std.Result<uint.U256, jsonrpc.RpcError>) -> i32 { if it is .Err(e) { e.code } else { 0 } }
+
+test "a place is for one connection after the other, and only when nobody works there anymore" {
+    let r = a_room()
+    for i in 0..96 { assert r.enter() == .Some((i, i + 1)) }
+    assert r.enter() is .None
+    r.ask(5, [1])
+    let job = r.next_job(0) ?? fail std.NotFound {}
+    assert job.seat == 5 && job.number == 6 && job.ask == 1 && job.text == [1]
+    // He goes while somebody writes his answer. Nobody else gets the place until that is over, nor the answer.
+    assert r.leave(5) == (1, 0) && r.enter() is .None
+    r.seats[5].is_answered = false
+    assert !r.put(5, job.number, long(3), .None) && r.enter() == .Some((5, 97)) && !r.put(5, job.number, long(3), .None)
+    assert r.seats[5].out.is_empty() && r.seats[5].last_ask == 1
+}
+
+test "one question at a time, in their order, and none for who doesn't read" {
+    let r = a_room()
+    let _ = r.enter()
+    let _ = r.enter()
+    for i in 0..16 {
+        assert r.wants_more(0)
+        r.ask(0, [i.to_u8()])
+    }
+    // 16 wait, or a megabyte.
+    assert !r.wants_more(0) && r.wants_more(1) && r.asked_bytes() == 16
+    r.ask(1, Vec.zeroed_u8(1 << 20))
+    assert !r.wants_more(1)
+    assert r.next_job(0) is .Some(it) && it.text == [0] && r.next_job(0) is .Some(other) && other.seat == 1 && r.next_job(0) is .None
+    // His answer is long, so the next question waits until he has read enough of it.
+    r.seats[0].is_answered = false
+    assert r.put(0, 1, long(100_000), .None) && r.next_job(0) is .None
+    let out = r.take_out(0)
+    assert sum_of(out) == 100_010 && r.next_job(0) is .None && !r.sent(0, 34_474) && r.next_job(0) is .None
+    assert r.sent(0, 1) && r.next_job(0) is .Some(it) && it.text == [1] && it.ask == 2 && !r.sent(0, 1)
+}
+
+test "a subscription is told all, once its name has been sent, and nobody is told more than he reads" {
+    let r = a_room()
+    let _ = r.enter()
+    let id = r.subscribe(0, 1, .Headers, 5)?
+    let other = r.subscribe(0, 1, .Blocks, 7)?
+    assert id != other && r.next_turn(0, 9) is .None
+    for i in 0..2 { r.seats[0].subscriptions[i].is_on = true }
+    assert r.next_turn(0, 5) is .None
+    let turn = r.next_turn(0, 9) ?? fail std.NotFound {}
+    assert turn.id == id && turn.from == 5 && turn.news == 1 && r.next_turn(0, 9) is .None
+    assert r.end_turn(0, turn, 8)
+    // Then it is the other one's turn.
+    let turn = r.next_turn(0, 9) ?? fail std.NotFound {}
+    assert turn.id == other && turn.from == 7
+    // It ends in the middle, so what was written for it isn't sent.
+    assert r.unsubscribe(0, 1, other) && !r.unsubscribe(0, 1, other) && !r.unsubscribe(0, 2, id) && !r.end_turn(0, turn, 9)
+    assert r.put(0, 1, long(65_532), .None) && r.next_turn(0, 9) is .None
+    let _ = r.take_out(0)
+    assert r.sent(0, 1) && r.next_turn(0, 9) is .Some(it) && it.id == id && it.from == 8
+}
+
+test "short news come before long ones" {
+    let r = a_room()
+    let _ = r.enter()
+    let _ = r.subscribe(0, 1, .Receipts { of: [] }, 0)?
+    let short = r.subscribe(0, 1, .Headers, 0)?
+    for i in 0..2 { r.seats[0].subscriptions[i].is_on = true }
+    let turn = r.next_turn(0, 5, true) ?? fail std.NotFound {}
+    assert turn.id == short && r.end_turn(0, turn, 5) && r.next_turn(0, 5, true) is .None && r.next_turn(0, 5) is .Some(it) && it.id != short
+}
+
+test "how much one connection may subscribe to" {
+    let r = a_room()
+    let _ = r.enter()
+    for _ in 0..128 { let _ = r.subscribe(0, 1, .Headers, 0)? }
+    assert code_of_error(try r.subscribe(0, 1, .Headers, 0)) == -32005
+    let r = a_room()
+    let _ = r.enter()
+    let half: rpc.Want = .Receipts { of: [uint.U256.ZERO for _ in 0..5000] }
+    let _ = r.subscribe(0, 1, half, 0)?
+    let _ = r.subscribe(0, 1, half, 0)?
+    assert code_of_error(try r.subscribe(0, 1, .Receipts { of: [uint.U256.ZERO] }, 0)) == -32005
+    let _ = r.subscribe(0, 1, .Headers, 0)?
+}
+
+test "whoever has to go gets nothing more but the reason" {
+    let r = a_room()
+    let _ = r.enter()
+    r.ask(0, [1])
+    r.end(0, 9, 1013, "somebody else")
+    assert r.take_end(0) is .None
+    r.end(0, 1, 1013, "why")
+    r.end(0, 1, 1000, "later")
+    assert r.take_end(0) is .Some(it) && std.slice.eq(it.view_of(), [0x88, 5, 3, 0xf5, 'w', 'h', 'y'])
+    assert !r.put(0, 1, long(1), .None) && !r.wants_more(0) && r.next_job(0) is .None
+}
