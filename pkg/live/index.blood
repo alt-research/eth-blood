@@ -11,11 +11,15 @@ pub struct Index {
     priv heads: Option<rpc.Heads>
     /// The hashes of the transactions of the last blocks that came here. The front wants them right after.
     priv named: Vec<(uint.U256, Vec<uint.U256>)>
+    /// How many blocks up to the chosen head aren't in the index yet. `tip` is the last one that is.
+    priv late: u64
 }
 
 /// How many blocks go into the index at once
 const BLOCKS_AT_ONCE: u64 = 256
-const MOST_NAMED: u64 = 4
+const MOST_NAMED: u64 = 8
+/// How many blocks may be chosen before the index has them. It has to be fewer than `MOST_NAMED`.
+const MOST_LATE: u64 = 4
 
 priv fn key_of(hash: uint.U256) -> Vec<u8> {
     let key: Vec<u8> = [0x74]
@@ -47,7 +51,7 @@ priv fn read_heads(bytes: [u8]) -> Option<rpc.Heads> {
 
 priv fn open_index(mut s: store.Store) -> Index needs { std.sys.Fs } fails { kv.Error } {
     let bytes = s.note([0x6d])? ?? []
-    Index { tip: if bytes.len() == 32 { .Some(evm.load_word(bytes, 0)) } else { .None }, heads: read_heads(s.note([0x68])? ?? []), named: [] }
+    Index { tip: if bytes.len() == 32 { .Some(evm.load_word(bytes, 0)) } else { .None }, heads: read_heads(s.note([0x68])? ?? []), named: [], late: 0 }
 }
 
 priv fn find_transaction(mut s: store.Store, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { kv.Error } {
@@ -71,11 +75,22 @@ priv fn transactions_of(block: [u8]) -> Vec<Vec<u8>> fails { evm.NotRlp } {
 
 /// The hashes of a block's transactions
 fn Index.names_of(mut x: Index, hash: uint.U256, block: [u8]) -> Vec<uint.U256> needs { std.tasks.Tasks } fails { evm.NotRlp } {
-    for it in x.named { if it.0 == hash { return it.1.clone() } }
+    if x.known_names(hash) is .Some(names) { return names }
     let names = names_in(block)?
-    if x.named.len() >= MOST_NAMED { x.named = [] }
-    x.named.push((hash, names.clone()))
+    x.keep_names(hash, names.clone())
     names
+}
+
+priv fn Index.known_names(x: Index, hash: uint.U256) -> Option<Vec<uint.U256>> {
+    for it in x.named { if it.0 == hash { return .Some(it.1.clone()) } }
+    .None
+}
+
+/// Keeps the hashes of a block's transactions, since it may be the next head.
+fn Index.keep_names(mut x: Index, hash: uint.U256, move names: Vec<uint.U256>) {
+    x.named.retain { it => it.0 != hash }
+    if x.named.len() >= MOST_NAMED { let _ = try x.named.remove(0) }
+    x.named.push((hash, move names))
 }
 
 /// A block of the store with the hashes of its transactions. The first block has no bytes, and no transactions either.
@@ -95,6 +110,38 @@ fn put_places(mut notes: store.Notes, hash: uint.U256, names: Vec<uint.U256>) {
         value.push_u64_be(i)
         notes.put(key_of(names[i]), value)
     }
+}
+
+/// Keeps what was chosen. If the new head comes right after the last one, the index gets it a moment later, by `catch_up`: until then the
+/// front has the transactions of the last blocks. If the client ends before, the next start does it, since the index says how far it goes.
+/// Gives the transactions of the blocks that don't lead to the head anymore.
+fn Index.choose(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8>>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, store.Broken } {
+    let .Some(old) = x.heads else { return x.go_to(mut s, heads)? }
+    let is_same = heads.head == old.head
+    if !is_same && (x.late >= MOST_LATE || any_header(mut s, heads.head.hash)?.parent_hash != old.head.hash) {
+        // Whoever looks for the way from the old head to the new one starts at the last block in the index, so that has to be the old one.
+        x.catch_up(mut s)?
+        return x.go_to(mut s, heads)?
+    }
+    if heads != old {
+        let notes = store.Notes.new()
+        notes.put([0x68], write_heads(heads))
+        s.write_notes(move notes)?
+        x.heads = .Some(heads)
+    }
+    if !is_same { x.late += 1 }
+    []
+}
+
+fn Index.is_late(x: Index) -> bool { x.late > 0 }
+
+/// Brings the index to the head that was chosen last.
+fn Index.catch_up(mut x: Index, mut s: store.Store) needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, store.Broken } {
+    if x.late == 0 { return }
+    let .Some(heads) = x.heads else { return }
+    // They come after the block that the index had, so nothing is lost.
+    let _ = x.go_to(mut s, heads)?
 }
 
 /// Moves the index to another head, and keeps what was chosen. Gives the transactions of the blocks that don't lead to it anymore.
@@ -144,7 +191,7 @@ fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8
         let notes = store.Notes.new()
         for _ in 0..BLOCKS_AT_ONCE {
             let .Some(hash) = joined.try_pop() else { break }
-            let (_, names) = x.read(mut s, hash)?
+            let names = x.known_names(hash) ?? x.read(mut s, hash)?.1
             put_places(mut notes, hash, names)
             notes.put([0x6d], hash.to_be_bytes())
         }
@@ -162,12 +209,13 @@ fn Index.go_to(mut x: Index, mut s: store.Store, heads: rpc.Heads) -> Vec<Vec<u8
         x.heads = .Some(heads)
     }
     x.tip = .Some(head)
+    x.late = 0
     lost
 }
 
 test "the hashes of the last blocks' transactions are kept, each beside its own block" {
     provide { std.tasks.PoolTasks } {
-        let x = Index { tip: .None, heads: .None, named: [] }
+        let x = Index { tip: .None, heads: .None, named: [], late: 0 }
         let blocks: Vec<Vec<u8>> = []
         for i in 1u8..12 { blocks.push(rpc.as_block([0xc0], [[2, 0xc1, i], [2, 0xc1, i + 100]], .None)) }
         for _ in 0..2 {
@@ -176,7 +224,7 @@ test "the hashes of the last blocks' transactions are kept, each beside its own 
                 let wanted = names_in(block)?
                 assert x.names_of(hash, block)? == wanted
                 // The second time, it doesn't read the block anymore.
-                assert x.names_of(hash, [])? == wanted && x.named.len() <= 4
+                assert x.names_of(hash, [])? == wanted && x.named.len() <= MOST_NAMED
             }
         }
     }

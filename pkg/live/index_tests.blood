@@ -1,0 +1,149 @@
+/// The index of transactions against a model, over branches, blocks that it hasn't got yet, and new starts
+namespace live
+
+@overflow(wrap)
+priv fn roll(mut seed: u64, sides: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    (z ^ z >> 31) % sides
+}
+
+/// A block of the test. `before` is the place of its parent in the list.
+priv struct Made { hash: uint.U256, number: u64, before: u64, names: Vec<uint.U256> }
+
+priv fn a_first_header() -> evm.Header {
+    evm.Header {
+        parent_hash: uint.U256.ZERO, ommers_hash: evm.keccak([0xc0]), coinbase: uint.U256.ZERO, state_root: evm.NO_SLOTS,
+        transactions_root: evm.NO_SLOTS, receipts_root: evm.NO_SLOTS, bloom: Vec.zeroed_u8(256), difficulty: uint.U256.ZERO,
+        number: 0, gas_limit: 60_000_000, gas_used: 0, timestamp: 10, extra: [], random: uint.U256.ZERO, nonce: uint.U256.ZERO, base_fee: uint.U256.ONE,
+        withdrawals_root: evm.NO_SLOTS, blob_gas_used: 0, excess_blob_gas: 0, beacon_root: uint.U256.ZERO,
+        requests_hash: evm.requests_hash([]), hash: uint.U256.ZERO, access_list_hash: .None, slot: .None,
+    }
+}
+
+/// Puts a block that changes nothing onto another one. Blocks on two branches may have the same transactions.
+priv fn put_next(mut s: store.Store, mut all: Vec<Made>, header: evm.Header, on: u64, mut seed: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, store.Broken, store.OtherRoot, evm.NotRlp } {
+    let own = header.clone()
+    let number = all[on].number + 1
+    own.parent_hash = all[on].hash
+    own.number = number
+    own.timestamp = roll(mut seed, 1 << 40)
+    let sent: Vec<Vec<u8>> = []
+    // One for each kind and height at most, so nothing is twice on one way.
+    for kind in 0u64..5 { if roll(mut seed, 2) == 0 { sent.push([2, 0xc4, 0x82, 1, number.to_u8(), kind.to_u8()]) } }
+    let bytes = chain.encode_header(own)
+    let hash = evm.keccak(bytes)
+    let block = rpc.as_block(bytes, sent, .None)
+    let names = [evm.keccak(it) for it in sent]
+    assert names_in(block)? == names
+    chain.go_to(mut s, all[on].hash)?
+    s.put(state.Changes { accounts: [], codes: [] }, store.Next { hash, number, root: evm.NO_SLOTS, header: move bytes, block: move block, receipts: [0xc0] })?
+    all.push(Made { hash, number, before: on, names: move names })
+}
+
+/// Looks for each transaction there is. Those on the way to the head have their places, and the others none.
+priv fn check_places(mut s: store.Store, all: Vec<Made>, head: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let at = head
+    let is_on_way: Vec<bool> = [false for _ in 0..all.len()]
+    while at > 0 {
+        is_on_way[at] = true
+        at = all[at].before
+    }
+    let wanted: std.Map<uint.U256, rpc.Found> = std.Map.new()
+    for i in 1..all.len() {
+        if is_on_way[i] { for k in 0..all[i].names.len() { wanted.insert(all[i].names[k], rpc.Found { block: all[i].hash, index: k }) } }
+    }
+    for it in all { for name in it.names { assert find_transaction(mut s, name)? == wanted.lookup(name) } }
+}
+
+priv fn heads_at(all: Vec<Made>, head: u64, safe: u64) -> rpc.Heads {
+    rpc.Heads {
+        head: rpc.Place { hash: all[head].hash, number: all[head].number }, safe: .Some(rpc.Place { hash: all[safe].hash, number: all[safe].number }), finalized: .None,
+    }
+}
+
+priv fn open_small() -> store.Store needs { std.sys.Fs } fails { kv.Error, store.Broken } { store.Store.open("/index", store.settings())? }
+
+priv struct Walk { all: Vec<Made>, head: u64, seed: u64, late_stops: u64, late_turns: u64 }
+
+/// One life of the client: some steps, until it stops as it is
+priv fn Walk.live(mut w: Walk, mut s: store.Store, first: evm.Header)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, store.Broken, store.OtherRoot, evm.NotRlp } {
+    let x = open_index(mut s)?
+    if s.is_new() {
+        let changes = state.Changes { accounts: [], codes: [] }
+        s.put(move changes, store.Next { hash: w.all[0].hash, number: 0, root: evm.NO_SLOTS, header: chain.encode_header(first), block: [], receipts: [0xc0] })?
+        let _ = x.choose(mut s, heads_at(w.all, 0, 0))?
+    } else {
+        let kept = x.heads ?? fail store.Broken { what: .Head }
+        assert kept.head.hash == w.all[w.head].hash
+        let _ = x.go_to(mut s, kept)?
+        check_places(mut s, w.all, w.head)?
+    }
+    loop {
+        let step = roll(mut w.seed, 16)
+        if step < 10 {
+            // The usual way: a block on the head, which becomes the next one
+            put_next(mut s, mut w.all, first, w.head, mut w.seed)?
+            w.head = w.all.len() - 1
+            assert x.choose(mut s, heads_at(w.all, w.head, 0))?.is_empty()
+        } else if step < 12 {
+            // Another branch, some of whose blocks are run before one is chosen
+            let on = w.head
+            for _ in 0..roll(mut w.seed, 5) { on = w.all[on].before }
+            for _ in 0..roll(mut w.seed, 4) {
+                put_next(mut s, mut w.all, first, on, mut w.seed)?
+                on = w.all.len() - 1
+            }
+            // What isn't on the way anymore comes back, all of it.
+            let left: Vec<uint.U256> = []
+            let (a, b) = (w.head, on)
+            while a != b {
+                if w.all[a].number >= w.all[b].number {
+                    for name in w.all[a].names { left.push(name) }
+                    a = w.all[a].before
+                } else { b = w.all[b].before }
+            }
+            if x.is_late() && a != w.head { w.late_turns += 1 }
+            let lost = [evm.keccak(it) for it in x.choose(mut s, heads_at(w.all, on, 0))?]
+            assert lost == left
+            w.head = on
+        } else if step == 12 {
+            assert x.choose(mut s, heads_at(w.all, w.head, w.all[w.head].before))?.is_empty()
+        } else if step == 13 {
+            x.catch_up(mut s)?
+            assert !x.is_late()
+        } else if step == 14 {
+            if x.is_late() { w.late_stops += 1 }
+            return
+        }
+        // Until the index has all of it, the front knows the last blocks.
+        if !x.is_late() { check_places(mut s, w.all, w.head)? }
+    }
+}
+
+test "the index of transactions is right after each turn and each start, also if it was behind" {
+    let (stops, turns) = (0u64, 0u64)
+    let first = a_first_header()
+    for seed in 0u64..12 {
+        let w = Walk { all: [Made { hash: evm.keccak(chain.encode_header(first)), number: 0, before: 0, names: [] }], head: 0, seed, late_stops: 0, late_turns: 0 }
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            for _ in 0..8 {
+                let s = open_small()?
+                let fault = try { w.live(mut s, first)?; "" } catch {
+                    kv.Error.Io => "Io"
+                    store.Broken { what } => "it lacks $what"
+                    _ => "something else"
+                }
+                s.close_quiet()
+                assert fault == ""
+            }
+        }
+        stops += w.late_stops
+        turns += w.late_turns
+    }
+    assert stops > 20 && turns > 20
+}

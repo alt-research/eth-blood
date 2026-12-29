@@ -21,6 +21,8 @@ priv struct Bad { hash: uint.U256, latest_valid: Option<uint.U256> }
 pub linear struct Node {
     priv store: store.Store
     priv index: Index
+    /// The last blocks that were run and aren't chosen yet, ready for the front
+    priv fresh: Vec<Shown>
     priv chain: chain.Chain
     priv options: Options
     priv heads: rpc.Heads
@@ -52,6 +54,8 @@ priv fn names_of(missing: u64) -> str {
 
 /// How many invalid blocks are remembered
 const MOST_BAD: u64 = 256
+/// How many blocks that were run and not chosen are kept in memory. A consensus client chooses a block right after it was run.
+const MOST_FRESH: u64 = 2
 
 /// The rules for `pkg/chain`. It knows no fork before Osaka.
 priv fn rules_of(network: rpc.Network) -> chain.Network {
@@ -136,7 +140,7 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
         let secret = options.secret
         let states = s.states()
         Node {
-            store: move s, index: move x, chain: chain.Chain.new(move rules, secret), options: move options,
+            store: move s, index: move x, fresh: [], chain: chain.Chain.new(move rules, secret).telling(), options: move options,
             heads,
             bad: [], front: move front, states: move states, signers: std.sync.Shared.new(senders.Table.new(secret)),
             unchecked: "", notes: move notes, goes_on_from: if is_new { .None } else { .Some(heads.head) },
@@ -237,7 +241,8 @@ fn Node.receipts(mut n: Node, hash: uint.U256) -> Option<Vec<Vec<u8>>> needs { s
     receipts_at(n.states, hash) ?? fail n.failed("no receipts of block ${rpc.word(hash)}")
 }
 
-fn Node.find(mut n: Node, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs } fails { rpc.Unavailable } {
+fn Node.find(mut n: Node, transaction: uint.U256) -> Option<rpc.Found> needs { std.sys.Fs, std.tasks.Tasks } fails { rpc.Unavailable } {
+    n.catch_up()?
     find_transaction(mut n.store, transaction) ?? fail n.failed("the index of transactions can't be read")
 }
 
@@ -251,7 +256,7 @@ pub fn Node.last_unchecked(n: Node) -> str { n.unchecked.clone() }
 
 /// A block that was read, with who has signed its transactions. That takes a good part of the time of an import, and nobody has to
 /// wait for it.
-pub struct Arrived { priv hash: uint.U256, priv parent: uint.U256, priv ready: Result<chain.Ready, str> }
+pub struct Arrived { priv hash: uint.U256, priv parent: uint.U256, priv ready: Result<chain.Ready, str>, priv names: Vec<uint.U256> }
 
 pub fn read_arrived(block: [u8], signers: std.sync.Shared<senders.Table>) -> Arrived needs { std.tasks.Tasks } fails { evm.NotRlp } {
     let head: [u8] = rpc.header_bytes(block)?
@@ -261,20 +266,22 @@ pub fn read_arrived(block: [u8], signers: std.sync.Shared<senders.Table>) -> Arr
         evm.NotRlp { } => .Err("the block can't be read")
         evm.BadSignature { } => .Err("a transaction's signature is wrong")
     }
-    Arrived { hash: evm.keccak(head), parent, ready: move ready }
+    let names: Vec<uint.U256> = if ready.is_ok() { names_in(block)? } else { [] }
+    Arrived { hash: evm.keccak(head), parent, ready: move ready, names: move names }
 }
 
 /// Runs a block. What the client can't check fully isn't valid and not invalid.
 fn Node.import(mut n: Node, move block: Arrived) -> rpc.Imported needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } fails { rpc.Unavailable } {
     n.unchecked = ""
     if n.store.is_filling { return .NotChecked("the state is still on its way from other nodes") }
-    let Arrived { hash, parent, ready } = move block
+    let Arrived { hash, parent, ready, names } = move block
     let why = try {
         match move ready {
             .Ok(it) => {
                 n.chain.helpers = chain.most_helpers()
                 let _ = n.chain.put_ready(mut n.store, move it)?
                 n.store.remember(n.options.states)
+                n.keep_fresh(move names)
                 return .Valid
             }
             .Err(why) => why.clone()
@@ -306,6 +313,24 @@ fn Node.import(mut n: Node, move block: Arrived) -> rpc.Imported needs { std.sys
     .Invalid { latest_valid, why: move why }
 }
 
+
+/// Keeps the block that was run last as the front wants it, since most often it is the next head.
+priv fn Node.keep_fresh(mut n: Node, move names: Vec<uint.U256>) {
+    let .Some(it) = std.mem.replace(mut n.chain.last, .None) else { return }
+    let chain.Last { hash, number, block, receipts } = move it
+    n.index.keep_names(hash, names.clone())
+    if n.fresh.len() >= MOST_FRESH { let _ = try n.fresh.remove(0) }
+    n.fresh.push(Shown { hash, number, block: move block, receipts: move receipts, transactions: move names })
+}
+
+/// Brings the index of transactions to the head.
+fn Node.catch_up(mut n: Node) needs { std.sys.Fs, std.tasks.Tasks } fails { rpc.Unavailable } {
+    try { n.index.catch_up(mut n.store)? } catch {
+        store.Broken { .. } => fail n.failed("the index of transactions lacks a block")
+        it => fail n.failed("the index of transactions can't be written: $it")
+    }
+    std.sync.Shared.with_mutex(n.front) { mut f => f.is_late = false }
+}
 
 priv fn Node.empty_senders(n: Node) -> std.SecureMap<Key, Sender> {
     std.SecureMap.with_key(std.crypto.SipKey.from_bytes(first_half(n.options.secret)))
@@ -350,7 +375,7 @@ fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, std.tasks.T
             n.store.hold(heads.head.hash)
         }
     }
-    let lost = try { n.index.go_to(mut n.store, heads)? } catch {
+    let lost = try { n.index.choose(mut n.store, heads)? } catch {
         store.Broken { .. } => fail n.failed("the index of transactions lacks a block")
         it => fail n.failed("the index of transactions can't be written: $it")
     }

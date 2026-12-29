@@ -24,6 +24,8 @@ pub struct Front {
     priv heads: rpc.Heads
     /// The first block whose state was here
     oldest: u64
+    /// Whether the index of transactions lacks the last blocks, which are here
+    is_late: bool
     kept: rpc.Kept
     /// The last blocks up to the head, the oldest one first, without a gap
     priv blocks: Vec<Shown>
@@ -36,7 +38,7 @@ pub struct Front {
 }
 
 fn Front.new(network: rpc.Network, secret: [u8; 32], heads: rpc.Heads) -> Front {
-    Front { network: network.clone(), secret, pool: Pool.new(secret), heads, oldest: 0, kept: rpc.Kept { states: .Some(store.MOST_BEFORE) }, blocks: [], places: std.Map.new(), bytes: 0, notes: Notes.new(), fault: "" }
+    Front { network: network.clone(), secret, pool: Pool.new(secret), heads, oldest: 0, is_late: false, kept: rpc.Kept { states: .Some(store.MOST_BEFORE) }, blocks: [], places: std.Map.new(), bytes: 0, notes: Notes.new(), fault: "" }
 }
 
 fn Front.heads(f: Front) -> rpc.Heads { f.heads }
@@ -110,6 +112,15 @@ fn Node.show(mut n: Node) needs { std.sys.Fs, std.tasks.Tasks } fails { rpc.Unav
     let joined: Vec<Shown> = []
     let at = heads.head
     while joined.len() < MOST_SHOWN && !std.sync.Shared.with_mutex(n.front, { mut f => f.has(at) }) {
+        if n.take_fresh(at.hash) is .Some(it) {
+            let parent = try { rpc.read_header(rpc.header_bytes(it.block)?)?.parent_hash } catch {
+                evm.NotRlp { } => fail n.failed("block ${rpc.word(at.hash)} can't be read")
+            }
+            joined.push(move it)
+            if at.number == 0 || !n.has(parent)? { break }
+            at = rpc.Place { hash: parent, number: at.number - 1 }
+            continue
+        }
         let block = n.block(at.hash)? ?? fail n.failed("no block ${rpc.word(at.hash)}")
         // The first block after a sync has none, and then nobody finds it here.
         if at.number > 0 && at.number < n.store.lowest() { break }
@@ -124,10 +135,18 @@ fn Node.show(mut n: Node) needs { std.sys.Fs, std.tasks.Tasks } fails { rpc.Unav
     joined.reverse()
     let news = move joined
     let oldest = n.oldest()
+    let is_late = n.index.is_late()
     std.sync.Shared.with_mutex(n.front) { mut f =>
         f.oldest = oldest
+        f.is_late = is_late
         f.go_to(heads, std.mem.take(mut news))
     }
+}
+
+/// A block that was run just now, if it is this one
+priv fn Node.take_fresh(mut n: Node, hash: uint.U256) -> Option<Shown> {
+    for i in 0..n.fresh.len() { if n.fresh[i].hash == hash { return try { .Some(n.fresh.remove(i)?) } catch { _ => .None } } }
+    .None
 }
 
 /// A node that was opened, ready for many callers at once, its front, and its last states. If the last blocks can't be read, the node remembers that it
