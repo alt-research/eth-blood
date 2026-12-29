@@ -23,8 +23,8 @@ It comes from the same page as the archive, so it says nothing about who built i
 
 ```sh
 git checkout vVERSION
-tools/release.sh release
-cat release/SHA256SUMS
+tools/release.sh out
+cat out/SHA256SUMS
 ```
 
 The script fetches the three native libraries at fixed commits, builds everything and packs it. The notes of a release have the program's hash, and the versions of the C compiler and of the system that built it. With the same ones the program should be the same, byte for byte.
