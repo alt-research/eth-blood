@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 IMAGES = {
@@ -267,18 +268,23 @@ class Network:
         return out
 
     def befriend(self):
-        """Makes all others fixed peers of each Lighthouse and Teku. Lighthouse connects to those again by itself. Any others it only finds with
+        """Makes all others fixed peers of each Lighthouse, Teku and Lodestar. Lighthouse connects to those again by itself. Any others it only finds with
         a search every 30 s, which for a minute or two finds nobody after a longer cut. Teku bans any other peer for 12 hours for one large
         fault, such as columns that it didn't have in time, and then may be left with one peer, or with none."""
         for i, node in enumerate(self.nodes, 1):
             for k in range(1, len(self.nodes) + 1):
-                if k == i or node["cl"] not in ("teku", "lighthouse"):
+                if k == i or node["cl"] not in ("teku", "lighthouse", "lodestar"):
                     continue
                 for _ in range(60):
                     try:
                         it = fetch("http://127.0.0.1:%d/eth/v1/node/identity" % self.port(k, 52))["data"]
-                        path, what = ("teku/v1/admin", "/ip4/%s/tcp/9000/p2p/%s" % (self.ip(k), it["peer_id"])) if node["cl"] == "teku" else ("lighthouse", {"enr": it["enr"]})
-                        q = urllib.request.Request("http://127.0.0.1:%d/%s/add_peer" % (self.port(i, 52), path), json.dumps(what).encode(), {"Content-Type": "application/json"})
+                        place = "/ip4/%s/tcp/9000/p2p/%s" % (self.ip(k), it["peer_id"])
+                        path, what = {
+                            "teku": ("teku/v1/admin/add_peer", place),
+                            "lighthouse": ("lighthouse/add_peer", {"enr": it["enr"]}),
+                            "lodestar": ("eth/v1/lodestar/direct_peers?" + urllib.parse.urlencode({"peer": place}), {}),
+                        }[node["cl"]]
+                        q = urllib.request.Request("http://127.0.0.1:%d/%s" % (self.port(i, 52), path), json.dumps(what).encode(), {"Content-Type": "application/json"})
                         urllib.request.urlopen(q, timeout=5).close()
                         break
                     except (OSError, ValueError):
