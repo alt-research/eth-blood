@@ -20,23 +20,144 @@ struct Start {
     guess: Option<AccountLeft> = .None
 }
 
-/// What a transaction has done in a world of its own
-pub struct Left { priv world: World, priv codes: Vec<Code>, pub receipt: Receipt, pub logs: Vec<Log> }
+/// What a transaction has done in a world of its own. Another task takes this over, and each piece of memory that it has to fetch costs
+/// it more than most opcodes. So what it needs lies close together, and the world itself stays behind.
+pub struct Left {
+    /// The accounts that the transaction has read, and of each what the state had and what was guessed
+    priv accounts: Vec<KeptAccount>
+    priv firsts: Vec<Option<Record>>
+    priv guesses: Vec<Option<AccountLeft>>
+    priv slots: Vec<KeptSlot>
+    /// New codes, and those that came from the state (`give_back`)
+    priv codes: Vec<Code>
+    priv lent: Vec<(Code, bool)>
+    pub receipt: Receipt
+    pub logs: Vec<Log>
+}
+
+/// An account when the transaction began, and when it was over. The rest is as in `Start`.
+@derive(Copy)
+priv struct KeptAccount {
+    address: uint.U256
+    old_nonce: u64
+    nonce: u64
+    old_balance: uint.U256
+    balance: uint.U256
+    least: uint.U256
+    /// The hash of its code when the transaction began, and one more than the place of its new code in `codes`, 0 for none, or SAME_CODE
+    old_code: uint.U256
+    code: u64
+    is_looked_at: bool
+    is_assumed: bool
+    is_guess: bool
+    /// Whether the state has slots of it, or was guessed to
+    has_more: bool
+}
+
+const SAME_CODE: u64 = 0xffff_ffff_ffff_ffff
+
+/// A slot that the transaction has read, with the place of its account in `accounts`
+@derive(Copy)
+priv struct KeptSlot { key: uint.U256, first: uint.U256, value: uint.U256, account: u64, is_guess: bool }
+
+/// Takes out of a world what others need.
+priv fn left_of(w: World, mut codes: Vec<Code>, move receipt: Receipt, move logs: Vec<Log>) -> Left {
+    let many = w.accounts.len()
+    let out = Left {
+        accounts: Vec.with_capacity(many), firsts: Vec.with_capacity(many), guesses: Vec.with_capacity(many), slots: Vec.with_capacity(w.slots.len()),
+        codes: [], lent: [], receipt: move receipt, logs: move logs,
+    }
+    // Where each account is in `accounts`
+    let places: Vec<u64> = Vec.with_capacity(many)
+    for i in 0..many {
+        let it: view Account = w.accounts[i]
+        let start: view Start = w.starts[i]
+        // One that was only marked isn't of use to anybody.
+        if !it.is_here { places.push(NOT_HERE); continue }
+        places.push(out.accounts.len())
+        let code = SAME_CODE
+        if it.code != start.code {
+            code = 0
+            if it.code != 0 { out.codes.push(codes[it.code].clone()); code = out.codes.len() }
+        }
+        out.accounts.push(KeptAccount {
+            address: it.address, old_nonce: start.nonce, nonce: it.nonce, old_balance: start.balance, balance: it.balance, least: start.least,
+            old_code: codes[start.code].hash, code, is_looked_at: start.is_looked_at, is_assumed: start.is_assumed,
+            is_guess: start.guess is .Some(_), has_more: it.has_more,
+        })
+        out.firsts.push(w.firsts[i])
+        out.guesses.push(start.guess)
+    }
+    for i in 0..many {
+        let at = w.starts[i].code
+        if at == 0 || codes[at].len == 0 { continue }
+        let hash = codes[at].hash
+        out.lent.push((std.mem.replace(mut codes[at], Code.stub(hash)), w.is_modest(at)))
+    }
+    for i in 0..w.slots.len() {
+        let it: view Slot = w.slots[i]
+        if it.is_here { out.slots.push(KeptSlot { key: it.key, first: it.first, value: it.value, account: places[it.account], is_guess: it.is_guess }) }
+    }
+    out
+}
+
+/// A world and codes that nobody needs anymore. What they hold doesn't matter, only the memory that they have.
+struct Spare { world: World, codes: Vec<Code> }
+
+/// A spare world with more accounts or slots than this isn't used again: to empty its maps would take long each time.
+const MOST_SPARE: u64 = 1024
+
+/// An empty world as `World.new` gives it, in the memory of one that nobody needs anymore. It has the same key. All other parts begin anew, so
+/// that nothing of the old one is left.
+priv fn World.anew(move w: World, key: std.crypto.SipKey) -> World {
+    if w.accounts.len() > MOST_SPARE || w.slots.len() > MOST_SPARE || w.changes.len() + w.settled.len() > 4 * MOST_SPARE { return World.new(key) }
+    let out = World.new(key)
+    w.accounts.truncate(0)
+    w.firsts.truncate(0)
+    w.starts.truncate(0)
+    w.account_at.clear()
+    w.slots.truncate(0)
+    w.slot_at.clear()
+    w.changes.truncate(0)
+    w.settled.truncate(0)
+    std.mem.swap(mut out.accounts, mut w.accounts)
+    std.mem.swap(mut out.firsts, mut w.firsts)
+    std.mem.swap(mut out.starts, mut w.starts)
+    std.mem.swap(mut out.account_at, mut w.account_at)
+    std.mem.swap(mut out.slots, mut w.slots)
+    std.mem.swap(mut out.slot_at, mut w.slot_at)
+    std.mem.swap(mut out.changes, mut w.changes)
+    std.mem.swap(mut out.settled, mut w.settled)
+    out
+}
 
 /// Runs a transaction in a world that nobody else uses, or gives nothing if it can't be run there. Its sender's nonce is
 /// taken as the transaction says, since others of the same sender may come first.
+///
+/// The machine keeps the memory of that world for the next one, with the key that the first one had.
 pub fn Machine.run_apart(
     mut m: Machine, mut env: Env, tx: Transaction, key: std.crypto.SipKey,
     read: |mut World, mut Vec<Code>, Want| -> (),
 ) -> Option<Left> needs { Curves } {
     m.missing = 0
     m.gas_apart = 0
+    if m.spare.is_empty() { m.spare.push(Spare { world: World.new(key), codes: [Code.empty()] }) }
+    let Spare { world: old, codes } = std.mem.replace(mut m.spare[0], Spare { world: World.new(key), codes: [] })
+    let w = World.anew(move old, key)
+    codes.truncate(1)
+    let left = m.run_in(mut env, tx, mut w, mut codes, read)
+    m.spare[0] = Spare { world: move w, codes: move codes }
+    move left
+}
+
+/// Does `run_apart` in a world without anything, and with no code but the empty one.
+priv fn Machine.run_in(
+    mut m: Machine, mut env: Env, tx: Transaction, mut w: World, mut codes: Vec<Code>, read: |mut World, mut Vec<Code>, Want| -> (),
+) -> Option<Left> needs { Curves } {
     // A transaction that isn't valid may name any number, but one with more than this doesn't begin.
     let most = std.num.min(tx.gas, GAS_LIMIT)
-    let w = World.new(key)
     w.is_apart = true
     w.let_stop()
-    let codes: Vec<Code> = [Code.empty()]
     let done = try {
         let sender = w.get(mut codes, tx.sender, read)?
         if w.accounts[sender].nonce != tx.nonce {
@@ -54,21 +175,13 @@ pub fn Machine.run_apart(
     if m.missing != 0 || w.is_cut { m.gas_apart = most; return .None }
     m.gas_apart = receipt.gas_used
     w.remember(NOT_HERE)
-    .Some(Left { logs: w.take_logs(), receipt: move receipt, world: move w, codes: move codes })
+    let logs = w.take_logs()
+    .Some(left_of(w, mut codes, move receipt, move logs))
 }
 
 /// Takes out the codes that came from the state, so that another transaction can run them, and of each whether it is known
-/// never to ask for the balance of whoever runs it. Their hashes stay.
-pub fn Left.give_back(mut l: Left) -> Vec<(Code, bool)> {
-    let out: Vec<(Code, bool)> = []
-    for i in 0..l.world.accounts.len() {
-        let at = l.world.starts[i].code
-        if at == 0 || l.codes[at].len == 0 { continue }
-        let hash = l.codes[at].hash
-        out.push((std.mem.replace(mut l.codes[at], Code.stub(hash)), l.world.is_modest(at)))
-    }
-    out
-}
+/// never to ask for the balance of whoever runs it.
+pub fn Left.give_back(mut l: Left) -> Vec<(Code, bool)> { std.mem.take(mut l.lent) }
 
 /// From now on `Curves.is_stopped` ends what runs in this world, with the error `Halted`. The world of a block never has this.
 pub fn World.let_stop(mut w: World) { w.can_stop = true }
@@ -160,21 +273,19 @@ pub struct Writes { pub accounts: Vec<(uint.U256, AccountLeft)>, pub slots: Vec<
 pub struct SlotLeft { pub address: uint.U256, pub key: uint.U256, pub value: uint.U256 }
 
 pub fn Left.writes(l: Left) -> Writes {
-    let own: view World = l.world
     let out = Writes { accounts: [], slots: [] }
-    let has_new_slots: Vec<bool> = Vec.filled(own.accounts.len(), false)
-    for it in own.slots {
-        if !it.is_here || is_same(it.value, it.first) { continue }
-        out.slots.push(SlotLeft { address: own.accounts[it.account].address, key: it.key, value: it.value })
-        if !own.accounts[it.account].has_more { has_new_slots[it.account] = true }
+    let has_new_slots: Vec<bool> = Vec.filled(l.accounts.len(), false)
+    for i in 0..l.slots.len() {
+        let it: view KeptSlot = l.slots[i]
+        if is_same(it.value, it.first) { continue }
+        out.slots.push(SlotLeft { address: l.accounts[it.account].address, key: it.key, value: it.value })
+        if !l.accounts[it.account].has_more { has_new_slots[it.account] = true }
     }
-    for i in 0..own.accounts.len() {
-        let it: view Account = own.accounts[i]
-        if !it.is_here { continue }
-        let start = own.starts[i]
+    for i in 0..l.accounts.len() {
+        let it: view KeptAccount = l.accounts[i]
         let left = AccountLeft {
-            nonce: if it.nonce == start.nonce && !start.is_assumed { .None } else { .Some(it.nonce) },
-            more: it.balance.wrapping_sub(start.balance), has_code: it.code != start.code, has_slots: has_new_slots[i],
+            nonce: if it.nonce == it.old_nonce && !it.is_assumed { .None } else { .Some(it.nonce) },
+            more: it.balance.wrapping_sub(it.old_balance), has_code: it.code != SAME_CODE, has_slots: has_new_slots[i],
         }
         if left != NOTHING_LEFT { out.accounts.push((it.address, left)) }
     }
@@ -227,27 +338,23 @@ pub fn World.guess_slot(mut w: World, address: uint.U256, key: uint.U256, value:
 pub fn Left.is_old(
     l: Left, account: |uint.U256| -> Option<AccountLeft>, slot: |uint.U256, uint.U256| -> Option<uint.U256>,
 ) -> bool {
-    let own: view World = l.world
-    for i in 0..own.accounts.len() {
-        let it: view Account = own.accounts[i]
-        if !it.is_here { continue }
-        let start = own.starts[i]
+    for i in 0..l.accounts.len() {
+        let it: view KeptAccount = l.accounts[i]
         let now = account(it.address)
-        if now == start.guess { continue }
+        if now == l.guesses[i] { continue }
         let new = now ?? NOTHING_LEFT
-        let old = start.guess ?? NOTHING_LEFT
+        let old = l.guesses[i] ?? NOTHING_LEFT
         if new.has_code != old.has_code || new.has_slots != old.has_slots { return true }
-        if new.nonce != old.nonce && !start.is_assumed {
-            if new.nonce is .Some(nonce) { if nonce != start.nonce { return true } } else { return true }
+        if new.nonce != old.nonce && !it.is_assumed {
+            if new.nonce is .Some(nonce) { if nonce != it.old_nonce { return true } } else { return true }
         }
         if is_same(new.more, old.more) { continue }
-        let balance = start.balance.wrapping_add(new.more.wrapping_sub(old.more))
-        if start.is_looked_at || is_below(balance, start.least) { return true }
+        let balance = it.old_balance.wrapping_add(new.more.wrapping_sub(old.more))
+        if it.is_looked_at || is_below(balance, it.least) { return true }
     }
-    for i in 0..own.slots.len() {
-        let it: view Slot = own.slots[i]
-        if !it.is_here { continue }
-        if slot(own.accounts[it.account].address, it.key) is .Some(value) {
+    for i in 0..l.slots.len() {
+        let it: view KeptSlot = l.slots[i]
+        if slot(l.accounts[it.account].address, it.key) is .Some(value) {
             if !is_same(value, it.first) { return true }
         } else if it.is_guess {
             return true
@@ -264,97 +371,70 @@ pub fn Left.is_old(
 ///
 /// Whether an account may be created (EIP-7610) also depends on slots that nobody has looked at. But only an account with
 /// a nonce can have got any, and that has changed then.
-pub fn World.agrees(w: World, codes: Vec<Code>, left: Left) -> bool {
-    let own: view World = left.world
-    // Guesses are the first to be wrong, and a transaction may have read much besides them.
-    for i in 0..own.slots.len() {
-        let it: view Slot = own.slots[i]
-        if !it.is_here || !it.is_guess { continue }
-        let .Some(account) = w.account_at.get_cloned(Address { word: own.accounts[it.account].address }) else { return false }
-        let .Some(now) = w.slot_at.get_cloned(Place { account, key: it.key }) else { return false }
-        if !w.slots[now].is_here || w.slots[now].value != it.first { return false }
-    }
-    // Where each account of `own` is in `w`
-    let places: Vec<u64> = Vec.with_capacity(own.accounts.len())
-    for i in 0..own.accounts.len() {
-        let it: view Account = own.accounts[i]
-        let start = own.starts[i]
-        let found = if it.is_here { w.account_at.get_cloned(Address { word: it.address }) ?? NOT_HERE } else { NOT_HERE }
+///
+/// `at` learns where everything is, for `World.take`.
+pub fn World.agrees(w: World, codes: Vec<Code>, left: Left, mut at: Places) -> bool {
+    at.accounts.clear()
+    at.slots.clear()
+    for i in 0..left.accounts.len() {
+        let it: view KeptAccount = left.accounts[i]
+        let found = w.account_at.get_cloned(Address { word: it.address }) ?? NOT_HERE
         if found == NOT_HERE || !w.accounts[found].is_here {
-            if start.is_assumed || start.guess is .Some(_) { return false }
-            places.push(NOT_HERE)
+            if it.is_assumed || it.is_guess { return false }
+            at.accounts.push(NOT_HERE)
             continue
         }
-        places.push(found)
+        at.accounts.push(found)
         let now: view Account = w.accounts[found]
-        if now.nonce != start.nonce || (now.code == 0) != (start.code == 0) { return false }
-        if now.code != 0 && codes[now.code].hash != left.codes[start.code].hash { return false }
-        if start.is_looked_at && now.balance != start.balance || is_below(now.balance, start.least) { return false }
+        if now.nonce != it.old_nonce || !is_same(codes[now.code].hash, it.old_code) { return false }
+        if it.is_looked_at && now.balance != it.old_balance || is_below(now.balance, it.least) { return false }
     }
-    for i in 0..own.slots.len() {
-        let it: view Slot = own.slots[i]
-        if !it.is_here || it.is_guess { continue }
-        let account = places[it.account]
+    for i in 0..left.slots.len() {
+        let it: view KeptSlot = left.slots[i]
+        let account = at.accounts[it.account]
         let now = if account == NOT_HERE { NOT_HERE } else { w.slot_at.get_cloned(Place { account, key: it.key }) ?? NOT_HERE }
-        if now != NOT_HERE && w.slots[now].is_here {
-            if w.slots[now].value != it.first { return false }
+        if now == NOT_HERE || !w.slots[now].is_here {
+            if it.is_guess { return false }
+            at.slots.push(NOT_HERE)
+            continue
         }
+        if !is_same(w.slots[now].value, it.first) { return false }
+        at.slots.push(now)
     }
     true
 }
 
-/// Takes what a transaction has left. `World.agrees` has to be true, and no transaction may be under way.
+/// Where a world has what a transaction has read, or NOT_HERE
+pub struct Places { priv accounts: Vec<u64>, priv slots: Vec<u64> }
+
+pub fn Places.new() -> Places { Places { accounts: [], slots: [] } }
+
+/// Takes what a transaction has left. `World.agrees` has just been true with the same `found`, and no transaction may be under way.
 @overflow(wrap)
-pub fn World.take(mut w: World, mut codes: Vec<Code>, mut left: Left) {
-    let places = w.learn(mut codes, mut left)
-    for i in 0..left.world.accounts.len() {
-        let it = left.world.accounts[i]
-        let start = left.world.starts[i]
-        if places[i] == NOT_HERE { continue }
-        let at = places[i]
+pub fn World.take(mut w: World, mut codes: Vec<Code>, mut left: Left, mut found: Places) {
+    for i in 0..left.accounts.len() {
+        let it: view KeptAccount = left.accounts[i]
+        if found.accounts[i] == NOT_HERE {
+            w.give_account(mut codes, it.address, left.firsts[i])
+            found.accounts[i] = w.place(it.address)
+        }
+        let at = found.accounts[i]
         // Of a sum, both parts are there, so this can't go wrong.
-        w.accounts[at].balance = w.accounts[at].balance.wrapping_add(it.balance.wrapping_sub(start.balance))
+        w.accounts[at].balance = w.accounts[at].balance.wrapping_add(it.balance.wrapping_sub(it.old_balance))
         w.accounts[at].nonce = it.nonce
-        if it.code == start.code { continue }
+        if it.code == SAME_CODE { continue }
         w.accounts[at].code = if it.code == 0 { 0 } else { codes.len() }
-        if it.code != 0 { codes.push(left.codes[it.code].clone()) }
+        if it.code != 0 { codes.push(std.mem.replace(mut left.codes[it.code - 1], Code.stub(ZERO))) }
     }
-    for i in 0..left.world.slots.len() {
-        let it = left.world.slots[i]
-        if !it.is_here || it.value == it.first { continue }
-        let slot = w.place_slot(places[it.account], it.key)
-        w.put_slot(slot, it.value)
+    for i in 0..left.slots.len() {
+        let it: view KeptSlot = left.slots[i]
+        let at = found.slots[i]
+        if at == NOT_HERE {
+            w.give_slot_at(found.accounts[it.account], it.key, it.first)
+            if is_same(it.value, it.first) { continue }
+            at = w.place_slot(found.accounts[it.account], it.key)
+        }
+        if !is_same(it.value, it.first) { w.put_slot(at, it.value) }
     }
     w.next_transaction()
-}
-
-/// Takes only what a transaction has read from the state, so that it needn't be read again. Gives the place of each of its
-/// accounts.
-pub fn World.learn(mut w: World, mut codes: Vec<Code>, mut left: Left) -> Vec<u64> {
-    let places: Vec<u64> = Vec.with_capacity(left.world.accounts.len())
-    for i in 0..left.world.accounts.len() {
-        let it = left.world.accounts[i]
-        let start = left.world.starts[i]
-        if !it.is_here || (start.is_assumed || start.guess is .Some(_)) && !w.has(it.address) {
-            places.push(NOT_HERE)
-            continue
-        }
-        w.give_account(mut codes, it.address, left.world.firsts[i])
-        let at = w.place(it.address)
-        places.push(at)
-        if start.code != 0 && left.codes[start.code].len != 0 && w.is_stub(codes, at) {
-            let hash = left.codes[start.code].hash
-            w.give_code(mut codes, it.address, std.mem.replace(mut left.codes[start.code], Code.stub(hash)))
-        }
-    }
-    for i in 0..left.world.slots.len() {
-        let it = left.world.slots[i]
-        if it.is_here && !it.is_guess && places[it.account] != NOT_HERE { w.give_slot_at(places[it.account], it.key, it.first) }
-    }
-    places
-}
-
-/// Whether an account is here
-priv fn World.has(w: World, address: uint.U256) -> bool {
-    if w.account_at.get_cloned(Address { word: address }) is .Some(at) { w.accounts[at].is_here } else { false }
 }

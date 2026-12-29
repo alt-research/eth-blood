@@ -1,0 +1,121 @@
+/// Tests for a block that waits for a run ahead whose guesses hold
+namespace chain
+
+/// SSTORE(3, SLOAD(0) + SLOAD(1) + SLOAD(2)), where 0 is read first
+priv fn sums() -> Vec<u8> { std.slice.to_vec([0x5fu8, 0x54, 0x60, 1, 0x54, 0x01, 0x60, 2, 0x54, 0x01, 0x60, 3, 0x55]) }
+
+priv fn state_of(want: evm.Want) -> state.Found {
+    match want {
+        .Account { address } => {
+            if address == far(GIVER) { return .Account { record: .Some(evm.Record { nonce: 0, balance: word(1).shl(80), root: evm.NO_SLOTS, code: evm.NO_CODE }) } }
+            if address == far(SHOP) { return .Account { record: .Some(evm.Record { nonce: 1, balance: word(0), root: word(1), code: evm.keccak(sums()) }) } }
+            .Account { record: .None }
+        }
+        .Slot { key, .. } => .Slot { value: key.wrapping_add(word(10)) }
+        .Code { .. } => .Code { is_modest: true, code: evm.Code.new(sums()) }
+    }
+}
+
+test "whether guesses still hold" {
+    let guesses = new_guesses(key_of_town())
+    defer drop_guesses(move guesses)
+    let paid = evm.AccountLeft { nonce: .None, more: word(5), has_code: false, has_slots: false }
+    let name = SlotName { address: far(SHOP), key: word(0) }
+    let nothing = evm.Writes { accounts: [], slots: [] }
+    // Somebody has asked for a slot and two accounts, and there was nothing to guess.
+    let asked = Asked { accounts: [(far(GIVER), .None), (far(SHOP), .None)], slots: [(name, .None)] }
+    assert asked.still_holds(guesses, 5, far(GIVER)) == .Yes
+    // What comes later, or changes something else, doesn't matter.
+    show(guesses, 5, 1, nothing, evm.Writes { accounts: [(far(GUEST), paid)], slots: [evm.SlotLeft { address: far(SHOP), key: word(0), value: word(1) }] })
+    show(guesses, 4, 1, nothing, evm.Writes { accounts: [(far(GUEST), paid)], slots: [evm.SlotLeft { address: far(SHOP), key: word(1), value: word(1) }] })
+    assert asked.still_holds(guesses, 5, far(GIVER)) == .Yes
+    // Ether that somebody gets may matter or not, but another nonce does, unless it is the sender's.
+    let more = evm.Writes { accounts: [(far(SHOP), paid)], slots: [] }
+    show(guesses, 3, 1, nothing, more)
+    assert asked.still_holds(guesses, 5, far(GIVER)) == .Maybe
+    let next = evm.Writes { accounts: [(far(GIVER), evm.AccountLeft { nonce: .Some(1), more: word(0), has_code: false, has_slots: false })], slots: [] }
+    show(guesses, 3, 2, more, next)
+    assert asked.still_holds(guesses, 5, far(GIVER)) == .Yes && asked.still_holds(guesses, 5, far(SHOP)) == .No
+    show(guesses, 3, 3, next, evm.Writes { accounts: [(far(SHOP), evm.AccountLeft { nonce: .None, more: word(0), has_code: true, has_slots: false })], slots: [] })
+    assert asked.still_holds(guesses, 5, far(GIVER)) == .No
+}
+
+test "whether a guess about a slot still holds" {
+    for (was, now, holds) in [
+        (Option<uint.U256>.None, Option<uint.U256>.None, true), (.None, .Some(word(10)), true), (.None, .Some(word(11)), false), (.Some(word(11)), .Some(word(11)), true),
+        (.Some(word(11)), .Some(word(12)), false), (.Some(word(11)), .None, false),
+    ] {
+        let guesses = new_guesses(key_of_town())
+        defer drop_guesses(move guesses)
+        let _ = find(guesses, .Slot { address: far(SHOP), key: word(0) }) { want => state_of(want) }
+        if now is .Some(value) { show(guesses, 1, 1, evm.Writes { accounts: [], slots: [] }, evm.Writes { accounts: [], slots: [evm.SlotLeft { address: far(SHOP), key: word(0), value }] }) }
+        let asked = Asked { slots: [(SlotName { address: far(SHOP), key: word(0) }, was)] }
+        assert (asked.still_holds(guesses, 5, far(GIVER)) == .Yes) == holds
+        assert (asked.still_holds(guesses, 5, far(GIVER)) == .No) == !holds
+    }
+}
+
+priv struct Seen { ran: Vec<Ran>, lost: u64, sound: u64, has_read_last: bool, is_sound: bool }
+
+/// The second of two transactions runs ahead, and the block comes to it while it reads the second of three slots. Before that, the first
+/// one turns out to have done `news`. The run needs 50 ms for the third slot.
+priv fn wait_while_it_runs(news: evm.Writes) -> Seen needs { evm.Curves, std.tasks.Tasks } {
+    let tx = evm.Transaction {
+        sender: far(GIVER), nonce: 0, gas: 200_000, to: .Some(far(SHOP)), value: word(0), input: [], max_fee: word(10), max_tip: word(3),
+        chain_id: .Some(uint.U256.ONE), access_list: [], blobs: .None, authorizations: .None,
+    }
+    let ends = new_ends()
+    defer let_go(move ends)
+    let guesses = new_guesses(key_of_town())
+    defer drop_guesses(move guesses)
+    let turns = new_turns(2)
+    defer drop_turns(move turns)
+    let signals = Signals.new(2, Lines { before: [2, 2], after: [2, 2] }, [], [], .Little)
+    let is_reading = std.sync.Semaphore.new(0)
+    let never = std.sync.Semaphore.new(0)
+    let has_read_last = std.sync.Atomic.new(false)
+    let all: [std.sync.Mutex<Place>] = turns.view_linear()
+    let ran: Vec<Ran> = scope {
+        let running = fork {
+            let m = evm.Machine.new()
+            let shelf = Shelf { codes: std.SecureMap.with_key(key_of_town()), size: 0 }
+            let own = town_env()
+            run_turn(all[1], guesses, signals, ends, 1, mut m, mut shelf, mut own, tx, 1, key_of_town(), 0) { want =>
+                if want is .Slot { key, .. } && key == word(1) {
+                    is_reading.release(1)
+                    while signals.next.load(.SeqCst) < 2 { let _ = never.acquire_timeout(1, std.time.nanos(100_000)) }
+                }
+                if want is .Slot { key, .. } && key == word(2) {
+                    has_read_last.store(true, .SeqCst)
+                    let _ = never.acquire_timeout(1, std.time.nanos(50_000_000))
+                }
+                state_of(want)
+            }
+        }
+        is_reading.acquire(1)
+        show(guesses, 1, 1, evm.Writes { accounts: [], slots: [] }, news)
+        let (found, took) = take_turn(turns, signals, ends, 1, 1)
+        if found.is_empty() { signals.was_useless() } else { signals.has_taken(found[0].left, took) }
+        running.join_ok()
+        found
+    }
+    Seen { ran: move ran, lost: signals.lost.load(.SeqCst), sound: signals.sound.load(.SeqCst), has_read_last: has_read_last.load(.SeqCst), is_sound: signals.is_sound.load(.SeqCst) }
+}
+
+test "a block waits for a run whose guesses hold, for as long as that takes" {
+    provide { evm.NoCurves, std.tasks.PoolTasks } {
+        // 50 ms are far more than such a block may lose.
+        let seen = wait_while_it_runs(evm.Writes { accounts: [], slots: [] })
+        assert seen.ran.len() == 1 && seen.ran[0].left.writes().slots[0].value == word(33)
+        assert seen.sound == 2 && seen.is_sound && seen.has_read_last && seen.lost == 0
+        // What the run hasn't read yet may change.
+        let seen = wait_while_it_runs(evm.Writes { accounts: [], slots: [evm.SlotLeft { address: far(SHOP), key: word(2), value: word(100) }] })
+        assert seen.ran.len() == 1 && seen.ran[0].left.writes().slots[0].value == word(121) && seen.sound == 2
+        // If something else is there than it has read, it ends at once.
+        let seen = wait_while_it_runs(evm.Writes { accounts: [], slots: [evm.SlotLeft { address: far(SHOP), key: word(0), value: word(100) }] })
+        assert seen.ran.is_empty() && seen.sound == 0 && !seen.has_read_last && seen.is_sound
+        // If it may be right or not, it isn't sound.
+        let paid = evm.AccountLeft { nonce: .None, more: word(5), has_code: false, has_slots: false }
+        assert wait_while_it_runs(evm.Writes { accounts: [(far(SHOP), paid)], slots: [] }).sound == 0
+    }
+}

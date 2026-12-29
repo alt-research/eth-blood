@@ -256,11 +256,12 @@ pub fn Chain.put_ready(mut c: Chain, mut s: store.Store, move ready: Ready) -> e
     let w = c.new_world()
     let codes: Vec<evm.Code> = [evm.Code.empty()]
     c.early = Early { }
-    let ran = try {
+    let _ = c.early.steps.next()
+    let (ran, drafts, leftovers) = try {
         provide { store.Now(s.states(), s.ready_codes(), s.extent()) } {
             with_helpers(c.team(rules, block)) { h =>
                 scope {
-                    let helping = fork { h.work(block.transactions) }
+                    let helping = fork { h.work(block.transactions, block.withdrawals) }
                     defer {
                         h.end()
                         helping.join_ok()
@@ -276,17 +277,36 @@ pub fn Chain.put_ready(mut c: Chain, mut s: store.Store, move ready: Ready) -> e
         evm.Halted { } => fail NotChecked.Stopped
         e => fail e
     }
-    let out = compare(header, raw, move ran)?
+    let last = std.sync.Mutex.new(move leftovers)
+    defer { let _ = std.sync.Mutex.into_inner(move last) }
+    scope {
+        let freeing = fork { free(last) }
+        defer freeing.join_ok()
+        c.finish(mut s, header, move raw, move bytes, move ran, move drafts, w, codes)?
+    }
+    block.header.clone()
+}
+
+/// Compares what a block came to with its header, and puts it into the store.
+priv fn Chain.finish(
+    mut c: Chain, mut s: store.Store, header: evm.Header, move raw: Raw, move bytes: Vec<u8>, move ran: Uncompared, move drafts: Vec<state.Draft>,
+    w: evm.World, codes: Vec<evm.Code>,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Invalid, kv.Error, store.Broken, evm.NotRlp } {
+    let (out, changes) = compare(header, raw, move ran) { if c.helpers > 0 { state.changes_with_tasks(w, codes) } else { state.changes_of(w, codes) } }?
+    c.early.steps.compare = c.early.steps.next()
     c.waits = waits_of(c.machine)
     c.last = .None
     let copy: Vec<u8> = if c.tells { bytes.clone() } else { [] }
-    let changes = state.changes_of(w, codes)
     let next = store.Next {
         hash: header.hash, number: header.number, root: header.state_root,
         header: std.mem.take(mut raw.header), block: move bytes, receipts: encode_receipts(out.receipts),
         accesses: if move out.accesses is .Some(it) { it.bytes } else { [] },
     }
-    let drafts: Vec<state.Draft> = []
+    let many = drafts.len()
+    defer {
+        c.early.drafted = many - drafts.len()
+        c.early.steps.store = c.early.steps.next()
+    }
     try { if c.helpers > 0 { s.put_with_tasks(move changes, mut drafts, next)? } else { s.put(move changes, next)? } } catch {
         store.OtherRoot { .. } => fail Invalid { why: .StateRoot }
         it => fail it
@@ -298,5 +318,4 @@ pub fn Chain.put_ready(mut c: Chain, mut s: store.Store, move ready: Ready) -> e
     if c.tells {
         c.last = .Some(Last { hash: header.hash, number: header.number, block: move copy, receipts: move out.receipts })
     }
-    block.header.clone()
 }

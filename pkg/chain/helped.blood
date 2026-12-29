@@ -3,7 +3,7 @@
 ///
 ///     with_helpers(c.team(rules, block)) { h =>
 ///         scope {
-///             let helping = fork { h.work(block.transactions) }
+///             let helping = fork { h.work(block.transactions, block.withdrawals) }
 ///             defer {
 ///                 h.end()
 ///                 helping.join_ok()
@@ -23,10 +23,11 @@ struct Team {
     /// How many tasks there are. Without any, nothing here has an effect.
     many: u64
     env: Option<evm.Env>
-    /// How many transactions there are, which have the same sender, and which only move ether
+    /// How many transactions there are, and the large ones
     count: u64
     lines: Lines
     simple: Vec<u64>
+    large: Vec<u64>
     patience: Patience
     secret: [u8; 16]
     shake: u64
@@ -39,7 +40,16 @@ struct Helpers {
     guesses: view Vec<std.sync.Mutex<Part>>
     signals: view Signals
     ends: view std.sync.Shared<Ends>
+    drafts: view std.sync.Mutex<Drafts>
+    used: view std.sync.Mutex<Vec<Vec<Ran>>>
 }
+
+/// What only takes up memory when a block's transactions are over: what the block has taken from others, and what was known of the state.
+/// It is in many small pieces that other tasks have made, and to free them takes longer than to take over what is in them. So somebody
+/// does that beside the rest of the block (`free`).
+struct Leftovers { priv ran: Vec<Vec<Ran>> = [], priv rows: Vec<Vec<Rows>> = [] }
+
+fn free(l: std.sync.Mutex<Leftovers>) { let _ = l.with { mut all => std.mem.replace(mut all, Leftovers { }) } }
 
 fn Chain.team(c: Chain, rules: evm.Chain, block: evm.Block) -> Team {
     let secret: [u8; 16] = [0; 16]
@@ -50,30 +60,59 @@ fn Chain.team(c: Chain, rules: evm.Chain, block: evm.Block) -> Team {
     let lines = if most > 0 { lines_of(block.transactions, simple, std.crypto.SipKey.from_bytes(secret)) } else { Lines { before: [], after: [] } }
     let many = if c.needs_worth { std.num.min(most, worth(block.transactions, simple, lines)) } else { most }
     Team {
-        many, env: env_of(rules, block.header), count: if many > 0 { block.transactions.len() } else { 0 },
-        lines: move lines, simple: if many > 0 { move simple } else { [] },
+        many, lines: move lines, env: env_of(rules, block.header), count: if many > 0 { block.transactions.len() } else { 0 },
+        large: if many > 0 { large_ones(block.transactions) } else { [] }, simple: if many > 0 { move simple } else { [] },
         patience: c.patience, secret, shake: c.shake,
     }
 }
 
-fn with_helpers<T>(team: Team, run: |Helpers| -> T fails E) -> T fails { E } {
+/// Gives what `run` gives, the tries of slots that were made on the way, and what somebody should free.
+fn with_helpers<T>(team: Team, run: |Helpers| -> T fails E) -> (T, Vec<state.Draft>, Leftovers) fails { E } {
     let turns = new_turns(team.count)
     defer drop_turns(move turns)
     let guesses = new_guesses(std.crypto.SipKey.from_bytes(team.secret))
     defer drop_guesses(move guesses)
-    let signals = Signals.new(team.count, team.lines.clone(), team.simple.clone(), team.patience)
+    let signals = Signals.new(team.count, team.lines.clone(), team.simple.clone(), team.large.clone(), team.patience)
     let ends = new_ends()
     defer let_go(move ends)
-    run(Helpers { team, turns, guesses, signals, ends })?
+    let drafts = std.sync.Mutex.new(Drafts { })
+    defer { let _ = std.sync.Mutex.into_inner(move drafts) }
+    let used: std.sync.Mutex<Vec<Vec<Ran>>> = std.sync.Mutex.new([])
+    defer { let _ = std.sync.Mutex.into_inner(move used) }
+    let out = run(Helpers { team, turns, guesses, signals, ends, drafts, used })?
+    let ran: Vec<Vec<Ran>> = used.with { mut all => std.mem.take(mut all) }
+    (move out, take_drafts(drafts), Leftovers { ran: move ran, rows: take_rows(guesses) })
+}
+
+/// Reads the accounts and slots that every block needs after its transactions, so that it finds them here.
+priv fn Helpers.read_for_the_end(h: Helpers, withdrawals: Vec<evm.Withdrawal>) needs { state.Source } {
+    let wants: Vec<evm.Want> = []
+    for queue in [WITHDRAWAL_QUEUE, CONSOLIDATION_QUEUE] {
+        wants.push(.Account { address: queue })
+        // The fees so far, how many requests came, and where the queue begins and ends
+        for key in 0u64..4 { wants.push(.Slot { address: queue, key: uint.U256.from_u64(key) }) }
+    }
+    for it in withdrawals { wants.push(.Account { address: it.address }) }
+    for want in wants {
+        if is_over(h.ends) { return }
+        if known(h.guesses, want) is .None { keep(h.guesses, want, state.Source.look(want)) }
+    }
 }
 
 /// Runs transactions ahead until `Helpers.end`, or until there is nothing left to do.
-fn Helpers.work(h: Helpers, transactions: Vec<evm.Transaction>) needs { evm.Curves, std.tasks.Tasks, state.Source } {
+fn Helpers.work(h: Helpers, transactions: Vec<evm.Transaction>, withdrawals: Vec<evm.Withdrawal>) needs { evm.Curves, std.tasks.Tasks, state.Source } {
     if h.team.many == 0 { return }
     show_gifts(h.guesses, h.team.simple, transactions, std.crypto.SipKey.from_bytes(h.team.secret))
     std.tasks.parallel_for(h.team.many) { k =>
-        run_early(h.turns, h.guesses, h.signals, h.ends, h.team.many, k % 3 == 0, h.team.env, transactions, h.team.secret, h.team.shake)
+        if k == h.team.many - 1 { h.read_for_the_end(withdrawals) }
+        run_early(h.turns, h.guesses, h.signals, h.ends, h.team.many, k % 3 == 1, k % 3 == 0, h.team.env, transactions, h.team.secret, h.team.shake, h.drafts)
     }
+}
+
+/// Keeps something that the block has used, so that it needn't free it itself.
+fn Helpers.put_away(h: Helpers, move ran: Vec<Ran>) {
+    if ran.is_empty() { return }
+    h.used.with { mut all => all.push(std.mem.take(mut ran)) }
 }
 
 fn Helpers.end(h: Helpers) { h.signals.end(h.ends, h.team.many) }
@@ -88,7 +127,7 @@ fn Helpers.has_given(h: Helpers, mut w: evm.World, mut codes: Vec<evm.Code>, wan
 
 /// What a transaction has left that ran ahead, in a list of one, and how long that took. The list is empty if it hasn't. From now on, nobody
 /// runs it ahead anymore.
-fn Helpers.take(h: Helpers, i: u64) -> (Vec<evm.Left>, u64) {
+fn Helpers.take(h: Helpers, i: u64) -> (Vec<Ran>, u64) {
     if h.team.many == 0 { return ([], 0) }
     pause(h.team.shake, 16 * i + 15)
     take_turn(h.turns, h.signals, h.ends, h.team.many, i)
@@ -98,12 +137,12 @@ fn Helpers.take(h: Helpers, i: u64) -> (Vec<evm.Left>, u64) {
 /// what others were told that it would write.
 ///
 /// Of a transaction that only moves ether, nobody needs to know (`show_gifts`).
-fn Helpers.show(h: Helpers, at: u64, gas: u64, w: evm.World, codes: Vec<evm.Code>, old: Vec<evm.Left>) {
+fn Helpers.show(h: Helpers, at: u64, gas: u64, w: evm.World, codes: Vec<evm.Code>, old: Vec<Ran>) {
     if h.team.many == 0 || h.signals.has_given_up() { return }
     if at > 0 && h.signals.has_moved_ether(at - 1, gas) { return }
     let then = std.perf.now_ns()
     let new = evm.writes_of(if at == 0 { w.changed(codes) } else { w.changed_by_transaction(codes) })
-    let gone = if old.is_empty() { evm.Writes { accounts: [], slots: [] } } else { old[0].writes() }
+    let gone = if old.is_empty() { evm.Writes { accounts: [], slots: [] } } else { old[0].left.writes() }
     // Other runs have small numbers.
     if show(h.guesses, at, std.u64.MAX, gone, new) { h.signals.tell(at) }
     if at > 0 { h.signals.has_run(gas, then) }

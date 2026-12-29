@@ -1,0 +1,93 @@
+/// Makes the tries of slots before the block is done. As soon as most transactions have run ahead, it is likely what the block will
+/// write. So tasks with nothing else to do make the next tries out of that, and once more those that something has changed for.
+///
+/// None of it has to be right: the store takes such a trie only for the very same changes of the very same trie (`state.Draft`).
+/// The idea to draft the next tries while the block goes on is eth-rattle's, which does it with all accounts too.
+namespace chain
+
+/// The slots of one account, and which plan has them
+priv struct Job { round: u64, address: uint.U256, root: uint.U256, slots: Vec<state.SlotChange> }
+
+/// A trie, and which plan it comes from
+priv struct Made { round: u64, draft: state.Draft }
+
+struct Drafts {
+    /// How often somebody has made a plan, for which `Signals.changes` the last one was, and whether somebody makes one now
+    priv rounds: u64 = 0
+    priv seen: Option<u64> = .None
+    priv is_planning: bool = false
+    /// What nobody has begun, with the largest ones at the end
+    priv todo: Vec<Job> = []
+    /// What the last plans had for each account
+    priv last: Map<uint.U256, Vec<state.SlotChange>> = Map.new()
+    /// The newest tries, and where each account's is
+    priv made: Vec<Made> = []
+    priv made_at: Map<uint.U256, u64> = Map.new()
+}
+
+/// How many plans there are for a block at most
+const MOST_PLANS: u64 = 12
+
+/// Gives what was made, in the end.
+fn take_drafts(all: std.sync.Mutex<Drafts>) -> Vec<state.Draft> {
+    let made = all.with { mut d => std.mem.replace(mut d, Drafts { }).made }
+    let out: Vec<state.Draft> = []
+    for it in move made { out.push(it.draft) }
+    out
+}
+
+/// Keeps the trie from a plan, unless somebody was faster with a newer one.
+priv fn Drafts.keep(mut d: Drafts, round: u64, address: uint.U256, mut draft: Option<state.Draft>) {
+    let at = d.made_at.get_cloned(address)
+    if at is .Some(i) && d.made[i].round > round { return }
+    let .Some(own) = std.mem.replace(mut draft, .None) else { return }
+    if at is .Some(i) { d.made[i] = Made { round, draft: move own }; return }
+    d.made_at.insert(address, d.made.len())
+    d.made.push(Made { round, draft: move own })
+}
+
+/// Does a part of the work, if there is any. Says whether it did.
+fn draft_one(
+    all: std.sync.Mutex<Drafts>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>, helpers: u64,
+) -> bool needs { state.Source } {
+    let job = locked(all) { mut d => let last: Option<Job> = try d.todo.pop(); move last }
+    if move job is .Some(it) {
+        let Job { round, address, root, slots } = move it
+        let made = state.draft(state.account_key(address), root, move slots) { !is_over(ends) }
+        if made is .Some(_) { locked(all) { mut d => d.keep(round, address, mut made) } }
+        return true
+    }
+    // As long as many are busy, much can change.
+    if (s.idle.load(.SeqCst) + 1) * 4 < helpers * 3 { return false }
+    let now = s.changes.load(.SeqCst)
+    let round = locked(all) { mut d =>
+        if d.is_planning || d.seen == .Some(now) || d.rounds >= MOST_PLANS { return 0 }
+        d.is_planning = true
+        d.seen = .Some(now)
+        d.rounds += 1
+        d.rounds
+    }
+    if round == 0 { return false }
+    let plan = likely_slots(parts) { want => state.Source.look(want) }
+    let many = locked(all) { mut d =>
+        d.is_planning = false
+        let todo: Vec<Job> = []
+        for (address, root, slots) in move std.mem.take(mut plan) {
+            if d.last.get_cloned(address) is .Some(old) && old == slots { continue }
+            d.last.insert(address, slots.clone())
+            todo.push(Job { round, address, root, slots: move slots })
+        }
+        // What is left of the plan before is still right if this one has nothing else for the account.
+        for it in move std.mem.take(mut d.todo) {
+            let has_it = false
+            for own in todo { has_it = has_it || own.address == it.address }
+            if !has_it { todo.push(move it) }
+        }
+        todo.sort_by { a, b => a.slots.len().cmp(b.slots.len()) }
+        d.todo = move todo
+        d.todo.len()
+    }
+    let idle = s.idle.load(.SeqCst)
+    for _ in 1..std.num.min(many, idle + 1) { s.bell.release(1) }
+    true
+}
