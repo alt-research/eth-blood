@@ -199,3 +199,37 @@ test "a node that doesn't answer, beside one that does" {
         provide { Chain.Memory(mine.share()) } { own.close() }
     }
 }
+
+test "a node that was slow is asked for fewer blocks at once" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let chain = some_chain(79, 200, 1)?
+        let mine = std.sync.Shared.new_mutex<Memory>(first_part(chain, 0)?)
+        defer std.sync.Shared.release_mutex(move mine)
+        provide { Chain.Memory(mine.share()) } {
+            let (n, p) = ready_node(2)?
+            n.want_block(chain.blocks[200].facts.hash)
+            p.swap(mut n)?
+            let g = wire.GetHeaders.decode(p.got[p.got.len() - 1].1)?
+            let headers: Vec<Vec<u8>> = []
+            for i in 0..200 { headers.push(chain.blocks[200 - i].header.clone()) }
+            p.link.send(16 + wire.HEADERS, wire.Answer { id: g.id, is_cut: false, items: move headers }.encode(false))?
+            p.swap(mut n)?
+            // Nothing for 15 seconds, and it isn't asked for ten more. Then an answer after five, then one at once: how many it is asked for
+            // each time
+            for (count, time) in [(64u64, 26_000u64), (8, 5000), (8, 0), (64, 0)] {
+                // A ping may come after it.
+                let last: Vec<u8> = []
+                for it in p.got { if it.0 == 16 + wire.GET_BODIES { last = it.1.clone() } }
+                let asked = wire.GetByHash.decode(last, false)?
+                assert asked.hashes.len() == count
+                p.wait(mut n, time)?
+                if time > 15_000 { continue }
+                let items: Vec<Vec<u8>> = []
+                for hash in asked.hashes { for it in chain.blocks { if it.facts.hash == hash { items.push(it.body.clone()) } } }
+                p.link.send(16 + wire.BODIES, wire.Answer { id: asked.id, is_cut: false, items: move items }.encode(false))?
+                p.swap(mut n)?
+            }
+            assert ending(mut n) == "still there"
+        }
+    }
+}

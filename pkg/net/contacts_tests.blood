@@ -39,6 +39,56 @@ test "a node that doesn't answer is called less and less often" {
     }
 }
 
+/// How long a node rests that was here for `lasted` seconds, each time that it ends for this reason
+priv fn rests_after(why: wire.Reason, is_ready: bool, is_named: bool, lasted: Vec<u64>) -> Vec<u64> needs { Chain, keys.Curve, std.sys.Random } fails { std.NotFound, std.Malformed } {
+    let n = public_node()?
+    let public = some_key(2)?.public
+    n.add_contact(public, address("8.8.8.8:30303")?, is_named)
+    let (out, now): (Vec<u64>, u64) = ([], 1000)
+    for time in lasted {
+        n.tick(now)
+        let calls = n.calls()
+        assert calls.len() == 1 && n.open(7, calls[0].at, .Some(calls[0]))
+        n.keep_contact(public)
+        let i = n.find(7) ?? 0
+        n.peers[i].public = .Some(public)
+        if is_ready { n.peers[i].stage = .Ready }
+        // Only the clock goes on, or else silence would end it.
+        now += time * 1000
+        n.now = now
+        n.end(i, why, "a test", false)
+        n.lost(7)
+        let begun = now
+        while n.contacts[0].next > now { now += 1000 }
+        out.push((now - begun) / 1000)
+    }
+    out
+}
+
+test "a node that was too slow is called again soon, and one that doesn't fit much later" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(80, 1, 0)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            for why in [wire.Reason.Useless, .Network] {
+                // Twice as long each time, up to half an hour. After more than ten minutes together it begins anew.
+                let rests = rests_after(why, true, false, [40, 40, 40, 40, 40, 40, 40, 40, 601, 40])?
+                for i in 0..10 {
+                    let least: u64 = if i < 6 { 30 << i } else if i < 8 { 1800 } else { 30 << i - 8 }
+                    assert rests[i] >= least && rests[i] <= least + least / 4 + 1
+                }
+                // A user wants to have those that he has named.
+                for it in rests_after(why, true, true, [40, 40, 40, 40, 40, 40])? { assert it >= 30 && it <= 38 }
+            }
+            for is_named in [false, true] {
+                assert rests_after(.Useless, false, is_named, [40])? == [1800]
+                for why in [wire.Reason.Breach, .Own, .Version] { assert rests_after(why, true, is_named, [40])? == [1800] }
+                assert rests_after(.Leaving, true, is_named, [40])? == [0]
+            }
+        }
+    }
+}
+
 test "which calls come first, and how many" {
     provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
         let n = public_node()?

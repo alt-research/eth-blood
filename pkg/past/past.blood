@@ -26,10 +26,17 @@ pub struct Whole {
 /// Questions that wait at one node, and at all of them. New blocks and transactions come over the same connections, so there are few.
 priv const ASKED_OF_ONE: u64 = 2
 priv const ASKED_OF_ALL: u64 = 32
-/// What one answer should have, in bytes, and how many blocks it can be about
+/// What one answer should have at most, in bytes, and how many blocks it can be about
 priv const ANSWER_SIZE: u64 = 0x10_0000
+/// What a new node is asked for, and the least. After an answer in less than QUICK milliseconds it is asked for twice as much the next time,
+/// after one that took longer than SLOW for half, and after none for a quarter. `net` waits for 15 seconds.
+priv const FIRST_SIZE: u64 = 0x4_0000
+priv const LEAST_SIZE: u64 = 0x8000
+priv const QUICK: u64 = 2000
+priv const SLOW: u64 = 6000
 priv const BLOCKS_AT_ONCE: u64 = 128
 priv const HEADERS_AT_ONCE: u64 = 512
+priv const HEADER_SIZE: u64 = 640
 /// How many bytes of bodies and receipts may be here and not written yet, or on the way
 pub const MOST_HELD: u64 = 0x400_0000
 /// How long a node isn't asked again that didn't give anything, in milliseconds, and how often that may happen in a row. It has said that it
@@ -75,6 +82,8 @@ priv struct Hand {
     asked: u64
     rests_until: u64
     lacked: u64
+    /// How many bytes it is asked for
+    size: u64
     /// Blocks of whose receipts this node has given only the first ones
     begun: Vec<Begun>
 }
@@ -84,8 +93,8 @@ priv struct Begun { number: u64, part: net.Part, answers: u64 }
 
 priv enum Asked { Headers, Side { side: Side, numbers: Vec<u64> } }
 
-/// `answers` is how many have come before, if this is for the rest of a block's receipts.
-priv struct Ticket { id: u64, conn: u64, asked: Asked, answers: u64 }
+/// `answers` is how many have come before, if this is for the rest of a block's receipts. `size` is what the node was asked for, and `begun` when.
+priv struct Ticket { id: u64, conn: u64, asked: Asked, answers: u64, size: u64, begun: u64 }
 
 /// How the blocks are kept: how many stretches may be under way, how many blocks each has, and how many bytes may be here or on the way
 @derive(Copy)
@@ -152,7 +161,7 @@ pub fn Past.know(mut p: Past, others: Vec<Other>) {
         if p.hands.find_index({ h => h.other.conn == it.conn }) is .Some(i) {
             p.hands[i].other = it
         } else {
-            p.hands.push(Hand { other: it, asked: 0, rests_until: 0, lacked: 0, begun: [] })
+            p.hands.push(Hand { other: it, asked: 0, rests_until: 0, lacked: 0, size: FIRST_SIZE, begun: [] })
         }
     }
     let gone: Vec<u64> = []
@@ -191,9 +200,10 @@ pub fn Past.ask(mut p: Past, wanted: u64, now: u64) -> Vec<Order> {
     if p.wants_headers(wanted) && !p.tickets.any({ it => it.asked is .Headers }) && p.next is .Some((number, hash)) {
         if p.choose(number, now) is .Some(i) {
             let start = wire.Start.Hash(hash)
-            let limit = std.num.min(HEADERS_AT_ONCE, number + 1 - begin_of(number, p.frame.size))
+            let most = std.num.min(HEADERS_AT_ONCE, p.hands[i].size / HEADER_SIZE)
+            let limit = std.num.min(most, number + 1 - begin_of(number, p.frame.size))
             let question = net.Question.Headers(wire.GetHeaders { id: 0, start, limit, skip: 0, is_reverse: true })
-            out.push(p.order(i, move question, Asked.Headers, 0))
+            out.push(p.order(i, move question, Asked.Headers, 0, now))
         }
     }
     // A cut answer goes on where it began.
@@ -202,7 +212,7 @@ pub fn Past.ask(mut p: Past, wanted: u64, now: u64) -> Vec<Order> {
             let Begun { number, part, answers } = p.hands[i].begun.remove(0) ?? break
             let facts = p.facts_of(number) ?? continue
             let question = net.Question.OldReceipts { blocks: [facts], part: move part }
-            out.push(p.order(i, move question, Asked.Side { side: .Receipts, numbers: [number] }, answers))
+            out.push(p.order(i, move question, Asked.Side { side: .Receipts, numbers: [number] }, answers, now))
         }
     }
     while p.ask_side(mut out, now) { }
@@ -224,7 +234,7 @@ priv fn Past.ask_side(mut p: Past, mut out: Vec<Order>, now: u64) -> bool {
         let is_full = p.held + p.tickets.len() * ANSWER_SIZE >= p.frame.room
         if is_full && !is_next { return false }
         let i = p.choose(p.stretches[j].last - from, now) ?? return false
-        let most = if is_full { 1 } else { std.num.clamp(ANSWER_SIZE / p.guess[k], 1, BLOCKS_AT_ONCE) }
+        let most = if is_full { 1 } else { std.num.clamp(p.hands[i].size / p.guess[k], 1, BLOCKS_AT_ONCE) }
         let (numbers, blocks): (Vec<u64>, Vec<net.Facts>) = ([], [])
         let at = from
         while at < p.stretches[j].steps.len() && numbers.len() < most {
@@ -241,17 +251,17 @@ priv fn Past.ask_side(mut p: Past, mut out: Vec<Order>, now: u64) -> bool {
             .Body => net.Question.OldBodies(move blocks)
             .Receipts => net.Question.OldReceipts { blocks: move blocks, part: net.Part { } }
         }
-        out.push(p.order(i, move question, Asked.Side { side, numbers: move numbers }, 0))
+        out.push(p.order(i, move question, Asked.Side { side, numbers: move numbers }, 0, now))
         return true
     }
     false
 }
 
-priv fn Past.order(mut p: Past, i: u64, move question: net.Question, move asked: Asked, answers: u64) -> Order {
+priv fn Past.order(mut p: Past, i: u64, move question: net.Question, move asked: Asked, answers: u64, now: u64) -> Order {
     p.last_id += 1
     p.hands[i].asked += 1
-    let conn = p.hands[i].other.conn
-    p.tickets.push(Ticket { id: p.last_id, conn, asked: move asked, answers })
+    let (conn, size) = (p.hands[i].other.conn, p.hands[i].size)
+    p.tickets.push(Ticket { id: p.last_id, conn, asked: move asked, answers, size, begun: now })
     Order { conn, id: p.last_id, question: move question }
 }
 
@@ -296,7 +306,10 @@ priv fn Past.find(p: Past, number: u64) -> Option<(u64, u64)> {
 /// A question that won't be answered
 pub fn Past.miss(mut p: Past, id: u64, now: u64) {
     let .Some(t) = move p.end_ticket(id) else { return }
-    if p.hands.find_index({ h => h.other.conn == t.conn }) is .Some(i) { p.hands[i].rests_until = now + REST_TIME }
+    if p.hands.find_index({ h => h.other.conn == t.conn }) is .Some(i) {
+        p.hands[i].rests_until = now + REST_TIME
+        p.hands[i].size = std.num.min(p.hands[i].size, std.num.max(t.size / 4, LEAST_SIZE))
+    }
     p.free_all(t)
 }
 
@@ -351,6 +364,10 @@ pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64) fails { 
     if p.hands.find_index({ h => h.other.conn == t.conn }) is .Some(i) {
         if given > 0 {
             p.hands[i].lacked = 0
+            let took = now - std.num.min(t.begun, now)
+            // Two answers to questions of the same size count once.
+            if took < QUICK { p.hands[i].size = std.num.max(p.hands[i].size, std.num.min(t.size * 2, ANSWER_SIZE)) }
+            if took > SLOW { p.hands[i].size = std.num.min(p.hands[i].size, std.num.max(t.size / 2, LEAST_SIZE)) }
         } else {
             p.hands[i].lacked += 1
             p.hands[i].rests_until = now + REST_TIME

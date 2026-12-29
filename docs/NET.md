@@ -117,7 +117,7 @@ The consensus client names a head with `forkchoiceUpdated`, and it isn't here. T
 - On the way, the head goes along every 32 blocks. After a crash, the client goes on from there.
 - When the wanted block is here, the last `forkchoiceUpdated` is weighed again, by the same rules as one that comes just then. The next one gets `VALID`.
 - If a block on the way is invalid, the head that was named is `INVALID`, with the last valid block. If this client can't check one, the answer stays `SYNCING`.
-- A node that gives an invalid block has to go, and so does one that says three times that it lacks blocks before one that it gave. One that doesn't answer for 4 seconds is passed over, and asked again only if there is no other.
+- A node that gives an invalid block has to go, and so does one that says three times that it lacks blocks before one that it gave. One that doesn't answer for 4 seconds is passed over, and asked again only if there is no other. Then it is asked for 8 bodies at once and not for 64, so that a slow line gets at least some through.
 - If no node has the block for a minute, it is given up and wanted again 2 seconds later, for as long as the consensus client wants it.
 
 Transactions are taken only while no block is missing, since before that nobody can say whether they are of use.
@@ -209,7 +209,7 @@ After such a sync, the client has no block from before the pivot. A consensus cl
 
 **In stretches.** The blocks go in stretches of up to 2,048 numbers, each of which is one file of the store. A stretch is there as a whole or not at all, and only right below the lowest block that is here. So there is never a gap, and `earliest`, which other nodes hear, moves only when a stretch is safe on the disk. Up to four are under way at once, each with a task that writes. After a kill only those begin anew.
 
-**Whom it asks.** Only nodes that say they have the block (EIP-7642), with two questions for each and 32 in all, each for about 1 MiB by the length of the last blocks. At most 64 MiB are here or on the way. If the receipts of one block don't fit into an answer, the same node is asked for the rest (EIP-7975), for at most 64 parts. A node that gives nothing rests for 10 seconds, and after three times in a row the connection ends. One that lies has to go at once, as everywhere.
+**Whom it asks.** Only nodes that say they have the block (EIP-7642), with two questions for each and 32 in all. The first ones are for about 256 KiB, by the length of the last blocks. After a quick answer it is twice as much the next time, up to 1 MiB, and after none a quarter, down to 32 KiB. At most 64 MiB are here or on the way. If the receipts of one block don't fit into an answer, the same node is asked for the rest (EIP-7975), for at most 64 parts. A node that gives nothing rests for 10 seconds, and after three times in a row the connection ends. One that lies has to go at once, as everywhere.
 
 **New blocks go first.** While a block after the head is missing, nobody is asked for old ones, and before each block the tasks that write wait until the consensus client has its answer.
 
@@ -257,6 +257,7 @@ More rules that aren't numbers. Most are from faults that audits of eth-rattle h
 
 - The answer to a ping counts only from the address that the ping went to. Nobody gets more than a short answer before that, so this node can't be used to flood others.
 - A question of discovery brings at most 16 nodes, and a stranger never takes the place of a node that answers.
+- Whoever breaks a rule, or has another chain or version, isn't called again for half an hour. A node that was only too slow, or without what it was asked for, rests for 30 seconds, and twice as long each time after that. One that the user has named with `--peers` always rests for 30 seconds only. Otherwise a line that is bad for a minute could leave a node alone for half an hour.
 - This node believes its own address only if nodes in three different networks see it there.
 - Addresses of private networks, of this machine and for special uses are never called because somebody else named them.
 - The length of an unpacked message is checked before it is unpacked.
