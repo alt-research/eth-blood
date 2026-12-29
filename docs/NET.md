@@ -352,6 +352,30 @@ When the fill was new, this found the lists of slots that Geth cuts short: with 
 
 In memory, `pkg/snap` has the same with small states and hostile nodes: ranges that end too early, have a gap or a forged value, are for another root, or are empty although there is something, wrong codes and nodes, and nodes that are slow, silent, give crumbs or go away. Kills come at random moments in all phases. For the last look, single faults of ten kinds are put into a finished state, and it finds each. Deliberate faults in the code itself show whether the tests see them.
 
+### The blocks from before that state
+
+`tools/snap_sync.sh FOLDER old ..` lets a client go on after such a sync. While new blocks come, it gets all from before, and is killed or told to stop at random moments. `earliest` is asked for after each new block, and has to be a block that is here with its receipts. At the end, every payload body from the oldest wanted block to the head has to be the same as Geth's, with its list of accesses if the block has one, and so do 400 bodies by their hashes, the receipts of 400 blocks, and 400 whole blocks with their transactions. Then a second client gets everything from the first one, and has to pass the same.
+
+| From | Kills and stops | Old blocks | Here after | `newPayload` meanwhile, ms | Afterwards, ms |
+|---|---|---|---|---|---|
+| Geth | 4 | 8,036 | 11.1 s | 8.1, 26.8, 50.3 | 7.5, 15.3, 19.9 |
+| eth-rattle | 4 | 8,302 | 15.6 s | 10.1, 21.7, 35.3 | 8.8, 18.0, 20.0 |
+| Geth and a liar | 3 | 8,514 | 9.6 s | 10.3, 18.9, 35.2 | 9.4, 18.9, 21.4 |
+| Geth | 5 | 2,379, at least 2,500 to the head | 9.3 s | 8.4, 14.6, 20.0 | 9.3, 19.8, 30.8 |
+| Both | 6 | 2,912, at least 3,000 to the head | 13.3 s | 20.1, 41.0, 66.9 | 14.7, 36.3, 45.9 |
+| Geth, long blocks | 0 | 8,848 | 26.8 s | 22.6, 64.4, 101.0 | 16.0, 35.5, 49.4 |
+| Geth, long blocks | 4 | 1,625, at least 1,700 to the head | 7.8 s | 9.7, 15.0, 26.7 | 10.3, 17.4, 21.3 |
+| Geth, Amsterdam | 4 | 4,179 | 10.9 s | 11.7, 21.2, 27.8 | 11.6, 25.4, 33.0 |
+| eth-rattle, Amsterdam | 4 | 4,457 | 22.5 s | 14.7, 32.0, 56.7 | 14.8, 26.1, 28.0 |
+| Geth and a liar, Amsterdam | 3 | 4,666 | 9.9 s | 14.8, 31.6, 37.2 | 13.9, 29.7, 38.1 |
+| Both, Amsterdam | 1 | 1,147, at least 1,200 to the head | 3.8 s | 8.1, 12.9, 12.9 | 8.9, 15.9, 23.5 |
+
+The times for `newPayload` are the median, what 95 % stay under, and the longest. With "long blocks" 1,500 of the blocks have two transactions with 60 KB each, to a contract that puts what it gets into a log. So their bodies and their receipts have 120 KB each, about as much as on the main network. With "at least" only so many blocks up to the head had to be here, with 64 in a file, so that many files come and also go again. With "Amsterdam" the chain has 167 blocks before that fork, and all after it have lists of accesses. In the four runs the Engine API gave 14,631 of them, and all were Geth's. A run ends before its last kills if everything is there by then. The liar is this client with one line changed (`tools/liar.patch`): in each second answer with bodies, receipts or lists, one byte is wrong. It had to go in both runs, two and four times.
+
+All 401 checks of these eleven runs passed. With short blocks, a client that fetches old ones answers its consensus client about as fast as one that has them all. With long ones it takes about 40 % longer at the median, 23 ms and not 16. There was no network in between, and other work ran on the same machine at the same time, so small differences mean nothing.
+
+These runs found five faults that no test had seen. `earliest` meant block 0, though blocks after it were missing. A body from before the lowest block was an error for the Engine API, and so a range that began there gave nothing at all. And the store threw the network's first block away when the ones after it came. An answer with lists of accesses from Geth ended the connection, as this client held it for a message of a later version. And Geth had to go when it gave no accounts by [its fault](#a-state-from-others) at the very start of a sync. All five have tests now.
+
 ### Beside eth-rattle and Geth
 
 `tools/net_beside_others.py` starts `apps/peer` and up to three other clients on 127.0.0.1, with the private chain that go-ethereum has for its own tests: 600 blocks with the rules from Shanghai to Amsterdam. Its beginning says how to use it. The first client has the chain, and is eth-rattle 0.3.0 or Geth 1.17.12. `--eth N` lets our node offer versions of `eth` only up to N. On 29 December 2026:
@@ -408,6 +432,8 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 ### Not tested
 
 - Any public network, and any client but eth-rattle and Geth
+- As many old blocks as the main network's window has, a million
+- Old blocks from before Prague. Headers, ommers and receipts of all forks can be read, but no run had any
 - `eth/72` with another client than Geth, and a Geth that keeps its blobs whole
 - Routers that change addresses, and slow or long connections
 - Speed, and how it holds up for hours
