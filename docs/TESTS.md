@@ -596,6 +596,14 @@ It runs for a second with each push. For a longer run, `MANY_BATCHES` and `MANY_
 
 Four faults on purpose were noticed, one at a time: a kept state that is read as of now, one without the rows in memory, a lookup that forgets the table on its way to a file, and merges that throw away what only a kept state still needs. The last one was not at first, since six kept states were gone before a merge came to them. That's why there are 40 now, and why the random steps in `vendor/kv/beside_tests.blood` keep snapshots too.
 
+What a block's helpers and the kept states read has no lock of the database even for a look into memory (`kv.Front`). So what a front reads from must stay as it was, whatever goes on:
+
+- The test above takes fronts beside everything else, and reads the same 50 rows in each of them eight times. A run with 6,000 batches, 10 readers and 8 seeds was right.
+- The random steps in `vendor/kv/beside_tests.blood` keep up to three fronts and one for each snapshot, and compare each with what was there when it was taken: 10,000 orders of steps with another seed than usual, all right.
+- In one more test six tasks read 3,000 rows in a front, round after round, while its rows in memory go to a file and all of its files are merged and removed. Then the database has none of these files anymore, which the test makes sure of, and each task reads all rows once more. This runs in memory and on a real disk.
+
+Fifteen faults on purpose were noticed, one at a time. Of the index in memory: it is emptied where it is when its table goes to a file, or when that file is there, instead of a new one in its place; batches aren't noted, or deletes; it is made in the wrong order; what waits for its file isn't kept, isn't looked at, or stays after it is in the file, with a flush beside the writes and with one in their way; two keys are taken for the same if they are in one list. Of the moment: the front takes the newest value in memory, or in the files; its number is too high; a front of a snapshot sees what came after it, or one write more. Of the files: a merge writes over those that it has replaced.
+
 ## A large state
 
 `apps/bigstate make` makes a state of any size, with accounts whose slots differ from none to millions, and `bigstate blocks` makes blocks on it that read and change about 2,000 and 1,000 values each.

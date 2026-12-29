@@ -320,3 +320,78 @@ test "readers beside batches, flushes, merges, added files and cleared ranges fi
         for n in counts { assert n > 0 }
     }
 }
+
+/// Reads all rows in a front, round after round, and once more after everything that it reads from is gone.
+priv fn reads_to_the_end(b: Board, f: kv.Front, versions: Vec<u64>, first: u64) needs { std.sys.Fs } {
+    loop {
+        let is_last = b.is_over.load(.Acquire)
+        for i in 0..versions.len() {
+            let row = (first + i) % versions.len()
+            let value = bytes_of(read_front(f, row_key(row)) ?? .Some([]))
+            b.look_at(if is_last { "a front whose files are gone" } else { "a front" }, row, value, versions[row], versions[row])
+        }
+        b.count(if is_last { 1 } else { 0 }, 1)
+        if is_last { return }
+    }
+}
+
+/// Gives each row its next version, in batches of 100. In between and at the end tables go to files, but for the last time.
+priv fn write_all(d: Disk, mut versions: Vec<u64>, is_flushed: bool) needs { std.sys.Fs } fails { kv.Error } {
+    let row: u64 = 0
+    while row < versions.len() {
+        let batch = kv.WriteBatch.new()
+        for _ in 0..100 {
+            if row == versions.len() { break }
+            versions[row] += 1
+            if is_gone(versions[row]) { batch.delete(row_key(row)) } else { batch.put(row_key(row), row_value(row, versions[row])) }
+            row += 1
+        }
+        d.write_batch(mut batch)?
+        if row % 1000 == 0 && (is_flushed || row < versions.len()) { d.flush()? }
+    }
+}
+
+/// Many tasks read in a front while tables go to files and all files of the front get merged and removed.
+priv fn read_beside_merges(dir: str) needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error } {
+    let d = open_by_hand(dir, MANY_ROOM)?
+    defer d.close_quiet()
+    let versions = Vec.from_fn(3000, { i: u64 => i % 5 })
+    for _ in 0..3 { write_all(d, mut versions, true)? }
+    // The last thousand rows of this one are only in memory.
+    write_all(d, mut versions, false)?
+    let b = Board.new()
+    let .Some(f) = front_of(d.inside) else { assert false; return }
+    defer f.close()
+    let kept = versions.clone()
+    let (files, before) = std.sync.Shared.with_mutex(d.inside) { mut i => i.db[0].count_gone(f) }
+    assert files >= 3 && before == 0
+    let gone: u64 = 0
+    scope {
+        let reads = fork { std.tasks.par_for(Vec.from_fn(6, { i: u64 => i })) { i => reads_to_the_end(b, f, kept, i * 500) } }
+        let done = try {
+            // What was in memory goes to a file, and is written over there and in memory. The fifth version says that a row is gone.
+            for _ in 0..3 { write_all(d, mut versions, true)?; d.compact()? }
+        }
+        if done is .Err(_) { b.is_wrong("a write fails") }
+        gone = std.sync.Shared.with_mutex(d.inside, { mut i => i.db[0].count_gone(f) }).1
+        b.is_over.store(true, .Release)
+        std.tasks.Task.join_ok(move reads)
+    }
+    let (wrong, counts) = b.close()
+    assert wrong == ""
+    assert gone == files
+    assert counts[0] > 0 && counts[1] == 6
+}
+
+test "all files that many tasks read from in a front get merged and removed, in memory" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { read_beside_merges("/db")? }
+}
+
+test "all files that many tasks read from in a front get merged and removed, on a disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        let done = try { read_beside_merges(dir.join("db")?)?; true } catch { _ => false }
+        dir.close()?
+        assert done
+    }
+}
