@@ -1,11 +1,12 @@
 /// What the consensus client hears when the disk fails
 namespace live
 
-/// How the disk is: well, or it takes no sync, has no room left, or takes only a part of what is written.
+/// How the disk is: well, or it takes no sync, has no room left, takes only a part of what is written, or doesn't come to the end of a sync.
 const WELL: u64 = 0
 const NO_SYNC: u64 = 1
 const FULL: u64 = 2
 const SHORT: u64 = 3
+const HANGS: u64 = 4
 
 priv layer FailingFs(how: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
@@ -14,6 +15,7 @@ priv layer FailingFs(how: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs nee
         std.sys.Fs.write_at(fd, at, if is == SHORT { bytes[..bytes.len / 2] } else { bytes })?
     }
     fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        while std.sync.Shared.with(how, { it => it.load(.Acquire) }) == HANGS { let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.millis(1)) }
         if std.sync.Shared.with(how, { it => it.load(.Acquire) }) == NO_SYNC { fail std.sys.io_of(std.os.EIO, "a file") }
         std.sys.Fs.sync(fd, mode)?
     }
@@ -70,11 +72,13 @@ priv fn run_until_broken(
     states: std.sync.Shared<std.sync.Mutex<store.Database>>, said: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
 ) -> (uint.U256, Vec<str>) needs { rpc.Chain, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpc.Unavailable } {
     let done = scope {
-        let keeper = fork { keep_safe(node, front, states, { text => std.sync.Shared.with_mutex(said) { mut it => it.push(text.clone()) } }) }
+        let keeper = fork { keep_safe(node, states, { text => std.sync.Shared.with_mutex(said) { mut it => it.push(text.clone()) } }) }
+        let teller = fork { tell_fault(front, { text => std.sync.Shared.with_mutex(said) { mut it => it.push(text.clone()) } }) }
         let out = try ask_while_broken(how, fault, states)
         // Time enough to say it
         std.sys.Clock.sleep(std.time.millis(300))
         let _ = std.tasks.Task.cancel(move keeper)
+        let _ = std.tasks.Task.cancel(move teller)
         move out
     }
     match move done { .Ok(it) => move it, .Err(e) => fail e }
@@ -117,6 +121,90 @@ test "after a disk that failed, nothing is valid until a new start, which says w
             n.close()
             assert from == .Some(head)
             assert head.hash == two || fault == NO_SYNC && head.number == 1
+        }
+    }
+}
+
+/// So many blocks wait for a sync that doesn't end that the next one has to wait too. Then the sync fails.
+priv fn fail_while_waiting(
+    how: std.sync.Shared<std.sync.Atomic<u64>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, said: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> Vec<str> needs { rpc.Chain, std.sys.Clock, std.tasks.Tasks } fails { rpc.Unavailable } {
+    let last = rpc.Chain.heads().head.hash
+    for number in 1..store.MOST_AHEAD + 1 {
+        let (hash, _, answer) = next_block(last, number)?
+        assert answer is .Valid
+        last = hash
+    }
+    let late = scope {
+        let next = fork { refusal(try next_block(last, store.MOST_AHEAD + 1)) }
+        while store.ahead(states).1 == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Clock.sleep(std.time.millis(20))
+        std.sync.Shared.with(how) { it => it.store(NO_SYNC, .Release) }
+        match std.tasks.Task.join(move next) { .Ok(it) => it, .Err(_) => "" }
+    }
+    assert late.contains("the database has a fault: ")
+    let tries: u64 = 0
+    while tries < 5000 && std.sync.Shared.with_mutex(said, { mut it => it.len() < 2 }) { std.sys.Clock.sleep(std.time.millis(1)); tries += 1 }
+    std.sys.Clock.sleep(std.time.millis(200))
+    std.sync.Shared.with_mutex(said) { mut it => it.clone() }
+}
+
+/// Block 1 waits for a sync that doesn't end. Meanwhile somebody else finds a fault. Gives what the client has said before the sync ended.
+/// With `is_full`, it is `fail_while_waiting` instead.
+priv fn find_while_stuck(
+    how: std.sync.Shared<std.sync.Atomic<u64>>, node: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>,
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, said: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    is_full: bool,
+) -> Vec<str> needs { rpc.Chain, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpc.Unavailable } {
+    let done = scope {
+        let keeper = fork { keep_safe(node, states, { text => std.sync.Shared.with_mutex(said) { mut it => it.push(text.clone()) } }) }
+        let teller = fork { tell_fault(front, { text => std.sync.Shared.with_mutex(said) { mut it => it.push(text.clone()) } }) }
+        std.sync.Shared.with(how) { it => it.store(HANGS, .Release) }
+        let out = try {
+            if is_full { fail_while_waiting(how, states, said)? } else {
+                let (_, _, first) = next_block(rpc.Chain.heads().head.hash, 1)?
+                assert first is .Valid
+                std.sys.Clock.sleep(std.time.millis(100))
+                // It still waits for the disk.
+                assert store.ahead(states).0 == 1
+                cant_write(node, "a file can't be written to the disk")
+                let tries: u64 = 0
+                while tries < 5000 && std.sync.Shared.with_mutex(said, { mut it => it.is_empty() }) { std.sys.Clock.sleep(std.time.millis(1)); tries += 1 }
+                assert store.ahead(states).0 == 1
+                std.sync.Shared.with_mutex(said) { mut it => it.clone() }
+            }
+        }
+        std.sync.Shared.with(how) { it => it.store(WELL, .Release) }
+        let _ = std.tasks.Task.cancel(move keeper)
+        let _ = std.tasks.Task.cancel(move teller)
+        move out
+    }
+    match move done { .Ok(it) => move it, .Err(e) => fail e }
+}
+
+test "the client says that it has a fault, also while a sync doesn't end, or if it fails while a block waits for all those before it" {
+    for is_full in [false, true] {
+        let how: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(WELL)
+        defer std.sync.Shared.release_atomic(move how)
+        let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer std.sync.Shared.release_mutex(move said)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, evm.NoCurves, NoBlobs } {
+            let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+            let options = Options { network: move network, secret: [7; 32], extra: [] }
+            let texts = provide { FailingFs(how) } {
+                let (node, front, states) = Node.open("/chain", options, first)?.share()
+                let board = std.sync.Shared.new(rpc.Board.new(2))
+                let end = try { provide { NodeChain(node, front, states, board) } { find_while_stuck(how, node, front, states, said, is_full)? } } catch { rpc.Unavailable { why } => { let all: Vec<str> = [why.clone()]; move all } }
+                std.sync.Shared.release(move board)
+                std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+                std.sync.Shared.release_mutex(move front)
+                store.let_go_of(move states)
+                move end
+            }
+            let i: u64 = if is_full && texts[0].contains("the disk is slower") { 1 } else { 0 }
+            assert texts.len() == (if is_full { 2 } else { 1 })
+            assert texts[i].starts_with("the database has a fault: ") && texts[i].ends_with(". The client has to start again. It takes no more blocks until then")
+            assert if is_full { texts[1 - i].contains("the disk is slower") } else { texts[i].contains(": a file can't be written to the disk.") }
         }
     }
 }
