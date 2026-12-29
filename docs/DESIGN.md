@@ -590,9 +590,9 @@ Most of the longer sync is the second check of each proof. With the proof of onl
 
 | | |
 |---|---|
-| Syncs with a state, on two chains. The process is killed each 2 to 8 s, and in some runs the client once or twice | Connected again after 0.5 to 1.2 s in the median of each run, 1.6 s at most |
+| Syncs with a state, on two chains. The process is killed each 2 to 8 s, and in some runs the client once or twice | Connected again after 0.5 to 1.5 s in the median of each run, 1.7 s at most |
 | Syncs that run all 7,222 blocks of a chain, about as many as a day has. The process is killed each 3 to 10 s, and in one run the client 3 times | All blocks came. Connected again after 1.2 and 1.5 s in the median, 1.6 s at most. 851 MB of memory at most |
-| A process that lies (`tools/lying-outpost.py`): false slots, accounts, ends of ranges, bytes, numbers, verdicts and bodies, too long messages, a flood, silence, and all but silence at once | No wrong state, and no right block called invalid. 656 MB of memory at most. The lies stop after 25 to 60 s, or else no sync could end |
+| A process that lies (`tools/lying-outpost.py`): false slots, accounts, bytes, numbers, verdicts and bodies, too long messages, a flood, silence, and all but silence at once | No wrong state, and no right block called invalid. 656 MB of memory at most. The lies stop after 25 to 60 s, or else no sync could end |
 | `newPayload` during the flood | 2.9 to 3.1 ms in the median, 3.0 without it |
 | The blocks before such a state: 11,101 bodies from Geth and eth-rattle with 11 cuts, and 7,107 with 8 cuts and 2 kills of the client | All are here and as in Geth, with 400 of each looked at whole and with their receipts. Connected again after 0.8 and 0.6 s in the median, 1.5 s at most. A second client got all of it from the first |
 | Random damage on what the client parses ([TESTS.md](TESTS.md#right-blocks-with-random-damage)), three seeds: answers of other nodes 2.1 million times, engine requests 1.2 million, access lists 3 million, messages of the other process 3 million, half of these being plain noise | No trap, no block with a wrong part `VALID` |
