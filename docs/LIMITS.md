@@ -75,8 +75,8 @@ The token has to be HS256, and its signature is compared in constant time. The p
 
 | What one request may ask for | Limit | Where | The others |
 |---|---|---|---|
-| Gas of a call | 50 million | `pkg/rpc/run.blood` | 50 million |
-| Gas of an estimate | 16,777,216, the most that a transaction can have | `pkg/rpc/run.blood` | - |
+| Gas of a call, or of all calls of `eth_simulateV1` | 50 million, and since Amsterdam 150 million more for new state | `pkg/rpc/run.blood` | Geth 200 million, Reth 50 million |
+| Gas of an estimate | 16,777,216, the most that a transaction can have. Since Amsterdam 200 million, of which what is over 16,777,216 is for new state only | `pkg/rpc/run.blood` | Geth 200 million since Amsterdam |
 | Opcodes that are watched, for a trace, an access list or `eth_simulateV1` | 20 million | `pkg/rpc/traces.blood` | - |
 | Opcodes that run again to say why a call failed | 50,000 | `pkg/live/ground.blood` | - |
 | Rounds for an access list | 32 | `pkg/rpc/access.blood` | - |

@@ -22,7 +22,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from drive import hexed, keccak, rlp, sign, times  # noqa: E402
+from drive import hexed, keccak, rewards, rlp, sign, times  # noqa: E402
 
 CHAIN = 3151908
 GWEI = 10**9
@@ -454,9 +454,19 @@ def compare(one_url, other_url, start, last, states):
         n = lately()
         both("calls", "eth_call", {"from": rich, "to": a, "input": data}, n)
         both("estimates of gas", "eth_estimateGas", {"from": rich, "to": a, "input": data}, n)
-        both("access lists", "eth_createAccessList", {"from": rich, "to": a, "input": data}, n)
+        # Each client has its own limit if nobody names one, and some of these use up all that they get.
+        both("access lists", "eth_createAccessList", {"from": rich, "to": a, "input": data, "gas": "0x1c9c380"}, n)
     for n in (last, last - 7):
-        both("history of fees", "eth_feeHistory", "0x40", hex(n), [10, 50, 90])
+        # Geth has its own rule for the rewards, so they are compared with what the receipts say.
+        wanted = [10, 50, 90, 100]
+        said, _ = both("history of fees", "eth_feeHistory", "0x40", hex(n), wanted, key=lambda x: {k: v for k, v in x.items() if k != "reward"})
+        for i, got in enumerate(said["reward"]):
+            here = hex(int(said["oldestBlock"], 16) + i)
+            right = rewards(one(urls[1], "eth_getBlockByNumber", here, False), one(urls[1], "eth_getBlockReceipts", here), wanted)
+            counts["rewards against the receipts"] += 1
+            if got != right:
+                faults["rewards against the receipts"] += 1
+                seen.setdefault("rewards against the receipts", "block %s\n    %s: %s\n    by the rule: %s" % (here, names[0], got, right))
     logs_of = [{"fromBlock": hex(start), "toBlock": hex(last), "address": a} for a in list(places)[:20]]
     for f in logs_of + [{"fromBlock": hex(start), "toBlock": hex(last), "topics": [None, "0x" + "%064x" % 1]}]:
         both("logs of all blocks", "eth_getLogs", f)

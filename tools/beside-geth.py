@@ -26,7 +26,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drive  # noqa: E402
-from drive import CHAIN, ZERO, Port, hexed, keccak, rlp, sign  # noqa: E402
+from drive import CHAIN, ZERO, Port, hexed, keccak, rewards, rlp, sign  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("random_chains", os.path.join(os.path.dirname(os.path.abspath(__file__)), "random-chains.py"))
 chains = importlib.util.module_from_spec(spec)
@@ -36,6 +36,9 @@ IMAGE = "ethereum/client-go:v1.17.12"
 PROGRAMS = 48
 # How much gas transactions and calls have. In Amsterdam a new slot takes 100,000, and what is over 16,777,216 is for new state only.
 GAS, CALL_GAS = [100_000, 500_000, 2_000_000], [21_000, 30_000, 100_000, 1_000_000, 10_000_000]
+# What ethblood gives a call for anything but new state. In Osaka that is all. In Amsterdam it has 150 million more for new state, while Geth
+# gives a call its 200 million for everything. So there each call names its gas, and all calls of a simulation have no more than this together.
+WORK = 50_000_000
 PROGRAM = 0xD00D000000000000000000000000000000000000
 CREATED = 0xC0DE
 
@@ -190,7 +193,7 @@ def transaction(dice, key, nonce, tried):
 
 
 class Geth:
-    def __init__(self, genesis_file, folder, name):
+    def __init__(self, genesis_file, folder, name, gas_cap=WORK):
         self.name, self.folder = name, folder
         engine, public = drive.free_port(), drive.free_port()
         self.key = b"\x42" * 32
@@ -206,7 +209,7 @@ class Geth:
         command += ["-p", "127.0.0.1:%d:8551" % engine, "-p", "127.0.0.1:%d:8545" % public, IMAGE, "--datadir", "/data/geth"]
         command += ["--networkid", str(CHAIN), "--nodiscover", "--maxpeers", "0", "--nat", "none", "--syncmode", "full", "--gcmode", "archive"]
         command += ["--state.scheme", "hash", "--http", "--http.addr", "0.0.0.0", "--http.vhosts", "*", "--http.api", "eth,debug,net,web3"]
-        command += ["--authrpc.addr", "0.0.0.0", "--authrpc.vhosts", "*", "--authrpc.jwtsecret", "/data/jwt.hex", "--rpc.txfeecap", "0", "--rpc.gascap", "50000000"]
+        command += ["--authrpc.addr", "0.0.0.0", "--authrpc.vhosts", "*", "--authrpc.jwtsecret", "/data/jwt.hex", "--rpc.txfeecap", "0", "--rpc.gascap", str(gas_cap)]
         subprocess.run(command, check=True, capture_output=True)
         for _ in range(100):
             self.engine, self.public = Port(engine, self.key), Port(public)
@@ -328,6 +331,12 @@ class Questions:
                 return a, None, "not asked", None
         b = self.geth.public.full(method, *params)
         self.leave_out_nobody(b.get("result"))
+        if method == "eth_feeHistory" and "result" in b:
+            first = int(b["result"]["oldestBlock"], 16)
+            b["result"]["reward"] = [
+                rewards(self.geth.public("eth_getBlockByNumber", hex(first + i), False), self.geth.public("eth_getBlockReceipts", hex(first + i)), params[2])
+                for i in range(len(b["result"]["gasUsedRatio"]))
+            ]
         found, kind = None, "same"
         if ("error" in a) != ("error" in b):
             kind, found = "different", "%s against %s" % (json.dumps(a.get("error", "an answer"))[:300], json.dumps(b.get("error", "an answer"))[:300])
@@ -512,7 +521,12 @@ def simulation(dice, block):
     return out
 
 
-def ask_all(q, dice, head, many):
+def with_gas(m, most):
+    return m | {"gas": hex(min(int(m.get("gas", hex(most)), 16), most))}
+
+
+def ask_all(q, dice, head, many, amsterdam):
+    named = (lambda m: with_gas(m, WORK)) if amsterdam else (lambda m: m)
     for n in range(1, head + 1):
         for name, config in TRACERS.items():
             q.ask("blocks: " + name, "debug_traceBlockByNumber", hex(n), config)
@@ -533,30 +547,35 @@ def ask_all(q, dice, head, many):
         n = dice.randrange(max(1, head - 100), head + 1)
         block = q.geth.public("eth_getBlockByNumber", hex(n), False)
         m = message(dice, block)
-        q.ask("calls", "eth_call", m, hex(n))
-        q.ask("access lists", "eth_createAccessList", m, hex(n))
+        q.ask("calls", "eth_call", named(m), hex(n))
+        q.ask("access lists", "eth_createAccessList", named(m), hex(n))
         q.ask("estimates", "eth_estimateGas", m, hex(n))
         name = dice.choice(list(TRACERS))
         config = dict(TRACERS[name])
-        q.ask("traced calls: " + name, "debug_traceCall", m, hex(n), config)
+        q.ask("traced calls: " + name, "debug_traceCall", named(m), hex(n), config)
         over = changes(dice)
-        q.ask("calls with changes", "eth_call", m, hex(n), over)
+        q.ask("calls with changes", "eth_call", named(m), hex(n), over)
         # Geth takes a changed precompiled contract away for calls, but estimates and access lists run with it nevertheless.
         plain = {who: it for who, it in over.items() if int(who, 16) not in BUILTINS}
         q.ask("estimates with changes", "eth_estimateGas", m, hex(n), plain)
-        q.ask("access lists with changes", "eth_createAccessList", m, hex(n), plain)
+        q.ask("access lists with changes", "eth_createAccessList", named(m), hex(n), plain)
         own = block_changes(dice, n, int(block["timestamp"], 16), False)
         own.pop("withdrawals", None)
-        q.ask("calls with changes of the block", "eth_call", m, hex(n), over, own)
+        q.ask("calls with changes of the block", "eth_call", named(m), hex(n), over, own)
         config["stateOverrides"] = over
         if dice.random() < 0.5:
             config["blockOverrides"] = own
         if dice.random() < 0.3 and n > 1:
             config["txIndex"] = hex(dice.randrange(len(block["transactions"]) + 1))
-        q.ask("traced calls with changes: " + name, "debug_traceCall", m, hex(n), config)
+        q.ask("traced calls with changes: " + name, "debug_traceCall", named(m), hex(n), config)
         # The root of a simulated state needs all of its nodes, which ethblood has for its last blocks only.
         n = dice.randrange(max(1, head - 2), head + 1)
-        q.ask("simulated blocks", "eth_simulateV1", simulation(dice, q.geth.public("eth_getBlockByNumber", hex(n), False)), hex(n))
+        plan = simulation(dice, q.geth.public("eth_getBlockByNumber", hex(n), False))
+        if amsterdam:
+            many_calls = sum(len(it["calls"]) for it in plan["blockStateCalls"])
+            for it in plan["blockStateCalls"]:
+                it["calls"] = [with_gas(m, WORK // many_calls) for m in it["calls"]]
+        q.ask("simulated blocks", "eth_simulateV1", plan, hex(n))
 
 
 BUILTINS = {*range(1, 0x12), 0x100}
@@ -598,13 +617,13 @@ def main():
     blood = drive.Client(a.ethblood, folder + "/ethblood")
     geth = None
     try:
-        geth = Geth(folder + "/genesis.json", folder + "/geth", a.name)
+        geth = Geth(folder + "/genesis.json", folder + "/geth", a.name, 200_000_000 if a.amsterdam else WORK)
         sent = grow(blood, geth, dice, a.blocks)
         print("seed %d: %d blocks with %d transactions" % (a.seed, a.blocks, len(sent)))
         q = Questions(blood, geth, a.shown, folder)
         if a.examples:
             ask_examples(q, a.examples)
-        ask_all(q, dice, a.blocks, a.questions)
+        ask_all(q, dice, a.blocks, a.questions, a.amsterdam)
         bad = q.show()
     finally:
         blood.kill()

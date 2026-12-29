@@ -2,6 +2,7 @@
 """A small private network of real consensus clients, each with ethblood or another execution client behind it.
 
     tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM] [--rattle PROGRAM] [--amsterdam EPOCH] [--gas-limit 60000000]
+                               [--cores 3]
     tools/network.py start FOLDER [NUMBER...]        # all of a node, or of all nodes
     tools/network.py stop | kill | go FOLDER NUMBER PART      # PART is el, cl or vc
     tools/network.py wipe FOLDER NUMBER PART          # stops it and deletes its data
@@ -17,6 +18,10 @@ connects to them, through a relay in its own box. The network begins 45 s after 
 first block, and two changes of the number of blobs in epochs 1 and 6. With --amsterdam, Amsterdam and Gloas come in that epoch, and the
 two changes are there from the first block. The genesis and the keys come from ethpandaops' tools, and the settings of the clients from
 their ethereum-package.
+
+Each consensus client gets up to 3 processor cores. With one, Teku and Lighthouse stay behind for minutes after a cut, since they check the
+columns of blobs of all blocks that they have missed, and that looks like a fault of the execution client. `make` says so if the machine
+has fewer than all of them may want together.
 
 It needs Docker. Every container and the network have names that begin with "ebl-", and ports are open on 127.0.0.1 only. The parts of a
 node share the network of a small container (`box`), since ethblood listens on 127.0.0.1 only. So each part can be stopped by itself.
@@ -44,6 +49,8 @@ IMAGES = {
     "lodestar": "chainsafe/lodestar:v2.1.1",
 }
 MNEMONIC = "sleep moment list remain like wall lake industry canvas wonder ecology elite duck salad naive syrup frame brass utility club odor country obey pudding"
+# Cores for a consensus client, see above
+CORES = 3
 # Accounts with money: those of the private keys 1 to 60
 RICH = 60
 
@@ -149,7 +156,17 @@ def enode(i, ip, port=30303):
     return "enode://%s@%s:%d" % (b"".join(x.to_bytes(32, "big") for x in times(0xEB00 + i)).hex(), ip, port)
 
 
-def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas_limit):
+def cores_for_each(nodes, wanted):
+    """How many cores a consensus client gets, with a warning if this machine doesn't have them"""
+    have = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    if have < wanted * nodes or wanted < CORES:
+        print("WARNING: %d cores for %d consensus clients that get up to %g each. With fewer than %d, a node that was cut off may need minutes to "
+              "come back, and its execution client isn't the reason." % (have, nodes, min(wanted, have), CORES), file=sys.stderr)
+    return min(wanted, have)
+
+
+def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas_limit, cores):
+    cores = cores_for_each(len(nodes), cores)
     os.makedirs(folder + "/config")
     os.makedirs(folder + "/genesis")
     parts = [{"way": "", "slow": 0, **dict(zip(("el", "cl", "validators", "way", "slow"), n.split("/")))} for n in nodes]
@@ -198,7 +215,8 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas
         if any(p["el"] == name for p in parts):
             shutil.copy(program, folder + "/" + name)
     with open(folder + "/net.json", "w") as f:
-        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores, "second": second, "amsterdam": amsterdam, "gas_limit": gas_limit}, f)
+        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores, "second": second, "amsterdam": amsterdam,
+                   "gas_limit": gas_limit, "cores": cores}, f)
     docker("network", "create", name_of(second) + "-net")
     print("begins in %d s" % (begin - time.time()))
 
@@ -206,7 +224,7 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas
 class Network:
     def __init__(self, folder):
         self.folder = os.path.abspath(folder)
-        self.scores, self.second, self.gas_limit = False, False, 60_000_000
+        self.scores, self.second, self.gas_limit, self.cores = False, False, 60_000_000, CORES
         self.__dict__.update(json.load(open(folder + "/net.json")))
         self.name = name_of(self.second)
         self.net = self.name + "-net"
@@ -363,10 +381,10 @@ class Network:
         kind, command = self.command(i, part)
         if command is None:
             return
-        # Seldom more than 6 cores together. A consensus client needs three to check the columns of blobs of the blocks that it has missed.
-        # With one, Teku fell further behind after a cut and said DATA_NOT_AVAILABLE for minutes, and Lighthouse needed minutes for 60 blocks.
+        # Seldom more than 6 cores together. With one core for each consensus client, Teku fell further behind after a cut and said
+        # DATA_NOT_AVAILABLE for minutes, and Lighthouse needed minutes for 60 blocks.
         cores = "%.1f" % min(2, 4.5 / len(self.nodes))
-        limits = {"el": (cores, "6g"), "cl": ("3", "4g"), "vc": ("0.5", "1g")}[part]
+        limits = {"el": (cores, "6g"), "cl": ("%g" % self.cores, "4g"), "vc": ("0.5", "1g")}[part]
         docker("run", "-d", "--name", name, "--network", "container:%s-%d-box" % (self.name, i), "--user", me(), "--cpus", limits[0], "--memory", limits[1],
                "-e", "HOME=/own", "-e", "JAVA_OPTS=-Xmx2g", "-v", self.folder + ":/net:ro", "-v", "%s/%d/%s:/own" % (self.folder, i, part),
                "-v", "%s/%d/keys:/keys" % (self.folder, i), "--log-opt", "max-size=50m", IMAGES[kind], *command)
@@ -413,13 +431,14 @@ def main():
     p.add_argument("--rattle", default="rattle")
     p.add_argument("--amsterdam", type=int, default=0, metavar="EPOCH")
     p.add_argument("--gas-limit", type=int, default=60_000_000)
+    p.add_argument("--cores", type=float, default=CORES, help="for each consensus client at most")
     p.add_argument("--alone", action="store_true", help="the execution clients don't know each other")
     p.add_argument("--scores", action="store_true", help="Lighthouse and Teku have no fixed peers and ban others for what they find wrong with them, as they do by themselves")
     p.add_argument("--second", action="store_true", help="another name and ports 3N545, 3N551 and 3N052, so that it can run beside a first one")
     a = p.parse_args()
     folder = os.path.abspath(a.folder)
     if a.what == "make":
-        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.second, a.gas_limit)
+        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.second, a.gas_limit, a.cores)
     net = Network(folder)
     if a.what == "start":
         for i in range(1, len(net.nodes) + 1):

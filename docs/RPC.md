@@ -45,7 +45,7 @@ The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 - `engine_newPayloadV5` checks a block like the versions before. The list that comes with it only counts by its hash, which the header has: the client makes the list itself, and says `INVALID` if the bytes differ.
 - `engine_forkchoiceUpdatedV4` starts blocks for the slot and towards the gas limit that the consensus client names. It checks `custodyColumns`, and nothing uses them.
 - `engine_getPayloadV6` has the slot and the list.
-- `engine_getPayloadBodiesBy…V2` always has null as `blockAccessList`, since the store doesn't keep the lists yet.
+- `engine_getPayloadBodiesBy…V2` has the list of a block as `blockAccessList`, and null for a block from before the fork. The store doesn't keep the lists yet, so today it is null for all of them ([AMSTERDAM.md](AMSTERDAM.md#what-is-missing)).
 - Calls, estimates, access lists, simulated blocks and traces follow the rules of the block that they name, see [Messages in Amsterdam](#messages-in-amsterdam).
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
@@ -68,7 +68,7 @@ The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode,
 
 | | Limit |
 |---|---|
-| Gas | 50 million, as for calls |
+| Gas | 50 million, and since Amsterdam 150 million more for new state, as for calls |
 | Memory of one trace | 64 MiB, then an error. A log of steps gets there after a few hundred thousand steps |
 | Bytes of the answer | 128 MiB |
 | Opcodes that are watched for one request | 20 million, then an error. That takes 1.6 s on a laptop and 4 s on a server |
@@ -85,10 +85,12 @@ Deliberate differences and limits:
 
 Since Amsterdam gas has two parts, one for work and one for what a transaction adds to the state ([AMSTERDAM.md](AMSTERDAM.md)). A transaction may use 16,777,216 for work, and what its limit has beyond that is for the state only. The specifications don't say yet how this goes with a message that is no transaction, so here too the answers are Geth's:
 
-- `eth_call`, `debug_traceCall`, and `eth_simulateV1` without `validation` give all gas to work, however much it is. What the state costs is taken from the same gas.
+- `eth_call`, `debug_traceCall`, and `eth_simulateV1` without `validation` give a message up to 50 million gas for anything, as before the fork. What the state costs is taken from the same gas. Geth does that with all gas, 200 million if nobody sets another limit. ethblood has 150 million more too, but for new state only, which costs a client less work than its gas says. So a contract of the new largest size can be tried, which takes 100.5 million, and nobody can keep a core busy for longer than before.
+- `eth_simulateV1` counts that for all calls of a request together. Those that name no gas share 50 million, as the examples of execution-apis have it.
 - `eth_estimateGas`, `eth_createAccessList`, and `eth_simulateV1` with `validation` hold to the limit, since their answer is for a transaction. If the start alone costs more than it, that is an error.
 - An estimate for a call without data to an account without code is what that call uses, so no longer always 21,000: 21,000 for ether to somebody, and 207,391 for ether to nobody.
 - `callTracer` adds `regularGasUsed`, `stateGasUsed` and `stateGasReservoir` to each call, and `gasRefund` to the first one. The log of steps adds `stateGasCost` and `stateGasReservoir` where they aren't 0. A creation that can't even start (too deep, too little ether) is no call in a trace anymore.
+- `eth_feeHistory` finds the reward at a percentile by the rule that execution-apis has since 15 December 2026: all of the gas is the sum of what the receipts say. Geth 1.17.12 takes the gas in the header, which since Amsterdam is only the larger one of two sums. So its rewards are too low at high percentiles. In one block it said 1 gwei for the 100th percentile, although 29 of its 190 transactions had paid 100 gwei. The two tools that compare with Geth compute the rewards from the receipts.
 - A simulated block has the slot after its parent's and the hash of its access list. Transfers of ether are logs by the rules of the fork itself, so `traceTransfers` adds none.
 
 If the time of a block is changed, for a call or a simulated block, the rules are those of that time.
@@ -145,7 +147,7 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 | Time for a whole request to arrive, between two pieces, and to send the answer | 60 s, 10 s, 30 s |
 | Depth of JSON | 16 |
 | Age of a token, either way | 60 s |
-| Gas of a call | 50 million |
+| Gas of a call | 50 million, and since Amsterdam 150 million more for new state |
 | Blocks that a call, balance, slot or proof may lie before the head | 128 |
 | Time for the work on a request, or on a whole batch | 20 s |
 | Requests of the public port that take long and run at once | half of the processors, at most 8 |
@@ -305,6 +307,8 @@ tools/traffic.py compare http://127.0.0.1:21545 http://127.0.0.1:22545
 tools/network.py remove net
 ```
 
+Each consensus client gets up to 3 processor cores (`--cores`), and `make` warns if the machine has fewer than all of them may want at once. [Below](#why-a-small-network-stays-split) is what happens with one.
+
 This needs Docker and Python. `ethblood` has to be a program for Linux, and `trusted_setup.txt` is the one of c-kzg-4844. All containers and the network have names that begin with `ebl-`, and its ports are on 127.0.0.1 only: node N has JSON-RPC at 2N545, the Engine API at 2N551 and the beacon API at 2N052. With `make --second` another one can run beside it, with 3N545, 3N551 and 3N052.
 
 The genesis comes from ethpandaops' generator, with the preset of the main network: Osaka and Fulu from the first block, BPO1 at epoch 1, BPO2 at epoch 6, no later fork, slots of 3 s. With `--amsterdam EPOCH`, Amsterdam and Gloas come in that epoch, and both changes of the blobs are there from the start. eth-rattle's client can be in it too (`rattle/lighthouse/32`, with `--rattle PROGRAM`). The fee recipient of a block (`0x…eb01`) tells which node has built it. The execution clients know each other, unless `make` gets `--alone`.
@@ -342,7 +346,7 @@ If one of four nodes is cut off for a minute or two and comes back, all agree ag
 | What was seen | The reason | What `tools/network.py` does |
 |---|---|---|
 | Two Lighthouses are connected and never hear each other's blocks. `libp2p.log` says "too many subscriptions per request" | Around a fork Lighthouse has the topics of the old and the new one, and it takes no more than those of two forks from others. With three forks at once, a node that connects again is over that | It has at least four epochs between two forks |
-| After a cut Teku says "Unable to import blocks: DATA_NOT_AVAILABLE" for minutes. Lighthouse says "system resources may be overloaded", needs minutes for 60 blocks, and calls the Engine API timed out | Each had one core at most. With 15 blobs in a block, checking the columns of all missed blocks takes more than that. After a limit of three cores, both were at the head within 13 seconds, and Teku needed 20 s for the next cut instead of 117, 480 and 482 | It gives each consensus client three cores. All of them together seldom use more than six |
+| After a cut Teku says "Unable to import blocks: DATA_NOT_AVAILABLE" for minutes. Lighthouse says "system resources may be overloaded", needs minutes for 60 blocks, and calls the Engine API timed out | Each had one core at most. With 15 blobs in a block, checking the columns of all missed blocks takes more than that. After a limit of three cores, both were at the head within 13 seconds, and Teku needed 20 s for the next cut instead of 117, 480 and 482 | It gives each consensus client three cores (`--cores`), and warns if the machine doesn't have them. All of them together seldom use more than six |
 | Teku has one peer left, or none, and says goodbye with "Bad Score" to whoever comes | One large fault is enough, such as columns that a node doesn't have in time, and Teku bans it for 12 hours | It makes all others fixed peers of Teku (`/teku/v1/admin/add_peer`), which are never banned |
 | Lighthouse has no peer for more than a minute after a cut of 150 s | It lost all of them, and its search, every 30 s, finds nobody at first | It makes all others fixed peers of Lighthouse (`/lighthouse/add_peer`), which it calls by itself |
 | Lighthouses on two branches with the same height, more than 32 blocks long. They ask for a parent again and again, and give up | Lighthouse goes back 32 blocks for unknown parents. It fetches longer ranges only from nodes that are 32 slots ahead | Nothing. So no cut may last longer than about 25 slots |

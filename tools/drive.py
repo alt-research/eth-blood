@@ -134,6 +134,22 @@ ME = hexed(keccak(b"".join(x.to_bytes(32, "big") for x in G))[12:])
 TO = "0x" + "11" * 20
 
 
+def rewards(block, receipts, percentiles):
+    """What `eth_feeHistory` has to say of a block, by the rule of execution-apis. Geth 1.17.12 takes the header's gas in place of the sum of
+    the receipts, which is less since Amsterdam, so it can't be asked."""
+    fee = int(block["baseFeePerGas"], 16)
+    tips = sorted((int(r["effectiveGasPrice"], 16) - fee, int(r["gasUsed"], 16)) for r in receipts)
+    everything, out = sum(gas for _, gas in tips), []
+    for p in percentiles:
+        goal, so_far, found = int(float(everything) * p / 100), 0, 0
+        for found, gas in tips:
+            so_far += gas
+            if so_far >= goal:
+                break
+        out.append(hex(found))
+    return out
+
+
 def transaction(nonce, to=b"\x11" * 20, value=0, data=b"", gas=100_000, key=1, times=1):
     body = [CHAIN, nonce, times * 10**9, times * 10**11, gas, to, value, data, []]
     return hexed(b"\x02" + rlp(body + sign(key, keccak(b"\x02" + rlp(body)))))
