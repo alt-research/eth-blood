@@ -1,0 +1,107 @@
+/// Whether a look at everything finds each single thing that is wrong, with one task and with several
+namespace store
+
+/// What both ways say about a store. They have to say the same, but may find something else first.
+priv fn both(mut s: Store) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error } {
+    let one = s.examine()?
+    let many = s.examine_with_tasks()?
+    assert (one is .None) == (many is .None)
+    one
+}
+
+test "each row of the state counts: changed, gone, or one too many" {
+    for seed in 1..5 { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = Store.open("/db", TIGHT)?
+        defer s.close_quiet()
+        let model = new_model()
+        for i in 0..12 { step(mut s, mut model, i, seed + 1000 * i)? }
+        assert both(mut s)? is .None
+        let lot = seed
+        for table in b"asAS" {
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = []
+            s.db.each([table]) { key, value => rows.push((std.slice.to_vec(key), std.slice.to_vec(value))) }?
+            assert !rows.is_empty()
+            for _ in 0..8 {
+                let (key, value) = rows[next(mut lot) % rows.len()].clone()
+                let other = value.clone()
+                let at = next(mut lot) % other.len()
+                other[at] ^= 1 << (next(mut lot) % 8).to_u8()
+                s.db.put(key, other)?
+                assert both(mut s)? is .Some(_)
+                let gone = kv.WriteBatch.new()
+                gone.delete(key)
+                s.db.write_batch(mut gone)?
+                assert both(mut s)? is .Some(_)
+                s.db.put(key, value)?
+                // The same row under a key that nobody has: another account, another slot, or another place in a trie
+                let near = key.clone()
+                near[1 + next(mut lot) % (near.len() - 1)] ^= 1 << (next(mut lot) % 8).to_u8()
+                if s.db.contains(near)? { continue }
+                s.db.put(near, value)?
+                assert both(mut s)? is .Some(_)
+                let again = kv.WriteBatch.new()
+                again.delete(near)
+                s.db.write_batch(mut again)?
+            }
+            assert both(mut s)? is .None
+        }
+    } }
+}
+
+test "two nodes that have changed their places" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = Store.open("/db", TIGHT)?
+        defer s.close_quiet()
+        let model = new_model()
+        for i in 0..12 { step(mut s, mut model, i, 5 + 1000 * i)? }
+        for table in b"AS" {
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = []
+            s.db.each([table]) { key, value => rows.push((std.slice.to_vec(key), std.slice.to_vec(value))) }?
+            let last = rows.len() - 1
+            let (one, two) = (rows[0].clone(), rows[last].clone())
+            assert !std.slice.eq(one.1, two.1)
+            s.db.put(one.0, two.1)?
+            s.db.put(two.0, one.1)?
+            assert both(mut s)? == .Some(if table == 0x41 { "a node of the accounts" } else { "a node of an account's slots" })
+            s.db.put(one.0, one.1)?
+            s.db.put(two.0, two.1)?
+            assert both(mut s)? is .None
+        }
+    }
+}
+
+test "more accounts and slots than are in memory at once, and an empty state" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = Store.open("/db", kv.Config { })?
+        defer s.close_quiet()
+        assert both(mut s)? is .None
+        // Straight into the tables, with tries that a builder makes
+        let batch = kv.WriteBatch.new()
+        let (top, count) = (mpt.Builder.new(), 0u64)
+        let accounts: std.BTreeMap<uint.U256, u64> = std.BTreeMap.new()
+        for i in 0..LEAVES_AT_ONCE + 100 { let _ = accounts.insert(evm.keccak(small(i).to_be_bytes()), i) }
+        for (key, i) in accounts.entries_cloned() {
+            let own = mpt.Builder.new()
+            let slots: std.BTreeMap<uint.U256, u64> = std.BTreeMap.new()
+            for k in 0..if i == 7 { 2 * LEAVES_AT_ONCE + 5 } else { i % 3 } { let _ = slots.insert(evm.keccak(small(1000 * i + k).to_be_bytes()), k + 1) }
+            for (slot, value) in slots.entries_cloned() {
+                let bytes: Vec<u8> = []
+                evm.push_number(mut bytes, small(value))
+                batch.put(slot_key(key, slot), bytes)
+                own.add(slot, bytes, false)
+                count += 1
+            }
+            let root = own.finish()
+            for node in own.done { batch.put(node_key(.Some(key), node.place), node.bytes) }
+            let record = state.Record { nonce: i, balance: small(i), root, code: state.NO_CODE }
+            batch.put(account_key(key), record.encode())
+            top.add(key, record.encode(), false)
+        }
+        s.head.root = top.finish()
+        for node in top.done { batch.put(node_key(.None, node.place), node.bytes) }
+        s.db.write_batch(mut batch)?
+        assert count > 2 * LEAVES_AT_ONCE && both(mut s)? is .None
+        s.head.root = small(1)
+        assert both(mut s)? == .Some("the root of the state")
+    }
+}

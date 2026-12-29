@@ -1,4 +1,9 @@
 /// A look at the whole database: whether the flat tables, the tries and the root say the same
+///
+/// It goes through the accounts and their slots in order, makes the tries anew, and compares the nodes with those of the database. Both come
+/// in different orders, so it doesn't look for each node. It adds up a hash of each on both sides, and in the end the sums have to be the
+/// same. So all of the database is read once and in order, and little is in memory however large the state is. All accounts whose keys
+/// begin with the same byte are a part that a task can do alone.
 namespace store
 
 priv fn word_at(bytes: [u8], from: u64) -> uint.U256 {
@@ -7,87 +12,180 @@ priv fn word_at(bytes: [u8], from: u64) -> uint.U256 {
     uint.U256.from_be_bytes(word)
 }
 
-/// How many accounts or slots are in memory at once
+/// How many accounts or slots of a part are in memory at once
 priv const LEAVES_AT_ONCE: u64 = 4096
+/// How many parts there are for several tasks
+priv const PARTS: u64 = 256
+/// How many codes a part remembers that are right, since many contracts have the same
+priv const CODES_KNOWN: u64 = 4096
 
-/// A trie that is made anew from its leaves, which come in order, and compared with what the database has
-priv struct Anew { owner: Option<uint.U256>, trie: mpt.Builder, nodes: u64, leaves: u64, is_wrong: bool }
+/// Some rows as a number and a sum, which don't depend on their order
+@derive(Copy, Eq)
+priv struct Sum { rows: u64, hashes: u64 }
 
-priv fn Anew.new(owner: Option<uint.U256>) -> Anew { Anew { owner, trie: mpt.Builder.new(), nodes: 0, leaves: 0, is_wrong: false } }
-
-priv fn Anew.add(mut a: Anew, s: Store, key: uint.U256, value: Vec<u8>) needs { std.sys.Fs } fails { kv.Error } {
-    a.trie.add(key, value, false)
-    a.leaves += 1
-    a.compare(s)?
+@overflow(wrap)
+priv fn Sum.add(mut s: Sum, key: [u8], value: [u8]) {
+    s.rows += 1
+    s.hashes += std.hash.xxh64(value, std.hash.xxh64(key, 0))
 }
 
-/// Compares the nodes that are finished. If a leaf is wrong, so are the nodes above it, and then the root says more.
-priv fn Anew.compare(mut a: Anew, s: Store) needs { std.sys.Fs } fails { kv.Error } {
-    for node in a.trie.done {
-        a.nodes += 1
-        if a.is_wrong { continue }
-        let has = s.db.get(node_key(a.owner, node.place))? ?? []
-        a.is_wrong = !std.slice.eq(has, node.bytes)
+@overflow(wrap)
+priv fn Sum.join(mut s: Sum, other: Sum) {
+    s.rows += other.rows
+    s.hashes += other.hashes
+}
+
+/// The nodes of the accounts' trie, and those of all tries of slots
+@derive(Copy, Eq)
+priv struct Nodes { top: Sum, slots: Sum }
+
+priv fn Nodes.none() -> Nodes { Nodes { top: Sum { rows: 0, hashes: 0 }, slots: Sum { rows: 0, hashes: 0 } } }
+
+priv fn Nodes.join(mut n: Nodes, other: Nodes) {
+    n.top.join(other.top)
+    n.slots.join(other.slots)
+}
+
+/// Takes the finished nodes out of a builder.
+priv fn Nodes.take(mut n: Nodes, mut trie: mpt.Builder, owner: Option<uint.U256>) {
+    for node in trie.done {
+        let key = node_key(owner, node.place)
+        if owner is .Some(_) { n.slots.add(key, node.bytes) } else { n.top.add(key, node.bytes) }
     }
-    a.trie.done.clear()
+    trie.done.clear()
 }
 
-priv fn Anew.finish(mut a: Anew, s: Store) -> uint.U256 needs { std.sys.Fs } fails { kv.Error } {
-    let root = a.trie.finish()
-    a.compare(s)?
-    root
+/// What one part of the state says: what is wrong with it if anything is, its accounts as one thing for the trie of all, the nodes that
+/// were made anew, and those of the database whose keys belong to this part. These two don't have to be the same nodes, only all together.
+priv struct Piece { wrong: Option<str>, top: Option<mpt.Twig>, made: Nodes, here: Nodes }
+
+/// The keys of a table that belong to a part: from the first one on, and before the second one
+priv fn keys_of(table: u8, part: u64, parts: u64) -> (Vec<u8>, Vec<u8>) {
+    if parts == 1 { return ([table], [table + 1]) }
+    ([table, part.to_u8()], if part + 1 == parts { [table + 1] } else { [table, (part + 1).to_u8()] })
 }
 
-/// Some leaves of a table from the key `from` on, and where the next ones begin
-priv fn Store.some_leaves(s: Store, from: Vec<u8>, to: Vec<u8>) -> (Vec<(uint.U256, Vec<u8>)>, Option<Vec<u8>>) needs { std.sys.Fs } fails { kv.Error } {
-    let out: Vec<(uint.U256, Vec<u8>)> = []
-    let next = s.db.rows(from, to) { key, value => out.push((word_at(key, key.len - 32), std.slice.to_vec(value))); out.len() < LEAVES_AT_ONCE }?
-    (out, next)
+/// The accounts or the slots of a part, one after the other
+priv struct Leaves { from: Option<Vec<u8>>, to: Vec<u8>, rows: Vec<(Vec<u8>, Vec<u8>)>, at: u64 }
+
+priv fn Leaves.new(table: u8, part: u64, parts: u64) -> Leaves {
+    let (from, to) = keys_of(table, part, parts)
+    Leaves { from: .Some(move from), to, rows: [], at: 0 }
 }
 
-/// Compares everything that belongs to the state. Gives what is wrong, or nothing if all is right. It goes through the state in order, so it
-/// needs little memory however large the state is, but each node takes a lookup.
-pub fn Store.examine(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
-    // Lookups pass over some pages of the filters and the indices, so these come first, all of them.
-    s.db.check_ends()?
-    let top = Anew.new(.None)
-    let nodes: u64 = 0
-    let slots: u64 = 0
-    let next: Option<Vec<u8>> = .Some([0x61])
-    while next is .Some(from) {
-        let (accounts, after) = s.some_leaves(from.clone(), [0x62])?
-        next = after
-        for (key, bytes) in accounts {
-            let record = try { state.read_record(bytes)? } catch { evm.NotRlp { } => return .Some("an account's bytes") }
-            let own = Anew.new(.Some(key))
-            let first = word_key(0x73, key)
-            let next_slot: Option<Vec<u8>> = .Some(first.clone())
-            while next_slot is .Some(from) {
-                let (some, after) = s.some_leaves(from.clone(), past_all(first))?
-                next_slot = after
-                for (slot, value) in some { own.add(s, slot, value)? }
+/// Whether there is one more. Then it is `rows[at]`.
+priv fn Leaves.has_one(mut l: Leaves, states: std.sync.Shared<std.sync.Mutex<Database>>) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    while l.at == l.rows.len() {
+        let .Some(from) = std.mem.replace(mut l.from, .None) else { return false }
+        let some: Vec<(Vec<u8>, Vec<u8>)> = []
+        l.from = rows(states, from, l.to) { key, value =>
+            some.push((std.slice.to_vec(key), std.slice.to_vec(value)))
+            some.len() < LEAVES_AT_ONCE
+        }?
+        l.rows = move some
+        l.at = 0
+    }
+    true
+}
+
+priv fn examine_part(states: std.sync.Shared<std.sync.Mutex<Database>>, part: u64, parts: u64) -> Piece needs { std.sys.Fs } fails { kv.Error } {
+    let out = Piece { wrong: .None, top: .None, made: Nodes.none(), here: Nodes.none() }
+    out.wrong = look_at_leaves(states, part, parts, mut out)?
+    if out.wrong is .Some(_) { return out }
+    for table in b"AS" {
+        let sum = Sum { rows: 0, hashes: 0 }
+        let (first, to) = keys_of(table, part, parts)
+        let from: Option<Vec<u8>> = .Some(move first)
+        while from is .Some(at) { from = rows(states, at, to) { key, value => sum.add(key, value); true }? }
+        if table == 0x41 { out.here.top = sum } else { out.here.slots = sum }
+    }
+    out
+}
+
+/// Makes the tries anew from the accounts and slots of a part, and says what is wrong.
+priv fn look_at_leaves(states: std.sync.Shared<std.sync.Mutex<Database>>, part: u64, parts: u64, mut out: Piece) -> Option<str>
+    needs { std.sys.Fs } fails { kv.Error } {
+    let accounts = Leaves.new(0x61, part, parts)
+    let slots = Leaves.new(0x73, part, parts)
+    let codes: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
+    let top = mpt.Builder.new()
+    while accounts.has_one(states)? {
+        let (key, bytes) = accounts.rows[accounts.at].clone()
+        accounts.at += 1
+        if key.len() != 33 { return .Some("the key of an account") }
+        let owner = word_at(key, 1)
+        let record = try { state.read_record(bytes)? } catch { evm.NotRlp { } => return .Some("an account's bytes") }
+        let own = mpt.Builder.new()
+        while slots.has_one(states)? {
+            let (key, value) = slots.rows[slots.at].clone()
+            if key.len() != 65 { return .Some("the key of a slot") }
+            match word_at(key, 1).cmp(owner) {
+                .Less => return .Some("the slots of an account that isn't here")
+                .Greater => break
+                .Equal => {}
             }
-            if own.finish(s)? != record.root { return .Some("the root of an account's slots") }
-            if own.is_wrong { return .Some("a node of an account's slots") }
-            slots += own.leaves
-            nodes += own.nodes
-            if record.code != state.NO_CODE {
-                let code = s.db.get(code_key(record.code))? ?? []
-                if evm.keccak(code) != record.code { return .Some("a code") }
-            }
-            top.add(s, key, bytes)?
+            own.add(word_at(key, 33), value, false)
+            out.made.take(mut own, .Some(owner))
+            slots.at += 1
         }
+        if own.finish() != record.root { return .Some("the root of an account's slots") }
+        out.made.take(mut own, .Some(owner))
+        if record.code != state.NO_CODE && codes.get_cloned(record.code) is .None {
+            if evm.keccak(read(states, code_key(record.code))? ?? []) != record.code { return .Some("a code") }
+            if codes.len() >= CODES_KNOWN { codes = std.BTreeMap.new() }
+            let _ = codes.insert(record.code, true)
+        }
+        top.add(owner, bytes, false)
+        out.made.take(mut top, .None)
     }
-    if top.finish(s)? != s.head.root { return .Some("the root of the state") }
-    if top.is_wrong { return .Some("a node of the accounts") }
-    nodes += top.nodes
-    // Nothing may be there that nothing leads to.
-    let all_nodes: u64 = 0
-    let all_slots: u64 = 0
-    for table in b"AS" { s.db.each([table]) { _, _ => { all_nodes += 1 } }? }
-    s.db.each([0x73]) { _, _ => { all_slots += 1 } }?
-    if all_nodes != nodes { return .Some("$all_nodes nodes, not $nodes") }
-    if all_slots != slots { return .Some("$all_slots slots, not $slots") }
-    // A store that only has parts of a state needs no blocks.
+    if slots.has_one(states)? { return .Some("the slots of an account that isn't here") }
+    out.top = top.finish_twig()
+    out.made.take(mut top, .None)
+    .None
+}
+
+/// Puts the parts together, and says what is wrong with the state.
+priv fn join_parts(root: uint.U256, move parts: Vec<Piece>) -> Option<str> {
+    let top = mpt.Builder.new()
+    let (made, here) = (Nodes.none(), Nodes.none())
+    for it in move parts {
+        let Piece { wrong, top: twig, made: own, here: there } = move it
+        if wrong is .Some(what) { return .Some(what.clone()) }
+        if move twig is .Some(t) { top.add_twig(move t) }
+        made.join(own)
+        here.join(there)
+    }
+    if top.finish() != root { return .Some("the root of the state") }
+    made.take(mut top, .None)
+    // Nothing may be there that nothing leads to, either.
+    if made.top != here.top { return .Some("a node of the accounts") }
+    if made.slots != here.slots { return .Some("a node of an account's slots") }
+    .None
+}
+
+/// Compares everything that belongs to the state, and the blocks. Gives what is wrong, or nothing if all is right.
+pub fn Store.examine(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
+    // Whoever looks for a key passes over some pages of the filters and the indices, so these come first, all of them.
+    s.db.check_ends()?
+    let one = examine_part(s.db.inside, 0, 1)?
+    if join_parts(s.head.root, [move one]) is .Some(wrong) { return .Some(wrong.clone()) }
+    s.examine_rest()?
+}
+
+/// The same with a task for each core
+pub fn Store.examine_with_tasks(mut s: Store) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error } {
+    s.db.check_ends()?
+    let numbers: Vec<u64> = []
+    for i in 0..PARTS { numbers.push(i) }
+    let states: view std.sync.Shared<std.sync.Mutex<Database>> = s.db.inside
+    let found = std.tasks.par_map_dynamic(numbers, 1) { i => try examine_part(states, i, PARTS) }
+    let parts: Vec<Piece> = []
+    for it in move found { parts.push((move it)?) }
+    if join_parts(s.head.root, move parts) is .Some(wrong) { return .Some(wrong.clone()) }
+    s.examine_rest()?
+}
+
+/// A store that only has parts of a state needs no blocks.
+priv fn Store.examine_rest(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
     if s.is_whole && !s.is_new() { s.examine_blocks()? } else { .None }
 }
