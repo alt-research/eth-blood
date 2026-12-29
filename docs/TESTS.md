@@ -759,7 +759,7 @@ Blocks of Amsterdam with 60 million gas, each full of one thing, on a server wit
 | Deposits | 112.7, 113.5 ms | |
 | Requests for the contracts of the protocol | 7.6, 8.8 ms | |
 
-So the state that is written after the answer saves a tenth of a block full of writes. Reading many long codes from the disk takes a fifth longer, in two runs. A code is an eighth longer with the list of its jump targets behind it, which explains most of that but not all.
+So the state that is written after the answer saves a tenth of a block full of writes. Reading many long codes from the disk takes a fifth longer, in each of three runs. A code is an eighth longer with the list of its jump targets behind it, which would be 12 of these 20 %. Where the rest comes from isn't known.
 
 ### Many long codes
 
