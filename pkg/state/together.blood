@@ -4,6 +4,45 @@ namespace state
 
 priv struct NoNode { }
 
+/// What somebody has made ahead of time of the slots of one account
+pub struct Draft {
+    /// The account's key, the root before, and the changes in the order of their keys
+    pub owner: uint.U256
+    before: uint.U256
+    pub slots: Vec<SlotChange>
+    root: uint.U256
+    nodes: Vec<mpt.Written>
+}
+
+/// Makes the trie of an account's slots with changes that a block is likely to make. No two of them have the same key. Gives nothing
+/// if `goes_on` says no, which this asks before each change, or if a node is missing.
+pub fn draft(owner: uint.U256, before: uint.U256, move slots: Vec<SlotChange>, goes_on: || -> bool) -> Option<Draft> needs { Source } {
+    slots.sort_by { a, b => a.key.cmp(b.key) }
+    let trie = mpt.Trie.new(before)
+    try {
+        change_slots(mut trie, slots) { m => if goes_on() { Source.node(.Some(owner), m) ?? fail NoNode { } } else { fail NoNode { } } }?
+    } catch { NoNode { } | mpt.BadNode { } => return .None }
+    if !goes_on() { return .None }
+    let root = trie.seal()
+    .Some(Draft { owner, before, slots: move slots, root, nodes: trie.take_written() })
+}
+
+/// Whether this is the trie that these changes make. The same changes of the same trie always make the same one, whoever makes it.
+priv fn Draft.fits(d: Draft, it: AccountChange) -> bool {
+    let before = if it.before is .Some(r) { r.root } else { mpt.EMPTY_ROOT }
+    if d.before != before || d.slots.len() != it.slots.len() { return false }
+    // Both name each key once.
+    for own in it.slots {
+        let (from, to) = (0u64, d.slots.len())
+        while from < to {
+            let half = (from + to) / 2
+            if d.slots[half].key < own.key { from = half + 1 } else { to = half }
+        }
+        if from == d.slots.len() || d.slots[from].key != own.key || d.slots[from].after != own.after { return false }
+    }
+    true
+}
+
 /// The root of an account's slots after the changes, and what the database has to change
 priv fn new_slots(it: AccountChange) -> Option<(uint.U256, Vec<mpt.Written>)> needs { Source } {
     let slots = mpt.Trie.new(if it.before is .Some(r) { r.root } else { mpt.EMPTY_ROOT })
@@ -17,23 +56,38 @@ priv fn new_slots(it: AccountChange) -> Option<(uint.U256, Vec<mpt.Written>)> ne
 /// Does what `Changes.apply` does, or gives nothing if it can't. Then nothing has happened, but for some roots of slots in
 /// the changes, and `Changes.apply` finds out what is wrong.
 ///
-/// `known` is what is in memory of the trie of accounts, if anything is. Afterwards it is that of the trie after the changes.
+/// `known` is what is in memory of the trie of accounts, if anything is. Afterwards it is that of the trie after the changes. Of
+/// `drafts` this takes out those that fit, so that the tries of these accounts are done.
 pub fn Changes.apply_with_tasks(
-    mut c: Changes, root: uint.U256, mut known: Option<mpt.Parts>, mut nodes: Vec<NodeChanges>,
+    mut c: Changes, root: uint.U256, mut known: Option<mpt.Parts>, mut drafts: Vec<Draft>, mut nodes: Vec<NodeChanges>,
 ) -> Option<uint.U256> needs { std.tasks.Tasks, Source } {
     let before = std.mem.replace(mut known, .None)
+    let at_key: Map<uint.U256, u64> = Map.new()
+    let ready: Vec<Option<Draft>> = []
+    for it in move std.mem.take(mut drafts) { at_key.insert(it.owner, ready.len()); ready.push(.Some(move it)) }
+    let done: Vec<(u64, uint.U256, Vec<mpt.Written>)> = []
     let todo: Vec<u64> = []
-    for i in 0..c.accounts.len() { if !c.accounts[i].slots.is_empty() { todo.push(i) } }
+    for i in 0..c.accounts.len() {
+        if c.accounts[i].slots.is_empty() { continue }
+        if at_key.get_cloned(c.accounts[i].key) is .Some(k) && ready[k] is .Some(it) && it.fits(c.accounts[i]) {
+            if std.mem.replace(mut ready[k], .None) is .Some(own) { done.push((i, own.root, own.nodes)) }
+            continue
+        }
+        todo.push(i)
+    }
+    for it in move ready { if move it is .Some(own) { drafts.push(move own) } }
     // The largest first, so that nobody is left with it at the end
     todo.sort_by { a, b => c.accounts[b].slots.len().cmp(c.accounts[a].slots.len()) }
     let new = {
         let accounts: view Vec<AccountChange> = c.accounts
         std.tasks.par_map_dynamic(todo, 1) { i => new_slots(accounts[i]) }
     }
-    let out: Vec<NodeChanges> = []
     for i in 0..todo.len() {
         let .Some((own, written)) = std.mem.replace(mut new[i], .None) else { return .None }
-        let at = todo[i]
+        done.push((todo[i], own, move written))
+    }
+    let out: Vec<NodeChanges> = []
+    for (at, own, written) in move done {
         if c.accounts[at].after is .Some(r) {
             let with_root = r
             with_root.root = own
