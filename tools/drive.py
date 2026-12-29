@@ -366,6 +366,9 @@ def amsterdam(client):
     one = client.make(first, at + 12)["executionPayload"]
     two = client.make(one["blockHash"], at + 24)["executionPayload"]
     check("two blocks of Osaka", len(one["transactions"]) == 1 and "blockAccessList" not in two and at + 36 == client.amsterdam)
+    # Enough for Amsterdam, and too little for Osaka. After the fork only the money is missing.
+    cheap = transaction(0, gas=15_000, key=999)
+    before = ask.full("eth_sendRawTransaction", cheap)
     # Ether to somebody new, whose account costs 183,600 gas for state, and a contract that puts 1 into slot 0 when it is called
     run = bytes.fromhex("600160005500")
     sent = [ask("eth_sendRawTransaction", transaction(1, b"\x33" * 20, value=7, gas=400_000))]
@@ -374,6 +377,8 @@ def amsterdam(client):
     client.gas_target = 100_000_000
     built = client.make(two["blockHash"], at + 36, [gift])
     three = built["executionPayload"]
+    after = ask.full("eth_sendRawTransaction", cheap)
+    check("a new transaction meets the rules of the head's fork", "intrinsic" in str(before) and "insufficient funds" in str(after), (before, after))
     receipts = [ask("eth_getTransactionReceipt", h) for h in sent]
     contract = receipts[1]["contractAddress"]
     check("the first block of Amsterdam", len(three["transactions"]) == 2 and ask("eth_blockNumber") == "0x3" and [r["status"] for r in receipts] == ["0x1"] * 2, receipts)
