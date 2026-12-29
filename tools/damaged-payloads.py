@@ -36,6 +36,11 @@ FIXED = ["parentHash", "stateRoot", "receiptsRoot", "logsBloom", "blockNumber", 
 ODD = [None, 0, -1, True, [], {}, "", "0x", "0x0", "0x00", "0x1", "0xffffffffffffffff", "0x10000000000000000", "0x" + "ff" * 32, "0x" + "00" * 32, "0xc0", "0x03", "latest"]
 
 
+def odd(dice, more=()):
+    """One of them, and never the same list twice, since it may be put into itself"""
+    return json.loads(json.dumps(dice.choice(ODD + list(more))))
+
+
 def spoil_bytes(dice, data):
     data = bytearray(data)
     for _ in range(dice.choice([1, 1, 1, 2, 4])):
@@ -93,7 +98,7 @@ def spoil(dice, call, others):
         name = dice.choice(list(p))
         sent, gifts = p.get("transactions"), p.get("withdrawals")
         if way == 0:
-            p[name] = dice.choice(ODD)
+            p[name] = odd(dice)
         elif way == 1:
             p[name] = p[dice.choice(list(p))]
         elif way == 2:
@@ -124,18 +129,18 @@ def spoil(dice, call, others):
         elif way == 9 and isinstance(gifts, list):
             if gifts and isinstance(one := dice.choice(gifts), dict) and one:
                 key = dice.choice(list(one))
-                one[key] = dice.choice(ODD + ["0x2", "0x" + "aa" * 20])
+                one[key] = odd(dice, ["0x2", "0x" + "aa" * 20])
             else:
                 gifts.append({"index": "0x0", "validatorIndex": "0x1", "address": "0x" + "ab" * 20, "amount": "0x1"})
         elif way == 10:
             i = dice.choice([1, 2, 3])
             if isinstance(call[i], list) and dice.randrange(4):
                 if call[i] and dice.randrange(2):
-                    call[i][dice.randrange(len(call[i]))] = dice.choice(ODD + ["0x01" + "11" * 31, "0x00", "0x0011", "0x01" + "22" * 76, "0x02" + "33" * 116])
+                    call[i][dice.randrange(len(call[i]))] = odd(dice, ["0x01" + "11" * 31, "0x00", "0x0011", "0x01" + "22" * 76, "0x02" + "33" * 116])
                 else:
-                    call[i].append(dice.choice(ODD + ["0x01" + "11" * 31, "0x0011", "0x01" + "22" * 76]))
+                    call[i].append(odd(dice, ["0x01" + "11" * 31, "0x0011", "0x01" + "22" * 76]))
             else:
-                call[i] = dice.choice(ODD + ["0x" + "12" * 32])
+                call[i] = odd(dice, ["0x" + "12" * 32])
         elif way == 11 and isinstance(p.get("blockAccessList"), str) and len(p["blockAccessList"]) > 6:
             try:
                 p["blockAccessList"] = spoil_encoded(dice, p["blockAccessList"], False)
