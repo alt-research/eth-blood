@@ -1,0 +1,335 @@
+--- a/benches.blood
++++ b/benches.blood
+@@ -94,6 +94,22 @@
+     bench_code(mut b, "6127105b8060030281018190046007810690505060019003806100035700")
+ }
+ 
++/// 1,000 rounds of EXP with an exponent that has all bits, and with 18
++pub fn bench_powers(mut b: std.perf.Bencher) -> u64 { bench_code(mut b, "6103e85b5f19600d0a50601f19600d0a506012600a0a5060019003806003570000") }
++
++priv fn bench_mul_mod(mut b: std.perf.Bencher, bits: u64) -> u64 {
++    let x = keccak([1])
++    let (y, m) = (keccak([2]), keccak([3]).shr(256 - bits))
++    while b.step() { for _ in 0..1000 { x = mul_mod(x, y, m).bit_or(x.shl(200)) } }
++    x.limbs[0]
++}
++
++/// 1,000 products by a modulus of 255, 190, 126 and 62 bits
++pub fn bench_mul_mod_4(mut b: std.perf.Bencher) -> u64 { bench_mul_mod(mut b, 255) }
++pub fn bench_mul_mod_3(mut b: std.perf.Bencher) -> u64 { bench_mul_mod(mut b, 190) }
++pub fn bench_mul_mod_2(mut b: std.perf.Bencher) -> u64 { bench_mul_mod(mut b, 126) }
++pub fn bench_mul_mod_1(mut b: std.perf.Bencher) -> u64 { bench_mul_mod(mut b, 62) }
++
+ /// 10,000 rounds of SHL, OR, AND, XOR, SHR, BYTE, AND and NOT
+ pub fn bench_bits(mut b: std.perf.Bencher) -> u64 {
+     bench_code(mut b, "6127105b8060051b811760ff16811860031c81601f1a16195060019003806100035700")
+--- a/divide.blood
++++ b/divide.blood
+@@ -0,0 +1,176 @@
++/// MULMOD's division: up to 512 bits by a modulus of up to four limbs, with a reciprocal of its highest limbs instead of a division for each
++/// limb of the quotient. The method is that of Möller and Granlund, "Improved division by invariant integers" (2011).
++namespace evm
++
++/// ⌊(2¹²⁸ - 1) / d⌋ - 2⁶⁴ for a limb whose highest bit is set
++@inline(always)
++priv fn reciprocal(d: u64) -> u64 {
++    let (q, _) = std.u64.div_rem_wide(std.u64.Wide { hi: std.u64.MAX ^ d, lo: std.u64.MAX }, d) ?? (0, 0)
++    q
++}
++
++/// The remainder of the two limbs u1, u0 by d, of which v is the reciprocal. u1 is below d.
++@inline(always)
++@overflow(wrap)
++priv fn rem_by_one(u1: u64, u0: u64, d: u64, v: u64) -> u64 {
++    let q = std.u64.mul_wide(v, u1)
++    let (low, over) = q.lo.carrying_add(u0, false)
++    let high = q.hi + u1 + 1 + if over { 1 } else { 0 }
++    let r = u0 - high * d
++    let near = if r > low { r + d } else { r }
++    if near >= d { near - d } else { near }
++}
++
++/// The same for the two limbs d1, d0
++@inline(always)
++@overflow(wrap)
++priv fn reciprocal_of_two(d1: u64, d0: u64) -> u64 {
++    let v = reciprocal(d1)
++    let p = d1 * v + d0
++    if p < d0 {
++        v -= 1
++        if p >= d1 { v -= 1; p -= d1 }
++        p -= d1
++    }
++    let t = std.u64.mul_wide(v, d0)
++    p += t.hi
++    if p < t.hi {
++        v -= 1
++        if p > d1 || p == d1 && t.lo >= d0 { v -= 1 }
++    }
++    v
++}
++
++/// The quotient and the remainder of the three limbs u2, u1, u0 by d1, d0, of which v is the reciprocal. u2, u1 are below d1, d0.
++@inline(always)
++@overflow(wrap)
++priv fn div_by_two(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
++    let product = std.u64.mul_wide(v, u2)
++    let (low, over) = product.lo.carrying_add(u1, false)
++    let q = product.hi + u2 + if over { 1 } else { 0 }
++    let t = std.u64.mul_wide(d0, q)
++    let (a0, b0) = u0.borrowing_sub(t.lo, false)
++    let a1 = u1 - q * d1 - t.hi - if b0 { 1 } else { 0 }
++    let (r0, b1) = a0.borrowing_sub(d0, false)
++    let r1 = a1 - d1 - if b1 { 1 } else { 0 }
++    q += 1
++    if r1 >= low {
++        q -= 1
++        let (s0, c) = r0.carrying_add(d0, false)
++        r1 = r1 + d1 + if c { 1 } else { 0 }
++        r0 = s0
++    }
++    if r1 > d1 || r1 == d1 && r0 >= d0 {
++        q += 1
++        let (s0, b) = r0.borrowing_sub(d0, false)
++        r1 = r1 - d1 - if b { 1 } else { 0 }
++        r0 = s0
++    }
++    (q, r1, r0)
++}
++
++/// The remainder of r, x by the four limbs of d, of which v is the reciprocal of the highest two. r is below d.
++@inline(always)
++@overflow(wrap)
++priv fn rem_by_four(r: [u64; 4], x: u64, d: [u64; 4], v: u64) -> [u64; 4] {
++    if r[3] == d[3] && r[2] == d[2] { return rem_of_near(r, x, d) }
++    let (q, u3, u2) = div_by_two(r[3], r[2], r[1], d[3], d[2], v)
++    let t0 = std.u64.mul_wide(q, d[0])
++    let t1 = std.u64.mul_wide(q, d[1])
++    let (m1, c1) = t1.lo.carrying_add(t0.hi, false)
++    let m2 = t1.hi + if c1 { 1 } else { 0 }
++    let (a0, b0) = x.borrowing_sub(t0.lo, false)
++    let (a1, b1) = r[0].borrowing_sub(m1, b0)
++    let (a2, b2) = u2.borrowing_sub(m2, b1)
++    let (a3, b3) = u3.borrowing_sub(0, b2)
++    // The lower limbs of d can make the quotient one less.
++    if b3 { plus([a0, a1, a2, a3], d).0 } else { [a0, a1, a2, a3] }
++}
++
++/// The same if the two highest limbs of r and d are equal. Then the quotient is 2⁶⁴ - 1, which leaves d + x - (d - r)·2⁶⁴. That isn't negative,
++/// since d - r has at most two limbs, and it is below d.
++@inline(never)
++@overflow(wrap)
++priv fn rem_of_near(r: [u64; 4], x: u64, d: [u64; 4]) -> [u64; 4] {
++    let (e0, b0) = d[0].borrowing_sub(r[0], false)
++    let e1 = d[1] - r[1] - if b0 { 1 } else { 0 }
++    let (sum, _) = plus(d, [x, 0, 0, 0])
++    let (a1, b1) = sum[1].borrowing_sub(e0, false)
++    let (a2, b2) = sum[2].borrowing_sub(e1, b1)
++    [sum[0], a1, a2, sum[3] - if b2 { 1 } else { 0 }]
++}
++
++@inline(always)
++priv fn plus(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
++    let (r0, c0) = a[0].carrying_add(b[0], false)
++    let (r1, c1) = a[1].carrying_add(b[1], c0)
++    let (r2, c2) = a[2].carrying_add(b[2], c1)
++    let (r3, c3) = a[3].carrying_add(b[3], c2)
++    ([r0, r1, r2, r3], c3)
++}
++
++/// The remainder of the three limbs r, x by three limbs of d, in the same way
++@inline(always)
++@overflow(wrap)
++priv fn rem_by_three(r: [u64; 4], x: u64, d: [u64; 4], v: u64) -> [u64; 4] {
++    if r[2] == d[2] && r[1] == d[1] {
++        // As in `rem_of_near`
++        let (sum, _) = plus(d, [x, 0, 0, 0])
++        let (a1, b1) = sum[1].borrowing_sub(d[0] - r[0], false)
++        return [sum[0], a1, sum[2] - if b1 { 1 } else { 0 }, 0]
++    }
++    let (q, u2, u1) = div_by_two(r[2], r[1], r[0], d[2], d[1], v)
++    let t0 = std.u64.mul_wide(q, d[0])
++    let (a0, b0) = x.borrowing_sub(t0.lo, false)
++    let (a1, b1) = u1.borrowing_sub(t0.hi, b0)
++    let (a2, b2) = u2.borrowing_sub(0, b1)
++    if b2 { let it = plus([a0, a1, a2, 0], d).0; [it[0], it[1], it[2], 0] } else { [a0, a1, a2, 0] }
++}
++
++/// a·b modulo m
++@inline(never)
++@overflow(wrap)
++pub fn mul_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
++    let bits = 256 - m.leading_zeros()
++    if bits == 0 { return ZERO }
++    let product = a.mul_wide(b)
++    let (low, high) = (product.low_u256(), product.high_u256())
++    if high.is_zero() { return rem(low, m) }
++    // Both are shifted until the highest bit of m's highest limb is set. What leaves the product's eight limbs is below that limb.
++    let limbs = (bits + 63) / 64
++    let by = limbs * 64 - bits
++    let d = m.shl(by).limbs
++    let over = if by == 0 { 0 } else { high.limbs[3] >> (64 - by) }
++    let (x, y) = (low.shl(by).limbs, high.shl(by).limbs)
++    if by != 0 { y[0] |= low.limbs[3] >> (64 - by) }
++    let r: [u64; 4] = [0; 4]
++    match limbs {
++        4 => {
++            let v = reciprocal_of_two(d[3], d[2])
++            r = [y[1], y[2], y[3], over]
++            r = rem_by_four(r, y[0], d, v)
++            for i in 0..4 { r = rem_by_four(r, x[3 - i], d, v) }
++        }
++        3 => {
++            let v = reciprocal_of_two(d[2], d[1])
++            r = [y[2], y[3], over, 0]
++            for i in 0..2 { r = rem_by_three(r, y[1 - i], d, v) }
++            for i in 0..4 { r = rem_by_three(r, x[3 - i], d, v) }
++        }
++        2 => {
++            let v = reciprocal_of_two(d[1], d[0])
++            let (r1, r0) = (over, y[3])
++            for i in 0..3 { let (_, a, b) = div_by_two(r1, r0, y[2 - i], d[1], d[0], v); r1 = a; r0 = b }
++            for i in 0..4 { let (_, a, b) = div_by_two(r1, r0, x[3 - i], d[1], d[0], v); r1 = a; r0 = b }
++            r = [r0, r1, 0, 0]
++        }
++        _ => {
++            let v = reciprocal(d[0])
++            let one = over
++            for i in 0..4 { one = rem_by_one(one, y[3 - i], d[0], v) }
++            for i in 0..4 { one = rem_by_one(one, x[3 - i], d[0], v) }
++            r = [one, 0, 0, 0]
++        }
++    }
++    uint.U256.from_limbs(r).shr(by)
++}
+--- a/tests.blood
++++ b/tests.blood
+@@ -45,6 +45,59 @@
+     assert byte_at(ZERO, small(0xab).shl(248)) == small(0xab)
+ }
+ 
++test "powers of all kinds of numbers are what one bit of the exponent after another gives" {
++    let x: u64 = 7
++    for round in 0..600u64 {
++        let base = some_word(mut x)
++        let exponent = some_word(mut x).shr(round % 256)
++        if round % 5 == 0 { base = uint.U256.MAX }
++        if round % 7 == 0 { exponent = uint.U256.MAX.shr(round % 256) }
++        let (slow, square) = (ONE, base)
++        for i in 0..256u64 {
++            if exponent.limbs[i / 64] >> (i % 64) & 1 != 0 { slow = slow.wrapping_mul(square) }
++            square = square.wrapping_mul(square)
++        }
++        assert power(base, exponent) == slow
++    }
++}
++
++/// The modulus in long division, as MULMOD did it before
++priv fn plain_mul_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
++    if m.is_zero() { return ZERO }
++    let (_, r) = rem(a, m).mul_wide(rem(b, m)).div_rem_u256(m) ?? (ZERO, ZERO)
++    r
++}
++
++test "products by any modulus have the remainder that long division gives" {
++    let x: u64 = 11
++    for round in 0..40_000u64 {
++        let m = some_word(mut x).shr(round % 256)
++        // Factors just below a multiple of m come to quotients with the largest limbs.
++        let near = if round % 3 == 0 { m.wrapping_sub(small(next_random(mut x) % 4)) } else { some_word(mut x) }
++        let (a, b) = (near, some_word(mut x).shr((round >> 3) % 256))
++        assert mul_mod(a, b, m) == plain_mul_mod(a, b, m)
++        assert mul_mod(near, near, m) == plain_mul_mod(near, near, m)
++    }
++}
++
++test "one step of long division, also where the highest limbs are the same" {
++    let x: u64 = 13
++    for round in 0..40_000u64 {
++        let limbs = 3 + round % 2
++        let d = some_word(mut x)
++        d.limbs[3] |= 1 << 63
++        if limbs == 3 { d = d.shr(64) }
++        // Just below d, or anything below d
++        let less = some_word(mut x).shr(if round & 2 == 0 { 256 } else { 128 + 64 * (4 - limbs) } + (round >> 3) % 64)
++        let r = if round & 2 == 0 { rem(some_word(mut x), d) } else { d.wrapping_sub(ONE).wrapping_sub(less) }
++        let low = some_limb(mut x)
++        let (_, right) = r.mul_wide(ONE.shl(64)).wrapping_add(uint.U512.from_u256(small(low))).div_rem_u256(d) ?? (ZERO, ZERO)
++        let v = reciprocal_of_two(d.limbs[limbs - 1], d.limbs[limbs - 2])
++        let ours = if limbs == 4 { rem_by_four(r.limbs, low, d.limbs, v) } else { rem_by_three(r.limbs, low, d.limbs, v) }
++        assert uint.U256.from_limbs(ours) == right
++    }
++}
++
+ test "shifts by each number of bits" {
+     let x = number_of("8123456789abcdeffedcba98765432100123456789abcdeffedcba9876543211")
+     for by in 0..600 {
+--- a/word.blood
++++ b/word.blood
+@@ -79,15 +79,6 @@
+     if over || !is_below(sum, m) { sum.wrapping_sub(m) } else { sum }
+ }
+ 
+-@inline(never)
+-pub fn mul_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
+-    if m.is_zero() { return ZERO }
+-    let product = rem(a, m).mul_wide(rem(b, m))
+-    // Both factors are below m, so the quotient fits a word.
+-    let (_, r) = product.div_rem_u256(m) ?? (ZERO, ZERO)
+-    r
+-}
+-
+ /// a·b modulo 2²⁵⁶, like `a.wrapping_mul(b)`. The compiler calls or inlines that one depending on the rest of the program,
+ /// and a call makes MUL slower in loops.
+ @inline(always)
+@@ -105,16 +96,46 @@
+     uint.U256.from_limbs([r0, s1, t2, top])
+ }
+ 
++/// The same for a·a, whose products of two different limbs each come twice
++@inline(always)
++@overflow(wrap)
++priv fn square(a: uint.U256) -> uint.U256 {
++    let x = a.limbs
++    let (o1, c1) = step(0, x[0], x[1], 0)
++    let (o2, c2) = step(0, x[0], x[2], c1)
++    let o3 = c2 + x[0] * x[3] + x[1] * x[2]
++    let (r0, high) = step(0, x[0], x[0], 0)
++    let (s2, s3) = step(0, x[1], x[1], 0)
++    let (r1, d1) = (o1 << 1).carrying_add(high, false)
++    let (r2, d2) = (o2 << 1 | o1 >> 63).carrying_add(s2, d1)
++    let r3 = (o3 << 1 | o2 >> 63) + s3 + if d2 { 1 } else { 0 }
++    uint.U256.from_limbs([r0, r1, r2, r3])
++}
++
++/// Up to this many bits an exponent is taken bit by bit. A longer one is worth a table.
++const SHORT_EXPONENT: u64 = 24
++
+ @inline(never)
+ @overflow(wrap)
+ pub fn power(base: uint.U256, exponent: uint.U256) -> uint.U256 {
+     let result = ONE
+-    let square = base
+     let bits = 256 - exponent.leading_zeros()
+-    for i in 0..bits {
+-        if exponent.limbs[(i >> 6) & 3] >> (i & 63) & 1 != 0 { result = result.wrapping_mul(square) }
+-        square = square.wrapping_mul(square)
++    if bits <= SHORT_EXPONENT {
++        for i in 0..bits {
++            result = square(result)
++            if exponent.limbs[0] >> (bits - 1 - i) & 1 != 0 { result = product(result, base) }
++        }
++        return result
+     }
++    // Four bits at a time, from the highest
++    let powers: [uint.U256; 16] = [ONE; 16]
++    for i in 1..16 { powers[i] = product(powers[i - 1], base) }
++    for i in 0..(bits + 3) / 4 {
++        let at = (bits + 3) / 4 - 1 - i
++        for _ in 0..4 { result = square(result) }
++        let digit = exponent.limbs[(at >> 4) & 3] >> (at & 15) * 4 & 15
++        if digit != 0 { result = product(result, powers[digit & 15]) }
++    }
+     result
+ }
+ 

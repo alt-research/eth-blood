@@ -1,0 +1,176 @@
+/// MULMOD's division: up to 512 bits by a modulus of up to four limbs, with a reciprocal of its highest limbs instead of a division for each
+/// limb of the quotient. The method is that of Möller and Granlund, "Improved division by invariant integers" (2011).
+namespace evm
+
+/// ⌊(2¹²⁸ - 1) / d⌋ - 2⁶⁴ for a limb whose highest bit is set
+@inline(always)
+priv fn reciprocal(d: u64) -> u64 {
+    let (q, _) = std.u64.div_rem_wide(std.u64.Wide { hi: std.u64.MAX ^ d, lo: std.u64.MAX }, d) ?? (0, 0)
+    q
+}
+
+/// The remainder of the two limbs u1, u0 by d, of which v is the reciprocal. u1 is below d.
+@inline(always)
+@overflow(wrap)
+priv fn rem_by_one(u1: u64, u0: u64, d: u64, v: u64) -> u64 {
+    let q = std.u64.mul_wide(v, u1)
+    let (low, over) = q.lo.carrying_add(u0, false)
+    let high = q.hi + u1 + 1 + if over { 1 } else { 0 }
+    let r = u0 - high * d
+    let near = if r > low { r + d } else { r }
+    if near >= d { near - d } else { near }
+}
+
+/// The same for the two limbs d1, d0
+@inline(always)
+@overflow(wrap)
+priv fn reciprocal_of_two(d1: u64, d0: u64) -> u64 {
+    let v = reciprocal(d1)
+    let p = d1 * v + d0
+    if p < d0 {
+        v -= 1
+        if p >= d1 { v -= 1; p -= d1 }
+        p -= d1
+    }
+    let t = std.u64.mul_wide(v, d0)
+    p += t.hi
+    if p < t.hi {
+        v -= 1
+        if p > d1 || p == d1 && t.lo >= d0 { v -= 1 }
+    }
+    v
+}
+
+/// The quotient and the remainder of the three limbs u2, u1, u0 by d1, d0, of which v is the reciprocal. u2, u1 are below d1, d0.
+@inline(always)
+@overflow(wrap)
+priv fn div_by_two(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
+    let product = std.u64.mul_wide(v, u2)
+    let (low, over) = product.lo.carrying_add(u1, false)
+    let q = product.hi + u2 + if over { 1 } else { 0 }
+    let t = std.u64.mul_wide(d0, q)
+    let (a0, b0) = u0.borrowing_sub(t.lo, false)
+    let a1 = u1 - q * d1 - t.hi - if b0 { 1 } else { 0 }
+    let (r0, b1) = a0.borrowing_sub(d0, false)
+    let r1 = a1 - d1 - if b1 { 1 } else { 0 }
+    q += 1
+    if r1 >= low {
+        q -= 1
+        let (s0, c) = r0.carrying_add(d0, false)
+        r1 = r1 + d1 + if c { 1 } else { 0 }
+        r0 = s0
+    }
+    if r1 > d1 || r1 == d1 && r0 >= d0 {
+        q += 1
+        let (s0, b) = r0.borrowing_sub(d0, false)
+        r1 = r1 - d1 - if b { 1 } else { 0 }
+        r0 = s0
+    }
+    (q, r1, r0)
+}
+
+/// The remainder of r, x by the four limbs of d, of which v is the reciprocal of the highest two. r is below d.
+@inline(always)
+@overflow(wrap)
+priv fn rem_by_four(r: [u64; 4], x: u64, d: [u64; 4], v: u64) -> [u64; 4] {
+    if r[3] == d[3] && r[2] == d[2] { return rem_of_near(r, x, d) }
+    let (q, u3, u2) = div_by_two(r[3], r[2], r[1], d[3], d[2], v)
+    let t0 = std.u64.mul_wide(q, d[0])
+    let t1 = std.u64.mul_wide(q, d[1])
+    let (m1, c1) = t1.lo.carrying_add(t0.hi, false)
+    let m2 = t1.hi + if c1 { 1 } else { 0 }
+    let (a0, b0) = x.borrowing_sub(t0.lo, false)
+    let (a1, b1) = r[0].borrowing_sub(m1, b0)
+    let (a2, b2) = u2.borrowing_sub(m2, b1)
+    let (a3, b3) = u3.borrowing_sub(0, b2)
+    // The lower limbs of d can make the quotient one less.
+    if b3 { plus([a0, a1, a2, a3], d).0 } else { [a0, a1, a2, a3] }
+}
+
+/// The same if the two highest limbs of r and d are equal. Then the quotient is 2⁶⁴ - 1, which leaves d + x - (d - r)·2⁶⁴. That isn't negative,
+/// since d - r has at most two limbs, and it is below d.
+@inline(never)
+@overflow(wrap)
+priv fn rem_of_near(r: [u64; 4], x: u64, d: [u64; 4]) -> [u64; 4] {
+    let (e0, b0) = d[0].borrowing_sub(r[0], false)
+    let e1 = d[1] - r[1] - if b0 { 1 } else { 0 }
+    let (sum, _) = plus(d, [x, 0, 0, 0])
+    let (a1, b1) = sum[1].borrowing_sub(e0, false)
+    let (a2, b2) = sum[2].borrowing_sub(e1, b1)
+    [sum[0], a1, a2, sum[3] - if b2 { 1 } else { 0 }]
+}
+
+@inline(always)
+priv fn plus(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (r0, c0) = a[0].carrying_add(b[0], false)
+    let (r1, c1) = a[1].carrying_add(b[1], c0)
+    let (r2, c2) = a[2].carrying_add(b[2], c1)
+    let (r3, c3) = a[3].carrying_add(b[3], c2)
+    ([r0, r1, r2, r3], c3)
+}
+
+/// The remainder of the three limbs r, x by three limbs of d, in the same way
+@inline(always)
+@overflow(wrap)
+priv fn rem_by_three(r: [u64; 4], x: u64, d: [u64; 4], v: u64) -> [u64; 4] {
+    if r[2] == d[2] && r[1] == d[1] {
+        // As in `rem_of_near`
+        let (sum, _) = plus(d, [x, 0, 0, 0])
+        let (a1, b1) = sum[1].borrowing_sub(d[0] - r[0], false)
+        return [sum[0], a1, sum[2] - if b1 { 1 } else { 0 }, 0]
+    }
+    let (q, u2, u1) = div_by_two(r[2], r[1], r[0], d[2], d[1], v)
+    let t0 = std.u64.mul_wide(q, d[0])
+    let (a0, b0) = x.borrowing_sub(t0.lo, false)
+    let (a1, b1) = u1.borrowing_sub(t0.hi, b0)
+    let (a2, b2) = u2.borrowing_sub(0, b1)
+    if b2 { let it = plus([a0, a1, a2, 0], d).0; [it[0], it[1], it[2], 0] } else { [a0, a1, a2, 0] }
+}
+
+/// a·b modulo m
+@inline(never)
+@overflow(wrap)
+pub fn mul_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
+    let bits = 256 - m.leading_zeros()
+    if bits == 0 { return ZERO }
+    let product = a.mul_wide(b)
+    let (low, high) = (product.low_u256(), product.high_u256())
+    if high.is_zero() { return rem(low, m) }
+    // Both are shifted until the highest bit of m's highest limb is set. What leaves the product's eight limbs is below that limb.
+    let limbs = (bits + 63) / 64
+    let by = limbs * 64 - bits
+    let d = m.shl(by).limbs
+    let over = if by == 0 { 0 } else { high.limbs[3] >> (64 - by) }
+    let (x, y) = (low.shl(by).limbs, high.shl(by).limbs)
+    if by != 0 { y[0] |= low.limbs[3] >> (64 - by) }
+    let r: [u64; 4] = [0; 4]
+    match limbs {
+        4 => {
+            let v = reciprocal_of_two(d[3], d[2])
+            r = [y[1], y[2], y[3], over]
+            r = rem_by_four(r, y[0], d, v)
+            for i in 0..4 { r = rem_by_four(r, x[3 - i], d, v) }
+        }
+        3 => {
+            let v = reciprocal_of_two(d[2], d[1])
+            r = [y[2], y[3], over, 0]
+            for i in 0..2 { r = rem_by_three(r, y[1 - i], d, v) }
+            for i in 0..4 { r = rem_by_three(r, x[3 - i], d, v) }
+        }
+        2 => {
+            let v = reciprocal_of_two(d[1], d[0])
+            let (r1, r0) = (over, y[3])
+            for i in 0..3 { let (_, a, b) = div_by_two(r1, r0, y[2 - i], d[1], d[0], v); r1 = a; r0 = b }
+            for i in 0..4 { let (_, a, b) = div_by_two(r1, r0, x[3 - i], d[1], d[0], v); r1 = a; r0 = b }
+            r = [r0, r1, 0, 0]
+        }
+        _ => {
+            let v = reciprocal(d[0])
+            let one = over
+            for i in 0..4 { one = rem_by_one(one, y[3 - i], d[0], v) }
+            for i in 0..4 { one = rem_by_one(one, x[3 - i], d[0], v) }
+            r = [one, 0, 0, 0]
+        }
+    }
+    uint.U256.from_limbs(r).shr(by)
+}
