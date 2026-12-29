@@ -1,0 +1,87 @@
+/// Since Amsterdam a payload brings the list of all accounts and slots that its block looks at, with what it writes there (EIP-7928). The
+/// block makes its own list, and only the comparison at its end says whether they are the same. Until then this one is a hint: it says
+/// which values are worth reading and which tries of slots are worth making. The values come from the state itself, and the store
+/// takes a trie only for the very same changes (`state.Draft`), so a wrong list makes nothing wrong. It costs reads that nobody needs.
+namespace chain
+
+/// How many accounts and slots a task takes at once. A read from the disk takes far longer than to ask for the next ones.
+priv const AT_ONCE: u64 = 4
+
+/// One more task helps for each so many bytes of a list. An account that is only read takes 26 of them, and a slot up to 33.
+priv const BYTES_FOR_ONE: u64 = 4096
+
+fn readers_for(helpers: u64, list: [u8]) -> u64 { if list.is_empty() { 0 } else { std.num.min(helpers, 1 + list.len / BYTES_FOR_ONE) } }
+
+/// Reads what the list names, and then makes the tries of the changed slots, unless the block is over before.
+fn Helpers.read_listed(h: Helpers, transactions: u64) needs { std.tasks.Tasks, state.Source } {
+    let list = access_list.decode(h.team.list, transactions, h.team.most_listed) ?? return
+    let wants: Vec<evm.Want> = []
+    // The accounts with changed slots
+    let tries: Vec<u64> = []
+    for i in 0..list.accounts.len() {
+        let it: view evm.access_list.Account = list.accounts[i]
+        wants.push(.Account { address: it.address })
+        for slot in it.written { wants.push(.Slot { address: it.address, key: slot.key }) }
+        for key in it.read { wants.push(.Slot { address: it.address, key }) }
+        if !it.written.is_empty() { tries.push(i) }
+    }
+    // The largest first, so that nobody is left with it at the end
+    tries.sort_by { a, b => list.accounts[b].written.len().cmp(list.accounts[a].written.len()) }
+    let (next, next_trie, loaded) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+    let all: view Vec<evm.Want> = wants
+    let accounts: view Vec<evm.access_list.Account> = list.accounts
+    let sorted: view Vec<u64> = tries
+    std.tasks.parallel_for(h.team.readers) { k =>
+        while !is_over(h.ends) {
+            let from = next.fetch_add(AT_ONCE, .Relaxed)
+            if from >= all.len() { break }
+            for i in from..std.num.min(from + AT_ONCE, all.len()) {
+                pause(h.team.shake, 16 * i + k)
+                if is_over(h.ends) { return }
+                h.read_one_listed(all[i], loaded)
+            }
+        }
+        while !is_over(h.ends) {
+            let i = next_trie.fetch_add(1, .Relaxed)
+            if i >= sorted.len() { break }
+            h.draft_listed(accounts[sorted[i]])
+        }
+    }
+}
+
+/// Reads one thing, and the code of an account with it. That stays in the store's memory, where the block finds it.
+priv fn Helpers.read_one_listed(h: Helpers, want: evm.Want, loaded: std.sync.Atomic<u64>) needs { state.Source } {
+    if known(h.guesses, want) is .Some(_) { return }
+    let found = state.Source.look(want)
+    keep(h.guesses, want, found)
+    if want is .Account(address) && found is .Account(record) && record is .Some(it) && it.code != evm.NO_CODE {
+        // The list doesn't say which codes the block needs, and an account costs less gas than a long code is worth.
+        if loaded.load(.Relaxed) > h.team.most_code { return }
+        if state.Source.look(.Code { address, hash: it.code }) is .Code { code, .. } { let _ = loaded.fetch_add(code.len, .Relaxed) }
+    }
+}
+
+/// The root of an account's slots before the block
+priv fn Helpers.root_of(h: Helpers, address: uint.U256) -> Option<uint.U256> needs { state.Source } {
+    match find(h.guesses, .Account { address }, { want => state.Source.look(want) }) {
+        .Account(record) => .Some(if record is .Some(it) { it.root } else { mpt.EMPTY_ROOT })
+        _ => .None
+    }
+}
+
+/// Makes the trie of an account's slots as it is after the block, if the list is right.
+priv fn Helpers.draft_listed(h: Helpers, account: evm.access_list.Account) needs { state.Source } {
+    let address = account.address
+    let root = h.root_of(address) ?? return
+    let slots: Vec<state.SlotChange> = []
+    for it in account.written {
+        if is_over(h.ends) { return }
+        let .Slot(value) = find(h.guesses, .Slot { address, key: it.key }) { want => state.Source.look(want) } else { return }
+        let after = it.changes[it.changes.len() - 1].value
+        // What gets its old value back isn't a change of the block.
+        if after != value { slots.push(state.SlotChange { key: state.slot_key(it.key), before: value, after }) }
+    }
+    if slots.is_empty() { return }
+    let made = state.draft(state.account_key(address), root, move slots) { !is_over(h.ends) }
+    if made is .Some(_) { h.drafts.with { mut d => d.keep(0, address, mut made) } }
+}

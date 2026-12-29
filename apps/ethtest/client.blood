@@ -106,12 +106,24 @@ priv fn new_chain(network: Network, ahead: Ahead) -> chain.Chain {
     c
 }
 
+/// The list of accesses that comes with a block, for the tasks that read ahead by it. With lies, two of three are wrong: one byte is
+/// another one, or the second half is missing. The block has to come out the same.
+priv fn hint_of(accesses: Option<Vec<u8>>, ahead: Ahead) -> Vec<u8> {
+    let .Some(own) = accesses else { return [] }
+    let list = own.clone()
+    if ahead.shake == 0 || list.is_empty() || ahead.shake % 3 == 0 { return list }
+    if ahead.shake % 3 == 1 { return std.slice.to_vec(list[0..list.len() / 2]) }
+    let at = ahead.shake.wrapping_mul(0x9e37_79b9_7f4a_7c15) % list.len()
+    list[at] = list[at] ^ 1
+    list
+}
+
 /// Reads the block with a table of signers, as the client does, and imports it.
-priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>, signers: senders.Table, ahead: Ahead) -> Import
+priv fn import_block(network: Network, mut s: store.Store, raw: Vec<u8>, hint: Vec<u8>, signers: senders.Table, ahead: Ahead) -> Import
     needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } {
     let c = new_chain(network, ahead)
     try {
-        .Valid(c.put_ready(mut s, chain.read_by(raw.clone(), { signed, is_odd, r, s => signers.recover(signed, is_odd, r, s) })?)?)
+        .Valid(c.put_ready(mut s, chain.read_by(raw.clone(), { signed, is_odd, r, s => signers.recover(signed, is_odd, r, s) })?.with_list(hint))?)
     } catch {
         chain.Invalid { why } => .Refused(refused_block(why))
         evm.TooLong { } => .Refused(refused_size())
@@ -148,7 +160,7 @@ priv fn try_other_root(
     mut other_reason: Option<str>,
 ) -> Option<str> needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } {
     let other = with_other_root(block) ?? return .Some("a valid block can't be read")
-    let what: Option<str> = match import_block(network, mut s, other, signers, ahead) {
+    let what: Option<str> = match import_block(network, mut s, other, [], signers, ahead) {
         .Valid(_) => .Some("is taken")
         .Refused(why) => {
             if !why.names.contains("BlockException.INVALID_STATE_ROOT") {
@@ -329,7 +341,7 @@ fn run_client(dir: str, ahead: Ahead, it: std.json.Cursor, c: Case, mut notes: V
             if step.expected is .None
                 && try_other_root(c.network, mut s, step.block, signers, parent, ahead, mut other_reason) is .Some(what) { return .Some(what) }
             if step.expected is .None && build_again(c.network, mut s, step, signers) is .Some(what) { return .Some("the same block, built here: $what") }
-            let out = import_block(c.network, mut s, step.block, signers, ahead)
+            let out = import_block(c.network, mut s, step.block, hint_of(step.accesses, ahead), signers, ahead)
             let kept: Option<str> = if out is .Valid(header) {
                 if other_reason is .Some(_) { other_reason.clone() } else { look_at_block(mut s, step.block, header) }
             } else {

@@ -1,0 +1,152 @@
+/// The list of accesses that comes with a block says what to read ahead. Whatever is in it, the block has to come out the same.
+namespace chain
+
+/// Puts the second word of its input into the slot that the first one names.
+const KEEPER: u64 = 0xcc01
+
+/// A call that puts `value` into a slot of the keeper
+priv fn note(nonce: u64, slot: u64, value: u64) -> Vec<u8> {
+    let input: Vec<u8> = []
+    for x in [slot, value] { input.append_copy(word(x).to_be_bytes().to_vec()) }
+    let out: Vec<u8> = []
+    for x in [1u64, nonce, 1, 1_000_000_000, 100_000] { evm.push_number(mut out, word(x)) }
+    evm.push_bytes(mut out, evm.address_bytes(word(KEEPER)))
+    evm.push_number(mut out, uint.U256.ZERO)
+    evm.push_bytes(mut out, input)
+    out.push(0xc0)
+    for x in [0u64, PAYER, 1] { evm.push_number(mut out, word(x)) }
+    let raw: Vec<u8> = [2]
+    raw.append_copy(evm.as_list(out))
+    raw
+}
+
+/// Imports a block with this list beside it, by four tasks that take part whatever the list is worth. Says what came of it, and how many
+/// tries of slots the store took from them.
+priv fn with_hint(mut c: Chain, mut s: store.Store, block: [u8], list: [u8], shake: u64) -> (str, u64)
+    needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } {
+    c.helpers = 4
+    c.needs_worth = false
+    c.shake = shake
+    let said = try {
+        let _ = c.put_ready(mut s, read_by(std.slice.to_vec(block), signer)?.with_list(list))?
+        "valid"
+    } catch {
+        Invalid { why } => "$why"
+        evm.NotRlp { } => "NotRlp"
+        _ => "not checked"
+    }
+    (said, c.early.drafted)
+}
+
+/// Two blocks on a new store: the first fills forty slots, and the second changes, empties and fills some, and leaves one as it is.
+@inline
+priv fn two(name: str, run: |mut Chain, mut store.Store, Built, Built| -> () fails E)
+    needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } fails { E, kv.Error, store.Broken, store.OtherRoot, evm.NotRlp, NotChecked, Invalid } {
+    let s = store.Store.open(name, kv.Config { })?
+    defer s.close_quiet()
+    let (c, first) = start(mut s, first_header(WIDE, 0, 0), [(KEEPER, [0x60, 0x20, 0x35, 0x60, 0, 0x35, 0x55, 0])])?
+    let one = c.build_by(mut s, first, wish(STEP, [], WIDE), [note(i, i, i + 1) for i in 0..40u64], signer)?
+    assert verdict(mut c, mut s, one.block) == "valid"
+    let changes: [(u64, u64); 6] = [(3, 77), (4, 0), (5, 6), (90, 9), (91, 0), (92, 1)]
+    let calls: Vec<Vec<u8>> = []
+    for (slot, value) in changes { calls.push(note(40 + calls.len(), slot, value)) }
+    let two = c.build_by(mut s, one.header.hash, wish(STEP + 12, [], WIDE), calls, signer)?
+    assert two.left_out.is_empty()
+    run(mut c, mut s, one, two)?
+}
+
+priv fn list_of(b: Built) -> Vec<u8> { if b.outcome.accesses is .Some(it) { it.bytes.clone() } else { [] } }
+
+test "with its list a block's tries of slots are made ahead, whatever pauses the tasks take" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, evm.NoCurves } {
+        for shake in 0..12u64 {
+            two("/list-$shake") { mut c, mut s, _, next =>
+                let (said, drafted) = with_hint(mut c, mut s, next.block, list_of(next), shake)
+                assert said == "valid"
+                // Without pauses nobody stops them before the end, but a short block may be over before they begin.
+                assert drafted <= 2
+                let (again, _) = with_hint(mut c, mut s, next.block, [], 0)
+                assert again == "valid"
+            }?
+        }
+    }
+}
+
+test "the tasks read all that the list names, and make the trie of just the slots that change" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, evm.NoCurves } {
+        two("/alone") { mut c, mut s, one, next =>
+            c.helpers = 4
+            c.needs_worth = false
+            go_to(mut s, one.header.hash)?
+            let block = read_by(next.block.clone(), signer)?.block
+            let rules = evm.Chain { chain_id: 1, schedule: evm.AMSTERDAM, hashes: [] }
+            let list = access_list.decode(list_of(next), 6, WIDE / 2000) ?? evm.access_list.AccessList { accounts: [] }
+            assert list.accounts.len() > 2
+            let (unknown, drafts, _) = provide { store.Now(s.states(), s.ready_codes(), s.extent()) } {
+                with_helpers(c.team(rules, block, list_of(next))) { h =>
+                    h.read_listed(block.transactions.len())
+                    let unknown: u64 = 0
+                    for it in list.accounts {
+                        if known(h.guesses, .Account { address: it.address }) is .None { unknown += 1 }
+                        for own in it.written { if known(h.guesses, .Slot { address: it.address, key: own.key }) is .None { unknown += 1 } }
+                        for key in it.read { if known(h.guesses, .Slot { address: it.address, key }) is .None { unknown += 1 } }
+                    }
+                    unknown
+                }
+            }
+            assert unknown == 0 && drafts.len() == 1 && drafts[0].owner == state.account_key(word(KEEPER))
+            // Slot 5 has gotten the value that it had, and slot 91 nothing instead of nothing.
+            let changed: Vec<(uint.U256, uint.U256, uint.U256)> = [(it.key, it.before, it.after) for it in drafts[0].slots]
+            let want: Vec<(uint.U256, uint.U256, uint.U256)> = [
+                (state.slot_key(word(slot)), word(before), word(after)) for (slot, before, after) in [(3u64, 4u64, 77u64), (4, 5, 0), (90, 0, 9), (92, 0, 1)]
+            ]
+            want.sort_by { a, b => a.0.cmp(b.0) }
+            assert changed == want
+        }?
+    }
+}
+
+test "a wrong list changes nothing, and a right one doesn't help a wrong block" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, evm.NoCurves } {
+        two("/wrong") { mut c, mut s, one, next =>
+            let right = list_of(next)
+            let lists: Vec<Vec<u8>> = [[], [0xc0], [0], [0xffu8; 40].to_vec(), list_of(one), std.slice.to_vec(right[0..right.len() / 2])]
+            // Each byte once with another value: other addresses, slots and values, and lists that can't be read
+            for i in 0..right.len() {
+                let other = right.clone()
+                other[i] = other[i] ^ 1
+                lists.push(move other)
+            }
+            for list in lists {
+                let (said, _) = with_hint(mut c, mut s, next.block, list, 0)
+                assert said == "valid"
+            }
+            let bad = next.header.clone()
+            bad.state_root = word(1)
+            let (said, _) = with_hint(mut c, mut s, with_header(next.block, bad)?, right, 0)
+            assert said == "BadBlock.StateRoot"
+        }?
+    }
+}
+
+test "a list that names what the block never reads costs at most as much as the block's gas is worth" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, evm.NoCurves } {
+        two("/much") { mut c, mut s, _, next =>
+            // One more account than there is gas for: nobody reads any of them.
+            for (many, is_read) in [(WIDE / 2000, true), (WIDE / 2000 + 1, false)] {
+                let list = evm.access_list.AccessList { accounts: [
+                    evm.access_list.Account { address: word(0x10_0000 + i), written: [], read: [], balances: [], nonces: [], codes: [] } for i in 0..many
+                ] }
+                let bytes = list.encode()
+                assert (access_list.decode(bytes, 6, WIDE / 2000) ?? evm.access_list.AccessList { accounts: [] }).accounts.is_empty() != is_read
+                let (said, drafted) = with_hint(mut c, mut s, next.block, bytes, 0)
+                assert said == "valid" && drafted == 0
+            }
+        }?
+    }
+}
+
+test "a longer list gets more tasks, and none gets any without a list" {
+    assert readers_for(8, []) == 0 && readers_for(0, [1]) == 0
+    assert readers_for(8, [1]) == 1 && readers_for(8, Vec.zeroed_u8(4096)) == 2 && readers_for(8, Vec.zeroed_u8(1_000_000)) == 8
+}

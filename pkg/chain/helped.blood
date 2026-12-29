@@ -1,7 +1,7 @@
 /// What runs a block's transactions ahead of it. Whoever runs the block does this, since Blood lets no function call back out of a
 /// `scope` with what may fail:
 ///
-///     with_helpers(c.team(rules, block)) { h =>
+///     with_helpers(c.team(rules, block, list)) { h =>
 ///         scope {
 ///             let helping = fork { h.work(block.transactions, block.withdrawals) }
 ///             defer {
@@ -31,6 +31,12 @@ struct Team {
     patience: Patience
     secret: [u8; 16]
     shake: u64
+    /// The list of accesses that came with the block, how many tasks read ahead by it, and how many accounts and slots it may have
+    list: Vec<u8>
+    readers: u64
+    most_listed: u64
+    /// How many bytes of codes these tasks may load
+    most_code: u64
 }
 
 /// The tasks, and what they know
@@ -51,11 +57,13 @@ struct Leftovers { priv ran: Vec<Vec<Ran>> = [], priv rows: Vec<Vec<Rows>> = [] 
 
 fn free(l: std.sync.Mutex<Leftovers>) { let _ = l.with { mut all => std.mem.replace(mut all, Leftovers { }) } }
 
-fn Chain.team(c: Chain, rules: evm.Chain, block: evm.Block) -> Team {
+/// `list` is the list of accesses that came with the block, or empty.
+fn Chain.team(c: Chain, rules: evm.Chain, block: evm.Block, move list: Vec<u8>) -> Team {
     let secret: [u8; 16] = [0; 16]
     for i in 0..16 { secret[i] = c.secret[16 + i] }
-    // What a run ahead looks at isn't noted yet for the access list, so nothing runs ahead since Amsterdam.
+    // What a run ahead looks at isn't noted yet for the access list, so nothing runs ahead since Amsterdam. But the list says what to read.
     let most: u64 = if rules.schedule.fork == .Osaka { c.helpers } else { 0 }
+    let readers = if rules.schedule.fork == .Osaka { 0 } else if c.needs_worth { readers_for(c.helpers, list) } else { c.helpers }
     let simple: Vec<u64> = if most > 0 { simple_ones(block.transactions) } else { [] }
     let lines = if most > 0 { lines_of(block.transactions, simple, std.crypto.SipKey.from_bytes(secret)) } else { Lines { before: [], after: [] } }
     let many = if c.needs_worth { std.num.min(most, worth(block.transactions, simple, lines)) } else { most }
@@ -63,6 +71,7 @@ fn Chain.team(c: Chain, rules: evm.Chain, block: evm.Block) -> Team {
         many, lines: move lines, env: env_of(rules, block.header), count: if many > 0 { block.transactions.len() } else { 0 },
         large: if many > 0 { large_ones(block.transactions) } else { [] }, simple: if many > 0 { move simple } else { [] },
         patience: c.patience, secret, shake: c.shake,
+        list: move list, readers, most_listed: evm.access_list.most_items(block.header.gas_limit), most_code: block.header.gas_limit / GAS_FOR_CODE,
     }
 }
 
@@ -101,6 +110,7 @@ priv fn Helpers.read_for_the_end(h: Helpers, withdrawals: Vec<evm.Withdrawal>) n
 
 /// Runs transactions ahead until `Helpers.end`, or until there is nothing left to do.
 fn Helpers.work(h: Helpers, transactions: Vec<evm.Transaction>, withdrawals: Vec<evm.Withdrawal>) needs { evm.Curves, std.tasks.Tasks, state.Source } {
+    if h.team.readers > 0 { h.read_listed(transactions.len()) }
     if h.team.many == 0 { return }
     show_gifts(h.guesses, h.team.simple, transactions, std.crypto.SipKey.from_bytes(h.team.secret))
     std.tasks.parallel_for(h.team.many) { k =>
@@ -119,7 +129,7 @@ fn Helpers.end(h: Helpers) { h.signals.end(h.ends, h.team.many) }
 
 /// Gives the block what some task has read before. Says whether there was that.
 fn Helpers.has_given(h: Helpers, mut w: evm.World, mut codes: Vec<evm.Code>, want: evm.Want) -> bool {
-    if h.team.many == 0 { return false }
+    if h.team.many == 0 && h.team.readers == 0 { return false }
     let .Some(it) = known(h.guesses, want) else { return false }
     put(mut w, mut codes, want, it)
     true
