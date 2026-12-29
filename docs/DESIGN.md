@@ -332,7 +332,21 @@ Anybody can make a contract and write slots with the numbers that he likes, or s
 
 **Why not `wyhash` with a secret.** It mixes 8 bytes at a time by multiplying them, and if they equal a constant that everybody can read, the product is 0, and with it everything before is forgotten, whatever the secret is. The number of a slot is 32 bytes that anybody chooses. So one can write down as many slots of a contract with one hash as one likes, without a single try. In the index of the fronts, a slot that isn't there took 788 µs among 120,000 of those before that had a secret, and 0.67 µs since then (a Mac, one task). `vendor/kv/front_tests.blood` has the test.
 
-**What the filters cost.** One such slot in each file is enough, and then its filter says of all others that they may be there. So for a slot that is in no file, one of each level is searched, and all of level 0. FILTERS
+**What the filters cost.** One such slot in each file is enough, and then its filter says of all others that they may be there. So for a slot that is in no file, one of each level is searched, and all of level 0. Measured on a database with 24 million rows in 25 files, 1.6 GB, half of whose rows somebody has chosen like that. One block's worth of lookups, 28,000 at random places, three turns each, on a server where other tests ran at the same time (December 2026). "Mixed" is the same database after two million more rows from format 7, when 9 of 25 files still had a filter without a key, and "new" is after `renew`, which took 19 s:
+
+| 28,000 lookups | Tasks | Old files | Mixed | New files |
+|---|--:|--:|--:|--:|
+| Nothing in memory: chosen, and not there | 16 | 9.7 to 11.7 s | 0.94 to 1.16 s | 0.10 s |
+| the same, chosen and there | 16 | 7.7 to 9.4 s | 5.2 to 6.2 s | 4.5 to 5.0 s |
+| the same, ordinary, and not there | 16 | 0.09 to 0.10 s | 0.13 s | 0.10 to 0.11 s |
+| the same, ordinary and there | 16 | 4.5 to 5.2 s | 4.6 to 4.9 s | 4.5 to 5.1 s |
+| the same, chosen, and not there | 1 | 19.9 to 20.8 s | 3.8 to 4.1 s | 0.47 s |
+| Everything in memory: chosen, and not there | 16 | 82 to 101 ms | 15 to 17 ms | 8 ms |
+| the same, ordinary, and not there | 16 | 12 to 13 ms | 10 ms | 8 to 9 ms |
+| the same, chosen, and not there | 1 | 560 to 604 ms | 82 to 86 ms | 28 ms |
+
+- **With new files, chosen keys cost what others cost.** The 5 s for rows that are there are this disk's limit, about 6,000 reads a second.
+- **A folder from format 6 is safe from this only once none of its old files is left.** While it still has some, the gain grows with each file that a merge writes anew. The last level gets that late: only where its rows change. Whoever doesn't want to wait stops the client and runs `bigstate renew FOLDER GENESIS`. `bigstate tables FOLDER GENESIS` says how many files are still old. A folder that was made with format 7 has none.
 
 ### What is on the disk when
 
