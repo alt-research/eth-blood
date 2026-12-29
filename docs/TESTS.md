@@ -807,12 +807,13 @@ With hive at 28abc34d and tests@v21.0.3, on 28 and 29 December 2026:
 | Simulator | Passed | Failed | Not covered |
 |---|---:|---:|---:|
 | `eels/consume-rlp`, where the client gets the blocks from files: all tests for Osaka, BPO1, BPO2 and Amsterdam, and the changes between them and after them | 44,932 | 0 | 0 |
-| `eels/consume-engine`, the tests of Osaka's EIPs | 1,464 | 0 | 0 |
+| `eels/consume-engine`, the same through the Engine API, with a new client for each test | 44,996 | 0 | 0 |
 | `eels/consume-enginex`, with clients that go on from test to test: Osaka, BPO1 and BPO2 | 17,911 | 0 | 0 |
 | The same for Amsterdam and the changes to it and after it | 27,085 | 0 | 0 |
 | `eels/consume-reorg`, Osaka to Amsterdam | 169 | 0 | 0 |
 | `eels/consume-sync`, Osaka to Amsterdam, where one client gets the blocks from another | 18 | 0 | 0 |
-| `ethereum/sync`, with Geth, each from each: with the state from the other one, and with all blocks | 12 | 0 | 0 |
+| `ethereum/sync`, all blocks from another client: this client from Geth, Nethermind, Besu, Reth, Erigon and itself, and each of them from this one | 12 | 0 | 0 |
+| `ethereum/sync`, the state from another client: the same with Geth, Nethermind and Besu, the others don't take part | 7 | 1 | 0 |
 | `devp2p`: discovery v4 | 16 | 0 | 0 |
 | `devp2p`: discovery v5 | 8 | 2 | 0 |
 | `devp2p`: `eth` | 25 | 1 | 0 |
@@ -828,18 +829,21 @@ For `devp2p`, the numbers have each start of the client as a test, and a start w
 ```
 tools/hive/chains.sh HIVE [osaka|amsterdam]
 ./hive --client eth-blood,go-ethereum --sim devp2p
-./hive --client eth-blood,go-ethereum --sim ethereum/sync
+./hive --client eth-blood,go-ethereum,nethermind,besu,reth,erigon --sim ethereum/sync
 ```
 
-The chains of these two simulators begin with older forks. So `chains.sh` puts new ones in, made by hive's own `hivechain`: 600 blocks for `devp2p` and 3,000 for `ethereum/sync`. Both ran with a chain that begins with Osaka and with one that begins with Amsterdam, with the same results. Geth ran beside this client.
+The chains of these two simulators begin with older forks. So `chains.sh` puts new ones in, made by hive's own `hivechain`: 600 blocks for `devp2p` and 3,000 for `ethereum/sync`. Both ran with a chain that begins with Osaka and with one that begins with Amsterdam, with the same results. Geth ran beside this client. The four other clients took part in the syncs with the chain that begins with Osaka, as hive takes them on 29 December 2026: Nethermind 2.4.0-preview, Erigon 3.10.0-dev, and Besu and Reth from their newest images.
 
 | What failed | With Geth |
 |---|---|
 | `PingMultiIP` and `FindnodeWrongIP` of discovery v5 | Fail too. The test sends from an address in a second network of Docker, and no answer comes back. In containers with one network this client and Geth [pass both](NET.md#go-ethereums-own-tests) |
 | `AccountRange` and `GetTrieNodes` of `snap/1` | Fail too. They have values of go-ethereum's own chain in them, which begins with older forks. Both clients give the same answers |
+| The state from Besu | Fails too, and so does Nethermind. Only Besu itself gets a state from it here. It connects, but gives nothing for the wanted state |
 | `BlobTxWithInvalidCells` of `eth` | Passes. This client refuses the transaction [for another reason](NET.md#go-ethereums-own-tests) before it looks at the cells, and it passes the test alone |
 
 A comparison of the answers of both clients showed one fault that no test counts by itself, since `AccountRange` fails in any case. After an import of 600 blocks from a file, this client still gave others the state of the first block. It held that state until the import was over, with all that the blocks had written over since. Now a long import chooses its head every 128 blocks.
+
+The syncs showed another one. This client never got a block from Nethermind and Erigon, though the others did. Hive names the source only as a first node (`--bootnodes`), and this client waited for its answer over discovery v4, which neither of them gives. It can't ask a node over v5 of which it has no record. Now it also calls the first nodes that have a port for connections (`tools/discovery.py .. name`), and gets all blocks from both. It also gets the state from Nethermind then, which Geth doesn't here.
 
 The simulators don't know the names of this client's errors. So they only look whether a block is refused, and not why. `ethtest` compares the reasons.
 
