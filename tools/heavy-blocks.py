@@ -237,6 +237,14 @@ def in_a_line(name, what, step, least=60000):
 
 PLACED = " ".join("0x%s %d mstore" % (PROOF[i : i + 64], i // 2) for i in range(0, 384, 64))
 in_a_line("proofs", "proofs of blobs", (PLACED, "0 0 192 0 10 gas staticcall pop"), 90000)
+# A proof for each z: that p(z) = z for the polynomial p(x) = x. Its commitment is the second point of the ceremony's setup, and the proof is the
+# generator, since (x - z) / (x - z) is 1.
+SECOND = "ad3eb50121139aa34db1d545093ac9374ab7bca2c0f3bf28e27c8dcd8fc7cb42d25926fc0c97b336e9f0fb35e5a04c81"
+FIRST = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+ONE = "01" + hashlib.sha256(bytes.fromhex(SECOND)).hexdigest()[2:] + "00" * 64 + SECOND + FIRST
+MANY = " ".join("0x%s %d mstore" % (ONE[i : i + 64], i // 2) for i in range(0, 384, 64) if i not in (64, 128))
+in_a_line("other_proofs", "proofs of blobs of which each is another one, by the number in the slot", (MANY + " 0 sload 1000000007 mul 32 mstore", "32 mload 1 add dup1 32 mstore 64 mstore 0 0 192 0 10 gas staticcall pop"), 90000)
+in_a_line("other_signatures", "signatures of which each is another one, by the number in the slot", (SIGNED + " 0 mload 0 sload 1000000007 mul add 0 mstore", "32 0 128 0 1 gas staticcall pop"))
 in_a_line("signatures", "signatures", (SIGNED, "32 0 128 0 1 gas staticcall pop"))
 in_a_line("long_hashes", "hashes of a megabyte", ("", "0xfffff 0 keccak 0 mstore"), 300000)
 in_a_line("hashes", "hashes of 32 bytes", ("", "32 0 keccak 0 mstore " * 20))

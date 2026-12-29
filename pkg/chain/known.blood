@@ -1,0 +1,101 @@
+/// What precompiled contracts have given in a block, for all tasks that run its transactions. The contracts depend on nothing but their
+/// input. If a transaction ran ahead with a wrong guess, it has to run again, and most of what it asked such contracts is the same then.
+///
+/// eth-rattle keeps the results of a block in the same way, and most clients keep them in some way.
+namespace chain
+
+/// How many bytes of inputs and outputs may be here at once, with `EXTRA` for each. After that a block's further results aren't kept.
+priv const MOST_KEPT: u64 = 0x200_0000
+/// What one result takes beside its bytes, about
+priv const EXTRA: u64 = 128
+/// A lock for each part, so that tasks seldom wait for each other
+priv const SHELVES: u64 = 16
+
+priv struct Given { number: u64, input: Vec<u8>, output: Vec<u8>, is_refused: bool }
+
+struct Known {
+    priv shelves: Vec<std.sync.Mutex<std.Map<u64, Given>>>
+    priv bytes: std.sync.Atomic<u64>
+    priv found: std.sync.Atomic<u64>
+    /// Callers choose the inputs. Without knowing this they can't choose ones that all lie in one place.
+    priv key: std.crypto.SipKey
+}
+
+fn Known.new(secret: [u8; 32]) -> Known {
+    let own: [u8; 16] = [0; 16]
+    for i in 0..16 { own[i] = secret[16 + i] ^ 0x5a }
+    Known {
+        shelves: [std.sync.Mutex.new(std.Map.new()) for _ in 0..SHELVES], bytes: std.sync.Atomic.new(0u64), found: std.sync.Atomic.new(0u64),
+        key: std.crypto.SipKey.from_bytes(own),
+    }
+}
+
+/// How many bytes of the input the result depends on, if the contract takes long enough to be worth a look. Whoever looks reads all of
+/// these bytes, and whoever keeps them copies them, so somebody has to have paid for each one: the sums and the pairing have a price for
+/// each point, and the others refuse any other length than theirs or don't read further.
+priv fn needed(number: u64, input: [u8]) -> Option<u64> {
+    match number {
+        1 => .Some(std.num.min(input.len, 128))
+        7 => .Some(std.num.min(input.len, 96))
+        10 => exactly(input, 192)
+        12 | 14 | 15 => if input.len > 0 { .Some(input.len) } else { .None }
+        16 => exactly(input, 64)
+        17 => exactly(input, 128)
+        0x100 => exactly(input, 160)
+        _ => .None
+    }
+}
+
+priv fn exactly(input: [u8], size: u64) -> Option<u64> { if input.len == size { .Some(size) } else { .None } }
+
+priv fn Known.place(k: Known, number: u64, input: [u8]) -> u64 { k.key.hash13(input) ^ number.wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+
+priv fn Known.find(k: Known, place: u64, number: u64, input: [u8]) -> Option<evm.Answer> {
+    std.sync.Mutex.with(k.shelves[place % SHELVES]) { mut all =>
+        let it = all.get(place) ?? return .None
+        if it.number != number || !std.slice.eq(it.input, input) { return .None }
+        .Some(if it.is_refused { evm.Answer.Refused } else { evm.Answer.Output { bytes: it.output.clone() } })
+    }
+}
+
+priv fn Known.keep(k: Known, place: u64, number: u64, input: [u8], answer: evm.Answer) {
+    let (output, is_refused): (Vec<u8>, bool) = match answer {
+        .Output { bytes } => (bytes.clone(), false)
+        .Refused => ([], true)
+        .Unknown => return
+    }
+    let size = input.len + output.len() + EXTRA
+    if k.bytes.fetch_add(size, .Relaxed) + size > MOST_KEPT { let _ = k.bytes.fetch_sub(size, .Relaxed); return }
+    std.sync.Mutex.with(k.shelves[place % SHELVES]) { mut all =>
+        // Another task may have been here first, with the same.
+        if all.contains(place) { let _ = k.bytes.fetch_sub(size, .Relaxed); return }
+        all.insert(place, Given { number, input: std.slice.to_vec(input), output: move output, is_refused })
+    }
+}
+
+fn forget(move known: std.sync.Shared<Known>) {
+    std.sync.Shared.release_with(move known) { move k =>
+        let Known { shelves, .. } = move k
+        for it in move shelves { let _ = std.sync.Mutex.into_inner(move it) }
+    }
+}
+
+/// How often a result was here
+fn Known.count(k: Known) -> u64 { k.found.load(.Relaxed) }
+
+/// The contracts below, each asked only once for the same input.
+priv layer Recalling(known: std.sync.Shared<Known>): evm.Curves needs { evm.Curves } {
+    fn run(number: u64, input: [u8]) -> evm.Answer {
+        let .Some(size) = needed(number, input) else { return evm.Curves.run(number, input) }
+        let part = input[..size]
+        let place = std.sync.Shared.with(known) { k => k.place(number, part) }
+        if std.sync.Shared.with(known, { k => k.find(place, number, part) }) is .Some(it) {
+            std.sync.Shared.with(known) { k => { let _ = k.found.fetch_add(1, .Relaxed) } }
+            return it
+        }
+        let answer = evm.Curves.run(number, input)
+        std.sync.Shared.with(known) { k => k.keep(place, number, part, answer) }
+        answer
+    }
+    fn is_stopped() -> bool { evm.Curves.is_stopped() }
+}

@@ -1,0 +1,65 @@
+namespace chain
+
+/// A contract whose answer says how often it was asked. Inputs that begin with 0xff are refused, and 9 isn't here.
+priv layer Counting(asked: std.sync.Shared<std.sync.Atomic<u64>>): evm.Curves {
+    fn run(number: u64, input: [u8]) -> evm.Answer {
+        let count = std.sync.Shared.with(asked) { it => it.fetch_add(1, .Relaxed) } + 1
+        if number == 9 { return .Unknown }
+        if input.len > 0 && input[0] == 0xff { return .Refused }
+        .Output { bytes: [count.to_u8()] }
+    }
+    fn is_stopped() -> bool { false }
+}
+
+priv fn so_far(asked: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { std.sync.Shared.with(asked) { it => it.load(.Relaxed) } }
+
+/// What the contract gives, or an empty output if it refuses or isn't here
+priv fn ask_for(number: u64, input: [u8]) -> Vec<u8> needs { evm.Curves } {
+    if evm.Curves.run(number, input) is .Output { bytes } { bytes.clone() } else { [] }
+}
+
+test "a contract is asked once for the same input, and again for any other" {
+    let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    let known = std.sync.Shared.new(Known.new([3; 32]))
+    defer forget(move known)
+    provide { Counting(asked) } { provide { Recalling(known) } {
+        let input = std.Vec.filled(192u64, 1u8)
+        assert ask_for(10, input) == [1u8] && ask_for(10, input) == [1u8]
+        // Another number, other bytes at any place, and another length
+        assert ask_for(12, input) == [2u8] && ask_for(10, input) == [1u8] && ask_for(12, input) == [2u8]
+        for i in 0..192 {
+            let other = input.clone()
+            other[i] = 2
+            assert ask_for(10, other) == [(3 + i).to_u8()] && ask_for(10, other) == [(3 + i).to_u8()]
+        }
+        let count = so_far(asked)
+        // What is refused is known too, but costs nothing to find out if the length is wrong.
+        let bad = std.Vec.filled(192u64, 0xffu8)
+        assert evm.Curves.run(10, bad) is .Refused && evm.Curves.run(10, bad) is .Refused && so_far(asked) == count + 1
+        let _ = (ask_for(10, input[..191]), ask_for(10, input[..191]))
+        assert so_far(asked) == count + 3
+        assert evm.Curves.run(9, input) is .Unknown
+        // Contract 1 doesn't read more than 128 bytes, and 7 no more than 96. One that has fewer isn't the same.
+        let (first, second) = (ask_for(1, input), ask_for(7, input))
+        assert ask_for(1, input[..128]) == first && ask_for(7, input[..96]) == second && ask_for(1, input[..127]) != first && ask_for(7, input[..95]) != second
+        assert std.sync.Shared.with(known, { k => k.count() }) == 198
+    } }
+}
+
+test "only so many bytes are kept" {
+    let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    let known = std.sync.Shared.new(Known.new([3; 32]))
+    defer forget(move known)
+    provide { Counting(asked) } { provide { Recalling(known) } {
+        let input = std.Vec.filled(MOST_KEPT / 4, 1u8)
+        for i in 0u8..6 { input[0] = i; let _ = ask_for(15, input) }
+        let count = so_far(asked)
+        assert count == 6
+        // The first three fit.
+        for i in 0u8..6 { input[0] = i; let _ = ask_for(15, input) }
+        assert so_far(asked) == count + 3
+        assert std.sync.Shared.with(known, { k => k.bytes.load(.Relaxed) }) <= MOST_KEPT
+    } }
+}
