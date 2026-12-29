@@ -4,8 +4,8 @@
     tools/join.py make FOLDER --network hoodi --ethblood PROGRAM --public ADDRESS     # a public network, from networks/NAME
     tools/join.py make FOLDER --private NETFOLDER --ethblood PROGRAM --checkpoints URL,URL [--peers ENODE,..] [--bootnodes NODE,..]
     tools/join.py start FOLDER [el | cl] [--go-public]
-    tools/join.py watch FOLDER [--other URL] [--seconds 3600] [--every 60] [--compare-every 600]
-    tools/join.py compare FOLDER --other URL [--blocks 40]
+    tools/join.py watch FOLDER [--other URL] [--seconds 3600] [--every 60] [--compare-every 600] [--strangers]
+    tools/join.py compare FOLDER --other URL [--blocks 40] [--strangers]
     tools/join.py stop | kill FOLDER [el | cl]
     tools/join.py examine FOLDER                # after `stop el`: reads all of the state and makes its tries anew
     tools/join.py status | remove FOLDER        # `remove` leaves the folder as it is
@@ -22,12 +22,16 @@ Everything runs in containers of Docker, whose names begin with --name. Limits, 
   API is at 127.0.0.1 inside of the containers. --open also opens the two ports for other nodes. Without it, both clients call others but
   can't be called, which is enough to follow a chain.
 
-Before Lighthouse begins with an empty folder, two of the checkpoint servers have to name the same final block.
+Before Lighthouse begins with an empty folder, the first two of the checkpoint servers have to name the same final block. No other one is asked.
 
 `watch` writes a line every minute, and one of JSON to watch.jsonl: the head and its hash against --other, blocks called invalid, connected nodes,
 memory, disk, and how long the consensus client waited for answers (tools/engine-calls.py). Every --compare-every seconds it compares accounts
 and slots with --other, as `compare` does: those that random blocks since the first one that is here touched, all after the same block near the head,
-with proofs if the other client gives any. At the end it says all of it in short.
+with proofs if the other client gives any. At the end it says all of it in short. What ethblood says about its phases goes to events.log with
+its time, and whatever looks wrong goes to alerts.log.
+
+--strangers is for an --other that belongs to somebody else, as a public server: it is asked for its head every 5 minutes at most, and for 25
+accounts every half hour, 5 at a time with a pause between them. If it says no because of its limits, it isn't asked again.
 """
 import argparse
 import collections
@@ -102,8 +106,42 @@ def ask(url, *calls, timeout=20):
     return out
 
 
+class Limited(OSError):
+    """The other node doesn't want to be asked so much."""
+
+
+class Stranger:
+    """A server of somebody else, which gets few questions, and none after it has said that there were too many"""
+    def __init__(self, url):
+        self.url, self.is_over, self.count = url, False, 0
+
+    def ask(self, *calls):
+        out = []
+        for at in range(0, len(calls), 5):
+            if self.is_over:
+                raise Limited("not asked any more")
+            if at:
+                time.sleep(2)
+            self.count += len(calls[at:at + 5])
+            try:
+                got = ask(self.url, *calls[at:at + 5])
+            except urllib.error.HTTPError as why:
+                self.is_over = why.code in (401, 402, 403, 418, 429)
+                raise
+            if any(e and (e.get("code") in (-32005, 429) or re.search(r"rate|too many|exceed.*limit|quota", str(e.get("message")), re.I)) for _, e in got):
+                self.is_over = True
+                raise Limited("it says that there were too many questions")
+            out += got
+        return out
+
+
+def put(node, *calls):
+    """Asks a node by its address, or a stranger"""
+    return node.ask(*calls) if isinstance(node, Stranger) else ask(node, *calls)
+
+
 def one(url, *call):
-    result, error = ask(url, call)[0]
+    result, error = put(url, call)[0]
     if error:
         raise OSError("%s: %s" % (call[0], str(error)[:200]))
     return result
@@ -208,25 +246,21 @@ class Node:
         return docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", self.full("box"))
 
     def checkpoint(self):
-        """A server for the first state, after another one has named the same final block"""
-        seen = {}
-        for url in self.checkpoints:
+        """The server for the first state, once another one has named the same final block. Only these two are asked."""
+        two = [url.rstrip("/") for url in self.checkpoints[:2]]
+        if len(two) < 2:
+            sys.exit("two checkpoint servers are needed, so that one alone can't lead this node astray")
+        # Every 6.4 minutes there is a new final block, and one server hears of it before the other.
+        for turn in range(10):
             try:
-                it = fetch(url.rstrip("/") + "/eth/v1/beacon/headers/finalized")["data"]
-                key = int(it["header"]["message"]["slot"])
-                for other, (slot, root) in seen.items():
-                    if slot > key:
-                        root = fetch("%s/eth/v1/beacon/headers/%d" % (other.rstrip("/"), key))["data"]["root"]
-                    elif slot < key:
-                        it = fetch("%s/eth/v1/beacon/headers/%d" % (url.rstrip("/"), slot))["data"]
-                    if root != it["root"]:
-                        sys.exit("%s and %s name different final blocks: %s and %s. So neither is taken." % (other, url, root, it["root"]))
-                    print("final block at slot %d is %s, as two servers say" % (min(slot, key), root))
-                    return url
-                seen[url] = (key, it["root"])
+                roots = [fetch(url + "/eth/v1/beacon/blocks/finalized/root")["data"]["root"] for url in two]
             except (OSError, ValueError, KeyError) as why:
-                print("%s doesn't answer: %s" % (url, why))
-        sys.exit("fewer than two of the checkpoint servers agree, so there is no safe start")
+                sys.exit("a checkpoint server gives no answer (%s), so there is no safe start. Others can be named in join.json" % why)
+            if roots[0] == roots[1]:
+                print("the final block is %s, as two servers say" % roots[0])
+                return two[0]
+            time.sleep(60 if self.is_public else self.slot)
+        sys.exit("%s and %s name different final blocks: %s and %s. So neither is taken." % (*two, *roots))
 
     def command(self, part):
         if part == "el":
@@ -363,7 +397,7 @@ def b_number(b):
     return number(b["number"])
 
 
-def compare(ours, other, count, dice, most=400):
+def compare(ours, other, count, dice, most=400, slots=30):
     """Compares accounts and slots after one block. Gives how many were the same, and what wasn't."""
     out = collections.Counter()
     faults = []
@@ -379,8 +413,11 @@ def compare(ours, other, count, dice, most=400):
         low, high = (low, middle) if one(ours, "eth_getBlockByNumber", hex(middle), False) else (middle + 1, high)
     places = touched(ours, [dice.randint(low, at) for _ in range(count)], dice)
     chosen = dice.sample(sorted(places), min(most, len(places)))
-    calls = [("eth_getProof", p, sorted(places[p])[:30], hex(at)) for p in chosen]
-    mine, theirs = ask(ours, *calls), ask(other, *calls)
+    calls = [("eth_getProof", p, dice.sample(sorted(places[p]), min(slots, len(places[p]))), hex(at)) for p in chosen]
+    mine = ask(ours, *calls)
+    # If there is no proof for the first one, there is none for the others.
+    theirs = put(other, calls[0]) if calls else []
+    theirs += put(other, *calls[1:]) if calls and theirs[0][0] else [(None, None)] * (len(calls) - 1)
     for call, (x, bad), (y, no) in zip(calls, mine, theirs):
         if bad:
             faults.append("no proof here for %s: %s" % (call[1], bad))
@@ -388,7 +425,7 @@ def compare(ours, other, count, dice, most=400):
             # Many public servers give no proofs.
             singly = [("eth_getBalance", call[1], hex(at)), ("eth_getTransactionCount", call[1], hex(at)), ("eth_getCode", call[1], hex(at))] + [
                 ("eth_getStorageAt", call[1], k, hex(at)) for k in call[2]]
-            for what, (p, _), (q, error) in zip(singly, ask(ours, *singly), ask(other, *singly)):
+            for what, (p, _), (q, error) in zip(singly, ask(ours, *singly), put(other, *singly)):
                 kind = "slots" if what[0] == "eth_getStorageAt" else "values of accounts"
                 if error:
                     out["not answered there"] += 1
@@ -417,13 +454,21 @@ class Watch:
         self.since, self.rows, self.words = int(time.time()), [], collections.Counter()
         self.compared, self.faults, self.compared_at, self.is_over = collections.Counter(), [], 0, False
         self.asked, self.calls = collections.defaultdict(list), collections.Counter()
+        self.other = Stranger(a.other) if a.other and a.strangers else a.other
+        self.other_at, self.other_every = 0, 300 if a.strangers else 0
+        if a.strangers:
+            a.compare_every, a.blocks = max(a.compare_every, 1800), min(a.blocks, 6)
 
     def read_logs(self):
         """What the clients and the listener have written since the last look"""
         now, news = int(time.time()), []
         for part in ("el", "cl", "calls"):
-            done = subprocess.run(["docker", "logs", "--since", str(self.since), "--until", str(now), self.node.full(part)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            done = subprocess.run(["docker", "logs", "--timestamps", "--since", str(self.since), "--until", str(now), self.node.full(part)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
             for line in done.stdout.splitlines():
+                stamp, _, line = line.partition(" ")
+                if part == "el":
+                    with open(self.node.folder + "/events.log", "a") as f:
+                        f.write("%s %s\n" % (stamp[:19], line))
                 if part == "calls":
                     for method, n, middle, most in re.findall(r"(\w+):(\d+)/(\d+)/(\d+)", line):
                         if method.startswith("newPayload"):
@@ -433,8 +478,11 @@ class Watch:
                         self.calls[status[1]] += 1
                     if status and status[1] == "INVALID" or "error" in line:
                         news.append("engine: " + line[:300])
+                        self.alert("engine: " + line)
                 elif BAD.search(line):
                     news.append("%s: %s" % (part, line[:300]))
+                    if part == "el":
+                        self.alert("ethblood: " + line)
                 elif part == "el" and re.search(r"whole|old blocks|goes on from|fetching the state|snap/", line):
                     news.append("%s: %s" % (part, line[:200]))
         self.since = now
@@ -446,6 +494,16 @@ class Watch:
             if self.words[key] in (1, 2, 5, 10, 100, 1000) or not BAD.search(line):
                 out.append(line)
         return out
+
+    def alert(self, text):
+        with open(self.node.folder + "/alerts.log", "a") as f:
+            f.write("%s %s\n" % (time.strftime("%FT%T", time.gmtime()), text[:600]))
+
+    def sockets(self):
+        """How many connections both clients have or try to have: open, and begun without an answer so far"""
+        out = docker("exec", self.node.full("box"), "cat", "/proc/net/tcp", check=False)
+        states = [x.split()[3] for x in out.splitlines()[1:] if len(x.split()) > 3 and not x.split()[2].startswith("0100007F")]
+        return states.count("01"), states.count("02")
 
     def look(self):
         row = {"time": int(time.time())}
@@ -465,19 +523,23 @@ class Watch:
             row["cl_peers"] = int(fetch(self.node.api + "/eth/v1/node/peer_count")["data"]["connected"])
         except (OSError, KeyError, ValueError) as why:
             row["cl"] = "%s: %s" % (type(why).__name__, str(why)[:120])
-        if self.a.other and "head" in row:
+        row["sockets"] = self.sockets()
+        if self.other and "head" in row and time.time() >= self.other_at + self.other_every and not getattr(self.other, "is_over", False):
+            self.other_at = time.time()
             try:
-                theirs = head_of(self.a.other)
+                theirs = head_of(self.other)
                 row["other"] = theirs[0]
                 at = min(row["head"], theirs[0])
                 # Around the head two nodes may be on different branches for a moment. That is another thing than a block that differs further back.
                 row["branch"] = 0
                 for back in (0, 1, 2, 4, 8):
-                    x, y = (one(url, "eth_getBlockByNumber", hex(max(at - back, 0)), False) for url in (self.node.rpc, self.a.other))
+                    x, y = (one(url, "eth_getBlockByNumber", hex(max(at - back, 0)), False) for url in (self.node.rpc, self.other))
                     row["same"] = bool(x and y and x["hash"] == y["hash"])
                     if row["same"]:
                         break
                     row["branch"] = back + 1
+                if not row["same"]:
+                    self.alert("the blocks up to %d aren't those of the other node: %s and %s" % (at, x and x["hash"], y and y["hash"]))
             except (OSError, TypeError, ValueError) as why:
                 row["other_fault"] = str(why)[:120]
         for part in ("el", "cl"):
@@ -486,6 +548,7 @@ class Watch:
             row["runs_" + part] = bool(it and it["runs"])
             if it and not it["runs"]:
                 row["ended_" + part] = "code %d%s" % (it["code"], ", for its memory" if it["oom"] else "")
+                self.alert("%s has ended: %s" % (part, row["ended_" + part]))
         for part in ("el", "cl"):
             used = subprocess.run(["du", "-sB1", self.node.folder + "/" + part], capture_output=True, text=True).stdout.split()
             row["disk_" + part] = int(used[0]) if used else 0
@@ -506,6 +569,7 @@ class Watch:
             m = row["memory_" + part]
             line += " | %s %s GB of memory (%s with files), %s of disk" % (part, *([g(m[0]), g(m[1])] if m else ["no", "no"]), g(row["disk_" + part]))
             line += ", ENDED: " + row["ended_" + part] if "ended_" + part in row else ""
+        line += " | %d connections, %d begun" % tuple(row["sockets"])
         took = [x for v in self.asked.values() for x in v][-1:]
         line += " | %s GB free" % g(row["free"]) + (" | newPayload: %d, %d ms, %d at most" % took[0] if took else "")
         print(line, flush=True)
@@ -519,6 +583,7 @@ class Watch:
                 for line in self.read_logs():
                     print("         " + line, flush=True)
                 row = self.look()
+                row["took"] = [x for v in self.asked.values() for x in v][-1:]
                 self.rows.append(row)
                 self.say(row)
                 with open(self.node.folder + "/watch.jsonl", "a") as f:
@@ -536,7 +601,7 @@ class Watch:
 
     def weigh(self):
         try:
-            got = compare(self.node.rpc, self.a.other, self.a.blocks, self.dice)
+            got = compare(self.node.rpc, self.other, self.a.blocks, self.dice, *((25, 4) if self.a.strangers else ()))
         except (OSError, TypeError, KeyError, ValueError) as why:
             print("         comparison: not done, %s: %s" % (type(why).__name__, str(why)[:200]), flush=True)
             return
@@ -546,6 +611,7 @@ class Watch:
         print("         after block %d, with accounts and slots of random blocks since %d: %s, %d different" % (got["at"], got.get("from", 0), got["same"], len(got["faults"])), flush=True)
         for line in got["faults"][:10]:
             print("         DIFFERENT " + line, flush=True)
+            self.alert("DIFFERENT " + line)
 
     def report(self):
         rows = self.rows
@@ -604,6 +670,7 @@ def main():
     p.add_argument("--more", action="append", help="one more option for ethblood, as --more=--sync --more=snap/1")
     p.add_argument("--go-public", action="store_true")
     p.add_argument("--other", metavar="URL")
+    p.add_argument("--strangers", action="store_true", help="--other belongs to somebody else")
     p.add_argument("--seconds", type=int, default=3600)
     p.add_argument("--every", type=int, default=60)
     p.add_argument("--compare-every", type=int, default=600)
@@ -622,7 +689,7 @@ def main():
     elif a.what == "watch":
         return Watch(node, a).run()
     elif a.what == "compare":
-        got = compare(node.rpc, a.other, a.blocks, random.Random(a.seed))
+        got = compare(node.rpc, Stranger(a.other) if a.strangers else a.other, a.blocks, random.Random(a.seed), *((25, 4) if a.strangers else ()))
         print(json.dumps(got, indent=2))
         return 1 if got["faults"] else 0
     elif a.what == "examine":
