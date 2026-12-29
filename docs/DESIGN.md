@@ -58,6 +58,7 @@ evm-blood is a private repository, and the machines that build this one have no 
 - `evm-messages.patch`: `Machine.run_on`, the part of `Machine.transact` after its checks, so that a call that nobody has signed runs by the same code, with prices and a gas limit of its own. And what a trace shows of creations and of the two kinds of gas in Amsterdam.
 - `evm-deposits.patch`: the deposit contract is a setting of the network, and the addresses of the protocol's contracts are public.
 - `evm-maps.patch`: what a trace has seen is in ordered maps, since a contract chooses the keys.
+- `evm-targets.patch`: whoever keeps codes can keep with them where their jumps may go.
 - `evm-codes.patch`: a code is read 64 bytes at once when it is loaded, to find where jumps may go. Vectors say where a PUSH or a JUMPDEST could be, and then it goes from one PUSH to the next. Before, it went byte by byte. A new code of 131,072 bytes takes 0.01 to 0.3 ms now, by what is in it, and took 0.02 to 0.6 ms. The same look finds out whether the code depends on the balance of its account. And the first code of a contract goes when its creation ends. A block of 60 million gas can start almost 3,000 creations with 131,072 bytes each, and all of these codes stayed until the block had ended.
 - `evm-lend.patch`: a world gives back the codes that it was given, and accounts with the same code ask for it once ([below](#codes-are-lent)).
 
@@ -84,7 +85,7 @@ The idea that the EVM asks its caller, with codes apart from accounts and found 
 
 ### Codes are lent
 
-The store keeps the codes that were in use lately, ready to run: with their last bytes filled up, and with a list of the places where a jump may go. All blocks and all runs ahead want the same ones. In Rust they would share them by counting references. Blood has no value that is shared in this way, so for a long time each world got a copy. That is little for a usual block. But a block can call 22,500 accounts with a code of 24,576 bytes each for 60 million gas, and copied 550 MB then.
+The store keeps the codes that were in use lately, ready to run: with their last bytes filled up, and with a list of the places where a jump may go. The database has that list too, right behind each code (`pkg/store/codes.blood`), since finding the places takes longer than reading the code. `--examine on` compares the list with the code. All blocks and all runs ahead want the same ones. In Rust they would share them by counting references. Blood has no value that is shared in this way, so for a long time each world got a copy. That is little for a usual block. But a block can call 22,500 accounts with a code of 24,576 bytes each for 60 million gas, and copied 550 MB then.
 
 Now a code moves. Whoever needs one takes it out of the store's memory, the world runs it where it is, and gives it back when it ends (`World.give_back`), or when the run ahead ends that asked for it. The rules for this:
 
@@ -296,13 +297,15 @@ A block is one batch: accounts, slots, codes, nodes, its header, where the rest 
 
 The file `FORMAT` beside the database has the number of the format. `pkg/store/format.blood` reads it before anything else, and writes it into a new folder before the database is there. A folder with a higher number, or one below the oldest that the program knows, doesn't open: the client says which version it needs, and changes nothing. A folder without the file is from before there was a number. Whoever makes a change that an older program can't read raises `FORMAT`, and also `OLDEST_FORMAT` if the new program can't go on with older folders.
 
-**Format 5 opens no older folder, and doesn't convert one.** The client refuses it in words, also with `--examine on`, and leaves every file as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder ([TESTS.md](TESTS.md#folders-of-another-version)).
+**Format 6 opens no older folder, and doesn't convert one.** The client refuses it in words, also with `--examine on`, and leaves every file as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder ([TESTS.md](TESTS.md#folders-of-another-version)).
 
 ### What is on the disk when
 
-A block has its answer once its batch is in the log's file, before it is synced (`pkg/store/sync.blood`). From then on it outlives the client, however that ends. A loss of power can still take it, until the client has synced the log, which it does right after the answer and beside everything else. Then the client starts with an older head, and gets the lost blocks from the consensus client again. These rules hold:
+A block has its answer once its bytes are in a file of `history` and a small batch that names it is in the log's file, before either is synced (`pkg/store/sync.blood`). The state after it [comes later](#the-state-after-a-block-comes-after-the-answer). From then on the block outlives the client, however that ends. A loss of power can still take it, until the client has synced the log, which it does right after the answer and beside everything else. Then the client starts with an older head, and gets the lost blocks from the consensus client again. These rules hold:
 
-- **One log.** Blocks, moves of the state, the choice of the head and the index of transactions are batches in the same log. What comes later never counts without what came before, so a choice of the head is never there without its block.
+- **A kill at any moment loses nothing that had an answer**: no block that was `VALID`, and no choice of the head.
+- **A loss of power takes only what no sync has covered**, at most 16 blocks. It never leaves a wrong state, and never a choice without its block. Geth has the same rule: its Pebble store writes without a sync, and a comment there says that recent data may be lost if the machine fails.
+- **One log.** Blocks, moves of the state, the choice of the head and the index of transactions are batches in the same log. What comes later never counts without what came before.
 - **At most 16 blocks or 64 MB wait for their sync.** Then the next batch waits for the sync that is under way, and begins one itself only if that wasn't enough. So if the disk is slower than the blocks, the blocks wait for it, and the client says so once. 16 blocks are three minutes of the main network, which a consensus client gives again in seconds, and 64 MB are about three of the largest: a block has up to 8 MB, its receipts can have as much again, and what it changes is a few MB.
 - **Nothing old goes before the new is safe.** The old log is synced in full before the first batch goes into a new one, and a table counts only after that.
 - **What the log names is on the disk before the log is.** A batch says where the block's bytes lie in the files of `history`. So the files with new bytes are synced first, with the name of a new one, and then the log. If that fails, the log isn't synced either, nothing gets written anymore, and closing the client doesn't save the table in memory, since its last rows may name bytes that are lost.
@@ -316,6 +319,31 @@ After a loss of power any sector that wasn't synced can be missing, also one of 
 **A note says how far the log went.** A log that ends exactly between two batches looks whole. So does the older one of two if the newer one is missing. So after each batch the client writes 40 bytes to a file of its own, `last`: the log, its last entry, the last one that a sync covered, and the number of the block (`pkg/store/last.blood`). If the database has less than that at the next start, the client says which blocks are lost and in which log, and if a sync had covered some of it, that the disk may be damaged. The note only adds these words. It never decides what counts, nobody syncs it, and without it or with a damaged one all goes on as before. There are two places for it that take turns, so half a write leaves the one before. It costs 2.5 microseconds for each batch on a server.
 
 What this can't see: if a loss of power takes the last batches and their notes too, the client has an older head without a word about it.
+
+### The state after a block comes after the answer
+
+To write what a block has changed took about a fifth of its time: in a block of the main network some 5,000 rows, most of them nodes of tries. But all of it follows from the block's own bytes in `history`, which have what it changed. So the client answers `VALID` as soon as these are written, with one small batch in the log: the header, where the block lies, its new codes, and a row that says "this block comes next" (`pkg/store/late.blood`). The state follows in a batch of its own, which also deletes that row.
+
+- **Nobody sees that something is late.** What waits is done by the next one who takes the lock of the database, before he looks or writes. As a rule that is the task that syncs the log, right after the answer.
+- **If the client ends before that**, the next start finds the row, takes the changes from the block's bytes and brings the state there. It compares the root like for any block. If the bytes aren't there, as after a loss of power, or don't fit, the row goes with the block's header and place, and the client starts one block earlier.
+- **If the late write fails**, others have heard already that the block is valid. So from then on every read and write of the database fails, `VALID` never comes again, and the client says why. After a new start the block's bytes are still there.
+- **The choice of the head** comes right after the block, and used to be the first to wait for the state. It is a few bytes, so meanwhile it goes into a small file `choices` with a number and a checksum, and into the log after the state. A start takes from the file what the log doesn't have. Nobody syncs that file. Each choice names the newest block of its moment, and doesn't count if the log has lost that one. So a choice still is never there without the blocks before it.
+- The headers of the last four blocks are in memory for the questions that come at once.
+
+**What that costs if the power goes.** The sync after an answer now has the state to write first, so a block can be lost for longer. On a server with an SSD, 147 blocks of the main network came twice, each with a choice of the head right after it, and `strace` wrote down when each write and each sync began and ended, which makes all of it slower:
+
+| From the answer until a sync has covered it, in ms | Before: middle, 95 of 100 | Now: middle, 95 of 100 | Blocks that could be lost at once |
+|---|---:|---:|---|
+| A block, with 200 ms between two | 9.4, 12.1 | 16.7, 21.9 | 1, as before |
+| A block, without a pause | 9.8, 13.5 | 19.0, 25.1 | 1, as before |
+| A choice of the head, with 200 ms between two | 6.9, 10.1 | 14.9, 19.9 | |
+| A choice of the head, without a pause | 7.2, 11.1 | 12.3, 20.8 | |
+
+So it is 5 to 9 ms longer for the one in the middle, and no more blocks than before. With 200 ms between two, 278 of 294 choices were answered while they were only in the file `choices`. Nobody named a final block there: to check one, the client looks into the database, and so the choice waits until the state is written. The limit of 16 blocks is the old one: a block counts from its first batch on, and the next one can't begin before the state of the last one is in the log. A slower disk makes the time longer, and not the number: with syncs that take up to 3 s, 5 to 14 blocks waited at most, before and now, in chains with the same four seeds (`tools/torn-store.py cuts`).
+
+A client without somebody who syncs, such as `apps/replay`, writes all of it in one batch.
+
+eth-rattle keeps the state of several blocks in memory and saves it now and then. Here it is only the last block's, so a start has one block to catch up with, and nobody has to look in two places.
 
 ### Old blocks
 

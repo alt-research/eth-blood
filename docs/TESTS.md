@@ -290,6 +290,7 @@ The ideas come from others, the code doesn't: the table of crashes and reorganiz
 ```
 tools/torn-store.py cuts ETHBLOOD COUNT [SEED]
 tools/torn-store.py branches ETHBLOOD COUNT [SEED]
+tools/torn-store.py kills ETHBLOOD COUNT [SEED]
 tools/torn-store.py logs ETHBLOOD COUNT [SEED]
 tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
 tools/torn-store.py logs-branches|mixed-branches ETHBLOOD COUNT [SEED]
@@ -300,6 +301,8 @@ tools/torn-store.py logs-branches|mixed-branches ETHBLOOD COUNT [SEED]
 The client keeps only 20 blocks there, in files of 4, or of 16 if the seed is even, so it packs some and gives some up on the way. The last 20 have to be there with their transactions and receipts, and older ones have to be right or gone.
 
 `branches` does the same with a chain that isn't a line. After about every third block the head goes one to three blocks back, gets up to one block more than that on another branch, with other transactions, and comes back. So the state moves both ways between two syncs, and a cut can leave the head on either branch or where they part. Wherever it is, the state has to be right there, and the client has to take the blocks of the first branch from there on.
+
+`kills` takes the chain with branches and the folder as it was between two of its calls, with all that was written until then. That is what `kill -9` leaves at that moment. Most of the moments are at an answer, before the client has written anything more. No choice that was answered may be gone then, the client may not say that something is lost, and the state has to be right. [More below](#right-after-an-answer).
 
 `logs` cuts the end off one of the database's logs or removes it, at any byte that was synced, too. A power cut can't do that. The client may start with an older head if it says so, wherever the cut is, or refuse. The older blocks have to be there all the same, although such a log can say which file they moved to.
 
@@ -367,6 +370,26 @@ Before there was a note of how far the log goes, 9 of 149 cuts of the newest log
 | gave an error for a block that it couldn't read | 5 | 2 |
 | wasn't tried, since a port was taken | 1 | 0 |
 | answered wrongly | 0 | 0 |
+
+### Right after an answer
+
+The state after a block is written after its answer, and so is a choice of the head that comes before that ([DESIGN.md](DESIGN.md#the-state-after-a-block-comes-after-the-answer)). A client that ends in between has to go on from the block's own bytes and from the file `choices`. That gap is a few milliseconds long, and **the older ways to kill the client or to take the power away hit it rarely or never**. So a "0 wrong" of these says little about it. `kills` was made for it. Each write takes up to 30 ms there, so that the gap is wide. The tool looks for the answers after which the state or the choice isn't in the log yet, and most of the kills come right there. Before the client goes on, `--examine on` looks at everything in a copy, since the next block can cover up what is wrong.
+
+Clients with one fault each just there, 29 December 2026, 200 cases of each kind and 6 chains with 30 kills each. The numbers are cases that were wrong:
+
+| Fault | `kills` | `cuts` | `branches` | `bad-disk.py` | `random-chains.py` |
+|---|---:|---:|---:|---:|---:|
+| Doesn't take from the file `choices` what the log lacks: a choice is gone | 84 | 0 | 0 | 8 | 0 |
+| Says at the start that the late state is there, and doesn't write it | 135 | 5 | 2 | 14 | 3 |
+| Forgets the late state at the start | 111 | 0 | 0 | 4 | 0 |
+| Leaves the row that says "this block comes next": doesn't start again after an orderly end | all | all | all | 200 | 6 |
+| None | 0 | 0 | 0 | 0 | 0 |
+
+Only a look at everything finds the third one, also in `bad-disk.py`. After it has started, the client goes to the head that was chosen last, and that brings the state there by the block's own changes. So nobody outside can tell, and the start writes the state all the same, since a look at a folder should find it whole.
+
+The right client had 1,400 kills with seeds 1 to 4, and none was wrong. In 888 of them the state wasn't in the log yet, and in 475 the last choice wasn't. In the chains, that was so at 471 answers for the state and at 38 for the choice: whoever names a final block with a choice makes the client write the state first, so the tool leaves it out in six of ten.
+
+`pkg/store/late_tests.blood` has the same in small: a kill with one, two and three choices waiting, a start that fails at each of its writes and loses power then, a choice without the block before it, damaged bytes in the file of the choices, and a late write that fails while somebody reads. Of seven faults on purpose, each made some of the package's tests fail.
 
 ### Old blocks
 
@@ -505,7 +528,7 @@ The third is harmless on a full disk, since the log has no room either then, and
 tools/formats.py OLD NEW
 ```
 
-A client of format 4 makes a folder, and one of format 5 gets it, and the other way round: after a kill, after an orderly end, and without a single block. Each time the second one refuses, also with `--examine on`, and says which format the folder has and which one it needs. No file has changed by then, neither in its bytes nor in its time, and the first client goes on from its head and takes the next block. All of that held on 29 December 2026, for formats 3 and 4 and again for 4 and 5. Nothing converts an older folder ([DESIGN.md](DESIGN.md#the-database)).
+A client of one format makes a folder, and one of the next format gets it, and the other way round: after a kill, after an orderly end, and without a single block. Each time the second one refuses, also with `--examine on`, and says which format the folder has and which one it needs. No file has changed by then, neither in its bytes nor in its time, and the first client goes on from its head and takes the next block. All of that held on 29 December 2026, for formats 3 and 4, 4 and 5, and 5 and 6. Nothing converts an older folder ([DESIGN.md](DESIGN.md#the-database)).
 
 ### Whole files that come in, and ranges that go
 
