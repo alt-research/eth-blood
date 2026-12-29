@@ -98,6 +98,8 @@ The token has to be HS256, and its signature is compared in constant time. The p
 | Invalid blocks that are remembered | 256 | `pkg/live/node.blood` |
 | Blocks whose answer is out while the disk still writes them | 16, or 64 MB. Then the next one waits ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)) | `pkg/store/sync.blood` |
 | Payloads that are being built | 16 | `pkg/rpc/desk.blood` |
+| Notes about old blocks, so that searches and `eth_feeHistory` needn't read them again | 24,576 headers and as many hashes, about 16 MB, and what 800,000 transactions paid, 32 MB. When half of that is full, the older half goes | `pkg/live/notes.blood`, `pkg/rpc/desk.blood` |
+| Nodes of the newest state's trie | 4,194,304 with about 200 bytes each. Beyond that it starts again from the root | `pkg/store/store.blood` |
 | Signers that are kept | 65,536, which take 8 MiB. Those of a transaction and its authorizations get in when the pool takes it, or when it comes in a block from the consensus client or goes into one that is made here. What the pool refuses doesn't get in, and neither does what a contract asks. A new one takes the place of the older one of two | `pkg/senders/table.blood` |
 | Work ahead of the block | A quarter of its time, and three times its gas | `pkg/chain/ahead.blood` |
 | What that costs at worst, measured with blocks made for it | Blocks that take 7 to 20 ms alone take 1.2 to 1.56 times as long, which is 2 to 9 ms. Those of 80 to 160 ms lose a tenth at most ([DESIGN.md](DESIGN.md#what-a-hostile-block-can-do)) | `tools/hostile-blocks.sh` |
