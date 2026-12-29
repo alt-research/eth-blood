@@ -491,3 +491,38 @@ What follows from it: a read costs as much as in the others or less, and a key t
 A node from the database isn't compared with its hash when a block is written, since a wrong one leads to a wrong root anyway. Only if the root is wrong, everything is done once more with all nodes compared. If the database is at fault, the error is `Broken` and not an invalid block. For a block that is being built nobody knows the right root, so there the nodes are always compared.
 
 To go back, the changes of a block are turned around and go through the same code as a new block's. The root has to come out as that of the parent, so a fault in the record of a block's changes can't go unseen.
+
+## Other nodes in a process of their own
+
+**Planned, not written.** Today what other nodes send is read in the client itself, so a trap there ends the client. The public port has shown the way out ([RPC.md](RPC.md#what-a-fault-in-one-request-ends)): a second process of the same program. The aim has two parts. A trap that another node causes ends only that process. And that process isn't trusted: also if somebody has taken it over, it can't make a wrong block `VALID`, a right one `INVALID`, or put anything wrong into the database. It can still stop the client, by bytes on which the client itself traps, and it can keep blocks from it.
+
+| The other process | The client |
+|---|---|
+| Sockets, discovery, RLPx, `eth` and `snap`: `net.Host`, `wire`, `seek`, with `node.key` and `nodes.txt`. No database, no token for the engine port | `peers.Office`: what the consensus client wants, `snap.Sync`, `past.Past`, the pool, every import |
+| Asks for headers, bodies, receipts, transactions and parts of states to serve them, one question for a whole answer, and hands over blocks and transactions | Gives these answers, one at a time and never before the consensus client, and limits their number and size itself |
+| Has a copy of what its sockets need at once: the head, the forks, the last hashes, the hashes in the pool | Sends each change of that, and what to ask other nodes, under numbers of its own |
+
+**What the client checks again.** The other process runs `net.read_reply` on an answer and then passes on the bytes as they came. The client runs the same function on them with its own copy of the question, which it uses once. So there is one set of checks, and bytes on which it traps have ended the other process before the client sees them.
+
+- Blocks and transactions: everything, as today. A block counts only after it was run.
+- Headers, old bodies, receipts, lists of accesses, codes, nodes of tries: everything, against hashes that the client has itself.
+- Ranges of a state: the order of the keys always, and the proof of one answer in eight, which the client picks at random. The last look makes every trie anew and compares the root, so a lie can't end in a wrong state. But that look only says that something is wrong, not where, so one false range can cost the whole sync. Therefore, if a picked answer is wrong, the process is ended and every answer is checked from then on, and after a last look that failed the second attempt checks every answer. Planned test: a changed slot, an account left out and a false end, each let through, and each time the last look has to refuse.
+- That a head is invalid: only if headers lead from it to a block that the client itself has found invalid. Today `peers` believes the node here.
+- What a node is and has (its name, version, range) steers whom to ask, and nothing more.
+
+**When it ends.** It starts again after 10 ms, and after twice as long each time if that happens again soon. A process that says nothing for some seconds is ended too. `Sync`, `Past` and the wanted head are in the client, so a sync goes on where it was: open questions count as unanswered, all connections as gone, and new ones come from `nodes.txt`. What is lost is at most 32 answers, the way of headers to a wanted block, and the seconds until others are connected again. Connections have the number of the process in theirs, so nothing old is taken for new. The client remembers who was connected at each end. Whoever was there at two in a row isn't called for an hour, or else the same node could do it again at once. Somebody with many addresses still can, and then this client gets no blocks from others, but goes on with those of its consensus client.
+
+**What it costs.** A trip over the socket and back takes 24 to 31 µs, 50 to 64 with 120 KB, 0.2 ms with 800 KB and 2 ms with 10 MB, on a server with other work.
+
+| | Extra |
+|---|---|
+| A block of the main network | 0.06 ms, of about 26 for its import |
+| A full block to others, and a transaction with six blobs | 0.06 and 0.2 ms. A blob's second half takes 4 ms, and the other process computes it |
+| A state, 10 million values (`apps/syncspeed`, in turns, 4 cores for the source and the client) | **Not settled.** Two series that contradict each other, since other work on the server changes the same run by up to a factor of two. First, 3 runs each, median: 45 s and 124 s of processor time (source included) without the border, 63 and 163 s with one proof in eight checked twice, 55 and 159 s with all, 62 and 152 s with none. Then 8 runs each: 62 and 176 s without, 54 and 160 s with one in eight. The fastest runs of both series, which were disturbed least: 42 and 122 s without, 48 and 136 s with one in eight, so 11 to 16 % more. It needs a quiet machine |
+| The same with 10 cores, only the fill, 3 runs each, median | 27 and 59 s without, 27 and 63 s with one in eight, 26 and 76 s with all |
+| The second check by itself, as a part of what the client computes (estimated from its own clock, not a measured slowdown) | About 8 % with one in eight, 5 % with none, 21 to 26 % with all. The socket and the copies come on top |
+| An old block with 120 KB of transactions and 128 KB of receipts | 1.3 and 4.8 ms for the second check, beside the import and never before it |
+
+These are the numbers of a sketch: a socket and the second check between two tasks, not two processes with everything in between.
+
+**What stays open.** A trap in the import of a block, in the last checks of a transaction, or in what the client reads for others still ends the client.
