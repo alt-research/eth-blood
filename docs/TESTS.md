@@ -654,4 +654,8 @@ The same for the rules of Amsterdam: 137 faults, one at a time, 108 in the EVM a
 
 The six were: the builder stops although the cheapest transaction still has room, a new header hands neither its slot nor the hash of its list to the EVM (two), a network may begin with Prague, a new transaction may cost more gas than any may have, and the pool uses the rules of Osaka for good. A fault in the official tests' blind spot is most often one in what a client does of its own accord: which blocks it builds and which transactions it takes.
 
+34 more were put into what runs ahead by the list of accesses, and into the notes that a run ahead leaves for the block's own list. They ran only against the tests of `pkg/chain`. 25 were noticed at once and 8 by nobody at first; now there is a test for each. The last one leaves out what is read ahead for the end of a block, and that only costs time.
+
+One of the tests for this had said nothing: it imported a block again and again with another list each time, but the store knew the block after the first time, and the chain doesn't run a block twice. Now each import has a block with other extra data.
+
 A client that dies on some blocks, and one that never ends on them, each gave 7 failures for the 7 tests with such blocks, and the other 591 in the same files passed.

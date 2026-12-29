@@ -70,6 +70,7 @@ This is a check that blocks depend on, so c-kzg-4844 stays as the one to compare
 
 - All 122 cases of `verify_kzg_proof` from the consensus specs v1.6.1 are right, with exact gas.
 - 200,000 inputs have the same answer as with c-kzg-4844: 54,014 right proofs, and 145,986 that are refused. Among those are changed bits, another sign, exchanged parts, z and y from the order upwards, points outside the group, points with one of order 3 added, points at infinity, and x of p and more.
+- 269,182 more inputs came from a generator that knows neither blst nor c-kzg nor any client: it makes polynomials whose proof follows from how they were made, so it knows each answer beforehand. They went through `eth_call` to ethblood and to eth-rattle, and no answer was wrong. `tools/curve-inputs.py 10` makes such inputs too, with their answers.
 - The tests of the package compare 100 right proofs and 24 changes of each with c-kzg-4844, also whether it calls the input wrong or only the proof. One of them shows that the constant is s·G2 of the setup: both say that G1 proves the value of X at 0.
 - 20 faults were put into the new code, one at a time. The tests notice 18. The other two compute lines for a point at infinity, which changes no answer, since the last power takes away what they bring.
 
