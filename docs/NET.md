@@ -300,27 +300,33 @@ The first nodes of public networks only help to find others. Their names have po
 
 ### Hoodi
 
-The first public network, on 29 December 2026, on one machine that others can't call, beside Lighthouse 9.0.0, one run after the other. Both began with an empty folder. The times are UTC.
+The first public network, on 29 December 2026, on one machine that others can't call, beside Lighthouse 9.0.0, one run after the other. All three began with an empty folder. The times are UTC. In the third run, other nodes had a process of their own, [as they have since then](DESIGN.md#other-nodes-in-a-process-of-their-own).
 
-| | An earlier version | v0.1.0 |
-|---|---|---|
-| The state for the first time: about 58 million accounts, 284 million slots and 5.1 million codes | From 13:46 on, 36 min 40 s, or 155,000 accounts and slots a second | From 16:54 on, 36 min 27 s |
-| The changes of the blocks since then, put in with their lists of accesses, and all of the state read once more | 196 blocks, 8 min | 313 blocks, 6 min |
-| The blocks after that, until it was at the head | 120 blocks, less than 30 s | 21 s |
-| 459,000 and 458,000 older blocks with their receipts, while it followed the head | 11 min 26 s | 11 min 25 s |
-| From the start of Lighthouse to the head | 45 min | 47 min |
+| | An earlier version | v0.1.0 | The code of `9dcedce` |
+|---|---|---|---|
+| The state for the first time: about 58 million accounts, 284 million slots and 5.1 million codes | From 13:46 on, 36 min 40 s, or 155,000 accounts and slots a second | From 16:54 on, 36 min 27 s | From 19:43 on, 34 min 15 s |
+| The changes of the blocks since then, put in with their lists of accesses, and all of the state read once more | 196 blocks, 8 min | 313 blocks, 6 min | 208 blocks, 6 min 30 s |
+| The blocks after that, until it was at the head | 120 blocks, less than 30 s | 21 s | 22 s |
+| About 459,000 older blocks with their receipts, while it followed the head | 11 min 26 s | 11 min 25 s | 8 min |
+| From the start of Lighthouse to the head | 45 min | 47 min | 44 min |
 
-All of it has 65 GB on the disk, of which 3.8 GB are old blocks. The client's own memory was 1.6 GB at most during the sync, and 0.1 to 0.3 GB after a restart.
+All of it has 65 GB on the disk, of which 3.8 GB are old blocks. The client's own memory was 1.6 GB at most during the sync, or 2 GB with the process for other nodes, and 0.1 to 0.3 GB after a restart.
 
 What v0.1.0 did at the head:
 
 - *Restart*: it ended 0.6 seconds after SIGTERM and gave its first answer 1.5 seconds after the start, with the same block at the head. After a SIGKILL that was 0.8 seconds. It followed new blocks both times.
 - *Against a public server*, which was asked little: 25 accounts with the roots of all their slots after the sync, and again after the SIGKILL, with 18 slots and their proofs. All were the same. 510 blocks each time, some of them the oldest ones, were linked and had all of their receipts, and 7 hashes were the server's.
-- *`newPayload`* in the first 58 minutes, 296 calls: 21 ms at the median of the minutes' medians. The longest was 78 ms, until another program began to read 65 GB from the same disk for 41 minutes. In that time four minutes had one of 169 to 485 ms. Blocks had 180 to 200 million gas then, and few of the client's files were in memory after the restarts. That the disk was the reason is likely, but not proven.
-- *A folder of the version before*, format 6 with 65 GB: v0.1.0 changed it to format 7 and read everything in it with `--examine on`. All was right. That took 41 minutes with 3 cores and 117 MB of its own memory, without a network.
+- *`newPayload`* in the first 58 minutes, 296 calls: 21 ms at the median of the minutes' medians. The longest was 78 ms, until another program began to read 65 GB from the same disk for 41 minutes. In that time four minutes had one of 169 to 485 ms. Blocks had 180 to 200 million gas then, and few of the client's files were in memory after the restarts. The third run was alike: 43 ms at most in the first 9 minutes, 182 ms in the minutes after the restarts and the kills, and 319 ms while something else read 64 GB. That the disk was the reason is likely, but not proven.
+- *A folder of the version before*, format 6 with 65 GB: v0.1.0 changed it to format 7 and read everything in it with `--examine on`. All was right. That took 41 minutes with 3 cores and 117 MB of its own memory, without a network. The program of the third run then found everything right in the folder of v0.1.0, in 34 minutes with up to 6 cores.
 - *Nothing wrong* in the logs of both clients: no block was called invalid. Ten times a node said that this one had broken the rules. That was most likely ethrex, which has no room and says so in packed form before anybody has agreed to that. On one machine, ethrex gave the same line.
 
-What both runs have shown:
+What the third run has shown of the process for other nodes:
+
+- *A fault.* With the first try, the client ended that process 6 times in 5 minutes, since it had "said something that can't be". The log didn't say what. A test shows a cause that fits: a node that says its status and leaves in the same moment was reported with version 0, and the client takes that for a lie. So anybody could have ended all connections again and again. v0.1.0 has no such process. Now the versions go with the report, and in the next run the client found no lie.
+- *Killed alone*, four times: the client went on with the chain. The process was there again after 0.2 to 0.7 seconds and had its first node after about one. As many nodes as before were there after 1.4 seconds, 3.8 seconds and 218 seconds, and once there was one less after 4 minutes.
+- *Memory*: that process had 0.6 GB after the state and the old blocks, and 0.02 GB after a restart.
+
+What all runs have shown:
 
 - *Other nodes are the limit.* 2 to 9 were connected, all of them Geth. Of 891 connections that ended in the first 21 minutes, 504 did with "too many peers", and at 157 addresses nobody answered. Some nodes that still take calls are stuck at an old block themselves, and have nearly nothing to give.
 - *It stood still at first.* The way down from a new head was asked for in several questions, from each node in turn, and one answer with nothing threw away all that had come. With a head that was 84 blocks further and one such node among three, it never got there. Now only as many empty answers in a row as there are nodes mean that nobody has it.
