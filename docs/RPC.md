@@ -277,7 +277,7 @@ The gate looks at the head of a request before its body is read. It wants the pa
 
 ## What a fault in one request ends
 
-Blood ends the whole program when an index is too high, a number runs over, a stack is full or an assertion fails. No task can catch that, and Blood has no border inside a program that would (tried with 0.0.25: a task of `all { }`, a pool of tasks, and a function that C calls all end it with exit code 101). Only the operating system has such a border. So **the public port runs in a process of its own** (`pkg/apart`): the same program, which starts itself with `--apart`. It reads requests, runs calls, traces and simulations, and writes the answers. The database, the chain, the pool, the engine port and all other nodes stay in the client.
+Blood ends the whole program when an index is too high, a number runs over, a stack is full or an assertion fails. No task can catch that, and Blood has no border inside a program that would (tried with 0.0.25: a task of `all { }`, a pool of tasks, and a function that C calls all end it with exit code 101). Only the operating system has such a border. So **the public port runs in a process of its own** (`pkg/apart`): the same program, which starts itself with `--apart`. It reads requests, runs calls, traces and simulations, and writes the answers. The database, the chain, the pool and the engine port stay in the client, and other nodes have a process of their own as well.
 
 They talk over a Unix socket in the data folder that only this user can open. It is there only while that process starts: its 32 connections are made at once, and then the socket is closed and its file removed. If the process ends, whatever the reason, the client says so on stderr and starts it again after 10 ms, and after twice as long each time if that happens again soon, 1 s at most. If the client ends, that process ends too, before it gives any answer without it.
 
@@ -286,7 +286,7 @@ They talk over a Unix socket in the data folder that only this user can open. It
 | A request to the public port: reading it, a call, an estimate, a trace, a simulation, the answer | The process of the public port. All its callers lose their connections, and their filters. It was open again after 13 to 23 ms |
 | Reading a transaction that somebody sends to the public port | The same, since that process looks at it first |
 | A request of the consensus client, or a block | The client |
-| What other nodes send | The client |
+| What other nodes send | The process that talks to them ([DESIGN.md](DESIGN.md#other-nodes-in-a-process-of-their-own)). The client reads much of it once more, so it would end only by what that process has let through |
 | What the client does for the public port: reads of the database, proofs, the last checks of a sent transaction | The client |
 | Native code for curves and hashes | The process where it runs |
 

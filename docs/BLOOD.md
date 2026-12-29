@@ -158,3 +158,5 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **`std.sys.Unix` isn't shareable**, so a layer of a shareable service can't need it. `std.os.unix_connect` and `unix_listen_with_mode` need only `std.os.Libc`.
 - **`all { }` with a closure that is handed on, or with many branches that fail in different ways**, passes `blood check`, and `blood build --release` refuses it: "BIR ownership rule UseUninit". Two of the branches in a function of their own help.
 - **`std.tasks.for_n_bounded` with a loop over linear values in its closure** passes `blood check`, and `blood build` refuses it: "unsupported link: bad_callback". The loop in a function of its own is fine, as `answer_some` in `pkg/apart/near.blood`.
+- **A layer whose body calls `std.os.exit`** can be provided only in `main`. A function that `main` calls has to give back a code, and `main` ends with it.
+- **An `impl` for a type of another package is refused, also in a package that shares the interface with it**: `impl apart.Goes for net.News` in `pkg/peers`. Plain functions, or a struct of its own around the value, do the same.

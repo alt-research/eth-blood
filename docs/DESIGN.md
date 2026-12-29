@@ -546,35 +546,52 @@ To go back, the changes of a block are turned around and go through the same cod
 
 ## Other nodes in a process of their own
 
-**Planned, not written.** Today what other nodes send is read in the client itself, so a trap there ends the client. The public port has shown the way out ([RPC.md](RPC.md#what-a-fault-in-one-request-ends)): a second process of the same program. The aim has two parts. A trap that another node causes ends only that process. And that process isn't trusted: also if somebody has taken it over, it can't make a wrong block `VALID`, a right one `INVALID`, or put anything wrong into the database. It can still stop the client, by bytes on which the client itself traps, and it can keep blocks from it.
+What other nodes send is read in a second process of the same program (`--others`), as the public port is in a third ([RPC.md](RPC.md#what-a-fault-in-one-request-ends)). That has two aims. A trap that another node causes ends only that process. And the client doesn't trust it: also if somebody has taken it over, it can't make a wrong block `VALID` or a right one `INVALID`, or put anything wrong into the database. It can keep blocks from the client, and it can still end the client with bytes on which the client itself traps.
 
-| The other process | The client |
+| The other process (`pkg/peers/outpost.blood`) | The client (`frontier.blood`, `keeper.blood`) |
 |---|---|
-| Sockets, discovery, RLPx, `eth` and `snap`: `net.Host`, `wire`, `seek`, with `node.key` and `nodes.txt`. No database, no token for the engine port | `peers.Office`: what the consensus client wants, `snap.Sync`, `past.Past`, the pool, every import |
-| Asks for headers, bodies, receipts, transactions and parts of states to serve them, one question for a whole answer, and hands over blocks and transactions | Gives these answers, one at a time and never before the consensus client, and limits their number and size itself |
+| Sockets, discovery, RLPx, `eth` and `snap`: `net.Host`, `wire`, `seek`, with `node.key` and `nodes.txt`. No database, and no token for the engine port | What the consensus client wants, `snap.Sync`, `past.Past`, the pool, every import |
+| Asks for headers, bodies, receipts, transactions and parts of states to serve them, and hands over blocks and transactions | Gives these answers, and limits their number and size itself |
 | Has a copy of what its sockets need at once: the head, the forks, the last hashes, the hashes in the pool | Sends each change of that, and what to ask other nodes, under numbers of its own |
 
-**What the client checks again.** The other process runs `net.read_reply` on an answer and then passes on the bytes as they came. The client runs the same function on them with its own copy of the question, which it uses once. So there is one set of checks, and bytes on which it traps have ended the other process before the client sees them.
+They talk over a Unix socket in the data folder that only this user can open, and that is closed once all connections are made.
 
-- Blocks and transactions: everything, as today. A block counts only after it was run.
-- Headers, old bodies, receipts, lists of accesses, codes, nodes of tries: everything, against hashes that the client has itself.
-- Ranges of a state: the order of the keys always, and the proof of one answer in eight, which the client picks at random. The last look makes every trie anew and compares the root, so a lie can't end in a wrong state. But that look only says that something is wrong, not where, so one false range can cost the whole sync. Therefore, if a picked answer is wrong, the process is ended and every answer is checked from then on, and after a last look that failed the second attempt checks every answer. Planned test: a changed slot, an account left out and a false end, each let through, and each time the last look has to refuse.
-- That a head is invalid: only if headers lead from it to a block that the client itself has found invalid. Today `peers` believes the node here.
-- What a node is and has (its name, version, range) steers whom to ask, and nothing more.
+**What the client checks again.** The other process reads an answer with `net.read_reply` and passes on the bytes as they came. The client reads them with the same function and its own copy of the question, which it uses once. So there is one set of checks, and bytes on which it traps have ended the other process before the client sees them.
 
-**When it ends.** It starts again after 10 ms, and after twice as long each time if that happens again soon. A process that says nothing for some seconds is ended too. `Sync`, `Past` and the wanted head are in the client, so a sync goes on where it was: open questions count as unanswered, all connections as gone, and new ones come from `nodes.txt`. What is lost is at most 32 answers, the way of headers to a wanted block, and the seconds until others are connected again. Connections have the number of the process in theirs, so nothing old is taken for new. The client remembers who was connected at each end. Whoever was there at two in a row isn't called for an hour, or else the same node could do it again at once. Somebody with many addresses still can, and then this client gets no blocks from others, but goes on with those of its consensus client.
+- **Blocks:** the client takes only a wanted block, or one on the way to it. The way is made of headers, each with the hash that the one after it names. The body has to be the one of that header. After that the block is run as any other.
+- **Transactions:** everything, as from any caller.
+- **Headers, old bodies, receipts, lists of accesses, codes, nodes of tries:** everything, against hashes that the client has itself.
+- **Parts of a state:** the order of the keys always, and the proof of one answer in eight. The client picks these at random, so nobody can know which. At the end it makes every trie anew and compares the root. After one wrong answer the process is ended, and from then on every proof is checked.
+- **That a block is invalid:** only if headers lead from it to a block that the client has found invalid itself.
+- **What a node is and has** (its name, version, range) steers whom to ask, and nothing more.
 
-**What it costs.** A trip over the socket and back takes 24 to 31 µs, 50 to 64 with 120 KB, 0.2 ms with 800 KB and 2 ms with 10 MB, on a server with other work.
+**What a lie can cost.** Time, but not a wrong state. In 60 syncs in memory with 130 false accounts and slots that nobody had looked at, all 60 ended with the right state. The most annoying lie is a false code hash: no node has such a code, so the sync waits until the next state that it goes to, which has the right account again.
+
+**When it ends.** It starts again after 10 ms, and after twice as long each time if that happens again soon, 1 s at most. A process that says nothing for 15 s is ended too. The sync and the wanted head are in the client, so they go on where they were: open questions count as unanswered and all connections as gone. The nodes of `nodes.txt` are called again, first those that the user has named. Only if the very first process says itself that it can't start, for example since the port is taken, does the client end as well.
+
+**Whom to leave alone.** That process notes in a file whose bytes each of its tasks reads. If it ends by a fault, these nodes aren't called for a minute, and twice as long each time after that, one hour at most. They come back one after the other, so that the next end has one name. After a day without another one it counts as the first time again. Two gaps remain:
+
+- A packet of discovery that causes a fault has no connection, so nobody is left alone for it.
+- Somebody who comes with a new key each time can end the process again and again. Each time all connections are gone for about half a second or longer. The client itself goes on with the blocks of its consensus client.
+
+**What it costs.** The numbers in this table are of a sketch: a socket and the second check between two tasks, not two processes with everything in between. The real two aren't measured yet.
 
 | | Extra |
 |---|---|
+| A trip over the socket and back | 24 to 31 µs, 50 to 64 with 120 KB, 0.2 ms with 800 KB, 2 ms with 10 MB |
 | A block of the main network | 0.06 ms, of about 26 for its import |
 | A full block to others, and a transaction with six blobs | 0.06 and 0.2 ms. A blob's second half takes 4 ms, and the other process computes it |
-| A state, 10 million values (`apps/syncspeed`, in turns, 4 cores for the source and the client) | **Not settled.** Two series that contradict each other, since other work on the server changes the same run by up to a factor of two. First, 3 runs each, median: 45 s and 124 s of processor time (source included) without the border, 63 and 163 s with one proof in eight checked twice, 55 and 159 s with all, 62 and 152 s with none. Then 8 runs each: 62 and 176 s without, 54 and 160 s with one in eight. The fastest runs of both series, which were disturbed least: 42 and 122 s without, 48 and 136 s with one in eight, so 11 to 16 % more. It needs a quiet machine |
-| The same with 10 cores, only the fill, 3 runs each, median | 27 and 59 s without, 27 and 63 s with one in eight, 26 and 76 s with all |
-| The second check by itself, as a part of what the client computes (estimated from its own clock, not a measured slowdown) | About 8 % with one in eight, 5 % with none, 21 to 26 % with all. The socket and the copies come on top |
+| A state with 10 million values (`apps/syncspeed`), in turns on a quiet machine, 6 runs each, median | 41.2 s against 40.2 s, and 124.0 s of processor time against 119.1: 2.5 and 4 percent more. In one of the runs without the border, others took 2.4 cores for a moment. The median without it is the same |
 | An old block with 120 KB of transactions and 128 KB of receipts | 1.3 and 4.8 ms for the second check, beside the import and never before it |
 
-These are the numbers of a sketch: a socket and the second check between two tasks, not two processes with everything in between.
+**How it was tried.** With Geth and eth-rattle as the other nodes, each time with the same answers as Geth to 701 questions afterwards, the whole state read again, and no right block called invalid:
+
+| | |
+|---|---|
+| Syncs with a state, on two chains. The process is killed each 2 to 8 s, and in some runs the client once or twice | Connected again after 0.5 to 1.2 s in the median of each run, 1.6 s at most |
+| Syncs that run all 7,222 blocks of a chain, about as many as a day has. The process is killed each 3 to 10 s, and in one run the client 3 times | All blocks came. Connected again after 1.2 and 1.5 s in the median, 1.6 s at most. 851 MB of memory at most |
+| A process that lies (`tools/lying-outpost.py`): false slots, accounts, ends of ranges, bytes, numbers, verdicts and bodies, too long messages, a flood, silence, and all but silence at once | No wrong state, and no right block called invalid. 656 MB of memory at most. The lies stop after 25 to 60 s, or else no sync could end |
+| `newPayload` during the flood | 2.9 to 3.1 ms in the median, 3.0 without it |
+| Engine requests and answers of other nodes with random damage (`damaged_tests.blood` in `pkg/live` and `pkg/net`) | No trap, no block with a wrong part `VALID` |
 
 **What stays open.** A trap in the import of a block, in the last checks of a transaction, or in what the client reads for others still ends the client.
