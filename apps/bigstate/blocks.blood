@@ -5,6 +5,9 @@ namespace bigstate
 priv const CALLS: u64 = 10
 priv const ROUNDS: u64 = 100
 priv const TRANSFERS: u64 = 40
+/// What they may use. Since Amsterdam new accounts and slots cost more, and a transfer to somebody who isn't there yet more than 21,000.
+priv const CALL_GAS: u64 = 5_000_000
+priv const TRANSFER_GAS: u64 = 250_000
 
 /// Random numbers, which are the same each time
 struct Dice { seed: u64, count: u64 }
@@ -52,11 +55,11 @@ priv fn transactions(p: Plan, chain_id: u64, number: u64, senders: Vec<keys.Key>
             let data: Vec<u8> = []
             data.push_bytes(evm.keccak(uint.U256.from_u64(d.next(1 << 60)).to_be_bytes()).to_be_bytes())
             for x in [p.slots_of(to), p.accounts, ROUNDS] { data.push_bytes(uint.U256.from_u64(x).to_be_bytes()) }
-            sign(senders[from], chain_id, nonces[from], 4_000_000, address_at(to), uint.U256.ZERO, data)
+            sign(senders[from], chain_id, nonces[from], CALL_GAS, address_at(to), uint.U256.ZERO, data)
         } else {
             // One of 11 goes to a new account.
             let to = address_at(p.contracts + d.next(p.accounts + p.accounts / 10 - p.contracts))
-            sign(senders[from], chain_id, nonces[from], 21_000, to, uint.U256.from_u64(d.next(1_000_000_000) + 1), [])
+            sign(senders[from], chain_id, nonces[from], TRANSFER_GAS, to, uint.U256.from_u64(d.next(1_000_000_000) + 1), [])
         }
         out.push(raw ?? fail Wrong { why: "a transaction can't be signed" })
         nonces[from] += 1
@@ -64,7 +67,14 @@ priv fn transactions(p: Plan, chain_id: u64, number: u64, senders: Vec<keys.Key>
     out
 }
 
-/// Makes blocks after the head of a store, and puts them into it. Gives them as a file has them, and their gas.
+/// Bytes with their number before them, in 8 bytes
+priv fn push_part(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_bytes(uint.U256.from_u64(bytes.len()).to_be_bytes()[24..])
+    out.push_bytes(bytes)
+}
+
+/// Makes blocks after the head of a store, and puts them into it. Gives them as a file has them, each with its list of accesses after it,
+/// which is empty before Amsterdam, and their gas.
 fn make_blocks(mut s: store.Store, w: World, p: Plan, count: u64) -> (Vec<u8>, u64)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, keys.Curve, evm.Curves }
     fails { kv.Error, store.Broken, store.OtherRoot, chain.Invalid, chain.NotChecked, evm.NotRlp, evm.TooLong, evm.BadSignature, Wrong } {
@@ -90,12 +100,12 @@ fn make_blocks(mut s: store.Store, w: World, p: Plan, count: u64) -> (Vec<u8>, u
         let sent = transactions(p, w.network.chain_id, number, senders, mut nonces)?
         let built = c.build(mut s, parent.hash, chain.Attributes {
             timestamp: parent.timestamp + 12, random: evm.keccak(parent.hash.to_be_bytes()), coinbase: uint.U256.from_u64(0xc0), beacon_root: evm.keccak([1]),
-            withdrawals: move withdrawals, gas_limit: 60_000_000, extra: [],
+            withdrawals: move withdrawals, gas_limit: 60_000_000, extra: [], slot: parent.timestamp / 12 + 1,
         }, sent)?
         if !built.left_out.is_empty() { fail Wrong { why: "${built.left_out.len()} transactions didn't fit into block $number" } }
         let _ = c.put_ready(mut s, chain.read_with_tasks(built.block.clone())?)?
-        out.push_bytes(uint.U256.from_u64(built.block.len()).to_be_bytes()[24..])
-        out.push_bytes(built.block)
+        push_part(mut out, built.block)
+        if built.outcome.accesses is .Some(it) { push_part(mut out, it.bytes) } else { push_part(mut out, []) }
         gas += built.header.gas_used
         if number % 500 == 0 { say("block $number") }
         s.rest()?

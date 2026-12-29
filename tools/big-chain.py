@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Takes a real ethblood with a large made state through a long chain, as a consensus client does, and kills it now and then.
 
-    bigstate make FOLDER apps/ethblood/dev-genesis.json ACCOUNTS SLOTS SEED
-    bigstate blocks COPY apps/ethblood/dev-genesis.json ACCOUNTS SLOTS SEED COUNT FILE
+    bigstate make FOLDER GENESIS ACCOUNTS SLOTS SEED
+    bigstate blocks COPY GENESIS ACCOUNTS SLOTS SEED COUNT FILE
     tools/big-chain.py ./ethblood FOLDER FILE ACCOUNTS SLOTS_OF_THE_LARGEST [--every 100] [--kills 5] [--readers 2] [--pause 0]
-        [--old BLOCKS,SLACK,IN_FILE]
+        [--old BLOCKS,SLACK,IN_FILE] [--genesis FILE]
 
+GENESIS is apps/ethblood/amsterdam-genesis.json, whose third block is the first one of Amsterdam, unless `--genesis` names another one.
 With `--old` the client keeps only so many blocks (its own `--test-history`), so that blocks get packed and given up on the way.
 
 Meanwhile readers ask for balances and slots at random places, and for older blocks with their receipts. After each EVERY blocks it says how long blocks and answers took, how
 much memory and disk the client uses, and how much it has written. After a kill the client has to have the last chosen head. At the end
-it compares balances with their proofs, looks for all blocks that have to be there, and lets the client examine everything. It fails if anything is wrong; times it only shows.
+it compares balances with their proofs, looks for all blocks that have to be there with their receipts and lists of accesses, and lets the client examine everything. It fails if anything is wrong; times it only shows.
 """
 import argparse
 import atexit
@@ -53,8 +54,8 @@ def parts(raw):
     return out
 
 
-def payload(block):
-    """A block as `engine_newPayloadV4` wants it, and its parent's beacon root"""
+def payload(block, accesses):
+    """A block as `engine_newPayloadV4` wants it, or V5 if it has a list of accesses, and its parent's beacon root"""
     head, sent, _, returned = parts(block)
     h = parts(head)
     number = lambda b: hex(int.from_bytes(b, "big"))
@@ -67,6 +68,8 @@ def payload(block):
         {"index": number(w[0]), "validatorIndex": number(w[1]), "address": hexed(w[2]), "amount": number(w[3])}
         for w in map(parts, parts(returned))
     ]
+    if accesses:
+        out |= {"blockAccessList": hexed(accesses), "slotNumber": number(h[22])}
     return out, hexed(h[19])
 
 
@@ -76,7 +79,7 @@ def read_blocks(path):
         size = int.from_bytes(raw[at : at + 8], "big")
         out.append(raw[at + 8 : at + 8 + size])
         at += 8 + size
-    return out
+    return list(zip(out[::2], out[1::2]))
 
 
 def spread(times):
@@ -88,15 +91,15 @@ def spread(times):
 
 
 class Client(drive.Client):
-    def __init__(self, program, folder, more):
+    def __init__(self, program, folder, more, genesis):
         self.more = more
-        super().__init__(program, folder)
+        super().__init__(program, folder, genesis)
 
     def start(self):
         engine, public, secret = drive.free_port(), drive.free_port(), self.folder + "/jwt.hex"
         begin = time.time()
         self.process = subprocess.Popen(
-            [self.program, "--genesis", drive.GENESIS, "--folder", self.folder, "--jwt-secret", secret]
+            [self.program, "--genesis", self.genesis, "--folder", self.folder, "--jwt-secret", secret]
             + ["--engine-port", str(engine), "--port", str(public)]
             + self.more,
             stderr=subprocess.PIPE,
@@ -161,11 +164,12 @@ def main():
         p.add_argument(name, type=int, default=value)
     p.add_argument("--pause", type=float, default=0, help="seconds to wait after each block")
     p.add_argument("--more", default="", help="more settings for the client")
+    p.add_argument("--genesis", default=drive.NEWER)
     p.add_argument("--old", default="", help="how many blocks stay, how far behind the head old ones are, and how many are in a file")
     a = p.parse_args()
     dice = random.Random(a.seed)
     blocks = read_blocks(a.blocks)
-    client = Client(os.path.abspath(a.program), a.folder, a.more.split() + (["--test-history", a.old] if a.old else []))
+    client = Client(os.path.abspath(a.program), a.folder, a.more.split() + (["--test-history", a.old] if a.old else []), a.genesis)
     begun_with = on_disk(a.folder)
     print("started in %.2f s with %.0f MB in %d tables. %s" % (client.started, *begun_with[:2], " / ".join(client.said[:-1])), flush=True)
     wrong, asked, over, lock = [], [], threading.Event(), threading.Lock()
@@ -215,7 +219,7 @@ def main():
         threading.Thread(target=reader, args=(a.seed * 100 + i,), daemon=True).start()
 
     head = int(client.public("eth_blockNumber"), 16)
-    number_of = lambda b: int.from_bytes(parts(parts(b)[0])[8], "big")
+    number_of = lambda b: int.from_bytes(parts(parts(b[0])[0])[8], "big")
     wanted = [b for b in blocks if number_of(b) > head][: a.most]
     first, new_ones[:] = head + 1, []
     hashes[head] = client.public("eth_getBlockByNumber", hex(head), False)["hash"]
@@ -224,7 +228,7 @@ def main():
     since, disk, begin = client.use(), begun_with, time.time()
     i = 0
     while i < len(wanted) and not wrong:
-        body, root = payload(wanted[i])
+        body, root = payload(*wanted[i])
         number = first + i
         if number in kills:
             kills.discard(number)
@@ -232,7 +236,7 @@ def main():
             threading.Timer(dice.random() * 0.4, client.process.send_signal, [signal.SIGKILL]).start()
         try:
             t = time.time()
-            status = client.engine("engine_newPayloadV4", body, [], root, [])
+            status = client.engine("engine_newPayloadV5" if "blockAccessList" in body else "engine_newPayloadV4", body, [], root, [])
             t1 = time.time()
             if status["status"] != "VALID":
                 wrong.append("block %d: %s" % (number, status))
@@ -256,7 +260,7 @@ def main():
             if code != -signal.SIGKILL:
                 wrong.append("the client ended by itself with %s at block %d: %s" % (code, number, client.said[-3:]))
                 break
-            client = Client(client.program, a.folder, client.more)
+            client = Client(client.program, a.folder, client.more, client.genesis)
             starts.append(client.started)
             at = int(client.public("eth_blockNumber"), 16)
             hash = client.public("eth_getBlockByNumber", hex(at), False)["hash"]
@@ -301,12 +305,19 @@ def main():
         last = first + i - 1
         here, gone = range(max(first, last - window + 1), last + 1), 0
         bad = [k for k in here if not looks_right(ask, k)]
+        kept = 0
+        for k in here:
+            body = client.engine("engine_getPayloadBodiesByHashV2", [hashes[k]])[0]
+            block, accesses = wanted[k - first]
+            if body["transactions"] != [hexed(t) for t in parts(parts(block)[1])] or body["blockAccessList"] != (hexed(accesses) if accesses else None):
+                bad.append(k)
+            kept += bool(accesses)
         for k in range(first, here[0] if here else first):
             answer = ask.full("eth_getBlockByNumber", hex(k), False)
             gone += answer.get("error", {}).get("code") == 4444
             if "error" not in answer and answer["result"]["hash"] != hashes[k]:
                 bad.append(k)
-        print("%d blocks have to be here, and %d of them aren't right. Of the %d before them %d are gone" % (len(here), len(bad), len(hashes) - 1 - len(here), gone))
+        print("%d blocks have to be here, and %d of them aren't right. Of the %d before them %d are gone. %d have a list of accesses" % (len(here), len(bad), len(hashes) - 1 - len(here), gone, kept))
         if bad:
             wrong.append("blocks that aren't right: %s" % bad[:10])
     code = client.process.poll()
@@ -317,7 +328,7 @@ def main():
         except subprocess.TimeoutExpired:
             wrong.append("the client doesn't end")
             client.kill()
-        args = [client.program, "--genesis", drive.GENESIS, "--folder", a.folder, "--jwt-secret", a.folder + "/jwt.hex", *client.more]
+        args = [client.program, "--genesis", client.genesis, "--folder", a.folder, "--jwt-secret", a.folder + "/jwt.hex", *client.more]
         out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print("examined: " + out.stdout.strip().split("\n")[-1])
         if out.returncode:
