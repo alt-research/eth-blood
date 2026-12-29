@@ -160,3 +160,42 @@ test "messages in Osaka and in Amsterdam" {
         assert lines.len() == SAID.len()
     }
 }
+
+/// A block of Osaka and two of Amsterdam, and what the chain gives as their lists: what the client that built each of them said, with the hash
+/// that the header has.
+priv fn lists_over_the_fork(head: uint.U256) -> str needs { rpc.Chain } fails { rpc.Unavailable, evm.NotRlp } {
+    let said: Vec<str> = []
+    let parent = head
+    for time in [900u64, 1000, 1012] {
+        let is_new = time >= 1000
+        let built = rpc.Chain.build(parent, rpc.Attributes {
+            timestamp: time, random: uint.U256.ZERO, coinbase: uint.U256.from_u64(0xc0), withdrawals: .Some([evm.Withdrawal { index: 0, validator: 1, address: uint.U256.from_u64(time), amount: 1 }]),
+            beacon_root: .Some(uint.U256.from_u64(5)), slot: if is_new { .Some(time / 12) } else { .None }, gas_target: if is_new { .Some(60_000_000) } else { .None },
+        })?
+        parent = evm.keccak(rpc.header_bytes(built.block)?)
+        let before = rpc.Chain.accesses(parent)?
+        assert rpc.Chain.import(built.block)? is .Valid
+        let named = rpc.read_header(rpc.header_bytes(built.block)?)?.access_list_hash
+        let kept = rpc.Chain.accesses(parent)?
+        said.push("$time: ${before is .None}, ${kept is .Some(_)}, ${(kept ?? []) == built.accesses}, ${if kept is .Some(it) { named == .Some(evm.keccak(it)) } else { named is .None }}")
+    }
+    said.push("unknown: ${rpc.Chain.accesses(uint.U256.ONE)? is .None}")
+    std.text.join(said, "\n")
+}
+
+test "the lists of accesses of old blocks" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(genesis_of_two()), [7; 32])?
+        let (node, front, states) = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?.share()
+        let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+        let board = std.sync.Shared.new(rpc.Board.new(1))
+        let said = provide { evm.NoCurves, NoBlobs } { provide { NodeChain(node, front, states, board) } {
+            try { lists_over_the_fork(head)? } catch { rpc.Unavailable { why } => why.clone(), evm.NotRlp { } => "not RLP" }
+        } }
+        std.sync.Shared.release(move board)
+        std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        std.r#test.assert_eq_str("lists", said, "900: true, false, true, true\n1000: true, true, true, true\n1012: true, true, true, true\nunknown: true")
+    }
+}

@@ -447,6 +447,12 @@ def amsterdam(client):
     check("the same transactions on another branch", len(again["transactions"]) == 3 and ask("eth_getStorageAt", contract, "0x0", "latest")[-1] == "1")
     client.choose(five["blockHash"])
     check("and back again", ask("eth_getTransactionReceipt", sent[0])["blockHash"] == three["blockHash"])
+    # EIP-7928: the consensus client gets the lists of old blocks back, whether they were built before a kill or on another branch
+    of_amsterdam = [three, four, five, again]
+    by_hash = client.engine("engine_getPayloadBodiesByHashV2", [p["blockHash"] for p in [two, *of_amsterdam]])
+    by_number = client.engine("engine_getPayloadBodiesByRangeV2", "0x2", "0x4")
+    check("lists of old blocks", [b["blockAccessList"] for b in by_hash] == [None] + [p["blockAccessList"] for p in of_amsterdam] and by_number == by_hash[:4]
+          and [b["transactions"] for b in by_hash[1:]] == [p["transactions"] for p in of_amsterdam])
 
 
 def blobs(client):

@@ -45,7 +45,7 @@ The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 - `engine_newPayloadV5` checks a block like the versions before. The list that comes with it only counts by its hash, which the header has: the client makes the list itself, and says `INVALID` if the bytes differ.
 - `engine_forkchoiceUpdatedV4` starts blocks for the slot and towards the gas limit that the consensus client names. It checks `custodyColumns`, and nothing uses them.
 - `engine_getPayloadV6` has the slot and the list.
-- `engine_getPayloadBodiesBy…V2` has the list of a block as `blockAccessList`, and null for a block from before the fork. The store doesn't keep the lists yet, so today it is null for all of them ([AMSTERDAM.md](AMSTERDAM.md#what-is-missing)).
+- `engine_getPayloadBodiesBy…V2` has the list of a block as `blockAccessList`, and null for a block from before the fork. It is null too for a block whose list isn't here, since it was never run here or is too old ([AMSTERDAM.md](AMSTERDAM.md#what-is-missing)). Lighthouse and Lodestar need these lists: they delete the payloads of final blocks and ask for them again.
 - Calls, estimates, access lists, simulated blocks and traces follow the rules of the block that they name, see [Messages in Amsterdam](#messages-in-amsterdam).
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
@@ -362,7 +362,7 @@ What came of it on 29 December 2026, with ethblood, Geth 1.17.12 and eth-rattle 
 | 4 | Geth | ethblood cut off from 2 slots before the fork to 8 after it. All agreed after 4 s | 131, 68 |
 | 5 | eth-rattle, on a branch of its own while it was cut off. The others had to leave their first block for it | All agreed after 18 s | 121, 58 |
 
-No client called a block invalid that another one had built. In all runs together, ethblood and Geth said the same of each block, header, receipt, log, proof, call, estimate and trace that `traffic.py compare` asked for, but for the gas of a call that uses up all it gets, since both have other limits if nobody names one. The access lists of Geth and eth-rattle are the same bytes, and they fit the hashes in the headers. ethblood makes the same list when it checks a block, or the block would be invalid, but it doesn't keep it.
+No client called a block invalid that another one had built. In all runs together, ethblood and Geth said the same of each block, header, receipt, log, proof, call, estimate and trace that `traffic.py compare` asked for, but for the gas of a call that uses up all it gets, since both have other limits if nobody names one. The access lists of Geth and eth-rattle are the same bytes, and they fit the hashes in the headers. At that time ethblood kept no lists.
 
 ### Why a small network stays split
 
