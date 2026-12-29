@@ -10,7 +10,8 @@
 
 The chain begins with Prague, which ethblood doesn't know, and comes to Osaka after some blocks. So nobody can follow it from its first
 block without a sync. Its state has a million accounts, three contracts with 150,000 slots each, and 20,000 small contracts, each with a
-code of its own. With `amsterdam` as one more word for `genesis`, it comes to that fork 40 blocks after Osaka. While ethblood syncs, there is a new block each PACE seconds, which changes, adds and removes accounts and slots. KILLS
+code of its own. With `amsterdam` as one more word for `genesis`, it comes to that fork 40 blocks after Osaka. With `osaka` it begins with that
+fork and without the large and small contracts, so that SYNC=blocks can fetch and run all blocks from the first one on. While ethblood syncs, there is a new block each PACE seconds, which changes, adds and removes accounts and slots. KILLS
 is how often the program is killed on its way, and with commas between several numbers so many programs sync at the same time.
 
 With SCALE=N in the environment, the state is N times smaller, for `make` and all that comes after it. With LINE=N the clients reach the
@@ -201,7 +202,7 @@ class Chain:
 
 def make_genesis(folder, fork=""):
     base = json.load(open(drive.NEWER if fork == "amsterdam" else drive.GENESIS))
-    base["config"]["osakaTime"] = START + 12 * EARLY
+    base["config"]["osakaTime"] = START if fork == "osaka" else START + 12 * EARLY
     if fork == "amsterdam":
         base["config"]["amsterdamTime"] = START + 12 * (EARLY + OSAKA)
     base["timestamp"], base["gasLimit"] = hex(START), hex(GAS)
@@ -222,12 +223,13 @@ def make(folder):
             chain.send(b"", deploy(WRITER), 1_000_000)
         chain.send(b"", deploy(FACTORY), 1_000_000)
         assert note(chain.block(seconds=0.5)) > 200_000
+        # No transaction of Osaka may use so much gas, so a chain that begins with it has no large contracts at first.
         step = SLOTS // 4
-        for i in range(LARGE):
+        for i in range(LARGE if chain.osaka > START else 0):
             for first in range(0, SLOTS, step):
                 chain.send(contract(i), words(first, first + step, i + 1), 950_000_000)
                 assert note(chain.block(seconds=2)) > 20_000 * step, "slots are missing"
-        for first in range(0, SMALL, SMALL // 5):
+        for first in range(0, SMALL if chain.osaka > START else 0, SMALL // 5):
             chain.send(contract(LARGE), words(first, first + SMALL // 5), 950_000_000)
             assert note(chain.block(seconds=2)) > 80_000 * (SMALL // 5), "small contracts are missing"
         for first in range(0, ACCOUNTS, WITHDRAWN):

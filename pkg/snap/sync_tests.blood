@@ -29,15 +29,18 @@ priv enum Manner {
     Nothing,
     /// Gives another code or node than the one with the hash
     WrongPart,
+    /// Says that nothing comes after a range, though there is something
+    Curt,
 }
 
 priv struct Post { order: Order, due: u64 }
 
 /// What happened: right answers, lies that were found out, and so on
 @derive(Show)
-priv struct Tally { stuck: str, answers: u64, lies: u64, kills: u64, moves: u64, steps: u64, healed: u64, phases: Vec<Phase>, pieces: u64, blocks: u64, turns: u64 }
+priv struct Tally { stuck: str, answers: u64, lies: u64, kills: u64, moves: u64, steps: u64, healed: u64, phases: Vec<Phase>, pieces: u64, blocks: u64, turns: u64, unseen: u64 = 0 }
 
-priv struct Plan { seed: u64, people: u64, manners: Vec<Manner>, blocks: u64, kills: u64, changes: u64, way: Way = .Nodes }
+/// `unseen` is how many lies about accounts and slots get by without a look at their proof, and `pace` how many steps there are between two blocks.
+priv struct Plan { seed: u64, people: u64, manners: Vec<Manner>, blocks: u64, kills: u64, changes: u64, way: Way = .Nodes, unseen: u64 = 0, pace: u64 = 12 }
 
 /// How such a node changes its answer. What it can't lie about stays as it is.
 priv fn lie(manner: Manner, id: u64, body: Vec<u8>) -> Vec<u8> fails { wire.Bad } {
@@ -190,7 +193,7 @@ priv fn Town.deliver(
     let manner = t.plan.manners[conn]
     if manner == .Silent && next(mut t.seed) % 3 != 0 { return t.s.fail_question(id) }
     if manner == .Empty { return t.s.take(id, .NoState, t.now)? }
-    let has_lied = false
+    let (has_lied, has_passed, has_more_left) = (false, false, false)
     let reply: Option<net.Reply> = try {
         let answer = if manner == .OtherRoot {
             let other = turned(question, manner, t.other_root)
@@ -203,7 +206,16 @@ priv fn Town.deliver(
         }
         let body = if manner == .Torn { torn(answer.id, answer.body, next(mut t.seed))? } else { lie(manner, answer.id, answer.body)? }
         has_lied = body != answer.body && manner != .Torn
-        let it = net.read_from_memory(question, body)?
+        if t.tally.unseen < t.plan.unseen && is_about_leaves(question) && (has_lied || manner == .Curt) {
+            let has_more = match net.read_from_memory(question, answer.body)? { .Accounts { has_more, .. } | .Slots { has_more, .. } => has_more, _ => false }
+            if has_lied || has_more {
+                has_passed = true
+                t.tally.unseen += 1
+            }
+            has_more_left = has_more && manner != .Curt
+        }
+        let it = if has_passed { net.read_unproved(question, 1, body, has_more_left)? } else { net.read_from_memory(question, body)? }
+        if has_passed { has_lied = false }
         // `net` lets that pass a few times. Here a liar has to go at once.
         if has_lied && it is .Slots { is_torn, .. } && is_torn { fail wire.Bad { why: "slots that aren't whole" } }
         if has_lied && it is .Accounts { is_torn, .. } && is_torn { fail wire.Bad { why: "no accounts, but there are some" } }
@@ -222,6 +234,8 @@ priv fn Town.deliver(
     for u in t.s.fill.units { for p in u.people { t.tally.pieces = std.num.max(t.tally.pieces, p.large.pieces.len()) } }
     t.s.take(id, move it, t.now)?
 }
+
+priv fn is_about_leaves(q: net.Question) -> bool { q is .Accounts { .. } || q is .Slots { .. } }
 
 priv fn is_honest(manner: Manner) -> bool {
     match manner { .Honest => true, .Slow => true, .Stingy => true, .Empty => true, .Silent => true, .Fickle => true, .Torn => true, _ => false }
@@ -346,7 +360,7 @@ priv fn Town.go(mut t: Town, mut c: Chain) -> bool needs { Stock } fails { Troub
             t.tally.stuck = "phase ${n.phase} share ${n.share} healed ${n.healed} seed ${t.plan.seed} kills ${t.tally.kills} moves ${t.tally.moves} posts ${t.posts.len()} left ${t.s.heal.left.len()} missing ${t.s.heal.missing.len()} asked ${t.s.heal.asked} open ${t.s.heal.open.len()} tickets ${t.s.tickets.len()} ${t.s.fill.says_front()} jobs ${t.jobs.len()} out ${t.s.is_run_out} hands ${t.s.crew.hands.len()}"
             return true
         }
-        if t.tally.moves < t.plan.blocks && t.s.can_move() && next(mut t.seed) % 12 == 0 {
+        if t.tally.moves < t.plan.blocks && t.s.can_move() && next(mut t.seed) % t.plan.pace == 0 {
             t.tally.moves += 1
             for _ in 0..if t.plan.way == .Lists { 1 + next(mut t.seed) % 3 } else { 1 } { c.go_on(1 + next(mut t.seed) % t.plan.changes)? }
             t.aim(c)
@@ -575,6 +589,39 @@ priv fn lies_of(manner: Manner, way: Way = .Nodes) -> (str, u64) fails { Trouble
         lies += tally.lies
     }
     ("", lies)
+}
+
+/// What became of a sync with so many lies that nobody had looked at. `play` compares the whole state with the right one in the end.
+priv fn end_of(manner: Manner, unseen: u64, seed: u64) -> (str, u64) fails { mpt.Missing } {
+    let p = plan(seed)
+    p.people = 70
+    // A code hash that is wrong is one that nobody has the code of. Only the next state ends that wait, since those accounts come again then.
+    p.blocks = 40
+    p.pace = 300
+    p.unseen = unseen
+    p.manners = [.Honest, manner, manner]
+    try {
+        let it = play(move p)?
+        (if it.stuck == "" { "right" } else { "stuck: ${it.stuck}" }, it.unseen)
+    } catch {
+        Trouble { why } => (why.clone(), 1)
+        it => fail it
+    }
+}
+
+test "lies about accounts and slots that got by never make a wrong state" {
+    for manner in [Manner.Forger, .Gap, .ShortEnd, .Nothing, .Curt] {
+        for unseen in [1u64, 5] {
+            let count: u64 = 0
+            for seed in 300..306 {
+                let (how, lies) = end_of(manner, unseen, seed)?
+                // The last look may also refuse, and then all of it comes once more.
+                assert how == "right" || how.starts_with("wrong: ")
+                count += lies
+            }
+            assert count >= 4
+        }
+    }
 }
 
 test "the same in the client's own database" {

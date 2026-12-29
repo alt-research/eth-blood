@@ -254,7 +254,7 @@ def end():
     try:
         real.kill()
     finally:
-        os._exit(1)
+        os._exit(3)  # 1 would mean that it says itself that it cannot start
 
 
 door = socket.socket(socket.AF_UNIX)

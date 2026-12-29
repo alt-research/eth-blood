@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs tools/snap_sync.py beside Geth, both in containers without a network.
 #
-#   tools/snap_sync.sh FOLDER make [amsterdam]                      builds the chain in FOLDER, which takes a few minutes and 3 GB
+#   tools/snap_sync.sh FOLDER make [amsterdam|osaka]                builds the chain in FOLDER, which takes a few minutes and 3 GB
 #   tools/snap_sync.sh FOLDER more COUNT                            puts so many blocks onto the chain
 #   tools/snap_sync.sh FOLDER run ETHBLOOD FROM KILLS PACE [CLIENT]     syncs from geth, from other (eth-rattle's CLIENT) or from both
 #   tools/snap_sync.sh FOLDER old ETHBLOOD FROM KILLS PACE [CLIENT] [LIAR]     the same with the blocks from before the state (old_blocks.py)
