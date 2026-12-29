@@ -518,6 +518,25 @@ And in the network, one run each, from empty folders. The chain grew from run to
 | Before, with the trace | 427 s | 8,110 | 27 s |
 | Now | 227 s | 0 | Less than 5 s, with 94 blocks |
 
+### A network that begins with Cancun
+
+`tools/network.py .. --early --find` makes a private network with the past of Hoodi: it begins with Cancun, and Prague, Osaka and Amsterdam come within 8 minutes. Three Geth 1.17.12 run it, two behind Lighthouse 9.0.0 and one behind Teku 26.12.1, with transactions of every type all the time. They find each other by discovery. `tools/join-trial.py` then starts this client and a Lighthouse of its own with `tools/join.py`. All it knows are checkpoint servers and one first node without a port for connections.
+
+| | Joined while Amsterdam began | Joined 19 minutes after that |
+|---|---|---|
+| How the state was put right | `snap/1` | `snap/2`, chosen by itself |
+| Three kills in the first seconds, and then 6 or 8 kills or stops of one client or both | At the head again after 0 to 17 s each time | After 0 to 16 s each time |
+| The folder gets larger than it may | Both guards stop their clients within 20 s | Within 20 s |
+| The disk gets too full | Within 5 s | Within 7 s |
+| A start while there is no room, and one after there is | Refused, and back at the head after 15 to 35 s | Refused, and after 17 to 21 s |
+| All blocks and receipts from the first one on, against Geth's | 532 answers, 0 different | 1,180 answers, 0 different |
+| Accounts with the root of their slots, and slots, all with proofs | 720 and 327, 0 different | 798 and 375, 0 different |
+| `examine` | Right | Right |
+
+So the client fetched and checked blocks of Cancun and Prague that it can't run. In between it followed for 4 minutes without kills. All 23 looks had the block of Geth, `newPayload` took 5 to 6 ms at the median and 36 ms at most, and 1,492 accounts and 1,020 slots were the same.
+
+What this doesn't show: a state of Hoodi's size with a real network's nodes, hours and days, and first nodes that are far away. The state here had only some thousands of accounts. For a large one there are [other runs](#a-large-state-from-geth-and-eth-rattle).
+
 ### Beside eth-rattle and Geth
 
 `tools/net_beside_others.py` starts `apps/peer` and up to three other clients on 127.0.0.1, with the private chain that go-ethereum has for its own tests: 600 blocks with the rules from Shanghai to Amsterdam. Its beginning says how to use it. The first client has the chain, and is eth-rattle 0.3.0 or Geth 1.17.12. `--eth N` lets our node offer versions of `eth` only up to N. On 29 December 2026:
@@ -576,7 +595,7 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 
 - Any public network, and any client but eth-rattle and Geth
 - As many old blocks as the main network's window has, a million
-- Old blocks from before Prague. Headers, ommers and receipts of all forks can be read, but no run had any
+- Old blocks from before Cancun. Headers, ommers and receipts of all forks can be read, but no run had any
 - `eth/72` with another client than Geth, and a Geth that keeps its blobs whole
 - Routers that change addresses, long connections, and slow ones with blocks as large as the main network's
 - Speed, and how it holds up for hours

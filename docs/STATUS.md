@@ -205,23 +205,25 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 | A state from others, for networks that began before Osaka (`tools/snap_sync.sh`) | A million accounts, three contracts with 150,000 slots each and 20,000 with codes, from Geth 1.17.12, from eth-rattle 0.3.0 and from both, while a block comes every 0.3 to 0.4 seconds. Whole after 19 to 38 seconds, also with up to 6 times SIGKILL. 5 of 5 clients had the right state, and 13 of 13 before the last changes, found by reading all of it again |
 | The same with lists of accesses (`snap/2`, EIP-8189), on a chain that has come to Amsterdam | From Geth 1.17.12, from eth-rattle 0.3.0 and from both, with up to 19 kills: 18 of 18 clients had the right state, found by reading all of it again. It is what a new sync does once Amsterdam began long enough ago. [More](NET.md#with-lists-of-accesses-snap2) |
 | The blocks from before such a state (`tools/snap_sync.sh FOLDER old ..`) | Headers, bodies, receipts and lists of accesses, checked against the headers, from Geth 1.17.12, from eth-rattle 0.3.0, from both and beside a liar, back to the first block or to `--history`, while new blocks come and with up to 6 kills. 1,100 to 8,800 blocks in 4 to 27 seconds. 11 of 11 runs were right, with 401 checks: all payload bodies are Geth's afterwards, and a second client got them from the first. [More](NET.md#the-blocks-from-before-that-state) |
+| Joining a private network that began with Cancun, as Hoodi did (`tools/join-trial.py`), beside Lighthouse from a checkpoint, with one first node, 20 kills and stops, and a full disk on purpose | Two trials: at the head again after each. All blocks and receipts since the first one, and 1,518 accounts and 702 slots with proofs, were Geth's. [More](NET.md#a-network-that-begins-with-cancun) |
+| Hoodi (`networks/hoodi`) | Prepared, and never connected. The first hash is that of eth-rattle 0.3.0, all six fork identifiers are Geth's, and the file is that of Geth 1.17.12 in all 335 accounts. `tools/join.py` starts it with limits, a guard for the disk and a watcher |
 | Speed of such a sync, without a network in between (`apps/syncspeed`) | 90 million accounts and slots in 278 to 358 seconds with 14 tasks, also with only 6 GB of memory. The client's own memory doesn't grow with the state. [More](NET.md#how-fast-a-large-state-comes) |
 | Finding each other, beside Geth 1.17.12 (`tools/discovery.sh`) | Three or four clients that know only one record are all connected with all in 24 of 24 ways, with discovery v4, v5 and both, over IPv4 and IPv6, after 0.5 to 6.6 seconds |
 | go-ethereum's own tests of devp2p, on a chain that begins with Osaka (`tools/devp2p.sh`) | With both kinds of discovery at one port, v4: 15 passed, v5: 10 passed. `eth`: 25 passed, 1 failed, which passes alone and [has a reason](NET.md#go-ethereums-own-tests). `snap/1`: 3 passed, 2 not possible because they have values of another chain in them; Geth 1.17.12 and eth-rattle 0.3.0 give the same answers there. `snap/2`: 3 passed. The last three also on a chain that begins with Amsterdam |
 | Lists of accesses (`eth/71`, EIP-8159) | Asks for them with old blocks, and gives them. After four of the runs above, the Engine API gave 14,631 lists, and all were Geth's |
 | Beside Geth 1.17 behind Lighthouse 9 on a private network (`tools/network.py`) | Comes back to the head from an empty folder in about 30 seconds, 101 blocks, with Geth as its only peer. 137 blocks compared afterwards: no difference |
-| Tests of the packages `keys`, `wire`, `net`, `curve`, `peers`, `past`, `snap` and `seek` | 234 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
+| Tests of the packages `keys`, `wire`, `net`, `curve`, `peers`, `past`, `snap` and `seek` | 235 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
 | Hostile nodes | Tests for bad starts, floods, silence, false answers and random changes. All limits are in one file |
 | Secrets | libsecp256k1 does the work with the key. AES has no branches or places that depend on secrets in its source, nor [in the machine code of one build](NET.md#the-machine-code-of-aes). Nobody has measured times |
 
 ### Next
 
-1. A sync from a public network
+1. A sync from a public network, which is prepared for Hoodi and needs a yes
 2. Only a part of the columns of blobs
 
 ### Not tested
 
 - A public network, and other clients than eth-rattle and Geth
 - A state larger than 90 million values. Mainnet has 2.1 billion
-- As many old blocks as the main network's window has, a million, and blocks from before Prague
+- As many old blocks as the main network's window has, a million, and blocks from before Cancun
 - IPv6 beyond one machine, speed, and long runs
