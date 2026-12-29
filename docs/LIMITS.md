@@ -80,7 +80,7 @@ The token has to be HS256, and its signature is compared in constant time. The p
 | Opcodes that are watched, for a trace, an access list or `eth_simulateV1` | 20 million | `pkg/rpc/traces.blood` | - |
 | Opcodes that run again to say why a call failed | 50,000 | `pkg/live/ground.blood` | - |
 | Rounds for an access list | 32 | `pkg/rpc/access.blood` | - |
-| Entries of access lists in a call, and changes of the state | 10,000, 10,000 | `pkg/rpc/call.blood`, `over.blood` | - |
+| Entries of access lists in a call, and accounts and slots that a request changes, in all blocks together | 10,000, 10,000 | `pkg/rpc/call.blood`, `over.blood` | - |
 | `eth_getLogs`: blocks, bytes if it is for more than one block, topics, values of each | 20,000, 32 MiB, 4, 1,000 | `pkg/rpc/logs.blood` | Geth 1,000 values. Reth 100,000 blocks and 20,000 logs. eth-rattle 10,000 logs |
 | `eth_feeHistory`: blocks, percentiles | 1,024, 100 | `pkg/rpc/fees.blood` | Geth the same |
 | Slots of a proof | 1,024 | `pkg/rpc/eth.blood` | - |

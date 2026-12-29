@@ -3,13 +3,14 @@ namespace live
 
 /// The changes in the world, for the root of its state. An account that was emptied begins without slots, whatever the state has. One that
 /// somebody has changed on purpose is in the state from then on, even if there is nothing in it, as Geth has it.
-priv fn Ground.all_changes(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.Map<uint.U256, bool>) -> state.Changes
+priv fn Ground.all_changes(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.BTreeMap<uint.U256, bool>) -> state.Changes
     needs { std.sys.Fs } fails { store.Broken } {
     let all = state.changes_of(g.world, g.codes)
-    for address in named.keys() {
+    let changed: std.BTreeMap<uint.U256, state.AccountChange> = std.BTreeMap.new()
+    for it in std.mem.take(mut all.accounts) { changed.insert(it.key, it.clone()) }
+    for (address, is_whole) in named.entries_cloned() {
         let at = g.world.find(address)
         if at == evm.NOT_HERE { fail store.Broken { what: .Account } }
-        let is_whole = named.get_cloned(address) == .Some(true)
         if !is_whole && !g.world.is_empty(at) { continue }
         let key = state.account_key(address)
         let it = g.world.accounts[at]
@@ -26,15 +27,16 @@ priv fn Ground.all_changes(mut g: Ground, states: std.sync.Shared<std.sync.Mutex
             before = .Some(bare)
         }
         let one = state.AccountChange { key, before, after: if is_gone { .None } else { .Some(record) }, slots: move slots }
-        let kept: Vec<state.AccountChange> = []
-        for i in 0..all.accounts.len() { if all.accounts[i].key != key { kept.push(all.accounts[i].clone()) } }
-        if !is_gone || one.before is .Some(_) { kept.push(move one) }
-        all.accounts = move kept
+        if !is_gone || before is .Some(_) { changed.insert(key, move one) } else { let _ = changed.remove(key) }
+    }
+    loop {
+        let (_, one) = changed.pop_first() ?? break
+        all.accounts.push(move one)
     }
     all
 }
 
-priv fn Ground.root(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.Map<uint.U256, bool>) -> uint.U256
+priv fn Ground.root(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.BTreeMap<uint.U256, bool>) -> uint.U256
     needs { std.sys.Fs } fails { store.Broken, store.NoState } {
     let all = g.all_changes(states, v, named)?
     let accounts = mpt.Trie.new(v.block.root)
@@ -128,7 +130,7 @@ fn simulate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis
         store.state_at(states, at) { v =>
             let g = ground_at(states, v, b)?
             // The accounts that somebody has changed, and whether all of their slots are then 0 but for those that the world has
-            let named: std.Map<uint.U256, bool> = std.Map.new()
+            let named: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
             let parent = rpc.read_header(store.header_of(states, at)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
             let parent_hash = at
             // The hashes of the blocks before, the last one's first
@@ -162,11 +164,11 @@ priv struct Left { used: u64, work: u64 }
 
 /// `left` is what the calls of this request may still use.
 priv fn Ground.try_block(
-    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, mut named: std.Map<uint.U256, bool>, b: Basis, it: rpc.Planned, mut h: rpc.Header,
+    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, mut named: std.BTreeMap<uint.U256, bool>, b: Basis, it: rpc.Planned, mut h: rpc.Header,
     hashes: Vec<uint.U256>, plan: rpc.Plan, mut left: Left,
 ) -> rpc.TriedBlock needs { std.sys.Fs, evm.Curves } fails { store.Broken, store.NoState, rpc.Unavailable, rpc.Refused } {
     // Precompiled contracts move for one block.
-    g.moved = std.Map.new()
+    g.moved = std.BTreeMap.new()
     g.change(states, v, mut named, rpc.Over { accounts: it.accounts.clone(), block: rpc.BlockChange { } })?
     g.env = rpc.env_of(b.network, h, hashes.clone())
     if it.change.blob_base_fee is .Some(price) { g.env.blob_base_fee = price }
@@ -214,7 +216,7 @@ priv fn Ground.try_block(
             let kind: u8 = if bytes[0] >= 0xc0 { 0 } else { bytes[0] }
             let how = rpc.Manner { is_strict: plan.is_strict, is_in_block: true, work: if plan.is_strict { std.num.min(rpc.TRANSACTION_GAS, left.work) } else { left.work } }
             let has_empty = false
-            for address in named.keys() { has_empty = has_empty || g.world.is_empty(g.world.find(address)) }
+            for address in named.keys_cloned() { has_empty = has_empty || g.world.is_empty(g.world.find(address)) }
             // Since Amsterdam, each transfer leaves a log by itself.
             let shows_transfers = plan.shows_transfers && g.env.fork == .Osaka
             let look = if shows_transfers || has_empty { Option<evm.Look>.Some(evm.Look { calls: true, most: MOST_TRANSFERS, turns: rpc.MOST_TURNS - g.watched }) } else { Option<evm.Look>.None }
@@ -233,9 +235,9 @@ priv fn Ground.try_block(
                 if t.is_cut { fail cannot(rpc.TOO_MANY_TURNS.clone()) }
                 if t.is_too_long { fail cannot("the transfers of a call take more memory than ${MOST_TRANSFERS >> 20} MiB") }
                 if shows_transfers { shown = logs_and_transfers(t) }
-                for address in touched_by(t) { let _ = g.gone.put(address, true) }
+                for address in touched_by(t) { g.gone.insert(address, true) }
                 let fee = (c.gas_price ?? uint.U256.ZERO).max(c.max_fee ?? uint.U256.ZERO).max(c.max_tip ?? uint.U256.ZERO)
-                if plan.is_strict || !fee.is_zero() { let _ = g.gone.put(g.env.coinbase, true) }
+                if plan.is_strict || !fee.is_zero() { g.gone.insert(g.env.coinbase, true) }
             }
             run.put(kind, outcome.is_ok, outcome.gas_used, evm.Used { gas: outcome.block_gas, blob_gas: if kind == 3 { 0x2_0000 * (c.blobs ?? []).len() } else { 0 }, state_gas: outcome.state_gas }, move logs)
             calls.push(rpc.Tried { outcome: move outcome, logs: move shown, hash: evm.keccak(bytes), is_capped })

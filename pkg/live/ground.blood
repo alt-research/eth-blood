@@ -13,11 +13,11 @@ struct Ground {
     /// The block whose state or whose fields these are
     hash: uint.U256
     /// The precompiled contracts at other addresses than usual: their numbers, or 0 where there is none anymore
-    moved: std.Map<uint.U256, u64>
+    moved: std.BTreeMap<uint.U256, u64>
     /// How many logs the transactions of the block have that ran on it already
     logs_before: u64 = 0
     /// The accounts that somebody has changed so that nothing is in them, and that a message has then touched. So they are gone (EIP-161).
-    gone: std.Map<uint.U256, bool>
+    gone: std.BTreeMap<uint.U256, bool>
     /// How many opcodes were watched for this request
     watched: u64 = 0
 }
@@ -32,7 +32,8 @@ fn ground_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.V
     world.let_stop()
     Ground {
         machine: evm.Machine.new(), world: move world, codes: [evm.Code.empty()],
-        env: rpc.env_of(b.network, h, store.hashes_before(states, v, 256)?), hash: v.block.hash, moved: std.Map.new(), gone: std.Map.new(),
+        env: rpc.env_of(b.network, h, store.hashes_before(states, v, 256)?), hash: v.block.hash, moved: std.BTreeMap.new(),
+        gone: std.BTreeMap.new(),
     }
 }
 
@@ -45,7 +46,7 @@ fn fork_at(b: Basis, timestamp: u64) -> evm.Fork fails { rpc.Unavailable } {
 /// Gives a world what it wants, from the state. `named` are the accounts that somebody has changed, and whether all of their slots are then
 /// 0, but for those that the world has.
 fn give_ground(
-    states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.Map<uint.U256, bool>, mut w: evm.World,
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.BTreeMap<uint.U256, bool>, mut w: evm.World,
     mut codes: Vec<evm.Code>, want: evm.Want,
 ) needs { std.sys.Fs } fails { store.Broken } {
     if want is .Slot { address, key } && named.get_cloned(address) == .Some(true) {
@@ -67,11 +68,11 @@ fn give_ground(
 }
 
 /// Changes the state as if a transaction just before had done it.
-fn Ground.change(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, mut named: std.Map<uint.U256, bool>, over: rpc.Over)
+fn Ground.change(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, mut named: std.BTreeMap<uint.U256, bool>, over: rpc.Over)
     needs { std.sys.Fs } fails { store.Broken, rpc.Refused } {
-    let targets: std.Map<uint.U256, bool> = std.Map.new()
-    let these: std.Map<uint.U256, bool> = std.Map.new()
-    for it in over.accounts { let _ = these.put(it.address, true) }
+    let targets: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
+    let these: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
+    for it in over.accounts { these.insert(it.address, true) }
     for it in over.accounts {
         let who = rpc.cased(it.address)
         if targets.get_cloned(it.address) is .Some(_) { fail rpc.Refused { why: "account $who has already been overridden by a precompile", code: -32000, is_early: true } }
@@ -80,12 +81,14 @@ fn Ground.change(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Dat
         if it.moves_to is .Some(to) {
             if number == 0 { fail rpc.Refused { why: "account $who is not a precompile", code: -32000, is_early: true } }
             if these.get_cloned(to) is .Some(_) { fail rpc.Refused { why: "account ${rpc.cased(to)} is already overridden", code: -32000, is_early: true } }
-            let _ = (g.moved.put(to, number), targets.put(to, true))
+            g.moved.insert(to, number)
+            targets.insert(to, true)
         }
-        if number != 0 { let _ = g.moved.put(it.address, 0) }
+        if number != 0 { g.moved.insert(it.address, 0) }
         if it.nonce is .None && it.balance is .None && it.code is .None && !it.is_whole && it.slots.is_empty() { continue }
-        let _ = g.gone.put(it.address, false)
-        let _ = named.put(it.address, it.is_whole || named.get_cloned(it.address) == .Some(true))
+        g.gone.insert(it.address, false)
+        let is_whole = it.is_whole || named.get_cloned(it.address) == .Some(true)
+        named.insert(it.address, is_whole)
         try {
             let at = g.world.get_with_code(mut g.codes, it.address) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? }?
             if it.nonce is .Some(nonce) { g.world.set_nonce(at, nonce) }
@@ -133,7 +136,7 @@ fn check_missing(m: evm.Machine) fails { rpc.Unavailable } {
 /// Runs a message with this much gas. What it did is in the world until somebody keeps or undoes it. Somebody watches it only if there
 /// is a wish for that, or if precompiled contracts have moved, which only the one who watches knows.
 fn Ground.message(
-    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.Map<uint.U256, bool>, c: rpc.Call, gas: u64, how: rpc.Manner,
+    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.BTreeMap<uint.U256, bool>, c: rpc.Call, gas: u64, how: rpc.Manner,
     look: Option<evm.Look>,
 ) -> (rpc.Outcome, Option<evm.Trace>) needs { std.sys.Fs, evm.Curves } fails { store.Broken, rpc.Refused, rpc.Unavailable } {
     g.machine.missing = 0
@@ -185,15 +188,15 @@ fn touched_in(
     mut w: evm.World, mut codes: Vec<evm.Code>, t: evm.Trace, first: Vec<uint.U256>, to: Option<uint.U256>,
     read: |mut evm.World, mut Vec<evm.Code>, evm.Want| -> () fails E,
 ) -> Vec<rpc.Touch> fails { E, evm.NotGiven } {
-    let changes: std.Map<uint.U256, evm.AccountChange> = std.Map.new()
-    for it in w.changed_by_transaction(codes) { let _ = changes.put(it.address, it.clone()) }
-    let all: std.Map<uint.U256, bool> = std.Map.new()
-    for it in first { let _ = all.put(it, true) }
-    for it in t.accounts.keys() { if t.accounts.get_cloned(it) == .Some(true) { let _ = all.put(it, true) } }
-    for it in t.slots.keys() { let _ = all.put(it, true) }
-    for it in t.delegates.keys() { let _ = all.put(it, true) }
-    for it in t.created.keys() { let _ = all.put(it, true) }
-    let addresses = all.keys()
+    let changes: std.BTreeMap<uint.U256, evm.AccountChange> = std.BTreeMap.new()
+    for it in w.changed_by_transaction(codes) { changes.insert(it.address, it.clone()) }
+    let all: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
+    for it in first { all.insert(it, true) }
+    for (it, is_paid) in t.accounts.entries_cloned() { if is_paid { all.insert(it, true) } }
+    for (it, _) in t.slots.keys_cloned() { all.insert(it, true) }
+    for it in t.delegates.keys_cloned() { all.insert(it, true) }
+    for it in t.created.keys_cloned() { all.insert(it, true) }
+    let addresses = all.keys_cloned()
     // Whose code ran for the one who was called
     if to is .Some(called) {
         let at = w.get_with_code(mut codes, called, read)?
@@ -208,23 +211,17 @@ fn touched_in(
         let it = w.accounts[at]
         let after: Option<evm.Record> = .Some(evm.Record { nonce: it.nonce, balance: it.balance, root: evm.NO_SLOTS, code: codes[it.code].hash })
         let before = after
-        let own: Vec<evm.SlotChange> = []
+        let own: std.BTreeMap<uint.U256, evm.SlotChange> = std.BTreeMap.new()
         if changes.get_view(address) is .Some(change) {
             before = change.before
-            for slot in change.slots { own.push(slot) }
+            for slot in change.slots { own.insert(slot.key, slot) }
         }
         let slots: Vec<evm.SlotChange> = []
-        if t.slots.get_view(address) is .Some(keys) {
-            let named = keys.keys()
-            named.sort_by { a, b => a.cmp(b) }
-            for key in named {
-                if keys.get_cloned(key) != .Some(true) { continue }
-                let slot = slot_in(mut w, mut codes, at, key, read)?
-                let value = w.slots[slot].value
-                let one = evm.SlotChange { key, before: value, after: value }
-                for change in own { if change.key == key { one = change } }
-                slots.push(one)
-            }
+        for ((_, key), is_paid) in t.slots.range_cloned(.Included((address, uint.U256.ZERO)), .Included((address, uint.U256.MAX))) {
+            if !is_paid { continue }
+            let slot = slot_in(mut w, mut codes, at, key, read)?
+            let value = w.slots[slot].value
+            slots.push(own.get_cloned(key) ?? evm.SlotChange { key, before: value, after: value })
         }
         out.push(rpc.Touch { address, before: side_of(codes, before), after: side_of(codes, after), slots: move slots })
     }
@@ -240,7 +237,7 @@ fn run_at(
         let base = if block is .Some(it) { it.block.header.parent_hash } else { at.block }
         store.state_at(states, base) { v =>
             let g = ground_at(states, v, b)?
-            let named: std.Map<uint.U256, bool> = std.Map.new()
+            let named: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
             if block is .Some(it) { let _ = g.run_old(states, v, b, it, at.before ?? 0, .None, rpc.Wish { })? }
             over.block.apply(mut g.env, g.hash)
             g.env.fork = fork_at(b, g.env.timestamp)?
@@ -277,7 +274,7 @@ fn estimate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis
     try {
         store.state_at(states, at) { v =>
             let g = ground_at(states, v, b)?
-            let named: std.Map<uint.U256, bool> = std.Map.new()
+            let named: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
             over.block.apply(mut g.env, g.hash)
             g.env.fork = fork_at(b, g.env.timestamp)?
             g.change(states, v, mut named, over)?

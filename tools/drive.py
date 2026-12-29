@@ -615,6 +615,20 @@ def expensive(client):
             took.append(time.time() - begun)
         most = 2 if method in ("eth_call", "eth_estimateGas") else 10
         check("%s %s with 50 million gas in a loop: %.2f and %.2f s" % (method, more[:1] or "", *took), max(took) < most and "error" in json.dumps(answers), str(answers)[:300])
+    # As many changed accounts as a request may have, in one block or in many, and with calls that name them. One more is refused.
+    changed = lambda first, count: {"0x%040x" % (0xC000_0000 + i): {"balance": "0x1", "state": {}} for i in range(first, first + count)}
+    calls = [{"from": "0x%040x" % (0xC000_0000 + i), "to": "0x%040x" % (0xD000_0000 + i), "value": "0x1", "gas": "0x5208"} for i in range(2000)]
+    for what, plan in (
+        ("one block", [{"stateOverrides": changed(0, 10_000)}]),
+        ("100 blocks", [{"stateOverrides": changed(i * 100, 100)} for i in range(100)]),
+        ("one block, and 2,000 calls", [{"stateOverrides": changed(0, 10_000), "calls": calls}]),
+    ):
+        begun = time.time()
+        said = client.public.full("eth_simulateV1", {"blockStateCalls": plan}, "latest")
+        took = time.time() - begun
+        check("eth_simulateV1 with 10,000 changed accounts in %s: %.2f s" % (what, took), took < 5 and "result" in said, str(said)[:300])
+    said = client.public.full("eth_simulateV1", {"blockStateCalls": [{"stateOverrides": changed(0, 10_000)}, {"stateOverrides": changed(0, 1)}]}, "latest")
+    check("one more is refused", "more than 10000" in json.dumps(said), str(said)[:300])
     one = {"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"input": long}, "latest"]}
     begun = time.time()
     out = json.loads(client.public.post(json.dumps([one] * 100))[1])

@@ -6,10 +6,12 @@ namespace store
 /// How many blocks before a kept state a view may be
 pub const MOST_BEFORE: u64 = 128
 
-/// What blocks after a state have changed: what was there before
+/// What blocks after a state have changed: what was there before. In ordered maps, since anybody may have chosen what the blocks change, and
+/// keys that share a place in a table without a secret would make everybody who asks for an old state wait.
 priv struct Older {
-    accounts: std.Map<uint.U256, Option<state.Record>>
-    slots: std.Map<uint.U256, std.Map<uint.U256, uint.U256>>
+    accounts: std.BTreeMap<uint.U256, Option<state.Record>>
+    /// By account and slot
+    slots: std.BTreeMap<(uint.U256, uint.U256), uint.U256>
 }
 
 /// The state after a block
@@ -79,7 +81,7 @@ priv fn changes_after(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64
     let top = head_of(states, id) ?? fail NoState { }
     if top.hash == block.hash { return .None }
     if top.number - block.number > MOST_BEFORE { fail NoState { } }
-    let out = Older { accounts: std.Map.new(), slots: std.Map.new() }
+    let out = Older { accounts: std.BTreeMap.new(), slots: std.BTreeMap.new() }
     // The oldest block comes last, and what was there before it is what counts.
     let number = top.number
     while number > block.number {
@@ -89,10 +91,8 @@ priv fn changes_after(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64
         let bytes = found ?? fail NoState { }
         let changes = try { state.read_changes(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Changes } }
         for it in changes.accounts {
-            let _ = out.accounts.put(it.key, it.before)
-            if it.slots.is_empty() { continue }
-            let i = out.slots.ensure(it.key, std.Map.new())
-            out.slots.with_value_mut(i) { mut own => for slot in it.slots { let _ = own.put(slot.key, slot.before) } }
+            out.accounts.insert(it.key, it.before)
+            for slot in it.slots { out.slots.insert((it.key, slot.key), slot.before) }
         }
         number -= 1
     }
@@ -101,14 +101,14 @@ priv fn changes_after(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64
 
 pub fn account_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256) -> Option<state.Record> needs { std.sys.Fs } fails { Broken } {
     let key = state.account_key(address)
-    if v.older is .Some(o) { if o.accounts.lookup(key) is .Some(it) { return it } }
+    if v.older is .Some(o) { if o.accounts.get_cloned(key) is .Some(it) { return it } }
     let bytes = read_in(states, v.id, account_key(key))? ?? return .None
     try { .Some(state.read_record(bytes)?) } catch { evm.NotRlp { } => fail Broken { what: .Account } }
 }
 
 pub fn slot_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256, key: uint.U256) -> uint.U256 needs { std.sys.Fs } fails { Broken } {
     let (own, place) = (state.account_key(address), state.slot_key(key))
-    if v.older is .Some(o) { if o.slots.get_view(own) is .Some(some) { if some.lookup(place) is .Some(it) { return it } } }
+    if v.older is .Some(o) { if o.slots.get_cloned((own, place)) is .Some(it) { return it } }
     let bytes = read_in(states, v.id, slot_key(own, place))? ?? return uint.U256.ZERO
     try { state.read_value(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Slot } }
 }
@@ -141,24 +141,23 @@ pub fn node_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, owner
 
 /// The nodes in which the tries of an older state differ from those of the later one that is here: the trie of accounts, and the one of one
 /// account's slots. They are made in memory, by taking back what the blocks in between have changed, so nobody waits for that.
-pub struct Made { priv nodes: std.Map<Vec<u8>, Vec<u8>> }
+pub struct Made { priv nodes: std.BTreeMap<Vec<u8>, Vec<u8>> }
 
 /// Makes those nodes. There are none for a state that has its own. This takes long if the blocks in between have changed much, and some 250 MB
 /// for 260,000 slots. Whoever runs the EVM can stop it, and gets `NoState` then.
 pub fn make_nodes(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256) -> Made needs { std.sys.Fs, evm.Curves } fails { Broken, NoState } {
-    let out = Made { nodes: std.Map.new() }
+    let out = Made { nodes: std.BTreeMap.new() }
     let .Some(older) = v.older else { return out }
     let own = state.account_key(address)
     let back = state.Changes { accounts: [], codes: [] }
-    for key in older.accounts.keys() {
-        let after = older.accounts.get_cloned(key) ?? .None
+    for (key, after) in older.accounts.entries_cloned() {
         let slots: Vec<state.SlotChange> = []
         // An old record has the root of its slots, so only this account's slots themselves have to go back.
         let before: Option<state.Record> = .None
         if key == own && after is .Some(_) {
             if read_in(states, v.id, account_key(key))? is .Some(bytes) { before = .Some(state.read_record(bytes) ?? fail Broken { what: .Account }) }
-            if older.slots.get_view(key) is .Some(all) {
-                for slot in all.keys() { slots.push(state.SlotChange { key: slot, before: uint.U256.ZERO, after: all.get_cloned(slot) ?? uint.U256.ZERO }) }
+            older.slots.for_each_range(.Included((key, uint.U256.ZERO)), .Included((key, uint.U256.MAX))) { of, old =>
+                slots.push(state.SlotChange { key: of.1, before: uint.U256.ZERO, after: old })
             }
         }
         back.accounts.push(state.AccountChange { key, before, after, slots: move slots })
@@ -181,7 +180,7 @@ pub fn make_nodes(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, ad
         let state.NodeChanges { owner, nodes: own } = move some
         for node in move own {
             let mpt.Written { place, bytes, .. } = move node
-            let _ = out.nodes.put(node_key(owner, place), move bytes)
+            out.nodes.insert(node_key(owner, place), move bytes)
         }
     }
     out

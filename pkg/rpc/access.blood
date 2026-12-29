@@ -4,25 +4,26 @@ namespace rpc
 /// How often a message may run until its list stays as it is. A contract can make this go on forever.
 const MOST_ROUNDS: u64 = 32
 
-/// Accounts and their slots
-priv struct Places { all: std.Map<uint.U256, std.Map<uint.U256, bool>> }
+/// Accounts and their slots, by account and slot. Ordered, since the caller and the contracts choose the keys.
+priv struct Places { accounts: std.BTreeSet<uint.U256>, slots: std.BTreeSet<(uint.U256, uint.U256)> }
 
-priv fn Places.add(mut it: Places, address: uint.U256) { let _ = it.all.ensure(address, std.Map.new()) }
+priv fn Places.new() -> Places { Places { accounts: std.BTreeSet.new(), slots: std.BTreeSet.new() } }
+
+priv fn Places.add(mut it: Places, address: uint.U256) { let _ = it.accounts.insert(address) }
 
 priv fn Places.add_slot(mut it: Places, address: uint.U256, key: uint.U256) {
-    let at = it.all.ensure(address, std.Map.new())
-    it.all.with_value_mut(at) { mut slots => let _ = slots.put(key, true) }
+    it.add(address)
+    let _ = it.slots.insert((address, key))
 }
 
 /// As a list, sorted by addresses and keys
 priv fn Places.list(it: Places) -> Vec<evm.Access> {
-    let out: Vec<evm.Access> = []
-    let addresses = it.all.keys()
-    addresses.sort_by { a, b => a.cmp(b) }
-    for address in addresses {
-        let keys: Vec<uint.U256> = if it.all.get_view(address) is .Some(slots) { slots.keys() } else { [] }
-        keys.sort_by { a, b => a.cmp(b) }
-        out.push(evm.Access { address, keys: move keys })
+    let out: Vec<evm.Access> = [evm.Access { address, keys: [] } for address in it.accounts.to_vec_cloned()]
+    // Both are in the same order, and each slot's account is among the accounts.
+    let at: u64 = 0
+    for (address, key) in it.slots.to_vec_cloned() {
+        while out[at].address != address { at += 1 }
+        out[at].keys.push(key)
     }
     out
 }
@@ -76,22 +77,22 @@ fn answer_access_list(mut w: std.json.Writer, p: Params) needs { Chain, Desk, Ru
     c.gas = .Some(own_gas)
 
     // These cost nothing more without being named: the sender, whoever is called, the precompiled contracts and those who authorize.
-    let known: std.Map<uint.U256, bool> = std.Map.new()
-    let _ = known.put(c.from, true)
-    let _ = known.put(c.to ?? evm.created_address(c.from, nonce), true)
-    for i in 1..18 { let _ = known.put(uint.U256.from_u64(i), true) }
-    let _ = known.put(uint.U256.from_u64(0x100), true)
+    let known: std.BTreeSet<uint.U256> = std.BTreeSet.new()
+    let _ = known.insert(c.from)
+    let _ = known.insert(c.to ?? evm.created_address(c.from, nonce))
+    for i in 1..18 { let _ = known.insert(uint.U256.from_u64(i)) }
+    let _ = known.insert(uint.U256.from_u64(0x100))
     let chain_id = Chain.network().chain_id
     if c.authorizations is .Some(list) {
         for it in list {
             if !it.chain_id.is_zero() && it.chain_id != uint.U256.from_u64(chain_id) || it.nonce == std.u64.MAX { continue }
-            if it.signer is .Some(signer) { let _ = known.put(signer, true) }
+            if it.signer is .Some(signer) { let _ = known.insert(signer) }
         }
     }
 
-    let first = Places { all: std.Map.new() }
+    let first = Places.new()
     for it in c.access_list {
-        if known.get_cloned(it.address) is .Some(_) { continue }
+        if known.contains(it.address) { continue }
         first.add(it.address)
         for key in it.keys { first.add_slot(it.address, key) }
     }
@@ -112,16 +113,14 @@ fn answer_access_list(mut w: std.json.Writer, p: Params) needs { Chain, Desk, Ru
         }
         let t: view evm.Trace = whole_trace(ran)?
         turns += t.turns
-        let next = Places { all: std.Map.new() }
+        let next = Places.new()
         for it in c.access_list {
-            if known.get_cloned(it.address) is .Some(_) { continue }
+            if known.contains(it.address) { continue }
             next.add(it.address)
             for key in it.keys { next.add_slot(it.address, key) }
         }
-        for address in t.accounts.keys() { if known.get_cloned(address) is .None { next.add(address) } }
-        for address in t.slots.keys() {
-            if t.slots.get_view(address) is .Some(keys) { for key in keys.keys() { next.add_slot(address, key) } }
-        }
+        for address in t.accounts.keys_cloned() { if !known.contains(address) { next.add(address) } }
+        for (address, key) in t.slots.keys_cloned() { next.add_slot(address, key) }
         let list = next.list()
         if is_same(list, c.access_list) {
             w.begin_object()

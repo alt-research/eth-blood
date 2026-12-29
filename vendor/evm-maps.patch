@@ -1,0 +1,125 @@
+--- a/trace.blood
++++ b/trace.blood
+@@ -91,14 +91,15 @@
+     pub steps: Vec<Step>
+     pub words: Vec<uint.U256>
+     pub bytes: Vec<u8>
+-    /// Whether an opcode has named this account, or this slot of an account, and had the gas for it
+-    pub accounts: std.Map<uint.U256, bool>
+-    pub slots: std.Map<uint.U256, std.Map<uint.U256, bool>>
++    /// Whether an opcode has named this account, or this slot of an account (by account and slot), and had the gas for it. These are ordered
++    /// maps, since whoever writes a contract chooses the keys, and there is no secret here to keep them apart in a table.
++    pub accounts: std.BTreeMap<uint.U256, bool>
++    pub slots: std.BTreeMap<(uint.U256, uint.U256), bool>
+     /// The accounts whose code ran for others that name them (EIP-7702)
+-    pub delegates: std.Map<uint.U256, bool>
++    pub delegates: std.BTreeMap<uint.U256, bool>
+     /// The contracts that CREATE and CREATE2 made or tried to make, and those that ended with the transaction in which they came
+-    pub created: std.Map<uint.U256, bool>
+-    pub destroyed: std.Map<uint.U256, bool>
++    pub created: std.BTreeMap<uint.U256, bool>
++    pub destroyed: std.BTreeMap<uint.U256, bool>
+     /// Why the message itself failed, if it did
+     pub fault: Option<Fault>
+     /// There was more than `Look.most`. What is here is of no use then.
+@@ -108,7 +109,7 @@
+     /// There were more than `Look.turns`, so the message ended there and lost all its gas. Nobody knows what would have come of it.
+     pub is_cut: bool
+     /// The precompiled contract at an address, where that differs: its number, or 0 if there is none. Whoever watches may move them.
+-    pub moved: std.Map<uint.U256, u64>
++    pub moved: std.BTreeMap<uint.U256, u64>
+     /// The calls that run, the top one last
+     priv open: Vec<u64>
+     /// How many bytes it has
+@@ -117,8 +118,9 @@
+ 
+ pub fn Trace.new(look: Look) -> Trace {
+     Trace {
+-        look, calls: [], logs: [], steps: [], words: [], bytes: [], accounts: std.Map.new(), slots: std.Map.new(), delegates: std.Map.new(),
+-        created: std.Map.new(), destroyed: std.Map.new(), fault: .None, is_too_long: false, turns: 0, is_cut: false, moved: std.Map.new(), open: [], size: 0,
++        look, calls: [], logs: [], steps: [], words: [], bytes: [], accounts: std.BTreeMap.new(), slots: std.BTreeMap.new(), delegates: std.BTreeMap.new(),
++        created: std.BTreeMap.new(), destroyed: std.BTreeMap.new(), fault: .None, is_too_long: false, turns: 0, is_cut: false, moved: std.BTreeMap.new(), open: [],
++        size: 0,
+     }
+ }
+ 
+@@ -153,18 +155,14 @@
+     if t.has_room(output.len()) { t.calls[at].output = std.slice.to_vec(output) }
+ }
+ 
+-priv fn mark(mut all: std.Map<uint.U256, bool>, key: uint.U256, is_paid: bool) {
+-    if is_paid || all.get_cloned(key) is .None { let _ = all.put(key, is_paid) }
++priv fn mark<K: std.Ord>(mut all: std.BTreeMap<K, bool>, move key: K, is_paid: bool) {
++    if is_paid || !all.contains(key) { all.insert(move key, is_paid) }
+ }
+ 
+ /// Which places an opcode names, by the height of the stack before it and its two topmost words. What it can't pay for counts apart.
+ priv fn Trace.name(mut t: Trace, op: u8, me: uint.U256, sp: u64, first: uint.U256, second: uint.U256, is_paid: bool) {
+     match op {
+-        0x54 | 0x55 => {
+-            if sp < 1 { return }
+-            let i = t.slots.ensure(me, std.Map.new())
+-            t.slots.with_value_mut(i) { mut own => mark(mut own, first, is_paid) }
+-        }
++        0x54 | 0x55 => { if sp >= 1 { mark(mut t.slots, (me, first), is_paid) } }
+         0x31 | 0x3b | 0x3c | 0x3f | 0xff => { if sp >= 1 { mark(mut t.accounts, to_address(first), is_paid) } }
+         0xf1 | 0xf2 | 0xf4 | 0xfa => { if sp >= 5 { mark(mut t.accounts, to_address(second), is_paid) } }
+         _ => { }
+@@ -190,7 +188,7 @@
+ /// Notes whose code runs if somebody calls this account, unless it is its own.
+ priv fn Trace.delegate(mut t: Trace, codes: Vec<Code>, w: World, at: u64) {
+     if !t.look.places { return }
+-    if codes[w.accounts[at].code].delegate() is .Some(other) { let _ = t.delegates.put(other, true) }
++    if codes[w.accounts[at].code].delegate() is .Some(other) { t.delegates.insert(other, true) }
+ }
+ 
+ priv fn difference(a: u64, b: u64) -> i64 { if a >= b { (a - b).to_i64() } else { -(b - a).to_i64() } }
+@@ -273,7 +271,7 @@
+     let is_over = exit == .Failed && m.frames[d].pc == pc
+     if t.look.places { t.name(op, me, sp, first, second, !is_over) }
+     if is_over {
+-        if t.look.places && unpaid(op, env.fork, w, m.frames[d], m.stacks[d]) is .Some(at) { let _ = t.created.put(at, true) }
++        if t.look.places && unpaid(op, env.fork, w, m.frames[d], m.stacks[d]) is .Some(at) { t.created.insert(at, true) }
+         let fault = why(codes, env.fork, w, m.frames[d], m.stacks[d])
+         if is_seen && t.look.steps && !t.is_too_long { t.steps[t.steps.len() - 1].fault = .Some(fault) }
+         return .Ends { exit: .Failed, fault: .Some(fault) }
+@@ -295,7 +293,7 @@
+     if op == 0xff {
+         t.enter(op, me, to_address(first), ether, [], 0, 0)
+         t.leave(0, StateGas { }, [], .None)
+-        if t.look.places && w.accounts[m.frames[d].me].destroyed == w.turn { let _ = t.destroyed.put(me, true) }
++        if t.look.places && w.accounts[m.frames[d].me].destroyed == w.turn { t.destroyed.insert(me, true) }
+     }
+     if exit == .Failed { return .On }
+     .Ends { exit, fault: if exit == .Reverted { .Some(Fault.Reverted) } else { .None } }
+@@ -412,7 +410,7 @@
+         // The salt was the last word that it took off the stack.
+         salted_address(from, m.stacks[d].w[m.frames[d].sp & TOP], ask.input)
+     } else { created_address(from, w.accounts[me].nonce) }
+-    if t.look.places && creates { let _ = t.created.put(to, true) }
++    if t.look.places && creates { t.created.insert(to, true) }
+     // Since Amsterdam, a creation that can't start is no call any more.
+     if creates && ask.to == NOT_HERE && env.fork != .Osaka { return m.start(mut codes, env, mut w) }
+     let gas = if creates { m.frames[d].gas - m.frames[d].gas / 64 } else { ask.gas }
+--- a/trace_tests.blood
++++ b/trace_tests.blood
+@@ -115,8 +115,7 @@
+     assert t.calls[1].parent == 0 && t.calls[0].many == 1 && t.calls[1].from == HOME && t.calls[1].to == CONTRACT && t.calls[1].op == 0xf1
+     assert t.logs.len() == 1 && t.logs[0].call == 1 && t.logs[0].index == 0 && t.logs[0].log.address == CONTRACT
+     assert t.accounts.get_cloned(CONTRACT) == .Some(true)
+-    let .Some(slots) = t.slots.get_view(CONTRACT) else { assert false; return }
+-    assert slots.keys() == [ONE]
++    assert t.slots.keys_cloned() == [(CONTRACT, ONE)]
+ }
+ 
+ /// What is written down when HOME has 3,200 bytes in its memory and calls `to` with some of them
+@@ -231,8 +230,7 @@
+     for (gas, is_paid) in [(2101u64, false), (2102, true)] {
+         let (_, trace) = watched(held("5f54", 9), gas, .Some(ALL_OF_IT))
+         let .Some(t) = trace else { assert false; return }
+-        let .Some(own) = t.slots.get_view(HOME) else { assert false; return }
+-        assert own.get_cloned(ZERO) == .Some(is_paid)
++        assert t.slots.get_cloned((HOME, ZERO)) == .Some(is_paid)
+     }
+ }
+ 

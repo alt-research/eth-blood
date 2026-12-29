@@ -237,6 +237,7 @@ A block takes 2.0 to 2.1 ms with all three on the laptop, and 7.9 to 8.6 ms on t
 - ethblood keeps 3 of these, or 128 if other nodes can connect to it, since the protocol asks for those.
 - A state up to 128 blocks before a kept one comes from it and from what the blocks since then have changed. The nodes of the tries aren't among that. For a proof, those that differ are made in memory, and their root has to be the block's.
 - Beyond that, the answer is an error, as with Geth. If a read fails, that is an error too, never a zero.
+- What the blocks since then have changed is in ordered maps (`std.BTreeMap`), as are the accounts and slots of a trace, an access list and a simulation. Blood's usual map has no secret, so whoever writes a contract could choose slots that all share a place in it, and each look would go through all of them. Where there is a secret at hand, as for the hashes of transactions, `std.SecureMap` has it. An ordered map took 110 ms for the 384,000 slots of 128 very full blocks, the usual one 28 ms.
 
 The ideas come from others: Geth finds a state by its root and lets readers of an old layer start again, Reth reads in one transaction of its database, and Nethermind lends out snapshots until the last reader has given them back.
 
