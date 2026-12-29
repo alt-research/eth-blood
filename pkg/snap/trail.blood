@@ -15,6 +15,7 @@ priv const DEEP: u64 = BEHIND + ANCESTORS + 1
 priv const DEEPEST: u64 = 16_384
 /// How many headers one question asks for
 priv const HEADERS_AT_ONCE: u64 = 512
+priv const FEW_AT_ONCE: u64 = 8
 
 priv struct Rung { facts: net.Facts, header: Vec<u8> }
 
@@ -30,9 +31,11 @@ pub struct Trail {
     priv from: [u8; 32]
     /// The headers from this block on are needed, too, if it isn't too far back.
     priv oldest: Option<u64>
+    /// How many answers in a row were of no use
+    priv misses: u64
 }
 
-pub fn Trail.new() -> Trail { Trail { goal: .None, known: std.BTreeMap.new(), fresh: [], from: [0; 32], oldest: .None } }
+pub fn Trail.new() -> Trail { Trail { goal: .None, known: std.BTreeMap.new(), fresh: [], from: [0; 32], oldest: .None, misses: 0 } }
 
 /// Something here is from the state after this block, so all headers from there on are needed.
 pub fn Trail.reach(mut t: Trail, number: u64) { t.oldest = .Some(number) }
@@ -65,13 +68,19 @@ pub fn Trail.next(mut t: Trail) -> Option<net.Question> {
     let from = if count > 0 { t.fresh[count - 1].facts.parent } else { t.goal ?? return .None }
     t.from = from
     let limit = std.num.min(HEADERS_AT_ONCE, t.depth() - std.num.min(count, t.depth() - 1))
-    // Usually only one or two are new.
-    if !t.known.is_empty() { limit = std.num.min(limit, 8 + count) }
+    // Usually only one or two are new. If not, the head has jumped, and then as few questions as possible should lead back to what is known.
+    if !t.known.is_empty() && count == 0 { limit = std.num.min(limit, FEW_AT_ONCE) }
     .Some(.Headers(wire.GetHeaders { id: 0, start: .Hash(from), limit, skip: 0, is_reverse: true }))
 }
 
-/// Nobody has the next headers. So they may be before a head that isn't wanted any more.
-pub fn Trail.miss(mut t: Trail) { t.fresh = [] }
+/// Somebody doesn't have the next headers. If so many in a row don't, nobody has them, and they may be before a head that isn't wanted any
+/// more. One alone says nothing: it may be far behind itself.
+pub fn Trail.miss(mut t: Trail, others: u64) {
+    t.misses += 1
+    if t.misses < others { return }
+    t.misses = 0
+    t.fresh = []
+}
 
 /// Takes headers that answer the last question, each the parent of the one before. Says whether any of them was of use.
 pub fn Trail.take(mut t: Trail, headers: Vec<Vec<u8>>) -> bool {
@@ -82,9 +91,11 @@ pub fn Trail.take(mut t: Trail, headers: Vec<Vec<u8>>) -> bool {
         let wanted = if count > 0 { t.fresh[count - 1].facts.parent } else { t.from }
         if facts.hash != wanted || count > 0 && facts.number + 1 != t.fresh[count - 1].facts.number { break }
         if t.known.get_cloned(facts.number) is .Some(mark) && mark.facts.hash == facts.hash {
+            t.misses = 0
             t.join(facts.number)
             return true
         }
+        t.misses = 0
         t.fresh.push(Rung { facts, header: header.clone() })
         is_useful = true
         if facts.number == 0 || t.fresh.len() >= t.depth() {

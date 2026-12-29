@@ -22,7 +22,8 @@ Everything runs in containers of Docker, whose names begin with --name. Limits, 
   API is at 127.0.0.1 inside of the containers. --open also opens the two ports for other nodes. Without it, both clients call others but
   can't be called, which is enough to follow a chain.
 
-Before Lighthouse begins with an empty folder, the first two of the checkpoint servers have to name the same final block. No other one is asked.
+Before Lighthouse begins with an empty folder, the first two of the checkpoint servers have to name the same final block. No other one is asked. With `--witness URL`, a JSON-RPC node of
+somebody else confirms the final block of the first server instead.
 
 `watch` writes a line every minute, and one of JSON to watch.jsonl: the head and its hash against --other, blocks called invalid, connected nodes,
 memory, disk, and how long the consensus client waited for answers (tools/engine-calls.py). Every --compare-every seconds it compares accounts
@@ -173,13 +174,13 @@ def make(a):
         if not a.public:
             sys.exit("a public network needs --public ADDRESS. Without it ethblood would also call nodes at private addresses, which belong to somebody else here")
         s.update(consensus=["--network", it["consensus"]], is_public=True, docker_network="", slot=it["seconds_per_slot"], first_block=it["first_block"],
-                 checkpoints=listed(a.checkpoints) or it["checkpoints"], bootnodes=listed(a.bootnodes) or it["first_nodes"], peers=listed(a.peers))
+                 checkpoints=listed(a.checkpoints) or it["checkpoints"], bootnodes=listed(a.bootnodes) or it["first_nodes"], peers=listed(a.peers), witness=a.witness)
         genesis = where + "/genesis.json"
     else:
         with open(a.private + "/net.json") as f:
             it = json.load(f)
         s.update(consensus=["--testnet-dir", "/all/testnet"], is_public=False, docker_network=name_in(it) + "-net", slot=it["slot_ms"] / 1000, first_block="",
-                 checkpoints=listed(a.checkpoints), bootnodes=listed(a.bootnodes), peers=listed(a.peers))
+                 checkpoints=listed(a.checkpoints), bootnodes=listed(a.bootnodes), peers=listed(a.peers), witness=a.witness)
         genesis = a.private + "/genesis/metadata/genesis.json"
     os.makedirs(folder + "/el", exist_ok=True)
     os.makedirs(folder + "/cl", exist_ok=True)
@@ -202,7 +203,7 @@ def name_in(net):
 
 class Node:
     def __init__(self, folder):
-        self.folder = os.path.abspath(folder)
+        self.folder, self.witness = os.path.abspath(folder), ""
         with open(self.folder + "/join.json") as f:
             self.__dict__.update(json.load(f))
         self.rpc, self.api = "http://127.0.0.1:%d" % self.port, "http://127.0.0.1:%d" % (self.port + 1)
@@ -247,6 +248,8 @@ class Node:
 
     def checkpoint(self):
         """The server for the first state, once another one has named the same final block. Only these two are asked."""
+        if self.witness:
+            return self.checkpoint_with_witness()
         two = [url.rstrip("/") for url in self.checkpoints[:2]]
         if len(two) < 2:
             sys.exit("two checkpoint servers are needed, so that one alone can't lead this node astray")
@@ -261,6 +264,26 @@ class Node:
                 return two[0]
             time.sleep(60 if self.is_public else self.slot)
         sys.exit("%s and %s name different final blocks: %s and %s. So neither is taken." % (*two, *roots))
+
+    def checkpoint_with_witness(self):
+        """The same with one checkpoint server and a JSON-RPC node of somebody else: a block names the root of the consensus block before it, so
+        one of the blocks around that node's final one has to name the root that the server gives."""
+        url, other = self.checkpoints[0].rstrip("/"), Stranger(self.witness)
+        for turn in range(5):
+            try:
+                root = fetch(url + "/eth/v1/beacon/blocks/finalized/root")["data"]["root"].lower().removeprefix("0x")
+                final = one(other, "eth_getBlockByNumber", "finalized", False)
+                at = int(final["number"], 16)
+                for number in [at] + [at + i for i in range(1, 5)] + [at - 1, at - 2]:
+                    time.sleep(1)
+                    it = final if number == at else one(other, "eth_getBlockByNumber", hex(number), False)
+                    if it and it["parentBeaconBlockRoot"].lower() == "0x" + root:
+                        print("the final block is 0x%s, as the server says and as block %d of the other node says" % (root, number))
+                        return url
+            except (OSError, ValueError, KeyError, TypeError) as why:
+                sys.exit("no answer about the final block (%s), so there is no safe start" % why)
+            time.sleep(90 if self.is_public else self.slot)
+        sys.exit("the other node has no block that names the final block 0x%s of %s. So it isn't taken." % (root, url))
 
     def command(self, part):
         if part == "el":
@@ -654,6 +677,7 @@ def main():
     p.add_argument("--ethblood", default="ethblood")
     p.add_argument("--public", metavar="ADDRESS")
     p.add_argument("--checkpoints")
+    p.add_argument("--witness", default="", help="a JSON-RPC node of somebody else that confirms the final block in place of a second checkpoint server")
     p.add_argument("--peers")
     p.add_argument("--bootnodes")
     p.add_argument("--name", default="eb-join")

@@ -1,0 +1,80 @@
+/// Counts of what becomes of the nodes that this one calls, so that a user can see why there are few, or why nothing comes from them
+namespace peers
+
+/// How often a line says it while there are few nodes or a state is being fetched, and at other times. In milliseconds
+priv const COUNT_TIME: u64 = 60_000
+priv const CALM_COUNT_TIME: u64 = 1_800_000
+priv const FEW: u64 = 5
+/// More kinds of ends than these aren't told apart.
+priv const MOST_KINDS: u64 = 40
+
+/// What a connected node has done with the questions about the chain and its states
+priv struct Score { conn: u64, given: u64, empty: u64, silent: u64 }
+
+struct Tally {
+    ends: Vec<(str, u64)> = []
+    scores: Vec<Score> = []
+    said: u64 = 0
+}
+
+fn Tally.came(mut t: Tally, conn: u64) { t.scores.push(Score { conn, given: 0, empty: 0, silent: 0 }) }
+
+/// A connection is over. `was_ready` says whether both sides had agreed on a chain before.
+fn Tally.left(mut t: Tally, conn: u64, was_ready: bool, why: wire.Reason, note: str, is_theirs: bool) {
+    t.scores.retain { it => it.conn != conn }
+    let what = if is_theirs { if why == .Other { note.clone() } else { "they said $why" } } else { note.clone() }
+    let kind = if was_ready { "$what (after a while)" } else { move what }
+    if t.ends.find_index({ it => it.0 == kind }) is .Some(i) {
+        t.ends[i].1 += 1
+    } else if t.ends.len() < MOST_KINDS { t.ends.push((move kind, 1)) }
+}
+
+fn Tally.answered(mut t: Tally, conn: u64, reply: Option<net.Reply>) {
+    let i = t.scores.find_index({ it => it.conn == conn }) ?? return
+    match reply {
+        .None => t.scores[i].silent += 1,
+        .Some(it) => if is_empty(it) { t.scores[i].empty += 1 } else { t.scores[i].given += 1 },
+    }
+}
+
+priv fn is_empty(it: net.Reply) -> bool {
+    match it {
+        .NoState => true, .Headers(all) => all.is_empty(), .Bodies { bodies, .. } => bodies.is_empty(), .Codes(all) => all.is_empty(), .Nodes(all) => all.is_empty(),
+        _ => false,
+    }
+}
+
+/// Says it, if it is time.
+fn Office.say_tally(o: Office, h: net.Host, now: u64) needs { std.sys.Stdio } {
+    let lines: Vec<str> = o.at_desk { d =>
+        let pause = if d.mail.is_on || d.tally.scores.len() < FEW { COUNT_TIME } else { CALM_COUNT_TIME }
+        if d.tally.said + pause > now { return [] }
+        d.tally.said = now
+        let ends = ""
+        for it in d.tally.ends { ends.push("; ${it.1} ${it.0}") }
+        let out: Vec<str> = ["nodes: ${h.node.contact_count()} to call, ${d.tally.scores.len()} connected. Connections that ended$ends"]
+        for it in d.tally.scores {
+            let head = if h.node.range_of(it.conn) is .Some(r) { "head ${r.latest}" } else { "gone" }
+            out.push("node ${it.conn}: $head, snap/${h.node.version_of(it.conn, .Snap)}, questions: ${it.given} answered, ${it.empty} with nothing, ${it.silent} not at all")
+        }
+        move out
+    }
+    for it in lines { std.sys.Stdio.eprintln(it) }
+}
+
+test "ends are counted by their kind, and answers by whether they had anything" {
+    let t = Tally { }
+    t.came(1)
+    t.came(2)
+    t.answered(1, .None)
+    t.answered(1, .Some(.NoState))
+    t.answered(1, .Some(.Headers([])))
+    t.answered(1, .Some(.Headers([[1]])))
+    t.answered(3, .None)
+    assert t.scores[0].given == 1 && t.scores[0].empty == 2 && t.scores[0].silent == 1 && t.scores[1].silent == 0
+    t.left(7, false, .TooMany, "the other node leaves", true)
+    t.left(8, false, .TooMany, "the other node leaves", true)
+    t.left(9, false, .Useless, "other forks", false)
+    t.left(1, true, .TooMany, "the other node leaves", true)
+    assert t.ends.len() == 3 && t.ends[0].1 == 2 && t.ends[1].0 == "other forks" && t.scores.len() == 1
+}
