@@ -433,7 +433,9 @@ def compare(ours, other, count, dice, most=400, slots=30):
     low, high = 0, at
     while low < high:
         middle = (low + high) // 2
-        low, high = (low, middle) if one(ours, "eth_getBlockByNumber", hex(middle), False) else (middle + 1, high)
+        # A block that was left out gives an error, and one that hasn't come yet gives nothing.
+        found, _ = ask(ours, ("eth_getBlockByNumber", hex(middle), False))[0]
+        low, high = (low, middle) if found else (middle + 1, high)
     places = touched(ours, [dice.randint(low, at) for _ in range(count)], dice)
     chosen = dice.sample(sorted(places), min(most, len(places)))
     calls = [("eth_getProof", p, dice.sample(sorted(places[p]), min(slots, len(places[p]))), hex(at)) for p in chosen]
