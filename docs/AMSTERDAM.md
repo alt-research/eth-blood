@@ -37,7 +37,7 @@ The list that comes with a payload is only hashed, since that hash belongs to th
 
 **What counts as looked at.** An instruction has to have paid for it first. What a frame has looked at stays in the list if the frame fails. What the client reads for itself, or ahead of the payment, doesn't count. The EVM keeps that apart from what it has loaded, by `World.touch`, and so must everything that runs a part of a block by itself.
 
-**Nothing runs ahead yet.** The helpers of Osaka ([DESIGN.md](DESIGN.md)) would need to hand on what they have looked at, and have none of that. `Chain.team` gives such a block no helpers. The list makes something better possible, see [below](#for-later-all-state-by-the-list).
+**The state is read ahead by the list, and no transaction runs ahead yet.** Several tasks read all accounts, slots and codes that the list names while the block runs, and then make the tries of the slots that it changes ([DESIGN.md](DESIGN.md#reading-ahead-by-the-list-of-accesses)). The helpers of Osaka would need to hand on what they have looked at, and have none of that. So `Chain.team` gives such a block nobody who runs transactions. The list makes that possible too, see [below](#for-later-all-transactions-by-the-list).
 
 ## Building blocks
 
@@ -68,11 +68,9 @@ Three things that follow from it for us:
 2. **Reth runs nothing twice.** A transaction that looks at something the list doesn't name makes the block invalid at that place. That is right as long as what is missing was really looked at by the rules.
 3. **Nobody trusts the list for a verdict.** All of them compare it with what the run has done, also when the root is right.
 
-## For later: all state by the list
+## For later: all transactions by the list
 
-Today the import learns what a transaction will look at when the EVM asks for it, one thing after the other: about 2,400 reads for a real block ([STATUS.md](STATUS.md)).
-
-A list names all of it. So `pkg/chain` could load every account and slot in the list at once, sorted by key and by several threads, before the first transaction runs. And if each transaction starts with what the list says, and leaves what the list says, all of them can run at once. `access_list.decode` reads such lists already, with all rules that the list alone can show: one way to write each number, rising order of accounts, slots and parts, no slot both changed and only read, no changed slot without a change, parts that the block has, the size of codes, and the limit of entries. It stops at the first fault. It takes 1.5 ms for a list of 2 MB with 30,000 slots on a laptop, and 53 ms for the worst one, 2.5 million changes of three bytes each in 7.4 MB. Neither the rules nor `decode` limit how many changes a slot has beyond one for each part, so whoever takes lists from strangers has to limit their size first.
+`pkg/chain` reads what the list names already. And if each transaction starts with what the list says, and leaves what the list says, all of them can run at once. `access_list.decode` reads such lists already, with all rules that the list alone can show: one way to write each number, rising order of accounts, slots and parts, no slot both changed and only read, no changed slot without a change, parts that the block has, the size of codes, and the limit of entries. It stops at the first fault. It takes 1.5 ms for a list of 2 MB with 30,000 slots on a laptop, and 53 ms for the worst one, 2.5 million changes of three bytes each in 7.4 MB. Neither the rules nor `decode` limit how many changes a slot has beyond one for each part, so whoever takes lists from strangers has to limit their size first.
 
 One rule makes this safe: **the list of a payload is only a claim until the block has run.** It may decide what is loaded early. It never decides what counts as read, or as empty:
 

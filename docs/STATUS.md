@@ -37,7 +37,7 @@ Blocks of Osaka, BPO1, BPO2 and Amsterdam. Those from before are "not checked". 
 ### Next
 
 1. Speed: tries while transactions still run, and less work after the last transaction
-2. Several cores for Amsterdam's blocks, by their access lists ([AMSTERDAM.md](AMSTERDAM.md#for-later-all-state-by-the-list))
+2. Several cores for Amsterdam's blocks, by their access lists ([AMSTERDAM.md](AMSTERDAM.md#for-later-all-transactions-by-the-list))
 
 ### Not tested
 

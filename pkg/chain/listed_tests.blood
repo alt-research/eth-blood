@@ -9,7 +9,7 @@ priv fn note(nonce: u64, slot: u64, value: u64) -> Vec<u8> {
     let input: Vec<u8> = []
     for x in [slot, value] { input.append_copy(word(x).to_be_bytes().to_vec()) }
     let out: Vec<u8> = []
-    for x in [1u64, nonce, 1, 1_000_000_000, 100_000] { evm.push_number(mut out, word(x)) }
+    for x in [1u64, nonce, 1, 1_000_000_000, 500_000] { evm.push_number(mut out, word(x)) }
     evm.push_bytes(mut out, evm.address_bytes(word(KEEPER)))
     evm.push_number(mut out, uint.U256.ZERO)
     evm.push_bytes(mut out, input)
@@ -38,6 +38,13 @@ priv fn with_hint(mut c: Chain, mut s: store.Store, block: [u8], list: [u8], sha
     (said, c.early.drafted)
 }
 
+/// How many of these receipts, all of type 2, are of transactions that succeeded
+priv fn count_good(receipts: Vec<Vec<u8>>) -> u64 fails { evm.NotRlp } {
+    let count: u64 = 0
+    for raw in receipts { if raw[1 + evm.read_list(raw[1..raw.len()])?[0].start] == 1 { count += 1 } }
+    count
+}
+
 /// Two blocks on a new store: the first fills forty slots, and the second changes, empties and fills some, and leaves one as it is.
 @inline
 priv fn two(name: str, run: |mut Chain, mut store.Store, Built, Built| -> () fails E)
@@ -51,7 +58,8 @@ priv fn two(name: str, run: |mut Chain, mut store.Store, Built, Built| -> () fai
     let calls: Vec<Vec<u8>> = []
     for (slot, value) in changes { calls.push(note(40 + calls.len(), slot, value)) }
     let two = c.build_by(mut s, one.header.hash, wish(STEP + 12, [], WIDE), calls, signer)?
-    assert two.left_out.is_empty()
+    assert count_good(one.outcome.receipts)? == 40 && count_good(two.outcome.receipts)? == 6
+    assert one.left_out.is_empty() && two.left_out.is_empty()
     run(mut c, mut s, one, two)?
 }
 
@@ -63,8 +71,8 @@ test "with its list a block's tries of slots are made ahead, whatever pauses the
             two("/list-$shake") { mut c, mut s, _, next =>
                 let (said, drafted) = with_hint(mut c, mut s, next.block, list_of(next), shake)
                 assert said == "valid"
-                // Without pauses nobody stops them before the end, but a short block may be over before they begin.
-                assert drafted <= 2
+                // The block may be over before the tasks have begun.
+                assert drafted <= 1
                 let (again, _) = with_hint(mut c, mut s, next.block, [], 0)
                 assert again == "valid"
             }?
@@ -146,7 +154,47 @@ test "a list that names what the block never reads costs at most as much as the 
     }
 }
 
+test "nobody reads ahead anymore once the block has asked for much that the list doesn't name" {
+    let account = evm.access_list.Account {
+        address: word(20), written: [evm.access_list.Slot { key: word(k), changes: [] } for k in [3u64, 5]], read: [word(1), word(4), word(9)],
+        balances: [], nonces: [], codes: [],
+    }
+    let other = evm.access_list.Account { address: word(10), written: [], read: [], balances: [], nonces: [], codes: [] }
+    let list = evm.access_list.AccessList { accounts: [other, account] }
+    for i in 0..12u64 {
+        assert names(list, .Slot { address: word(20), key: word(i) }) == (i == 1 || 3 <= i && i <= 5 || i == 9)
+        assert !names(list, .Slot { address: word(10), key: word(i) }) && !names(list, .Slot { address: word(15), key: word(i) })
+    }
+    for (n, want) in [(9u64, false), (10, true), (11, false), (20, true), (21, false)] {
+        assert names(list, .Account { address: word(n) }) == want && names(list, .Code { address: word(n), hash: uint.U256.ZERO }) == want
+    }
+
+    let c = Chain.new(Network { chain_id: 1, blobs: [Blobs { from: 0, schedule: evm.AMSTERDAM }] }, [5; 32])
+    c.helpers = 2
+    let rules = evm.Chain { chain_id: 1, schedule: evm.AMSTERDAM, hashes: [] }
+    let bytes = encode_header(first_header(WIDE, 0, 0))
+    bytes.append_copy([0xc0, 0xc0, 0xc0])
+    let block = read_by(evm.as_list(bytes), signer)?.block
+    let (misled, _, _) = with_helpers(c.team(rules, block, [1])) { h =>
+        // As long as nobody has read the list, it can't be wrong.
+        for i in 0..100u64 { h.notice(.Account { address: word(1000 + i) }) }
+        let out: Vec<bool> = [h.is_misled()]
+        let own: Option<evm.access_list.AccessList> = .Some(list.clone())
+        h.told.with { mut t => t = std.mem.replace(mut own, .None) }
+        for _ in 0..100u64 { h.notice(.Slot { address: word(20), key: word(9) }) }
+        out.push(h.is_misled())
+        for i in 0..64u64 { h.notice(.Account { address: word(1000 + i) }) }
+        out.push(h.is_misled())
+        h.notice(.Account { address: word(2000) })
+        out.push(h.is_misled())
+        out
+    }
+    assert misled == [false, false, false, true]
+}
+
 test "a longer list gets more tasks, and none gets any without a list" {
-    assert readers_for(8, []) == 0 && readers_for(0, [1]) == 0
-    assert readers_for(8, [1]) == 1 && readers_for(8, Vec.zeroed_u8(4096)) == 2 && readers_for(8, Vec.zeroed_u8(1_000_000)) == 8
+    assert readers_for(8, [], WIDE, true) == 0 && readers_for(0, [1], WIDE, true) == 0 && readers_for(8, [], WIDE, false) == 0
+    assert readers_for(8, [1], WIDE, true) == 1 && readers_for(8, Vec.zeroed_u8(4096), WIDE, true) == 2 && readers_for(8, [1], WIDE, false) == 8
+    // The longest one that is worth reading, and one byte more
+    assert readers_for(8, Vec.zeroed_u8(WIDE / 20), WIDE, true) == 8 && readers_for(8, Vec.zeroed_u8(WIDE / 20 + 1), WIDE, true) == 0
 }
