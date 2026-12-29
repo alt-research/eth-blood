@@ -105,7 +105,7 @@ Since Amsterdam, a payload brings the list of all accounts and slots that its bl
 - `access_list.decode` refuses more than one account or slot for each 2,000 gas, as the rule of the block itself does.
 - The readers stop when the block is over, whether it was valid or not.
 - They also stop once the block has asked for more than 64 things that the list doesn't name (`Helpers.notice`). A right list names all that the block asks for, except what the client reads for itself, or for an instruction that then can't pay.
-- They load at most half a byte of codes for each gas of the block's limit, as much as all runs ahead together may load besides.
+- They load at most half a byte of codes for each gas of the block's limit, and beyond that as many bytes as the block itself has asked for so far (`Helpers.has_enough`). The list doesn't say which codes the block needs: asking for a balance costs as much as a call. So a list can have them load 30 MB for nothing, and as much again as the block really runs, but never more. The codes for which there was no room wait in the order of the list, and whoever has nothing else to do goes on with them.
 - One task helps for each 4 KB of the list, so a small block doesn't wake all of them.
 
 ## Transactions that run ahead
@@ -166,6 +166,7 @@ Since Amsterdam a block comes with a list of all that its transactions look at a
 What is different from a run with the guesses of the others:
 
 - It begins at once, also after others of the same sender, and tells nobody what it has written. It doesn't run again either: the list doesn't change.
+- **With few helpers the block does a large first transaction itself** (`Signals.leave_first`), that is, if there are more large ones than helpers. Otherwise three helpers begin with the first three of four, the block waits for the first, and nobody begins the last one before that.
 - The block also waits for a run that began while it was at the transaction before. By the guesses of others it doesn't, since such a run mostly began anew with what that transaction has left. Without this, four transactions of 15 million gas took 171 ms on a laptop with four threads instead of 99.
 - **Once the block has come to a transaction, its run goes by what the block has** (`Asked.is_here`). It compares what it has read so far, and ends if something is wrong. What it reads from then on comes from the block and no longer from the list.
 - **The first lie that shows ends it** (`Signals.was_misled`): when the block can't take a run that went by the list to its end, or when it has asked for more than 64 accounts or slots that the list doesn't name. From then on nobody reads ahead by the list, and everything runs by the guesses of the others, as in Osaka.

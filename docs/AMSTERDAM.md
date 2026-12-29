@@ -78,7 +78,7 @@ One rule makes this safe: **the list of a payload is only a claim until the bloc
 - What a run asks for and the list doesn't name is read when the EVM asks for it, as today, and the block goes on, and the comparison at the end refuses the block. After 64 such things nobody goes by the list anymore.
 - The list that is compared at the end comes from what the EVM has noted, not from what was loaded.
 - The limit of one item for 2,000 gas is checked before anything is loaded. So a list can't make the client read more than about 30,000 things for a block with 60 million gas.
-- Codes: a list can name many more accounts with long codes than the block can run. So they are read ahead only up to half a byte for each gas of the block, and those that run ahead have the same limit together.
+- Codes: a list can name many more accounts with long codes than the block can run. So they are read ahead only up to half a byte for each gas of the block, and beyond that only as many as the block itself has asked for. Those that run ahead have the first of these limits together.
 
 ## What is missing
 
