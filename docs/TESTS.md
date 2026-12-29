@@ -218,6 +218,8 @@ This found one fault: for an access list that can't be read, the client named th
 
 114,000 more questions were about states that aren't kept, and got the error for that. Any other error counts as wrong. Of about 26,000 calls that both clients got, 718 had different answers, all of the kinds above: 648 times one said SYNCING and the other INVALID, and 70 times this client said SYNCING and eth-rattle VALID.
 
+60 more (seeds 930000 to 930059, each with 4 kills and 5 changed files) ran since transactions run side by side by the access list. None had a wrong answer.
+
 What became of the 2,000 changed files:
 
 | The client | Times |

@@ -88,6 +88,7 @@ def named(name, what, f):
 
 named("balances", "the balance of one new address after another", reader("balance"))
 named("slots", "one new slot after another is read", reader("sload"))
+named("wide_slots", "the same with keys of 32 bytes, which make the longest list for their gas", lambda is_new: ({HOME: "0 calldataload :a dup1 sload pop 1 add" + AGAIN}, calls(lambda i: word((255 << 248) + (i << 40)))))
 named("sizes", "the size of the code at one new address after another", reader('"3b'))
 named("hashes", "the hash of 32 bytes, again and again", plain("32 0 keccak 0 mstore "))
 named("long_hashes", "the hash of a megabyte", lambda is_new: ({HOME: ":a 0xfffff 0 keccak 0 mstore 300000 gas gt @a jumpi stop"}, calls()))
