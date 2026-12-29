@@ -249,7 +249,8 @@ class Run(long_run.Run):
             said = {}
             for i in asked:
                 try:
-                    said[i] = json.dumps(fetch(i, "execution_payload_envelopes/%d" % slot)["data"], sort_keys=True)
+                    # Lodestar writes some letters of an address large, which says nothing but that the address has no typing error.
+                    said[i] = json.dumps(fetch(i, "execution_payload_envelopes/%d" % slot)["data"], sort_keys=True).lower()
                     counts[i]["given"] += 1
                 except urllib.error.HTTPError as e:
                     if e.code == 404:
