@@ -14,6 +14,8 @@ if it is of Amsterdam, and for some also the receipts and the whole block. `earl
 FROM can end with a plus and a number, like geth+2500: then only so many blocks have to be here, and the files have 64 blocks each. So there
 are many more of them, and the oldest ones go again while new blocks come.
 
+SCALE and LINE in the environment mean what they do for `tools/snap_sync.py`.
+
 LIAR is an ethblood that changes a byte in each second answer with bodies, receipts or lists (`tools/liar.patch`). With `liars` it has the blocks
 from an earlier run (in FOLDER/liar), and Geth is there too.
 """
@@ -202,6 +204,8 @@ def run(folder, program, source, kills, pace, client=None, liar=None):
         others.append(Node(liar, folder + "/liar-now", "--peers", geth.name(), "--sync", "snap"))
         names.append(others[0].name())
     new = "%s/old-%s-%d" % (folder, source, time.time())
+    if os.environ.get("LINE"):
+        names = snap_sync.slow_line(names, 1000 * int(os.environ["LINE"]))
     one, second = Digger(program, new, kills, names, window), None
     begun = time.time()
     try:
