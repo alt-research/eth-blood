@@ -4,14 +4,15 @@
     tools/race.py FOLDER ROUNDS NAME=KIND:PROGRAM... [settings]
 
     settings: --cpus FIRST-LAST (all), --pause MS (0), --cold, --blocks N (all), --warm N (0) first blocks that don't count,
-              --wait S (5) after the start, --work FOLDER, --more "NAME=OPTIONS"
+              --wait S (5) after the start, --work FOLDER, --more "NAME=OPTIONS", --final
 
 FOLDER has `genesis.json` and `blocks.jsonl`, as `tools/real-blocks.sh` makes them. KIND is ethblood, rattle, geth, reth or ethrex. The
 last three need a chain that begins with block 0. They have the settings that they come with, but for what `Other` below adds: no other
 nodes, ports on this machine only, and blocks that are run and not fetched. Each program first makes its files from the genesis, once.
 Each turn then starts from a copy of these: either the system has just read all of it (the usual way), or it has forgotten it (`--cold`).
 The program gets each block with `engine_newPayloadV4`, which has to say VALID, and is then told that this is the head. After each block
-there is a pause, in which it can do what it has put off.
+there is a pause, in which it can do what it has put off. With --final each choice also names a safe and a final block as a consensus client
+does: the first blocks of the last epoch and of the one before it, with 32 blocks in each, or the first one of all. Otherwise it names none.
 
 What it says is the time until the answer, as the one who asks sees it: for the block, for the choice of the head, and for both. For each
 block the middle one of its turns counts. The last lines have the middle block of each round, which shows how much rounds differ.
@@ -160,6 +161,7 @@ def main():
     parser.add_argument("--cpus")
     parser.add_argument("--pause", type=float, default=0)
     parser.add_argument("--cold", action="store_true")
+    parser.add_argument("--final", action="store_true")
     parser.add_argument("--blocks", type=int)
     parser.add_argument("--warm", type=int, default=0)
     parser.add_argument("--wait", type=float, default=5)
@@ -174,10 +176,11 @@ def main():
     genesis = s.folder + "/genesis.json"
     with open(s.folder + "/blocks.jsonl") as f:
         lines = [json.loads(line) for line in f][: s.blocks]
-    bodies = []
-    for line in lines:
+    bodies, none = [], "0x" + 64 * "0"
+    for i, line in enumerate(lines):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "engine_newPayloadV4", "params": call_of(line)})
-        state = {"headBlockHash": line["hash"], "safeBlockHash": "0x" + 64 * "0", "finalizedBlockHash": "0x" + 64 * "0"}
+        safe, final = (lines[max(i // 32 - back, 0) * 32]["hash"] if s.final else none for back in (1, 2))
+        state = {"headBlockHash": line["hash"], "safeBlockHash": safe, "finalizedBlockHash": final}
         bodies.append((line["number"], body, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "engine_forkchoiceUpdatedV3", "params": [state, None]})))
     print("%d blocks with %.1f million gas each" % (len(lines), sum(line["gas"] for line in lines) / len(lines) / 1e6), flush=True)
     os.makedirs(s.work, exist_ok=True)
@@ -201,7 +204,7 @@ def main():
             name, kind, program, base = programs[(turn + k) % len(programs)]
             folder = "%s/%s-now" % (s.work, name)
             shutil.rmtree(folder, ignore_errors=True)
-            shutil.copytree(base, folder)
+            shutil.copytree(base, folder, ignore=shutil.ignore_patterns("*.sock"))
             client = client_of(kind, program, genesis, folder, more.get(name, ()))
             get_ready(folder, s.cold)
             assert client.start(1800), client.said
