@@ -120,24 +120,24 @@ No task reads anymore when the block is over, whether it ended well or not, sinc
 
 A run ahead has a price beside the transaction's own work: somebody writes down what it leaves, the others hear of it, and the block compares and takes it. On a server that was 8 µs for each plain transfer, and the block needs 1 to 3 µs to run one itself. In a block with 2,857 transfers of one sender, each one depends on the one before, so everybody ran after the same account. That block took 51 ms with 12 helpers and 27 without. So:
 
-- **What only moves ether doesn't run ahead** (`is_simple`): a transaction to an account without code, with no input, access list, blobs or delegations. A helper reads the two accounts, 16 transactions at a time, so that the block doesn't wait for the disk. If it finds a code at the target, the transaction runs ahead like any other. Whoever sends something else in the same block and gets ether from such a transaction may not have been able to pay before, so the others are told of these gifts at the start (`show_gifts`).
-- **One task runs the transactions of a sender, one after the other** (`run_line`). They almost always depend on each other, at least by the nonce. The second one may begin only when the first one has run, ahead or in the block. If a whole block has only one sender, there is nothing to win, and nothing runs ahead
+- **What only moves ether doesn't run ahead** (`is_simple`): a transaction to an account without code, with less than 500,000 gas and no input, access list, blobs or delegations. A helper reads the two accounts, 16 transactions at a time, so that the block doesn't wait for the disk. If it finds a code at the target, the transaction runs ahead like any other, and whoever is free takes it. Whoever sends something else in the same block and gets ether from such a transaction may not have been able to pay before, so the others are told of these gifts at the start (`show_gifts`).
+- **One task runs the transactions of a sender, one after the other** (`run_line`). They almost always depend on each other, at least by the nonce. The second one may begin only when the first one has run, ahead or in the block. Those with 500,000 gas or more don't wait: they may take long, and often only their nonces depend on each other, which others guess at once. If a whole block has one sender and none with much gas, there is nothing to win, and nothing runs ahead
 - **Small blocks get fewer helpers** (`worth`): one for each 2^20 of gas, but no more than there are senders, and one more for each 64 transactions that only move ether
 - **Only news that may matter wakes somebody.** If nobody has begun a transaction that comes later, a changed guess makes nothing old (`Signals.furthest`)
 - **What a lock guards is small.** Blood moves all of it out of its place and back at every look ([BLOOD.md](BLOOD.md)), and tasks without work look at all places. What a transaction has left takes 800 bytes, so it lies in a list of one behind the lock.
 
 None of this decides what is right. That is still only `World.agrees`.
 
-Milliseconds from `newPayload` to `VALID` for blocks that the client itself has built, when it knows their transactions, on a server where nothing else ran. "Before" and "now" took turns, the middle of three times five blocks; the two others are from a round five hours earlier, with an older copy of the EVM's library:
+Milliseconds from `newPayload` to `VALID` for blocks that the client itself has built, when it knows their transactions, on a server where nothing else ran. "Before" and "now" took turns, the middle of three times five blocks. The two others are from a round six hours earlier with older versions, so they compare only roughly:
 
-| Block | Without helpers | Before | Now | eth-rattle |
+| Block | Before | Now | Without helpers | eth-rattle |
 |---|---:|---:|---:|---:|
-| 2,857 transfers of one sender | 27.2 | 51.0 | 24.4 | 37.8 |
-| 2,857 transfers of as many senders | 85.8 | 89.7 | 63.6 | 89.1 |
-| 550 calls of a token by one sender | 16.4 | 36.2 | 15.8 | 42.8 |
-| 550 calls of a token by as many senders | 26.0 | 30.5 | 30.8 | 26.7 |
+| 2,857 transfers of one sender | 58.8 | 27.6 | 27.2 | 37.8 |
+| 2,857 transfers of as many senders | 106.5 | 74.0 | 85.8 | 89.1 |
+| 550 calls of a token by one sender | 30.1 | 17.5 | 16.4 | 42.8 |
+| 550 calls of a token by as many senders | 34.5 | 34.6 | 26.0 | 26.7 |
 
-The last kind is still slower than without helpers: the block runs each of these transactions in 14 µs itself, and takes about as long to take over what a helper has left. RACE
+The last kind is still slower than without helpers: the block runs each of these transactions in 14 µs itself, and takes about as long to take over what a helper has left. Blocks of the main network stay as they were: the 147 real ones took 44.9 ms on average with 16 cores, and 45.0 before (three rounds in turns). eth-rattle took 35.1 in the same turns.
 
 ### What a hostile block can do
 
@@ -168,7 +168,7 @@ These blocks were made to lose as much time as possible, by eth-rattle's tool fo
 | Hashes its own balance, which each one before has raised | 155.2 | 296.3 | 154.1 | 0.99 |
 | Reads much, and at the end the slot that all write | 79.9 | 238.8 | 47.9 | 0.60 |
 
-Since small blocks get fewer helpers, the three kinds with the largest numbers in this table, whose transactions have a million gas each, take 1.02 to 1.04 times as long as alone (1.30 to 1.49 before, measured again on the same day). The worst kind is now the one with 15 million gas each: 1.31 times. With 5 helpers in place of 12, blocks that add one to the same slot became slower: 1.20 times instead of 1.05.
+Since transactions that only move ether don't run ahead, these blocks were measured again with 12 and with 5 helpers, in turns with the version before: none of them got slower by more than one round differs from the next. The worst kinds are still those with many slots and long codes, whose transactions have a million gas each: 1.2 to 1.56 times (1.2 to 1.52 before), which is 2 to 9 ms. The block takes about as long to take over what they have left as to run them.
 
 So the longest of these blocks lose a tenth, and short ones up to a third, or a few milliseconds. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
 
