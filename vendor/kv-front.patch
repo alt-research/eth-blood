@@ -4,7 +4,7 @@
          if move writer is .Some(w) { WalWriter.take_over(mut db.wal, move w) }
          let full: std.sync.Shared<MemTable> = std.sync.Shared.new(std.mem.replace(mut db.mem, MemTable.new()))
          if move std.mem.replace(mut db.aside, Option.Some { value: full }) is .Some(m) { std.sync.Shared.release(move m) }
-+        let next: Option<std.sync.Shared<Fresh>> = if db.fresh is .Some(_) { Option.Some { value: std.sync.Shared.new(Fresh.new()) } } else { Option<std.sync.Shared<Fresh>>.None }
++        let next: Option<std.sync.Shared<Fresh>> = if db.fresh is .Some(_) { Option.Some { value: std.sync.Shared.new(Fresh.new(db.places_key)) } } else { Option<std.sync.Shared<Fresh>>.None }
 +        drop_fresh(std.mem.replace(mut db.fresh_aside, std.mem.replace(mut db.fresh, move next)))
          db.aside_seq = db.manifest.next_seq - 1u64
          db.sure_seq = std.num.max(db.sure_seq, old_seq)
@@ -123,26 +123,28 @@
      for h in move looks { match (try bt_end_look(move h)) { .Ok(true) => (), .Ok(false) => out.trouble = "the last lookups", .Err(_) => if !has_faults { out.trouble = "the last lookups failed" } } }
 --- a/db.blood
 +++ b/db.blood
-@@ -96,6 +96,9 @@
+@@ -96,6 +96,11 @@
      priv aside: Option<std.sync.Shared<MemTable>>,
      /// The last entry of `aside`
      priv aside_seq: u64,
 +    /// The same as `mem` and `aside` once more, for lookups without the database (see `front.blood`). None as long as nobody has asked.
 +    priv fresh: Option<std.sync.Shared<Fresh>>,
 +    priv fresh_aside: Option<std.sync.Shared<Fresh>>,
++    /// What decides where a key is in these two
++    priv places_key: std.crypto.SipKey,
      /// The last entry that was surely on the disk when somebody last knew
      priv sure_seq: u64,
      /// Whether a flush, a merge or a change of the list of files is under way beside the database (see `beside.blood`)
-@@ -400,7 +403,7 @@
+@@ -400,7 +405,7 @@
                  auto_compact_faults: 0u64,
                  last_auto_compact_fault: Option<Error>.None,
                  current_ambiguous: false,
 -                aside, aside_seq, sure_seq, is_flushing: false, is_merging: false, merging_to: .None, is_staged: false,
-+                aside, aside_seq, sure_seq, fresh: .None, fresh_aside: .None, is_flushing: false, is_merging: false, merging_to: .None, is_staged: false,
++                aside, aside_seq, sure_seq, fresh: .None, fresh_aside: .None, places_key: std.crypto.SipKey.from_bytes([0u8; 16]), is_flushing: false, is_merging: false, merging_to: .None, is_staged: false,
                  files: Option<std.sync.Shared<Files>>.None, files_version: 0u32, turn: 0u64, has_unread: opts.verify_on_open is VerifyMode.AtUse,
              }
              db.reindex_tables()
-@@ -691,7 +694,9 @@
+@@ -691,7 +696,9 @@
  
  priv fn close_parts(move db: KvDb) needs { std.sys.Fs } fails { Error } {
      match db {
@@ -153,7 +155,7 @@
              if move aside is .Some(m) { std.sync.Shared.release(move m) }
              if move files is .Some(f) { close_files(move f) }
              std.sync.Shared.with<std.sync.Atomic<u64>, ()>(snap_life, |word: std.sync.Atomic<u64>| {
-@@ -966,6 +971,7 @@
+@@ -966,6 +973,7 @@
          db.flush_if_full()?
          wal_append_body_unchecked(mut db.wal, batch.view_of(), count, base_seq, dur)?
          mem_apply_wal_body(mut db.mem, batch.view_of(), count, base_seq, 0u64)?
@@ -161,7 +163,7 @@
      }
      db.manifest.next_seq = base_seq + count.to_u64()
      db.note_synced()
-@@ -1012,6 +1018,7 @@
+@@ -1012,6 +1020,7 @@
      db.flush_if_full()?
      wal_append_one(mut db.wal, kind, key, val, seq, db.opts.durability)?
      db.mem.put(key, seq, kind, val)
@@ -169,7 +171,7 @@
      db.manifest.next_seq = seq + 1u64
      db.note_synced()
  }
-@@ -1135,6 +1142,7 @@
+@@ -1135,6 +1144,7 @@
      db.sure_seq = db.manifest.flushed_seq
      db.refresh_level_index()
      db.mem.clear()
@@ -179,7 +181,7 @@
      }
 --- a/front.blood
 +++ b/front.blood
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,233 @@
 +/// Lookups that don't need the database at all.
 +///
 +/// [[KvDb.look]] needs it for a moment: what was written last is in a table that changes, so it has to be searched with the lock of the
@@ -190,6 +192,10 @@
 +///
 +/// The index has everything that the table in memory has, so the values are in memory twice. It is made when somebody asks for the first front,
 +/// and then each write goes into both. If it is lost somewhere, the next front makes it anew from the table.
++///
++/// Where a key is in this index depends on a secret ([[KvDb.hide_places]]). Whoever may choose keys, as anybody can for the slots of a
++/// contract, would otherwise choose them so that all are in the same list. [[key_hash]] can't do this, whatever its seed is: all keys with a
++/// certain 8 bytes at the right place have the same hash there.
 +namespace kv
 +
 +/// How many parts there are. Two of 16 tasks rarely need the same one.
@@ -211,10 +217,10 @@
 +    priv bytes: std.bytes.Bytes,
 +}
 +
-+struct Fresh { priv parts: Vec<std.sync.Mutex<FreshPart>> }
++struct Fresh { priv parts: Vec<std.sync.Mutex<FreshPart>>, priv key: std.crypto.SipKey }
 +
-+fn Fresh.new() -> Fresh {
-+    let out: Fresh = Fresh { parts: Vec.new_linear<std.sync.Mutex<FreshPart>>() }
++fn Fresh.new(key: std.crypto.SipKey) -> Fresh {
++    let out: Fresh = Fresh { parts: Vec.new_linear<std.sync.Mutex<FreshPart>>(), key }
 +    for _i: u64 in 0u64..FRESH_PARTS {
 +        out.parts.push_linear(std.sync.Mutex.new(FreshPart { lists: Vec.new<u32>(), rows: Vec.new<FreshRow>(), bytes: std.bytes.Bytes.new() }))
 +    }
@@ -223,7 +229,7 @@
 +
 +priv fn close_fresh(move f: std.sync.Shared<Fresh>) {
 +    std.sync.Shared.release_with(move f) { move it =>
-+        let Fresh { parts } = move it
++        let Fresh { parts, .. } = move it
 +        for p in move parts { let _ = std.sync.Mutex.into_inner(move p) }
 +    }
 +}
@@ -233,7 +239,7 @@
 +
 +/// The versions of a key have to come one after the other, the oldest first.
 +fn Fresh.put(f: Fresh, key: [u8], seq: u64, kind: ValueKind, value: [u8]) {
-+    let hash: u64 = key_hash(key)
++    let hash: u64 = f.key.hash13(key)
 +    std.sync.Mutex.with(f.parts[hash % FRESH_PARTS]) { mut p => p.put(key, hash, seq, kind, value) }
 +}
 +
@@ -246,7 +252,7 @@
 +    p.bytes.push_bytes(value)
 +}
 +
-+/// The newest version that isn't newer than `seq`, as a kind of hit. Its value comes into `out`.
++/// The newest version that isn't newer than `seq`, as a kind of hit. Its value comes into `out`. `hash` is that of [[Fresh.hash_of]].
 +fn Fresh.get(f: Fresh, key: [u8], hash: u64, seq: u64, mut out: std.bytes.Bytes) -> u64 {
 +    let i: u64 = hash % FRESH_PARTS
 +    for _i: u64 in 0u64..FRESH_TRIES {
@@ -254,6 +260,26 @@
 +        for j: u64 in 0u64..16u64 { let _ = std.u64.black_box(j) }
 +    }
 +    std.sync.Mutex.with(f.parts[i]) { mut p => p.get(key, hash, seq, mut out) }
++}
++
++/// All tables of a database have the same secret.
++fn Fresh.hash_of(f: Fresh, key: [u8]) -> u64 { f.key.hash13(key) }
++
++/// How many rows the longest list has
++fn Fresh.longest(f: Fresh) -> u64 {
++    let most: u64 = 0u64
++    for i: u64 in 0u64..FRESH_PARTS { most = std.num.max(most, std.sync.Mutex.with(f.parts[i]) { mut p => p.longest() }) }
++    most
++}
++
++priv fn FreshPart.longest(p: FreshPart) -> u64 {
++    let most: u64 = 0u64
++    for first: u32 in p.lists {
++        let (at, count): (u32, u64) = (first, 0u64)
++        while at != 0u32 { at = p.rows[at.to_u64() - 1u64].before; count += 1u64 }
++        most = std.num.max(most, count)
++    }
++    most
 +}
 +
 +priv fn FreshPart.get(p: FreshPart, key: [u8], hash: u64, seq: u64, mut out: std.bytes.Bytes) -> u64 {
@@ -295,8 +321,8 @@
 +    loop { let (seq, kind, value) = all.pop() ?? break; f.put(key, seq, kind, value.view_of()) }
 +}
 +
-+priv fn fresh_of(t: MemTable) -> Option<std.sync.Shared<Fresh>> fails { Error } {
-+    let f: Fresh = Fresh.new()
++priv fn fresh_of(t: MemTable, key: std.crypto.SipKey) -> Option<std.sync.Shared<Fresh>> fails { Error } {
++    let f: Fresh = Fresh.new(key)
 +    let done: std.Result<(), Error> = try f.fill(t)
 +    let shared: std.sync.Shared<Fresh> = std.sync.Shared.new(move f)
 +    if done is .Err(error) { close_fresh(move shared); fail error }
@@ -312,6 +338,14 @@
 +    priv seq: u64,
 +}
 +
++/// Gives the index of the fronts a secret of 16 random bytes. Before that it has one that everybody knows. Fronts that are there stay right.
++pub fn KvDb.hide_places(mut db: KvDb, secret: [u8; 16]) {
++    db.places_key = std.crypto.SipKey.from_bytes(secret)
++    // The next front makes it anew.
++    drop_fresh(std.mem.replace(mut db.fresh, Option<std.sync.Shared<Fresh>>.None))
++    drop_fresh(std.mem.replace(mut db.fresh_aside, Option<std.sync.Shared<Fresh>>.None))
++}
++
 +/// The database as it is now. None if it has no set of files for lookups.
 +pub fn KvDb.front(mut db: KvDb) -> Option<Front> fails { Error } { db.front_seq(db.manifest.next_seq - 1u64)? }
 +
@@ -323,9 +357,9 @@
 +    if db.fresh is .None {
 +        drop_fresh(std.mem.replace(mut db.fresh_aside, Option<std.sync.Shared<Fresh>>.None))
 +        if db.aside is .Some(m) {
-+            match move std.sync.Shared.with(m, { t => try fresh_of(t) }) { .Ok(f) => drop_fresh(std.mem.replace(mut db.fresh_aside, move f)), .Err(error) => fail error }
++            match move std.sync.Shared.with(m, { t => try fresh_of(t, db.places_key) }) { .Ok(f) => drop_fresh(std.mem.replace(mut db.fresh_aside, move f)), .Err(error) => fail error }
 +        }
-+        drop_fresh(std.mem.replace(mut db.fresh, fresh_of(db.mem)?))
++        drop_fresh(std.mem.replace(mut db.fresh, fresh_of(db.mem, db.places_key)?))
 +    }
 +    let .Some(fresh) = db.fresh else { return Option<Front>.None }
 +    let .Some(files) = db.files else { return Option<Front>.None }
@@ -353,7 +387,7 @@
 +
 +/// The newest value of a key. It comes into `out`. False if there is none.
 +pub fn Front.get(f: Front, key: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
-+    let hash: u64 = key_hash(key)
++    let hash: u64 = std.sync.Shared.with(f.fresh) { x => x.hash_of(key) }
 +    let hit: u64 = std.sync.Shared.with(f.fresh) { x => x.get(key, hash, f.seq, mut out) }
 +    if hit == HIT_MISSING && f.aside is .Some(m) { hit = std.sync.Shared.with(m) { x => x.get(key, hash, f.seq, mut out) } }
 +    if hit == HIT_PUT { return true }
@@ -380,6 +414,47 @@
 +    close_fresh(move fresh)
 +    drop_fresh(move aside)
 +    close_files(move files)
++}
+--- a/front_tests.blood
++++ b/front_tests.blood
+@@ -0,0 +1,38 @@
++namespace kv
++
++/// The key of a slot that a contract writes: a letter, its address, and a number of 32 bytes that somebody has chosen. The 8 bytes from the
++/// 40th on make `std.hash.wyhash` forget all before them, whatever its seed is.
++priv fn chosen_key(i: u64) -> Vec<u8> {
++    let key: Vec<u8> = Vec.filled<u8>(65u64, 0u8)
++    key[0u64] = 0x73u8
++    for j: u64 in 0u64..8u64 {
++        key[40u64 + j] = (0xe703_7ed1_a0b4_28dbu64 >> 8u64 * j & 255u64).to_u8()
++        key[48u64 + j] = (i >> 8u64 * j & 255u64).to_u8()
++    }
++    key
++}
++
++test "nobody can choose keys that are all in one list of a front" {
++    let same: u64 = key_hash(chosen_key(0u64).view_of())
++    for i: u64 in 0u64..100u64 { assert key_hash(chosen_key(i).view_of()) == same }
++    provide { std.sys.MemFs } {
++        let db: KvDb = KvDb.open_mapped("/flood", Config { memtable_bytes: 0x1000_0000u64 })?
++        defer db.close_quiet()
++        for part: u8 in [1u8, 2u8, 3u8] {
++            // First the index is made of what is in the table already, then it notes what comes, and the last secret comes while it is there.
++            if part != 2u8 { db.hide_places([part; 16]) }
++            for i: u64 in 0u64..10u64 {
++                let b: WriteBatch = WriteBatch.new()
++                for j: u64 in 0u64..1000u64 { b.put(chosen_key(part.to_u64() * 10000u64 + i * 1000u64 + j).view_of(), [part]) }
++                db.write_batch(b)?
++            }
++            let f: Front = db.front()? ?? fail Error.Corrupt
++            defer Front.close(move f)
++            // That a list of six comes about by chance, with 30,000 keys in 1,048,576 lists, happens about once in a million times.
++            assert std.sync.Shared.with(f.fresh) { x => x.longest() } <= 5u64
++            let out: std.bytes.Bytes = std.bytes.Bytes.new()
++            for i: u64 in 0u64..1000u64 { assert f.get(chosen_key(part.to_u64() * 10000u64 + i * 10u64).view_of(), mut out)? && out.view_of() == [part] }
++            assert !f.get(chosen_key(9999u64).view_of(), mut out)?
++        }
++    }
 +}
 --- a/look.blood
 +++ b/look.blood
