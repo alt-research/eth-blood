@@ -137,7 +137,7 @@ What made it slow, and what is done now:
 
 **Before Amsterdam there is no list**, and 60 million gas pay for 22,500 calls. A run ahead stops after 2 MB of codes, since nobody knows yet whether anybody needs it, so the block reads nearly all of them alone, one after the other. Later blocks take 0.6 to 1.3 s, the first one 1.5, and 8.0 to 8.7 s with a cold disk (12.4 for the first). eth-rattle takes about 0.2 s, and 7 s for the first. That is this client's worst block.
 
-**Its memory grows with such blocks**: without a list from 2.6 GB, most of it the state that the tool begins with, to 6.9 GB after 14 blocks, and then no further in two more. At most 256 MB of codes stay on purpose. The rest is probably what glibc's 16 heaps keep of the 550 MB that each block has needed.
+**Its memory grows with such blocks**: without a list from 2.6 GB, most of it the state that the tool begins with, to 6.9 GB after 14 blocks, and then no further in two more. At most 256 MB of codes stay on purpose. The rest is probably what glibc's 16 heaps keep of the 550 MB that each block has needed. That was before the client gave such memory back between two blocks ([LIMITS.md](LIMITS.md)): 22,500 codes of 24 KB in each of 12 blocks took 4.7 GB before and take 1.9 GB at most now. The blocks with a list here weren't timed again.
 
 ## What is missing
 

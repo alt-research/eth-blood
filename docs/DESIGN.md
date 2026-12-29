@@ -85,7 +85,11 @@ The idea that the EVM asks its caller, with codes apart from accounts and found 
 
 ### Codes are lent
 
-The store keeps the codes that were in use lately, ready to run: with their last bytes filled up, and with a list of the places where a jump may go. The database has that list too, right behind each code (`pkg/store/codes.blood`), since finding the places takes longer than reading the code. `--examine on` compares the list with the code. All blocks and all runs ahead want the same ones. In Rust they would share them by counting references. Blood has no value that is shared in this way, so for a long time each world got a copy. That is little for a usual block. But a block can call 22,500 accounts with a code of 24,576 bytes each for 60 million gas, and copied 550 MB then.
+The store keeps the codes that were in use lately, ready to run: with their last bytes filled up, and with a list of the places where a jump may go. The database has that list too, right behind each code (`pkg/store/codes.blood`), since finding the places takes longer than reading the code. `--examine on` compares the list with the code.
+
+The list makes a code an eighth longer on the disk, and that has a price. A block that calls 22,500 accounts with a code of 24 KB each took 1.4 s without it and takes 0.9 s, if the system has the files in memory. A block that calls 800 contracts with 64 KB each took 144 ms and takes 172 ms if nothing is in memory, since the disk of that machine is the limit then. With the files in memory these two are the same.
+
+All blocks and all runs ahead want the same ones. In Rust they would share them by counting references. Blood has no value that is shared in this way, so for a long time each world got a copy. That is little for a usual block. But a block can call 22,500 accounts with a code of 24,576 bytes each for 60 million gas, and copied 550 MB then.
 
 Now a code moves. Whoever needs one takes it out of the store's memory, the world runs it where it is, and gives it back when it ends (`World.give_back`), or when the run ahead ends that asked for it. The rules for this:
 
@@ -283,6 +287,8 @@ A trie in memory is a list of nodes that name each other by their places in the 
 
 On several cores, each trie of slots is the work of one task, the largest first, and then each of the 16 parts of the trie of accounts (`Changes.apply_with_tasks`). The store keeps these parts in memory from block to block.
 
+If 32 slots or more of one account change, each of the 16 parts of that trie is work of its own. For real blocks that makes no difference (25.4 against 25.8 ms with 16 cores, 42.8 against 41.5 with 4, and the rounds overlap). It is for a block that spends all of its gas on writes in one contract, where a single task had the whole trie: 55.8 ms instead of 101.9 with 16 cores and 64.7 instead of 102.2 with 4, the medians of seven turns (`tools/heavy-blocks.py writes`).
+
 Helpers without work make the next tries of slots before the block is done (`pkg/chain/drafts.blood`), out of what most transactions will have written by their guesses. A draft counts only for the very same changes of the very same trie, which `Changes.apply_with_tasks` compares, so it is always right or of no use. If a transaction changes after that, somebody makes the draft anew, for at most 12 plans in a block.
 
 A root that comes out this way only counts if it is the one in the header. If not, or if a node is missing, the changes go through the code for one task, which finds out whether the block or the database is at fault.
@@ -351,6 +357,12 @@ A client without somebody who syncs, such as `apps/replay`, writes all of it in 
 | The root of a payload's transactions is made once and not twice: 16 cores, ten rounds | 26.0 | 26.1 |
 | The same on 4 cores and on 1, five rounds each | 40.0, 85.1 | 39.4, 84.6 |
 | The safe and the final block aren't looked for again if a choice only goes on from the last one, five rounds | 27.3 | 28.0 |
+| 128 MB of answers of the files stay in memory from block to block, five rounds beside the reads without a lock | 25.4 | 25.8 |
+| Two of three helpers begin with the largest transactions, not one of three: a laptop, three rounds | 13.5 | 13.6 |
+
+Runs ahead could also begin while signers are still being found, which takes 1.6 ms of a block with 16 cores and 5.0 with 4. All cores are busy meanwhile, so that would only bring the longest transactions forward, by less than these 1.6 ms, and hardly anything on 4 cores. That wasn't built.
+
+Outside the import, a block takes 1.9 ms on that laptop, from the first byte that is sent to the last one of the answer: that is the way through the socket, the JSON, the root of the transactions and the bytes of the block. The same block sent once more, which is only looked up, takes 1.0 ms. So there is less than a millisecond to win.
 
 eth-rattle keeps the state of several blocks in memory and saves it now and then. Here it is only the last block's, so a start has one block to catch up with, and nobody has to look in two places.
 
@@ -411,7 +423,21 @@ What happens in which order, and what a new start finds if the client ends there
 
 **Codes neither.** A value of 1 KB and more, which most codes are, lies in a file of its own kind, and its table has only the place. One read brings all of it, with its key and its checksum, and both are compared (`vendor/kv-blobs.patch`). Before that, a reader held a lock of the file while it read, since `kv` takes such values for rare. So all tasks that read a block's codes stood in a line. A block that calls 800 contracts with 64 KB of code each took 772 ms with nothing in the system's memory, and takes 376 ms now, which is about what the disk gives for 52 MB ([TESTS.md](TESTS.md#many-long-codes)).
 
-Many tasks read at the same time, above all those that run the transactions of a block ahead. Three things keep them from waiting for one another:
+**A block's helpers don't need the lock at all.** Many tasks read at the same time: those that run the transactions of a block ahead, and those that make the tries. A look into memory takes a microsecond or less, but the lock lets only one of them do it at a time, and with every core that asks it gets slower for all. So at the start of a block, and again for its tries, the store takes a front (`kv.Front`, `vendor/kv/front.blood`): the database at that moment. It has the set of files, and an index of its own of what isn't in the files yet, in 1,024 parts with a lock each. A lookup there takes the lock of one part, for a hash, a comparison and a copy. What is written meanwhile has a higher number and isn't seen. The index is made when the first front is asked for, and then every write goes into the table and the index, so what isn't in the files yet is in memory twice ([what that means](#what-grows-with-the-state)).
+
+| In turns, on the same machine | With the lock | With fronts |
+|---|---:|---:|
+| A lookup of something in memory, one task alone | 2.0 µs | 1.3 µs |
+| The same, each of 16 tasks at once | 58.5 µs | 2.3 µs |
+| The 147 real blocks with 16 cores, five rounds, mean | 28.8 ms | 25.4 ms |
+| The same with 4 cores, three rounds | 42.5 ms | 42.8 ms |
+| A block that asks for the sizes of long codes, 16 cores, five rounds, median (`window 280000`) | 111.9 ms | 41.3 ms |
+| The same with larger transactions (`window 1000000`) | 108.8 ms | 44.2 ms |
+| Both on one core | 46.4 and 33.1 ms | 46.7 and 36.4 ms |
+
+With one core or four the rounds overlap, so there is no difference there. The table of lookups is from a machine that had other work too, all others from one that had none.
+
+Whoever reads a kept state, as most calls of JSON-RPC do, has a front too, the one of its snapshot. What still takes the lock are writes, ranges, and the few lookups of a block, a header or a code by its hash. Three things keep these from waiting for one another:
 
 - A reader needs the lock for less than a microsecond, so it asks for it some hundred times before it goes to sleep. To sleep and be woken up takes much longer, and once one task sleeps, Blood's lock sends all that come after it to sleep too.
 - A lock in Blood moves what it guards out of its place and back. The database has 1,400 bytes, and if they go from core to core with each lookup, that is most of the time in the lock. So it lies in a place of its own, and only 200 bytes move. In five turns, that took the import of 40 blocks of the main network with 12 tasks that read ahead from 91 to 73 ms a block on average, and `newPayload` for a block with 2,200 new slots from about 104 to 92 ms at the median, on a machine that had other work too (a load of 6 to 26 with 32 threads).
@@ -443,7 +469,7 @@ What this doesn't see: a page is compared once in the life of a process. If the 
 
 **Not taken: telling the system that these maps are read at random places** (`MADV_RANDOM`). Then it reads single pages instead of up to 128 kB around each. 20,000 lookups on the state of 17.7 GB, with nothing of it in memory, read 203 MB instead of 349 MB, and 252 MB instead of 2,486 MB with a limit of 100 MB, but no lookup became faster. And blocks became far slower as soon as memory was short: with a limit of 800 MB, 50 blocks weren't done after three minutes, where they take 20 s otherwise. The system had thrown away a million pages by then that it had to read again.
 
-**What that means for 8 or 16 GB of memory.** Of its own the client needs no more for a larger state: 300 to 400 MB after 200 blocks, and 500 to 600 after 1,500, whatever the size. Of these, up to 256 MB are the two tables in memory, and about 175 the trie of accounts, which starts again from its root beyond 512 Ki nodes. The rest of the machine's memory holds pages of its files, and there the size counts. With 350 GB, the filters and indexes have 11 GB. So they fit into 16 GB, but hardly anything beside them does, and in 8 GB they don't. A lookup whose pages aren't there needs up to four or five reads instead of one: the filter, one or two pages of the index's rows, the first keys if several rows begin with the same bytes, and the block. It stays right, only slower ([TESTS.md](TESTS.md#a-start-on-a-large-state)).
+**What that means for 8 or 16 GB of memory.** Of its own the client needs no more for a larger state: 300 to 400 MB after 200 blocks, and 500 to 600 after 1,500, whatever the size. Of these, up to 256 MB are the two tables in memory, and about 175 the trie of accounts, which starts again from its root beyond 512 Ki nodes. These numbers are from before the fronts. With them the rows of the two tables are there twice, so it can be up to 256 MB more. In the race with the 147 real blocks nothing of that was to be seen: 712 MB at most with fronts, 728 without. On the large state it hasn't been measured. The rest of the machine's memory holds pages of its files, and there the size counts. With 350 GB, the filters and indexes have 11 GB. So they fit into 16 GB, but hardly anything beside them does, and in 8 GB they don't. A lookup whose pages aren't there needs up to four or five reads instead of one: the filter, one or two pages of the index's rows, the first keys if several rows begin with the same bytes, and the block. It stays right, only slower ([TESTS.md](TESTS.md#a-start-on-a-large-state)).
 
 The nearest that was measured is the state of 17.7 GB with a limit of 800 MB, where 0.5 GB are left for the files, 2.8 % of the state. That is as much as a machine with about 11 GB has for one of 350 GB. Once the first 50 were done, blocks with 2,000 reads and 1,000 changes at random places took 360 to 550 ms at the median, and 210 to 290 ms without a limit. With 400 MB, which is what one with 3 GB would have, they took 570 to 840 ms ([TESTS.md](TESTS.md#a-start-on-a-large-state)). No block of the main network is like that: its transactions use the same accounts and contracts again and again, and a block there takes 12 seconds to come. So 16 GB should be enough also beside a consensus client, which needs some of them for itself, and 8 GB for this client alone. But that isn't measured, and it needs a sync of the main network to say more. If it isn't enough, the lowest level could go without a filter, since most of what is asked for is there, or have larger blocks and by that a smaller index. Of 563 MB for 17.7 GB, 265 are filters, 130 the rows of the index and 167 the first keys of all blocks. One more way is open for these: a row has the first eight bytes of a key, and those of all slots of one account are the same, so a search there has to look into the first keys. If a table's rows left out what all of its keys begin with, hardly anybody would read the first keys, but that needs a new format.
 
