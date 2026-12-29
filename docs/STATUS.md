@@ -50,8 +50,9 @@ Blocks of Osaka, BPO1, BPO2 and Amsterdam. Those from before are "not checked". 
 
 ### Not tested
 
-- A store with the whole state of a large network: the largest one so far had 700 MB
-- Power cuts on a real disk
+- A store with the whole state of a large network. The largest one with blocks on top so far had 17.7 GB
+- Power cuts on a real disk: all cuts were simulated, by keeping only a part of what no sync had covered
+- A disk that hangs inside Linux. No process ends then before the disk answers, whatever the signal, and SIGKILL neither
 
 ## Crypto: precompiled contracts on curves
 
