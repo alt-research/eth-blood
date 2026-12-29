@@ -90,6 +90,49 @@ Such a block can end in four ways:
 
 All 147 blocks at hand, from 26,687,119 on, are `passed`. The client reads just what the witness has, and if the witness lacks something it says so.
 
+### Beside other clients
+
+```
+tools/race.py FOLDER ROUNDS NAME=KIND:PROGRAM ... --cpus 0-15 --pause 200 --warm 27 --final --quiet 0.7
+```
+
+How long each client takes for the same 147 blocks, from `engine_newPayload` to `VALID` and for the choice of the head after it. The clients take turns, each turn starts anew from the same first files, and each block comes 200 ms after the one before. The chain begins with a genesis block that has what the 147 blocks read, so a few contracts see other block numbers and the gas differs a little.
+
+Milliseconds for a block on a server with 16 cores (32 threads) of a Xeon at 2.2 GHz where nothing else ran, on 16 threads with a core each and on 4. For each block the middle one of five rounds counts:
+
+| | 16 cores, mean | 95 of 100 under | longest | the head, mean | 4 cores, mean | 95 of 100 under | longest |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ethrex, RocksDB | 14.2 | 22.7 | 30.1 | 1.4 | 26.2 | 40.9 | 54.7 |
+| ethrex, ethrexdb | 16.4 | 25.5 | 29.8 | 1.2 | not run | | |
+| ethblood | 20.4 | 34.5 | 45.8 | 0.8 | 38.4 | 59.2 | 78.8 |
+| eth-rattle | 21.5 | 35.8 | 41.7 | 0.5 | 33.5 | 51.3 | 68.8 |
+| Reth | 27.1 | 42.5 | 57.0 | 1.1 | 63.0 | 96.7 | 119.3 |
+| Geth | 54.4 | 88.3 | 119.6 | 8.9 | 64.4 | 108.0 | 145.2 |
+
+The middle blocks of the five rounds with 16 cores were 19.5 to 20.0 ms here, 20.1 to 21.1 for eth-rattle and 13.5 to 14.1 for ethrex. With 4 cores they were 36.5 to 37.9, 32.3 to 32.5 and 24.9 to 25.4.
+
+**Blocks that make a client read codes** (`tools/hostile-blocks.sh`, `window`). Each transaction asks for the sizes of long codes, all others than the one before. The middle of seven rounds, in milliseconds:
+
+| | Gas each | 16 cores | 4 | 1 |
+|---|---|--:|--:|--:|
+| ethblood | 280,000 | 38 | 61 | 48 |
+| eth-rattle | | 55 | 77 | 192 |
+| Geth | | 63 | 70 | 245 |
+| ethblood | 1,000,000 | 34 | 42 | 33 |
+| eth-rattle | | 38 | 63 | 159 |
+| Geth | | 33 | 35 | 161 |
+
+With 16 cores and 280,000 gas, eth-rattle's rounds went from 50 to 79 ms, and ours with 4 cores from 59 to 83.
+
+**What this doesn't show:** the state is small and in memory, so nothing waits for a disk. In a real state, reading decides a good part of the time, and there the order may be another one. It is one machine, and 147 blocks of one day. Each client had its default settings, without other nodes, and nobody from the other clients has looked at how they were run.
+
+| Client | Version | SHA-256 of the program | Settings beside ports and folders |
+|---|---|---|---|
+| Geth | 1.17.12 (d3ba1c85), the official build | `06087cb7…67c2d1` | `--syncmode full` |
+| Reth | 2.12.1 (749867fe), the official build | `9a1e5761…e9e8c26` | its defaults: it saves blocks to the disk every 50 blocks |
+| ethrex | 35.0.0 (f698a922), the official build | `eef3f872…0096f6` | its defaults with RocksDB, and once more with `--storage-backend ethrexdb` |
+| eth-rattle | 0.3.1 | `96a335b0…f89260e9` | its defaults |
+
 ## Random blocks, against another client
 
 `tools/random-blocks.py ETHTEST RANDOM_BLOCKS SEED COUNT` compares this client with [eth-rattle](https://github.com/alt-research/eth-rattle). Its tool `tools/random_blocks` makes a first state at random, with contracts that share a few slots, and a block of up to 40 transactions of all types. Then it changes copies of that block. In most of them the hashes fit again, so that only the rules can tell what is wrong. Both clients have to agree on whether each block is valid, and on all that the hash of a valid one covers. The reasons for a refusal are only counted, since a block can have two and each client names the first that it sees.

@@ -250,7 +250,15 @@ These blocks were made to lose as much time as possible, by eth-rattle's tool fo
 
 Without the limits and the stops, the first three had taken 292, 488 and 889 ms. `reads --time` says it for all kinds. Those that aren't in the table take between 0.12 and 1.2 times as long with helpers as alone: where transactions have nothing to do with each other, helpers make a hostile block faster too, up to eight times.
 
-**A block of Osaka whose transactions depend on each other can take 0.85 s, with or without helpers:** four transactions with 15 million gas each that hash a megabyte again and again, each with a slot that the one before has changed. So they have to run one after the other, and nearly all of the time is Keccak on one core. In Amsterdam the block's list says what each one reads, so they run side by side, and such hashes take [0.25 s](AMSTERDAM.md#what-a-hostile-block-costs). **Not measured:** the same with proofs of blobs or signatures instead of hashes. Those take longer for the same gas, so one after the other they may take more than a second.
+**Blocks of Osaka whose transactions depend on each other are the slowest that nothing on a disk explains.** Each of four transactions changes a slot that the next one reads, so whatever runs ahead is for nothing, and all the work happens on one core. The time of `engine_newPayload` for 60 million gas in milliseconds, on the server from [AMSTERDAM.md](AMSTERDAM.md#what-a-hostile-block-costs), the middle one of five (`tools/heavy-blocks.py`):
+
+| | Side by side, 16 cores | 4 | In a line, 16 cores | 4 |
+|---|--:|--:|--:|--:|
+| Proofs of blobs | 451 | 466 | **1,591** | 1,590 |
+| Signatures, by contract 1 | 270 | 280 | 957 | 959 |
+| Hashes of a megabyte | 246 | 247 | 858 | 855 |
+
+A slot has 12 seconds, and the time grows with the gas of a block. In Amsterdam the block's list says what each transaction reads, so they run side by side. Other clients keep the results of such contracts, also from runs that were for nothing: eth-rattle 0.3.1 takes 313 ms for the signatures in a line. This client doesn't yet.
 
 So blocks of 70 ms and more lose up to 13 %, and shorter ones up to 20 %. One kind goes beyond that: four transactions with 15 million gas each that read and write many slots lose 8 ms of 21.5. That is 2 ms more than the block may wait. Probably the block itself gets slower while four others fill as much memory beside it, but nobody has measured that. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
 
