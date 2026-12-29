@@ -337,12 +337,14 @@ When both folders were lost, the validators have to wait until the consensus cli
 
 ### Why a small network stays split
 
-If one of four nodes is cut off for a minute and comes back, all agree again after 6 to 30 s. Three times it took minutes, or never happened, and each time the consensus clients were the reason. With only a few nodes there is nobody else to hear a block from. On the way there, ethblood answered within 25 ms, also when Lighthouse said that its Engine API had timed out: Lighthouse had used up its own share of the machine then.
+If one of four nodes is cut off for a minute or two and comes back, all agree again after 4 to 30 s. It didn't start like that. In the first runs it took two to eight minutes, or never happened, and each time the consensus clients and the limits of my own network were the reason. With only a few nodes there is nobody else to hear a block from. ethblood answered all the while: a second caller on the port of the Engine API had each answer within 13 ms while Lighthouse said that this port had timed out, and a listener on the line saw no call longer than 0.3 s.
 
 | What was seen | The reason | What `tools/network.py` does |
 |---|---|---|
 | Two Lighthouses are connected and never hear each other's blocks. `libp2p.log` says "too many subscriptions per request" | Around a fork Lighthouse has the topics of the old and the new one, and it takes no more than those of two forks from others. With three forks at once, a node that connects again is over that | It has at least four epochs between two forks |
-| Teku has one peer left, or none, and says goodbye with "Bad Score" to whoever comes | One large fault is enough, such as columns of blobs that a node doesn't have in time, and Teku bans it for 12 hours | It makes all others fixed peers of Teku (`/teku/v1/admin/add_peer`), which are never banned |
+| After a cut Teku says "Unable to import blocks: DATA_NOT_AVAILABLE" for minutes. Lighthouse says "system resources may be overloaded", needs minutes for 60 blocks, and calls the Engine API timed out | Each had one core at most. With 15 blobs in a block, checking the columns of all missed blocks takes more than that. After a limit of three cores, both were at the head within 13 seconds, and Teku needed 20 s for the next cut instead of 117, 480 and 482 | It gives each consensus client three cores. All of them together seldom use more than six |
+| Teku has one peer left, or none, and says goodbye with "Bad Score" to whoever comes | One large fault is enough, such as columns that a node doesn't have in time, and Teku bans it for 12 hours | It makes all others fixed peers of Teku (`/teku/v1/admin/add_peer`), which are never banned |
+| Lighthouse has no peer for more than a minute after a cut of 150 s | It lost all of them, and its search, every 30 s, finds nobody at first | It makes all others fixed peers of Lighthouse (`/lighthouse/add_peer`), which it calls by itself |
 | Lighthouses on two branches with the same height, more than 32 blocks long. They ask for a parent again and again, and give up | Lighthouse goes back 32 blocks for unknown parents. It fetches longer ranges only from nodes that are 32 slots ahead | Nothing. So no cut may last longer than about 25 slots |
 
-With `make --scores`, Lighthouse and Teku judge others as they do by themselves.
+With `make --scores` there are no fixed peers, and Lighthouse and Teku judge others as they do by themselves.

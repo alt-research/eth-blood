@@ -10,7 +10,8 @@ connected to whom. At the end it compares all nodes with the last one.
 
 Nothing happens to nodes 3 and up but cuts of the last one. The memory of each execution client is written down every ten minutes, with the
 time since it started: one that is killed again and again says nothing about how the memory grows. How long Teku took to make an old state
-again is read from its output.
+again is read from its output. A container for each node listens to its Engine API (tools/engine-calls.py), and the report has what it heard:
+how long each kind of call took at most, and how often the execution client called a block valid or something else.
 SETUP is the file trusted_setup.txt of c-kzg-4844.
 """
 import argparse
@@ -47,18 +48,20 @@ class Run:
         with open(folder + "/net.json") as f:
             net = json.load(f)
         self.kinds = [n["el"] + "/" + n["cl"] for n in net["nodes"]]
-        self.count = len(self.kinds)
+        self.count, self.begin, self.slot, self.name = len(self.kinds), net["begin"], net["slot_ms"] / 1000, "ebl-b" if net.get("second") else "ebl"
+        self.ports = 30000 if net.get("second") else 20000
         # Teku runs its validators itself.
         self.has_validators = net["nodes"][0]["cl"] != "teku" and net["nodes"][0]["validators"] not in (0, "0")
         self.senders, self.events, self.took, self.turns = {}, collections.Counter(), collections.defaultdict(list), [collections.Counter() for _ in self.kinds]
         self.back = [collections.Counter() for _ in self.kinds]
         self.slow, self.longest = [0] * self.count, [0.0] * self.count
-        self.is_over = False
-
-        self.memory = collections.defaultdict(list)
+        self.is_over, self.more = False, ["--amsterdam"] if net.get("amsterdam") else []
+        self.memory, self.proposers = collections.defaultdict(list), {}
+        # The validators of a node have numbers in a row.
+        self.whose = [i for i, n in enumerate(net["nodes"], 1) for _ in range(int(n["validators"]))]
 
     def port(self, i):
-        return 20545 + 1000 * i
+        return self.ports + 545 + 1000 * i
 
     def say(self, *words):
         print(time.strftime("%H:%M:%S"), "%6d" % (time.time() - self.begun), *words, flush=True)
@@ -75,12 +78,12 @@ class Run:
         """Who is connected to whom right now"""
         names = {}
         for i in range(1, self.count + 1):
-            it = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "ebl-%d-box" % i], capture_output=True, text=True)
+            it = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "%s-%d-box" % (self.name, i)], capture_output=True, text=True)
             names[it.stdout.strip()] = i
         out = []
         for i in range(1, self.count + 1):
             try:
-                with urllib.request.urlopen("http://127.0.0.1:%d/eth/v1/node/peers" % (20052 + 1000 * i), timeout=5) as answer:
+                with urllib.request.urlopen("http://127.0.0.1:%d/eth/v1/node/peers" % (self.ports + 52 + 1000 * i), timeout=5) as answer:
                     all = json.load(answer)["data"]
                 places = [(re.search(r"/ip4/([0-9.]+)", it.get("last_seen_p2p_address") or ""), it["state"]) for it in all]
                 seen = sorted({names.get(ip[1], ip[1]) for ip, state in places if ip and state == "connected"}, key=str)
@@ -101,7 +104,7 @@ class Run:
             if self.kinds[i - 1].endswith("/teku"):
                 # It doesn't listen to those below 0.
                 try:
-                    with urllib.request.urlopen("http://127.0.0.1:%d/teku/v1/nodes/peer_scores" % (20052 + 1000 * i), timeout=5) as answer:
+                    with urllib.request.urlopen("http://127.0.0.1:%d/teku/v1/nodes/peer_scores" % (self.ports + 52 + 1000 * i), timeout=5) as answer:
                         bad = [round(float(x["gossip_score"]), 1) for x in json.load(answer)["data"] if float(x["gossip_score"]) < 0]
                     it += ", bad points for others: %s" % bad if bad else ""
                 except (OSError, ValueError, KeyError, TypeError):
@@ -114,7 +117,7 @@ class Run:
         while not self.is_over:
             line = []
             for i in range(1, self.count + 1):
-                it = subprocess.run(["docker", "inspect", "-f", "{{.State.Pid}} {{.State.StartedAt}}", "ebl-%d-el" % i], capture_output=True, text=True)
+                it = subprocess.run(["docker", "inspect", "-f", "{{.State.Pid}} {{.State.StartedAt}}", "%s-%d-el" % (self.name, i)], capture_output=True, text=True)
                 try:
                     pid = it.stdout.split()[0]
                     with open("/proc/%s/status" % pid) as f:
@@ -136,7 +139,7 @@ class Run:
         out = []
         for i, kind in enumerate(self.kinds, 1):
             if kind.endswith("/teku"):
-                said = subprocess.run(["docker", "logs", "ebl-%d-cl" % i], capture_output=True, text=True, errors="replace")
+                said = subprocess.run(["docker", "logs", "%s-%d-cl" % (self.name, i)], capture_output=True, text=True, errors="replace")
                 out += ["node %d: %s" % (i, line[:260]) for line in (said.stdout + said.stderr).split("\n") if re.search("[Rr]egenerat|[Rr]ebuil[dt]", line)]
         return out
 
@@ -219,7 +222,7 @@ class Run:
         for i in range(1, self.count + 1):
             if i not in self.senders or self.senders[i].poll() is not None:
                 self.senders[i] = subprocess.Popen(
-                    [sys.executable, HERE + "/traffic.py", "send", "http://127.0.0.1:%d" % self.port(i), str(i * 11 - 10), self.setup, "--seconds", "900", "--pause", "0.4"],
+                    [sys.executable, HERE + "/traffic.py", "send", "http://127.0.0.1:%d" % self.port(i), str(i * 11 - 10), self.setup, "--seconds", "900", "--pause", "0.4", *self.more],
                     stdout=open("%s/sent-%d.txt" % (self.folder, i), "a"), stderr=subprocess.STDOUT)
 
     def wait(self, seconds):
@@ -227,6 +230,55 @@ class Run:
         while time.time() < end:
             self.traffic()
             time.sleep(min(5, max(0.1, end - time.time())))
+
+    def look(self):
+        """Lets a container listen to the Engine API of each node."""
+        for i in range(1, self.count + 1):
+            box = "%s-%d" % (self.name, i)
+            subprocess.run(["docker", "rm", "-f", box + "-look"], capture_output=True)
+            subprocess.run(["docker", "run", "-d", "--name", box + "-look", "--network", "container:%s-box" % box, "--cpus", "0.3", "--memory", "128m", "--log-opt",
+                            "max-size=50m", "-v", HERE + "/engine-calls.py:/calls.py:ro", "python:3.14-alpine", "python3", "/calls.py"], capture_output=True, check=True)
+
+    def heard(self, i):
+        """What the client of node i answered to its consensus client"""
+        name = "%s-%d-look" % (self.name, i)
+        subprocess.run(["docker", "stop", name], capture_output=True)
+        lines = subprocess.run(["docker", "logs", name], capture_output=True, text=True).stdout.split("\n")
+        longest, statuses, others = collections.Counter(), {}, []
+        for line in lines:
+            for method, _, most in re.findall(r"(\w+):\d+/(\d+)/(\d+)", line):
+                longest[method] = max(longest[method], int(most))
+            if re.fullmatch(r" *\d+ \w+ .*", line):
+                n, method, status = line.split(None, 2)
+                statuses[method + " " + status] = int(n)
+            elif "{" in line and "SYNCING" not in line:
+                others.append(line)
+        return longest, statuses, others
+
+    def ask_who_proposes(self):
+        """Notes for each slot which node has to propose. Consensus clients forget that once the epoch is final."""
+        while not self.is_over:
+            epoch = max(0, int((time.time() - self.begin) / self.slot / 32))
+            for i in range(1, self.count + 1):
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:%d/eth/v1/validator/duties/proposer/%d" % (self.ports + 52 + 1000 * i, epoch), timeout=5) as answer:
+                        self.proposers[epoch] = {int(it["slot"]): self.whose[int(it["validator_index"])] for it in json.load(answer)["data"]}
+                    break
+                except (OSError, ValueError, KeyError):
+                    pass
+            time.sleep(10)
+
+    def missed(self):
+        """For each node: how many slots its validators had, and how many of those have no block in the chain of the last node"""
+        slots, there, last = collections.Counter(), collections.Counter(), self.head(self.count)[0]
+        port = self.port(self.count)
+        of = {round((int(ask(port, "eth_getBlockByNumber", hex(n), False)["timestamp"], 16) - self.begin) / self.slot) for n in range(1, last + 1)}
+        for epoch in self.proposers.values():
+            for slot, node in epoch.items():
+                if 0 < slot <= max(of):
+                    slots[node] += 1
+                    there[node] += slot in of
+        return {i: (slots[i], slots[i] - there[i]) for i in sorted(slots)}
 
     # What happens to them
 
@@ -305,6 +357,15 @@ class Run:
                 i + 1, self.kinds[i], sum(turns.values()), dict(sorted(turns.items())), dict(sorted(self.back[i].items())), self.longest[i], self.slow[i]))
         for i, all in sorted(self.memory.items()):
             self.say("node %d (%s): memory in MB, by minutes since it started: %s" % (i, self.kinds[i - 1], ", ".join("%d: %d" % (up / 60, own) for _, up, own in all)))
+        try:
+            self.say("slots without a block: " + ", ".join("node %d: %d of %d" % (i, gone, all) for i, (all, gone) in self.missed().items()))
+        except (OSError, TypeError, ValueError, KeyError) as why:
+            self.say("slots without a block: not known (%s)" % why)
+        for i in range(1, self.count + 1):
+            longest, statuses, others = self.heard(i)
+            self.say("node %d (%s) said %s; longest calls in ms %s" % (i, self.kinds[i - 1], statuses, dict(longest)))
+            for line in others[:40]:
+                self.say("    " + line[:300])
         found = self.rebuilt()
         self.say("Teku made old states again %d times" % len(found))
         for line in found[:30]:
@@ -323,7 +384,9 @@ def main():
     run = Run(a.folder, a.setup, a.seconds, a.seed, a.minutes_apart, a.only_cuts)
     for i in range(1, run.count + 1):
         threading.Thread(target=run.watch, args=(i,), daemon=True).start()
-    threading.Thread(target=run.weigh, daemon=True).start()
+    for what in (run.weigh, run.ask_who_proposes):
+        threading.Thread(target=what, daemon=True).start()
+    run.look()
     is_good = True
     try:
         run.play()

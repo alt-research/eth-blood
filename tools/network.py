@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A small private network of real consensus clients, each with ethblood or another execution client behind it.
 
-    tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM] [--rattle PROGRAM] [--amsterdam EPOCH]
+    tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM] [--rattle PROGRAM] [--amsterdam EPOCH] [--gas-limit 60000000]
     tools/network.py start FOLDER [NUMBER...]        # all of a node, or of all nodes
     tools/network.py stop | kill | go FOLDER NUMBER PART      # PART is el, cl or vc
     tools/network.py wipe FOLDER NUMBER PART          # stops it and deletes its data
@@ -11,7 +11,9 @@
     tools/network.py remove FOLDER
 
 A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96, or with 0 for a node that only follows. The
-execution client is ethblood, geth or rattle (eth-rattle's client). The network begins 45 s after `make`, with Osaka and Fulu from its
+execution client is ethblood, geth or rattle (eth-rattle's client). Behind that can come how it gets to the head, `blocks` or `snap`, and how
+many KB in a second it gets from other nodes at most: ethblood/lighthouse/0/snap/20. Others don't know the address of such a slow node, so it
+connects to them, through a relay in its own box. The network begins 45 s after `make`, with Osaka and Fulu from its
 first block, and two changes of the number of blobs in epochs 1 and 6. With --amsterdam, Amsterdam and Gloas come in that epoch, and the
 two changes are there from the first block. The genesis and the keys come from ethpandaops' tools, and the settings of the clients from
 their ethereum-package.
@@ -72,6 +74,40 @@ async def main():
 asyncio.run(main())
 """
 
+# In the box of a slow node: port 30400 + N there is node N, and all of them together bring only so many bytes in a second.
+SLOW = """
+import asyncio, sys, time
+rate, places = 1000 * int(sys.argv[1]), sys.argv[2:]
+free = time.monotonic()
+async def pipe(r, w, is_slow):
+    global free
+    try:
+        while data := await r.read(4096):
+            if is_slow:
+                free = max(free, time.monotonic()) + len(data) / rate
+                await asyncio.sleep(free - time.monotonic())
+            w.write(data)
+            await w.drain()
+    except OSError:
+        pass
+    finally:
+        w.close()
+def to(ip):
+    async def serve(r, w):
+        try:
+            r2, w2 = await asyncio.open_connection(ip, 30303)
+        except OSError:
+            return w.close()
+        await asyncio.gather(pipe(r, w2, False), pipe(r2, w, True))
+    return serve
+async def main():
+    for place in places:
+        n, ip = place.split("=")
+        await asyncio.start_server(to(ip), "127.0.0.1", 30400 + int(n))
+    await asyncio.Event().wait()
+asyncio.run(main())
+"""
+
 
 def run(*args, quiet=False, check=True):
     done = subprocess.run(args, capture_output=True, text=True)
@@ -105,18 +141,18 @@ def rich_addresses():
     return ["0x" + keccak(b"".join(x.to_bytes(32, "big") for x in times(k)))[12:].hex() for k in range(1, RICH + 1)]
 
 
-def enode(i, ip):
+def enode(i, ip, port=30303):
     """The name of node i's execution client. The key behind it is just the number 0xEB00 + i."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from drive import times
 
-    return "enode://%s@%s:30303" % (b"".join(x.to_bytes(32, "big") for x in times(0xEB00 + i)).hex(), ip)
+    return "enode://%s@%s:%d" % (b"".join(x.to_bytes(32, "big") for x in times(0xEB00 + i)).hex(), ip, port)
 
 
-def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second):
+def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas_limit):
     os.makedirs(folder + "/config")
     os.makedirs(folder + "/genesis")
-    parts = [dict(zip(("el", "cl", "validators"), n.split("/"))) for n in nodes]
+    parts = [{"way": "", "slow": 0, **dict(zip(("el", "cl", "validators", "way", "slow"), n.split("/")))} for n in nodes]
     count = sum(int(p["validators"]) for p in parts)
     begin = int(time.time()) + 45
     values = {
@@ -126,7 +162,7 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second):
         "NUMBER_OF_VALIDATORS": count,
         "GENESIS_TIMESTAMP": begin,
         "GENESIS_DELAY": 0,
-        "GENESIS_GASLIMIT": 60_000_000,
+        "GENESIS_GASLIMIT": gas_limit,
         # So that withdrawals happen: what is above 32 ETH goes out
         "WITHDRAWAL_TYPE": "0x01",
         "WITHDRAWAL_ADDRESS": "0x8943545177806ED17B9F23F0a21ee5948eCaa776",
@@ -150,7 +186,7 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second):
         # Docker would make a folder that isn't there as root.
         for part in ("el", "cl", "vc") + (() if int(p["validators"]) else ("keys",)):
             os.makedirs("%s/%d/%s" % (folder, i, part))
-        p["validators"] = int(p["validators"])
+        p["validators"], p["slow"] = int(p["validators"]), int(p["slow"])
         if p["validators"]:
             docker("run", "--rm", "--name", name_of(second) + "-keys", "--network", "none", "--user", me(), "-v", mount(str(i), "/out"), "--entrypoint",
                    "/app/eth2-val-tools", IMAGES["keys"], "keystores", "--insecure", "--prysm-pass", "x", "--out-loc", "/out/keys",
@@ -162,7 +198,7 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second):
         if any(p["el"] == name for p in parts):
             shutil.copy(program, folder + "/" + name)
     with open(folder + "/net.json", "w") as f:
-        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores, "second": second}, f)
+        json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores, "second": second, "amsterdam": amsterdam, "gas_limit": gas_limit}, f)
     docker("network", "create", name_of(second) + "-net")
     print("begins in %d s" % (begin - time.time()))
 
@@ -170,7 +206,7 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second):
 class Network:
     def __init__(self, folder):
         self.folder = os.path.abspath(folder)
-        self.scores = self.second = False
+        self.scores, self.second, self.gas_limit = False, False, 60_000_000
         self.__dict__.update(json.load(open(folder + "/net.json")))
         self.name = name_of(self.second)
         self.net = self.name + "-net"
@@ -213,35 +249,39 @@ class Network:
         return out
 
     def befriend(self):
-        """Makes all others fixed peers of each Teku. Any other peer is banned for 12 hours for one large fault, such as columns that it
-        didn't have in time, and then Teku may be left with one peer, or with none."""
-        for i in [i for i, node in enumerate(self.nodes, 1) if node["cl"] == "teku"]:
+        """Makes all others fixed peers of each Lighthouse and Teku. Lighthouse connects to those again by itself. Any others it only finds with
+        a search every 30 s, which for a minute or two finds nobody after a longer cut. Teku bans any other peer for 12 hours for one large
+        fault, such as columns that it didn't have in time, and then may be left with one peer, or with none."""
+        for i, node in enumerate(self.nodes, 1):
             for k in range(1, len(self.nodes) + 1):
-                for _ in range(60 if k != i else 0):
+                if k == i or node["cl"] not in ("teku", "lighthouse"):
+                    continue
+                for _ in range(60):
                     try:
-                        name = fetch("http://127.0.0.1:%d/eth/v1/node/identity" % self.port(k, 52))["data"]["peer_id"]
-                        place = json.dumps("/ip4/%s/tcp/9000/p2p/%s" % (self.ip(k), name)).encode()
-                        q = urllib.request.Request("http://127.0.0.1:%d/teku/v1/admin/add_peer" % self.port(i, 52), place, {"Content-Type": "application/json"})
+                        it = fetch("http://127.0.0.1:%d/eth/v1/node/identity" % self.port(k, 52))["data"]
+                        path, what = ("teku/v1/admin", "/ip4/%s/tcp/9000/p2p/%s" % (self.ip(k), it["peer_id"])) if node["cl"] == "teku" else ("lighthouse", {"enr": it["enr"]})
+                        q = urllib.request.Request("http://127.0.0.1:%d/%s/add_peer" % (self.port(i, 52), path), json.dumps(what).encode(), {"Content-Type": "application/json"})
                         urllib.request.urlopen(q, timeout=5).close()
                         break
                     except (OSError, ValueError):
                         time.sleep(0.5)
                 else:
-                    if k != i:
-                        print("node %d isn't a fixed peer of Teku in node %d" % (k, i))
+                    print("node %d isn't a fixed peer of node %d" % (k, i))
 
     def command(self, i, part):
         node, fee = self.nodes[i - 1], "0x" + "%040x" % (0xEB00 + i)
         kind = node["el"] if part == "el" else node["cl"]
         if part == "el":
-            others = [] if self.alone else [enode(k, self.ip(k)) for k in range(1, len(self.nodes) + 1) if k != i]
+            others = [] if self.alone else [k for k in range(1, len(self.nodes) + 1) if k != i and not self.nodes[k - 1].get("slow")]
+            others = [enode(k, "127.0.0.1", 30400 + k) if node.get("slow") else enode(k, self.ip(k)) for k in others]
+            way = node.get("way") or "blocks"
         if kind == "ethblood":
             os.makedirs("%s/%d/el/data" % (self.folder, i), exist_ok=True)
             with open("%s/%d/el/data/node.key" % (self.folder, i), "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
                 f.write("%064x" % (0xEB00 + i))
             return kind, [
                 "/net/ethblood", "--genesis", "/net/genesis/metadata/genesis.json", "--folder", "/own/data", "--jwt-secret", "/net/jwt.hex",
-                "--discovery", "off", "--listen", "0.0.0.0:30303", "--public", self.ip(i),
+                "--discovery", "off", "--listen", "0.0.0.0:30303", "--public", self.ip(i), "--sync", way, "--gas-limit", str(self.gas_limit),
             ] + (["--peers", ",".join(others)] if others else [])
         if kind == "rattle":
             os.makedirs("%s/%d/el/data" % (self.folder, i), exist_ok=True)
@@ -249,15 +289,15 @@ class Network:
                 f.write("%064x" % (0xEB00 + i))
             return kind, [
                 "/net/rattle", "--genesis", "/net/genesis/metadata/genesis.json", "--data", "/own/data", "--jwt", "/net/jwt.hex",
-                "--engine", "127.0.0.1:8551", "--rpc", "127.0.0.1:8545", "--sync", "full", "--listen", "0.0.0.0:30303", "--public", self.ip(i),
+                "--engine", "127.0.0.1:8551", "--rpc", "127.0.0.1:8545", "--sync", "snap" if way == "snap" else "full", "--listen", "0.0.0.0:30303", "--public", self.ip(i),
             ] + (["--peers", ",".join(others)] if others else [])
         if kind == "geth":
             with open("%s/%d/el/geth.toml" % (self.folder, i), "w") as f:
                 f.write("[Node.P2P]\nStaticNodes = %s\n" % json.dumps(others))
             return kind, [
-                "--override.genesis=/net/genesis/metadata/genesis.json", "--datadir=/own/data", "--syncmode=full", "--gcmode=archive", "--http",
+                "--override.genesis=/net/genesis/metadata/genesis.json", "--datadir=/own/data", "--syncmode=" + ("snap" if way == "snap" else "full"), "--gcmode=" + ("full" if way == "snap" else "archive"), "--http",
                 "--http.api=admin,net,eth,web3,debug,txpool", "--authrpc.jwtsecret=/net/jwt.hex", "--nodiscover", "--config=/own/geth.toml",
-                "--nodekeyhex=%064x" % (0xEB00 + i), "--maxpeers=%d" % (0 if self.alone else 25), "--bootnodes=", "--miner.gasprice=1", "--rpc.allow-unprotected-txs", "--nat=none",
+                "--nodekeyhex=%064x" % (0xEB00 + i), "--maxpeers=%d" % (0 if self.alone else 25), "--bootnodes=", "--miner.gasprice=1", "--miner.gaslimit=%d" % self.gas_limit, "--rpc.allow-unprotected-txs", "--nat=none",
             ]
         if kind == "lighthouse" and part == "cl":
             ip, enrs = self.ip(i), self.enrs(i)
@@ -275,7 +315,7 @@ class Network:
         if kind == "lighthouse":
             return kind, [
                 "lighthouse", "vc", "--debug-level=info", "--testnet-dir=/net/genesis/metadata", "--validators-dir=/keys/keys",
-                "--secrets-dir=/keys/secrets", "--init-slashing-protection", "--beacon-nodes=http://127.0.0.1:5052", "--suggested-fee-recipient=" + fee,
+                "--secrets-dir=/keys/secrets", "--init-slashing-protection", "--gas-limit=%d" % self.gas_limit, "--beacon-nodes=http://127.0.0.1:5052", "--suggested-fee-recipient=" + fee,
             ]
         if kind == "teku" and part == "cl":
             ip, enrs = self.ip(i), self.enrs(i)
@@ -313,15 +353,20 @@ class Network:
         name = "%s-%d-%s" % (self.name, i, part)
         if part == "vc" and not self.nodes[i - 1]["validators"]:
             return
+        slow = self.nodes[i - 1].get("slow")
+        if part == "el" and slow and "30400" not in docker("top", "%s-%d-box" % (self.name, i), "-eo", "pid,args"):
+            places = ["%d=%s" % (k, self.ip(k)) for k in range(1, len(self.nodes) + 1) if k != i and not self.nodes[k - 1].get("slow")]
+            docker("exec", "-d", "%s-%d-box" % (self.name, i), "python3", "-c", SLOW, str(slow), *places)
         if docker("ps", "-aq", "-f", "name=^%s$" % name):
             docker("start", name)
             return
         kind, command = self.command(i, part)
         if command is None:
             return
-        # About 10 cores together
+        # Seldom more than 6 cores together. A consensus client needs three to check the columns of blobs of the blocks that it has missed.
+        # With one, Teku fell further behind after a cut and said DATA_NOT_AVAILABLE for minutes, and Lighthouse needed minutes for 60 blocks.
         cores = "%.1f" % min(2, 4.5 / len(self.nodes))
-        limits = {"el": (cores, "6g"), "cl": (cores, "4g"), "vc": ("0.5", "1g")}[part]
+        limits = {"el": (cores, "6g"), "cl": ("3", "4g"), "vc": ("0.5", "1g")}[part]
         docker("run", "-d", "--name", name, "--network", "container:%s-%d-box" % (self.name, i), "--user", me(), "--cpus", limits[0], "--memory", limits[1],
                "-e", "HOME=/own", "-e", "JAVA_OPTS=-Xmx2g", "-v", self.folder + ":/net:ro", "-v", "%s/%d/%s:/own" % (self.folder, i, part),
                "-v", "%s/%d/keys:/keys" % (self.folder, i), "--log-opt", "max-size=50m", IMAGES[kind], *command)
@@ -367,13 +412,14 @@ def main():
     p.add_argument("--ethblood", default="ethblood")
     p.add_argument("--rattle", default="rattle")
     p.add_argument("--amsterdam", type=int, default=0, metavar="EPOCH")
+    p.add_argument("--gas-limit", type=int, default=60_000_000)
     p.add_argument("--alone", action="store_true", help="the execution clients don't know each other")
-    p.add_argument("--scores", action="store_true", help="Lighthouse and Teku ban others for what they find wrong with them, as they do by themselves")
+    p.add_argument("--scores", action="store_true", help="Lighthouse and Teku have no fixed peers and ban others for what they find wrong with them, as they do by themselves")
     p.add_argument("--second", action="store_true", help="another name and ports 3N545, 3N551 and 3N052, so that it can run beside a first one")
     a = p.parse_args()
     folder = os.path.abspath(a.folder)
     if a.what == "make":
-        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.second)
+        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.second, a.gas_limit)
     net = Network(folder)
     if a.what == "start":
         for i in range(1, len(net.nodes) + 1):
