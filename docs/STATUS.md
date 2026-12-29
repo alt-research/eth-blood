@@ -121,8 +121,8 @@ Lighthouse, Teku and Lodestar drive ethblood on private networks that begin with
 | The public port with 24 callers who never stop asking for what costs most, one block right after the other (`tools/crowd.py`), on a server | `newPayload` took 64 and 65 ms at the median beside them and 111 ms at most, against 62 and 63 ms without them, in two runs of 50 blocks each on 32 cores where nothing else ran. Memory got to 1.65 GB, with the settings for glibc's heaps that the client makes itself: 16 of them with 16 cores or more, and about 1 GB with 4 (measured with glibc 2.39; with another C library nothing is set, and nobody has measured it). Somebody else's block number took 1 ms at the median and 32 ms at most. Two proofs of old states are made at once and four wait; the others are told to ask again. Before, it was 646 ms, 8.1 s and 5.4 GB |
 | `eth_createAccessList`, `eth_simulateV1`, the traces, and calls and estimates with changes, against Geth 1.17.12 on random blocks (`tools/beside-geth.py`) | With the rules of Osaka and Amsterdam, 57,258 answers for 520 blocks: 57,231 the same, 25 errors in other words, 2 different, both on purpose. After the last changes again 39,637 for 360 blocks: 39,621 the same, 16 in other words, 0 different ([RPC.md](RPC.md#traces-access-lists-and-simulated-blocks)) |
 | Official tests of states and blocks, Osaka to Amsterdam, with every message watched as for a trace | 76,503 passed, 0 failed, 0 skipped, on the EVM alone and through the import. With a fault put into the watcher on purpose, 2,545 failed |
-| The real program over its two ports (`tools/drive.py`), on macOS and Linux, also with 2 and 4 cores | 150 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, 5 kills with SIGKILL, and a state that has lost its last blocks |
-| Tests of the packages `rpc`, `rpc_server`, `live`, `chain`, `store`, `peers`, `blob_proofs` and `evm` | 312 passed, 0 failed |
+| The real program over its two ports (`tools/drive.py`), on macOS and Linux, also with 2 and 4 cores | 154 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, 5 kills with SIGKILL, and a state that has lost its last blocks |
+| Tests of the packages `rpc`, `rpc_server`, `live`, `chain`, `store`, `peers`, `blob_proofs` and `evm` | 340 passed, 0 failed |
 | ethblood behind Lighthouse 9.0.0 with all validators, alone on its network | It built every block. After SIGKILL it went on, and the chain was finalized |
 | Three nodes on one network, with transactions to each: ethblood behind Lighthouse, ethblood behind Teku 26.12.1, and Geth 1.17.12 behind Lighthouse | 271 blocks, of which the two ethblood have built 131, with 5,386 transactions of all five types, 854 blobs and 7,118 logs. Blocks, headers and receipts as JSON and as bytes, logs, 549 transactions, 260 proofs, balances and codes, 15 calls and estimates: no difference between either ethblood and Geth |
 | Four nodes for 92 minutes, with 30 kills, cuts and nodes that begin with nothing ([RPC.md](RPC.md#kills-cuts-and-memory-over-90-minutes)) | 735 blocks with 37,802 transactions. No difference between Geth and any of the three ethblood, which left a branch for another one 24 times. All agreed within half a minute after most events. The slow ones had their reasons in the consensus clients and in the machine, and once Lighthouse needed 18 minutes to check all blobs again, which ended the run |
@@ -148,7 +148,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 ### Not tested
 
 - Prysm and Nimbus
-- Slots of 12 s, more than four nodes, and more than about 890 blocks at a stretch
+- Slots of 12 s, more than four nodes, and more than about 1,300 blocks at a stretch
 - A large state
 
 ## Runner of the official tests
