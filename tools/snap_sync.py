@@ -343,6 +343,7 @@ def run(folder, program, source, kills, pace, client=None):
             took = round((it.done or time.time()) - begun, 1)
             check("%s: whole after %s seconds and %d blocks" % (what, took, it.blocks), it.done is not None, (it.statuses[-5:], tail(it.node)))
             check("%s: never said that a block is invalid" % what, all_are(it.statuses, ("SYNCING", "ACCEPTED", "VALID")), it.statuses)
+            check("%s: all blocks after that were valid at once" % what, not it.lost, it.lost)
             if it.done:
                 log = open(it.node.folder + "/log.txt").read()
                 lists = [int(it) for it in re.findall(r"the changes of (\d+) blocks put in", log)]
@@ -372,7 +373,7 @@ class Learner:
         os.mkdir(folder)
         self.finalized, self.named = finalized, []
         self.node = Node(program, folder, "--peers", ",".join(names), "--sync", SYNC)
-        self.kills, self.killed, self.statuses, self.done, self.blocks = kills, 0, [], None, 0
+        self.kills, self.killed, self.statuses, self.done, self.blocks, self.lost = kills, 0, [], None, 0, []
         self.dice = random.Random(folder)
         self.next_kill = self.later()
 
@@ -381,9 +382,7 @@ class Learner:
         return time.time() + self.dice.choice([0.2, 2, 6, 15]) * self.dice.uniform(0.3, 1.5)
 
     def hear(self, built, finalized):
-        """A new block. Some more have to be valid after the first valid one."""
-        if self.statuses[-10:] == [("VALID", "VALID")] * 10:
-            return
+        """A new block. One that is done hears of them too until all are, since Geth has only the last 128 states to compare with."""
         try:
             finalized = self.finalized or finalized
             self.named.append(finalized)
@@ -393,6 +392,8 @@ class Learner:
             raise AssertionError((str(e), tail(self.node)))
         if self.statuses[-1] == ("VALID", "VALID"):
             self.done = self.done or time.time()
+        elif self.done:
+            self.lost.append(head)
         elif self.killed < self.kills and time.time() > self.next_kill:
             self.node.kill()
             self.killed += 1
@@ -421,9 +422,12 @@ def compare(it, geth):
         same += all(b[k] == v for k, v in a.items() if k in b) if isinstance(a, dict) else a == b
     check("the same answers as Geth to %d questions" % count, same == count, (same, count))
     if it.finalized:
-        # Only its header is here, but that is enough to accept it.
+        # At first only its header is here, which is enough to accept it. It comes with the old blocks, so it may be here by now.
         answer = node.public.full("eth_getBlockByNumber", "finalized", False)
-        check("it knows of the finalized block far back, and doesn't have it", answer.get("error", {}).get("code") == 4444, answer)
+        if "error" in answer:
+            check("it knows of the finalized block far back, and doesn't have it yet", answer["error"]["code"] == 4444, answer)
+        else:
+            check("the finalized block far back has come with the old ones", answer["result"]["hash"] == it.finalized, answer)
     else:
         finalized = node.public("eth_getBlockByNumber", "finalized", False)
         right = finalized["hash"] == geth.public("eth_getBlockByNumber", finalized["number"], False)["hash"]
