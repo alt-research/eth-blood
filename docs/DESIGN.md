@@ -85,7 +85,7 @@ The idea that the EVM asks its caller, with codes apart from accounts and found 
 
 While a block runs, other tasks run its transactions ahead, each in a world of its own (`Machine.run_apart`). The block goes through its transactions in order as before. It takes what a transaction has left if everything that it depended on is still the same (`World.agrees`), and else runs it again. So whatever runs ahead only has to be fast. It never has to be right, and the order of the tasks can't change what comes out. If two results could be told apart, the block has compared too little.
 
-A task tells the others what its transaction has written (`pkg/chain/guesses.blood`). Those after it start with the last such value, as a guess, and run again if it changes, up to 8 times. That way a transaction that depends on another one can still be ready when the block comes to it. If a guess was wrong, `World.agrees` finds that out like everything else, and what has only been guessed is never kept as if it were from the state (`World.learn`).
+A task tells the others what its transaction has written (`pkg/chain/guesses.blood`). Those after it start with the last such value, as a guess, and run again if it changes, up to 8 times. That way a transaction that depends on another one can still be ready when the block comes to it. If a guess was wrong, `World.agrees` finds that out like everything else, and what has only been guessed is never kept as if it were from the state: if the block doesn't have such an account or slot itself, it says no.
 
 Most transactions change balances that others change too: the miner's, or that of a contract that many send to. So a balance only has to be the same if something has looked at it. If not, it has to be enough for all that was spent, and what was added or taken away is added to the balance that is there then.
 
@@ -125,7 +125,19 @@ A run ahead has a price beside the transaction's own work: somebody writes down 
 - **One task runs the transactions of a sender, one after the other** (`run_line`). They almost always depend on each other, at least by the nonce. The second one may begin only when the first one has run, ahead or in the block. Those with 500,000 gas or more don't wait: they may take long, and often only their nonces depend on each other, which others guess at once. If a whole block has one sender and none with much gas, there is nothing to win, and nothing runs ahead
 - **Small blocks get fewer helpers** (`worth`): one for each 2^20 of gas, but no more than there are senders, and one more for each 64 transactions that only move ether
 - **Only news that may matter wakes somebody.** If nobody has begun a transaction that comes later, a changed guess makes nothing old (`Signals.furthest`)
-- **What a lock guards is small.** Blood moves all of it out of its place and back at every look ([BLOOD.md](BLOOD.md)), and tasks without work look at all places. What a transaction has left takes 800 bytes, so it lies in a list of one behind the lock.
+- **What a lock guards is small.** Blood moves all of it out of its place and back at every look ([BLOOD.md](BLOOD.md)), and tasks without work look at all places. What a transaction has left takes some hundred bytes, so it lies in a list of one behind the lock.
+- **Some begin with the largest.** A third of the helpers take the transactions with the highest gas limits first (`large_ones`), since the block waits longest for one of those that has only just begun when its turn comes. Another third looks at the simple ones first. The last helper begins with what every block reads after its transactions: the two queues, and the accounts that get withdrawals.
+
+### What a run ahead leaves
+
+The block has to compare and take what others have made, and that is only worth it if it is cheaper than running the transaction itself, which takes 14 µs for a transfer of a token. All that others have written lies in the caches of their cores, so each piece that the block looks at costs it as much as many steps of a contract. So:
+
+- **A run leaves two lists** (`evm.Left`), one of accounts and one of slots, each entry with the value before, the value after and what the transaction depends on. `World.agrees` goes through them once and notes where the block has each of them, and `World.take` goes through them once more with these notes. Before, a run left its whole world with its maps, and the block searched them.
+- **It leaves its receipt almost done**: the bloom filter and the bytes of its logs (`Note`). Only the gas so far is missing.
+- **The block frees nothing** (`Helpers.put_away`, `free`). It took as long to give back the many small pieces as to take over what is in them. Now a task does that beside the end of the block.
+- **A helper keeps the memory of its world** for the next transaction. All its parts begin anew (`World.anew`), only the room for the lists and maps stays.
+- **There are as many heaps as cores**, up to 16 (`pkg/heap`), since the helpers wait for each other at the locks of glibc's heaps.
+- **The block waits for a run whose guesses hold** (`Asked.still_holds`). When the block comes to a transaction that is still running, the run compares its guesses with what the block has now. If they are right, the block waits until its end, however much time it has lost so far, since beginning again would take longer.
 
 None of this decides what is right. That is still only `World.agrees`.
 
@@ -205,7 +217,11 @@ The idea to let a transaction read what the last one before it has written, and 
 
 A trie in memory is a list of nodes that name each other by their places in the list. A node that isn't known has only its hash. `get`, `set` and `remove` fail with `Missing` when they come to one, before they have changed anything; the caller fetches the node, `reveal` checks its hash (`reveal_known` doesn't, for nodes that were found by it), and the call is made again. So the trie knows nothing of disks, and the same code will serve witnesses, where nodes are found by their hashes.
 
-On several cores, each trie of slots is the work of one task, the largest first, and then each of the 16 parts of the trie of accounts (`Changes.apply_with_tasks`). The store keeps these parts in memory from block to block. A root that comes out this way only counts if it is the one in the header. If not, or if a node is missing, the changes go through the code for one task, which finds out whether the block or the database is at fault.
+On several cores, each trie of slots is the work of one task, the largest first, and then each of the 16 parts of the trie of accounts (`Changes.apply_with_tasks`). The store keeps these parts in memory from block to block.
+
+Helpers without work make the next tries of slots before the block is done (`pkg/chain/drafts.blood`), out of what most transactions will have written by their guesses. A draft counts only for the very same changes of the very same trie, which `Changes.apply_with_tasks` compares, so it is always right or of no use. If a transaction changes after that, somebody makes the draft anew, for at most 12 plans in a block.
+
+A root that comes out this way only counts if it is the one in the header. If not, or if a node is missing, the changes go through the code for one task, which finds out whether the block or the database is at fault.
 
 A leaf has its whole key and an extension a key that leads through it, not only their own part of the way. So neither changes when nodes above them come and go. `seal` computes the hashes of what has changed, and lists the nodes that the database has to write or delete.
 
