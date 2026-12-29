@@ -78,10 +78,10 @@ step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for
 step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka" "$fixtures/blockchain_tests_engine/for_amsterdam/amsterdam" \
     "$fixtures"/blockchain_tests_engine/for_*amsterdam*15k
 step disk-reads python3 -I tools/disk-reads.py "$out/bigstate" --folder "$out"
-chains() { python3 -I tools/random-chains.py "$@" --kills 4 --damage 5 --at-once "$(((threads + 1) / 2))" --folder "$out/chains"; }
-rm -rf "$out/chains"
+chains() { rm -rf "$out/chains"; python3 -I tools/random-chains.py "$@" --kills 4 --damage 5 --at-once "$(((threads + 1) / 2))" --folder "$out/chains"; }
 step chains chains play "$out/ethblood" "$SEED" tools/chains/*.json.xz
 [ -z "${RATTLE:-}" ] || step new-chains chains run "$out/ethblood" "$RATTLE" "$SEED" 4 --beside "$RATTLE"
+[ -z "${RATTLE:-}" ] || step new-chains-amsterdam chains run "$out/ethblood" "$RATTLE" "$SEED" 4 --amsterdam --beside "$RATTLE"
 [ -z "$mainnet" ] || step mainnet "$out/ethtest" --part "$PART" --threads "$threads" "$mainnet"
 wait $checking || failed="$failed check"
 [ -z "$failed" ] || { echo "wrong:$failed"; exit 1; }

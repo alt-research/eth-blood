@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Transactions of every type for a test network, and a comparison of what two clients make of them.
 
-    tools/traffic.py send URL FIRST_KEY SETUP [--seconds 60] [--pause 0.5]
+    tools/traffic.py send URL FIRST_KEY SETUP [--seconds 60] [--pause 0.5] [--amsterdam]
     tools/traffic.py compare URL URL [--from NUMBER] [--to NUMBER] [--states 100]
 
 `send` signs with the private keys FIRST_KEY to FIRST_KEY + 9, which `tools/network.py` gives money, and says at the end what became of
 each transaction. Use other keys for each client. SETUP is the file trusted_setup.txt of c-kzg-4844: the blobs have true commitments and
-proofs. `compare` asks both for each block with its transactions, receipts, logs and bytes, for accounts, proofs and calls, and for traces of
+proofs. With `--amsterdam`, one of three transactions does what is new in that fork, once the chain has come to it: contracts as long as
+the gas of a block allows, up to 65,536 bytes, many new slots, more than 2^24 gas, the new opcodes, requests of builders, and creations
+that fail. All others get more gas then, since new accounts and slots cost much more. `compare` asks both for each block with its transactions, receipts, logs and bytes, for accounts, proofs and calls, and for traces of
 the last blocks.
 """
 import argparse
@@ -120,8 +122,9 @@ CODES = {
     "STOP": 0x00, "ADD": 0x01, "SUB": 0x03, "CLZ": 0x1E, "KECCAK256": 0x20, "ADDRESS": 0x30, "BALANCE": 0x31, "ORIGIN": 0x32, "CALLER": 0x33,
     "CALLVALUE": 0x34, "CALLDATALOAD": 0x35, "CALLDATASIZE": 0x36, "CALLDATACOPY": 0x37, "CODESIZE": 0x38, "CODECOPY": 0x39, "GASPRICE": 0x3A,
     "RETURNDATASIZE": 0x3D, "RETURNDATACOPY": 0x3E, "EXTCODEHASH": 0x3F, "BLOCKHASH": 0x40, "COINBASE": 0x41, "TIMESTAMP": 0x42, "NUMBER": 0x43,
-    "PREVRANDAO": 0x44, "GASLIMIT": 0x45, "CHAINID": 0x46, "SELFBALANCE": 0x47, "BASEFEE": 0x48, "BLOBHASH": 0x49, "BLOBBASEFEE": 0x4A, "POP": 0x50,
-    "MSTORE": 0x52, "SLOAD": 0x54, "SSTORE": 0x55, "PC": 0x58, "GAS": 0x5A, "TLOAD": 0x5C, "TSTORE": 0x5D, "DUP1": 0x80, "DUP6": 0x85, "LOG0": 0xA0,
+    "PREVRANDAO": 0x44, "GASLIMIT": 0x45, "CHAINID": 0x46, "SELFBALANCE": 0x47, "BASEFEE": 0x48, "BLOBHASH": 0x49, "BLOBBASEFEE": 0x4A, "SLOTNUM": 0x4B,
+    "POP": 0x50, "MSTORE": 0x52, "SLOAD": 0x54, "SSTORE": 0x55, "JUMPI": 0x57, "PC": 0x58, "GAS": 0x5A, "JUMPDEST": 0x5B, "TLOAD": 0x5C,
+    "TSTORE": 0x5D, "DUP1": 0x80, "DUP3": 0x82, "DUP6": 0x85, "SWAP1": 0x90, "DUPN": 0xE6, "SWAPN": 0xE7, "EXCHANGE": 0xE8, "LOG0": 0xA0,
     "LOG1": 0xA1, "LOG2": 0xA2, "LOG3": 0xA3, "LOG4": 0xA4, "CALL": 0xF1, "RETURN": 0xF3, "CREATE2": 0xF5, "REVERT": 0xFD, "SELFDESTRUCT": 0xFF,
 }
 
@@ -143,6 +146,8 @@ def code(text):
 
 def with_start(run):
     """What makes a contract with this code"""
+    if len(run) > 0xFFFF:
+        return b"\x62" + len(run).to_bytes(3, "big") + b"\x80\x60\x0b\x5f\x39\x5f\xf3" + run
     return b"\x61" + len(run).to_bytes(2, "big") + b"\x80\x60\x0a\x5f\x39\x5f\xf3" + run
 
 
@@ -167,9 +172,17 @@ MAKES = code("CALLDATASIZE 0 0 CALLDATACOPY NUMBER CALLDATASIZE 0 CALLVALUE CREA
 # Is gone after the transaction that made it
 GOES = code("CALLER SELFDESTRUCT")
 
+# What is new in Amsterdam: DUPN and SWAPN with the 17th word, and EXCHANGE of the 9th and the 16th. A byte behind each says which.
+NEWS = code(" ".join(map(str, range(1, 17))) + " SLOTNUM DUPN 17 SWAPN 17 EXCHANGE 17" + " SWAP1 POP" * 17 + " 0 SSTORE SLOTNUM 1 SSTORE STOP")
+NEWS = NEWS.replace(b"\xe6\x60\x11", b"\xe6\x80").replace(b"\xe7\x60\x11", b"\xe7\x80").replace(b"\xe8\x60\x11", b"\xe8\x00")
+# Fills as many slots as the second word of the input says, from the first word on
+FILLS = code("w0 w1 JUMPDEST DUP1 DUP3 ADD NUMBER 1 ADD SWAP1 SSTORE 1 SWAP1 SUB DUP1 5 JUMPI STOP")
+
 DEPOSIT = bytes.fromhex("00000000219ab540356cbb839cbe05303d7705fa")
 LEAVE = bytes.fromhex("00000961ef480eb55e80d19ad83579a64c007002")
 MERGE = bytes.fromhex("0000bbddc7ce488642fb579f8b00f3a590007251")
+BUILDER = bytes.fromhex("0000bff46984e3725691fa540a8c7589300d8282")
+BUILDER_LEAVES = bytes.fromhex("000064d678505ad48f8ccb093bc65613800e8282")
 
 
 def word(n):
@@ -221,13 +234,17 @@ def signed(kind, account, to, value=0, data=b"", gas=100_000, tip=GWEI, fee=100 
     return bytes([kind]) + rlp(body)
 
 
-def send(url, first, setup, seconds, pause):
+def send(url, first, setup, seconds, pause, may_be_new):
     accounts = [Account(url, first + i) for i in range(4)]
     blobs_of = Account(url, first + 4)
     blobs = [make_blob(setup) for _ in range(6)]
     sent, refused = {}, collections.Counter()
+    # Since Amsterdam, how much gas a block has
+    room = 0
 
     def give(what, account, kind, to, **more):
+        if room and what not in ("too little gas", "0 without the network's number") and not what.startswith("Amsterdam"):
+            more["gas"] = min(8 * more.get("gas", 100_000), room // 4)
         raw = signed(kind, account, to, **more)
         out = ask(url, ("eth_sendRawTransaction", hexed(raw)))[0]
         if "error" in out:
@@ -252,12 +269,57 @@ def send(url, first, setup, seconds, pause):
         11: generator + generator, 12: generator + word(7), 13: b"\0" * 512, 14: b"\0" * 288, 15: generator[:128] + b"\0" * 256, 16: b"\0" * 64, 17: b"\0" * 128,
         256: b"\0" * 160,
     }
+
+    def give_new(turn, a):
+        """What no fork before Amsterdam does. Code costs 1,530 gas for each byte."""
+        most = min(65_536, (room - 3_000_000) // 1530)
+        make = lambda what, run, gas: give("Amsterdam: " + what, a, 2, b"", data=run, gas=gas)
+        for name, run in (("news", NEWS), ("fills", FILLS)):
+            if name not in places:
+                places[name] = keccak(rlp([a.address, a.nonce]))[12:]
+                return make("new contract", with_start(run), 2_000_000)
+        throw = turn // 3 % 12
+        if throw == 0:
+            give("Amsterdam: opcodes", a, 2, places["news"], gas=500_000)
+        elif throw == 1:
+            give("Amsterdam: many slots", a, 2, places["fills"], data=word(turn << 16) + word(dice.randrange(1, 60)), gas=8_000_000)
+        elif throw == 2:
+            give("Amsterdam: more than 2^24 gas", a, 2, places["fills"], data=word(turn << 16) + word(dice.randrange(170, 250)), gas=min(30_000_000, room))
+        elif throw == 3:
+            give("Amsterdam: too little gas for slots", a, 2, places["fills"], data=word(turn << 16) + word(20), gas=1_000_000)
+        elif throw == 4:
+            amount = dice.choice([10**9, 10**9 + turn])
+            give("Amsterdam: builder", a, 2, BUILDER, data=dice.randbytes(80) + amount.to_bytes(8, "big") + dice.randbytes(96), value=amount * 10**9 + 10**6, gas=2_000_000)
+        elif throw == 5:
+            give("Amsterdam: a builder leaves", a, 2, BUILDER_LEAVES, data=dice.randbytes(48), value=10**6, gas=2_000_000)
+        elif throw == 6 and turn // 36 % 4 == 0:
+            # It takes most of what a block has for new state.
+            places["long"] = keccak(rlp([a.address, a.nonce]))[12:]
+            make("the longest code", with_start(KNOWS + dice.randbytes(most - len(KNOWS))), room)
+        elif throw == 7 and "long" in places:
+            give("Amsterdam: into the longest code", a, 2, places["long"], gas=4_000_000)
+        elif throw == 8:
+            make("code that is too long", b"\x62\x01\0\x01\x5f\xf3", 4_000_000)
+        elif throw == 9:
+            make("a creation that fails after a slot", code("1 0 SSTORE ") + dice.choice([b"\xfe", b"\x5f\x5f\xfd", b"\x60\xef\x5f\x53\x60\x01\x5f\xf3"]), 1_000_000)
+        elif throw == 10:
+            make("too little gas for the code", with_start(KNOWS + dice.randbytes(3000)), 2_000_000)
+        else:
+            give("Amsterdam: somebody new", a, 2, dice.randbytes(20), value=turn, gas=dice.choice([21_000, 204_599, 204_600, 300_000]))
+
     end = time.time() + seconds
     turn = 0
     while time.time() < end:
         turn += 1
         a = accounts[turn % len(accounts)]
         other = dice.randbytes(20)
+        if may_be_new and not room and turn % 10 == 1:
+            head = one(url, "eth_getBlockByNumber", "latest", False)
+            room = int(head["gasLimit"], 16) if head.get("blockAccessListHash") else 0
+        if room and turn % 3 == 0:
+            give_new(turn, a)
+            time.sleep(pause)
+            continue
         throw = turn % 18
         if throw == 0:
             give("0 with the network's number", a, 0, other, value=turn)
@@ -413,6 +475,7 @@ def main():
     p.add_argument("rest", nargs="+")
     p.add_argument("--seconds", type=float, default=60)
     p.add_argument("--pause", type=float, default=0.5)
+    p.add_argument("--amsterdam", action="store_true")
     p.add_argument("--from", dest="start", type=int, default=1)
     p.add_argument("--to", dest="last", type=int)
     p.add_argument("--states", type=int, default=100)
@@ -420,7 +483,7 @@ def main():
     a = p.parse_args()
     dice.seed(a.seed)
     if a.what == "send":
-        send(a.rest[0], int(a.rest[1]), read_setup(a.rest[2]), a.seconds, a.pause)
+        send(a.rest[0], int(a.rest[1]), read_setup(a.rest[2]), a.seconds, a.pause, a.amsterdam)
     else:
         sys.exit(not compare(*a.rest, a.start, a.last, a.states))
 

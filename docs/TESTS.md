@@ -146,9 +146,10 @@ All of the above checks a block alone, or a chain that only grows. `tools/random
 ```
 tools/random-chains.py play ETHBLOOD SEED tools/chains/*.json.xz            # trees from the repository, only Python needed
 tools/random-chains.py run ETHBLOOD RATTLE FIRST_SEED COUNT --beside RATTLE  # new trees, and eth-rattle with the same calls
+tools/random-chains.py run ETHBLOOD RATTLE FIRST_SEED COUNT --amsterdam      # new trees that also go through this fork
 ```
 
-`make` and `run` have [eth-rattle](https://github.com/alt-research/eth-rattle)'s client build the blocks on random parents: 50 to 345 of them, up to number 197, from Osaka over BPO1 to BPO2, with all types of transactions. A seventh to almost a half are invalid: a wrong root, a wrong hash, too much gas, a parent that nobody has, and so on, and children of such blocks. The file also has what is true after each block.
+`make` and `run` have [eth-rattle](https://github.com/alt-research/eth-rattle)'s client build the blocks on random parents: 50 to 345 of them, up to number 197, from Osaka over BPO1 to BPO2, with all types of transactions. A seventh to almost a half are invalid: a wrong root, a wrong hash, too much gas, a parent that nobody has, and so on, and children of such blocks. The file also has what is true after each block. With `--amsterdam` the trees go on through that fork, at different times on each branch, with payloads that have access lists and slots, requests of builders, the new opcodes and more than 2^24 gas. Every third or fourth invalid block there has a wrong access list: another order, an account twice, missing or too many, or another number in it.
 
 `play` then makes a random plan from the seed:
 
@@ -255,7 +256,6 @@ The list and the test changed on the way:
 
 - A power cut, where the disk loses what the system hadn't written yet. SIGKILL doesn't do that, neither here nor in `tools/crash.sh`. [The next part](#power-cuts-and-files-that-dont-belong-together) does it with a chain without branches.
 - Chains of thousands of blocks. The longest branch here has 197.
-- Amsterdam, but for the change to it in `tools/drive.py`.
 
 The ideas come from others, the code doesn't: the table of crashes and reorganizations in Geth's `blockchain_repair_test.go`, Reth's tests of its engine tree and its random forks, hive's engine tests, and eth-rattle's `tools/power_cuts`.
 

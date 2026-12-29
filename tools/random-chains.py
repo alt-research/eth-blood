@@ -5,11 +5,12 @@
     tools/random-chains.py play ETHBLOOD SEED FILE... [settings]
     tools/random-chains.py run ETHBLOOD RATTLE FIRST_SEED COUNT [--trees FOLDER] [settings]
 
-    settings: --kills N (6), --damage N (0), --beside CLIENT, --at-once N (4), --folder FOLDER, --keep
+    settings: --kills N (6), --damage N (0), --beside CLIENT, --at-once N (4), --folder FOLDER, --keep, --amsterdam (for make and run)
 
 `make` has eth-rattle's client build a tree of blocks on random parents, with random transactions, two changes of the number of blobs,
 and among them blocks that break a rule, and their children. It writes them to FILE, with what is true after each block: accounts,
-slots, receipts and logs, as that client gives them.
+slots, receipts and logs, as that client gives them. With `--amsterdam` the chains also go through that fork, with its access lists,
+opcodes and requests, and with access lists that are wrong.
 
 `play` gives the tree to a client over the Engine API in a random order: children before their parents, blocks twice, heads that go
 back, sideways and forward, unknown and invalid ones, and safe and finalized blocks that move along. A model of a few lines, written
@@ -49,8 +50,11 @@ BEACON_ROOTS = "0x000f3df6d732807ef1319fb7b8bb8522d0beac02"
 HISTORY = "0x0000f90827f1c53a10cb7a02335b175320002935"
 WITHDRAWALS = "0x00000961ef480eb55e80d19ad83579a64c007002"
 CONSOLIDATIONS = "0x0000bbddc7ce488642fb579f8b00f3a590007251"
+BUILDERS = "0x0000bff46984e3725691fa540a8c7589300d8282"
+BUILDER_EXITS = "0x000064d678505ad48f8ccb093bc65613800e8282"
 FRACTIONS = {"osaka": (6, 9, 5007716), "bpo1": (10, 15, 8346193), "bpo2": (14, 21, 11684671)}
 BLOB_GAS = 131072
+NEVER = 2**64
 
 
 def number(text):
@@ -104,7 +108,7 @@ CODES = {
 }
 CODES |= dict(address=0x30, balance=0x31, callvalue=0x34, calldataload=0x35, calldatasize=0x36, calldatacopy=0x37, codecopy=0x39)
 CODES |= dict(extcodehash=0x3F, blockhash=0x40, coinbase=0x41, timestamp=0x42, number=0x43, prevrandao=0x44, selfbalance=0x47)
-CODES |= dict(basefee=0x48, pop=0x50, mload=0x51, mstore=0x52, sload=0x54, sstore=0x55, jump=0x56, jumpi=0x57, gas=0x5A, tload=0x5C)
+CODES |= dict(basefee=0x48, slotnum=0x4B, pop=0x50, mload=0x51, mstore=0x52, sload=0x54, sstore=0x55, jump=0x56, jumpi=0x57, gas=0x5A, tload=0x5C)
 CODES |= dict(tstore=0x5D, push0=0x5F, dup1=0x80, dup2=0x81, dup3=0x82, dup4=0x83, dup5=0x84, dup6=0x85, dup7=0x86, dup8=0x87)
 CODES |= dict(swap1=0x90, swap2=0x91, log2=0xA2, call=0xF1, return_=0xF3, create2=0xF5, staticcall=0xFA, revert=0xFD, selfdestruct=0xFF)
 
@@ -149,8 +153,9 @@ CHILD = assemble(
 CHILD_START = assemble("callvalue 1 sstore number 2 sstore %d @code 0 codecopy %d 0 return_ =code" % (len(CHILD), len(CHILD))) + CHILD
 
 
-def worker():
-    """A contract that does what the data of its call says: for each 8 bytes an operation, a byte `a`, two bytes `b` and four bytes `c`"""
+def worker(is_new):
+    """A contract that does what the data of its call says: for each 8 bytes an operation, a byte `a`, two bytes `b` and four bytes `c`.
+    In a tree with Amsterdam it also does what is new there, which fails before the fork."""
     a = lambda deep: "dup%d 1 byte" % (deep + 1)
     b = lambda deep: "dup%d 0xe0 shr 0xffff and" % (deep + 1)
     c = lambda deep: "dup%d 0xc0 shr 0xffffffff and" % (deep + 1)
@@ -177,21 +182,25 @@ def worker():
         "selfbalance 0 mstore 32 0 return_",
         f"{c(0)} 1 add number sub blockhash 0 mstore 32 0 return_",
     ]
+    if is_new:
+        # DUPN and SWAPN with the 17th word, and EXCHANGE of the 9th and the 16th
+        deep = " ".join(str(i) for i in range(1, 17)) + ' slotnum "e680 "e780 "e800' + " swap1 pop" * 17
+        does += [f"slotnum {a(1)} sstore", f"{deep} {a(1)} sstore"]
     text = "0 :loop dup1 calldatasize gt @more jumpi stop :more dup1 calldataload swap1 8 add swap1 dup1 0xf8 shr "
     text += " ".join("dup1 %d eq @do%d jumpi" % (i, i) for i in range(1, len(does))) + " pop pop @loop jump "
     text += " ".join(":do%d pop %s pop @loop jump" % (i, what) for i, what in enumerate(does) if i)
     return assemble(text + ' =child "' + CHILD_START.hex())
 
 
-# The last two are only for `eth_call`.
-OPERATIONS = 16
-WORKER_CODE = worker()
+# How often each operation comes. The 17th and the 18th are only for `eth_call`.
+OPERATIONS = dict(enumerate([30, 12, 6, 10, 4, 8, 8, 8, 1, 4, 3, 4, 3, 5, 1, 3], 1))
+NEW_OPERATIONS = OPERATIONS | {19: 5, 20: 5}
 
 SENDERS = list(range(1, 13))
 AUTHORITIES = list(range(101, 105))
 
 
-def tracked():
+def tracked(is_new):
     """The accounts that the chains use, with their slots"""
     out = {address_of(k): [] for k in SENDERS}
     own = ["0x%040x" % (WORKER | i) for i in range(4)] + [address_of(k) for k in AUTHORITIES]
@@ -199,37 +208,46 @@ def tracked():
         out[one] = list(range(16))
         for salt in range(SALTS):
             out[hexed(keccak(b"\xff" + raw(one) + salt.to_bytes(32, "big") + keccak(CHILD_START))[12:])] = list(range(8))
+    if is_new:
+        out |= {BUILDERS: list(range(12)), BUILDER_EXITS: list(range(8))}
     out |= {"0x%040x" % (PLAIN | i): [] for i in range(24)} | {"0x%040x" % (BURNER | i): [] for i in range(0, 256, 4)}
     return out | {WITHDRAWALS: [0, 1, 2, 3, 4, 5, 6], CONSOLIDATIONS: [0, 1, 2, 3, 4, 5, 6, 7], HISTORY: [], BEACON_ROOTS: []}
 
 
-def genesis(dice):
-    with open(drive.GENESIS) as f:
+def genesis(dice, is_new=False):
+    with open(drive.NEWER if is_new else drive.GENESIS) as f:
         out = json.load(f)
     first = 1000
-    times = sorted(dice.randrange(first, first + 900) for _ in range(2))
+    times = sorted(dice.randrange(first, first + (300 if is_new else 900)) for _ in range(2))
     schedule = {name: {"target": t, "max": m, "baseFeeUpdateFraction": f} for name, (t, m, f) in FRACTIONS.items()}
     out["config"] |= {"bpo1Time": times[0], "bpo2Time": times[1] + 1}
+    if is_new:
+        out["config"]["amsterdamTime"] = times[1] + 1 + dice.choice([0, dice.randrange(600)])
+        # Without numbers of its own, it leaves those for blobs as they are.
+        if dice.random() < 0.5:
+            out["config"]["blobSchedule"].pop("amsterdam")
     out["config"]["blobSchedule"] |= schedule
     out["timestamp"] = hex(first)
     # Low, so that random balances and fees meet now and then
     out["baseFeePerGas"] = hex(10**9)
     for key in SENDERS:
         out["alloc"][address_of(key)[2:]] = {"balance": hex(10**24)}
+    code = worker(is_new)
     for i in range(4):
         slots = {wide(dice.randrange(16)): wide(dice.randrange(1, 2**32)) for _ in range(6)}
-        out["alloc"]["%040x" % (WORKER | i)] = {"nonce": "0x1", "balance": hex(10**20), "code": hexed(WORKER_CODE), "storage": slots}
+        out["alloc"]["%040x" % (WORKER | i)] = {"nonce": "0x1", "balance": hex(10**20), "code": hexed(code), "storage": slots}
     return out
 
 
 # Transactions and blocks
 
 
-def orders(dice, count):
+def orders(dice, count, is_new=False):
     """Data for a worker. Slots are few, so that blocks change what others have changed."""
     out = b""
     for _ in range(count):
-        what = dice.choices(range(1, OPERATIONS + 1), [30, 12, 6, 10, 4, 8, 8, 8, 1, 4, 3, 4, 3, 5, 1, 3])[0]
+        odds = NEW_OPERATIONS if is_new else OPERATIONS
+        what = dice.choices(list(odds), list(odds.values()))[0]
         c = dice.choice([0, 0, 1, dice.randrange(12), dice.randrange(2**32)])
         a, b = dice.randrange(16), dice.randrange(24)
         if what in (7, 8, 16):
@@ -244,21 +262,34 @@ def signed(kind, body, key):
     return bytes([kind]) + rlp(body + sign(key, keccak(bytes([kind]) + rlp(body))))
 
 
-def new_transaction(dice, key, nonce, tried):
+def new_transaction(dice, key, nonce, tried, is_new=False):
     """A random transaction. `tried` has the nonces that the accounts with code of their own may have."""
     tip, most = dice.choice([0, 1, 10**9]), 10**11
-    kind = dice.choices(["work", "plain", "withdraw", "consolidate", "delegate", "blobs", "create", "old"], [50, 10, 5, 2, 8, 6, 3, 8])[0]
-    gas, value, data = dice.choice([300_000, 1_000_000, 2_000_000]), 0, b""
+    kinds = {"work": 50, "plain": 10, "withdraw": 5, "consolidate": 2, "delegate": 8, "blobs": 6, "create": 3, "old": 8}
+    if is_new:
+        kinds |= {"builder": 4, "exit": 4}
+    kind = dice.choices(list(kinds), list(kinds.values()))[0]
+    # New state costs much more since Amsterdam. For it, a transaction may have more than 16.7 million.
+    gas, value, data = dice.choice([300_000, 1_000_000, 2_000_000] + ([6_000_000, 20_000_000] if is_new else [])), 0, b""
     to = raw("0x%040x" % (WORKER | dice.randrange(4)))
     if dice.random() < 0.3:
         to = raw(address_of(dice.choice(AUTHORITIES)))
     if kind in ("work", "delegate", "blobs", "old"):
-        data = orders(dice, dice.choice([0, 1, 3, 10, 25]))
+        data = orders(dice, dice.choice([0, 1, 3, 10, 25]), is_new)
         value = dice.choice([0, 0, dice.randrange(10**18)])
     if kind == "plain":
         to, value, gas = raw("0x%040x" % (PLAIN | dice.randrange(24))), dice.choice([0, 1, 10**17]), 21_000
+        if is_new:
+            # A new account takes 183,600 more.
+            gas = dice.choice([21_000, 250_000])
     elif kind == "withdraw":
         to, value, data = raw(WITHDRAWALS), dice.randrange(1, 100), dice.randbytes(48) + dice.choice([0, 7]).to_bytes(8, "big")
+    elif kind == "builder":
+        # A key, whom it pays, at least 10^9 gwei, and a signature
+        amount = dice.choice([10**9, 10**9 + 7, 10**9 - 1])
+        to, value, data = raw(BUILDERS), amount * 10**9 + dice.randrange(1, 100), dice.randbytes(80) + amount.to_bytes(8, "big") + dice.randbytes(96)
+    elif kind == "exit":
+        to, value, data = raw(BUILDER_EXITS), dice.randrange(1, 100), dice.randbytes(48)
     elif kind == "consolidate":
         to, value, data = raw(CONSOLIDATIONS), dice.randrange(1, 100), dice.randbytes(96)
     elif kind == "create":
@@ -322,7 +353,7 @@ EMPTY_UNCLES = keccak(rlp([]))
 
 
 def hash_of(call):
-    """What the hash of a payload has to be. `call` has the four parameters of `engine_newPayloadV4`."""
+    """What the hash of a payload has to be. `call` has the four parameters of `engine_newPayloadV4`, or of V5 since Amsterdam."""
     p, _, beacon_root, requests = call
     q = lambda name: number(p[name])
     gifts = [[number(w["index"]), number(w["validatorIndex"]), raw(w["address"]), number(w["amount"])] for w in p["withdrawals"]]
@@ -330,7 +361,64 @@ def hash_of(call):
     fields = [raw(p["parentHash"]), EMPTY_UNCLES, raw(p["feeRecipient"]), raw(p["stateRoot"]), trie_root([raw(t) for t in p["transactions"]])]
     fields += [raw(p["receiptsRoot"]), raw(p["logsBloom"]), 0, q("blockNumber"), q("gasLimit"), q("gasUsed"), q("timestamp"), raw(p["extraData"])]
     fields += [raw(p["prevRandao"]), bytes(8), q("baseFeePerGas"), trie_root([rlp(g) for g in gifts]), q("blobGasUsed"), q("excessBlobGas")]
-    return hexed(keccak(rlp(fields + [raw(beacon_root), listed])))
+    fields += [raw(beacon_root), listed]
+    if "blockAccessList" in p:
+        fields += [keccak(raw(p["blockAccessList"])), q("slotNumber")]
+    return hexed(keccak(rlp(fields)))
+
+
+def method_of(call):
+    """The version of `engine_newPayload` that takes this payload"""
+    return "engine_newPayloadV5" if "blockAccessList" in call[0] else "engine_newPayloadV4"
+
+
+def is_wrong_form(call, new_from):
+    """Whether a payload has the fields of one fork and a time of the other. Then no version of `engine_newPayload` takes it."""
+    return ("blockAccessList" in call[0]) != (number(call[0]["timestamp"]) >= new_from)
+
+
+def parts_of(data, at=0):
+    """What this RLP stands for: bytes, or a list of such"""
+    begin, end, is_list = split_rlp(data, at)
+    if not is_list:
+        return data[begin:end]
+    out = []
+    while begin < end:
+        out.append(parts_of(data, begin))
+        begin = split_rlp(data, begin)[1]
+    return out
+
+
+def another_list(dice, text):
+    """An access list of the right form that isn't the one of the block: another order, an account too many or too few, or another number
+    in it"""
+    accounts = parts_of(raw(text))
+    i, j = dice.randrange(len(accounts)), dice.randrange(len(accounts))
+    way = dice.choice(["order", "twice", "gone", "more", "index", "value", "reads"])
+    # The address, slots with their changes, slots only read, and changes of the balance, the nonce and the code
+    one = accounts[i]
+    if way == "order":
+        accounts[i], accounts[j] = accounts[j], accounts[i]
+    elif way == "twice":
+        accounts.insert(i, one)
+    elif way == "gone":
+        accounts.pop(i)
+    elif way == "more":
+        accounts = sorted(accounts + [[dice.randbytes(20), [], [], [], [], []]])
+    elif way in ("index", "value"):
+        changes = [c for a in accounts for c in [c for slot in a[1] for c in slot[1]] + a[3] + a[4] + a[5]]
+        if not changes:
+            return None
+        at = 0 if way == "index" else 1
+        change = dice.choice(changes)
+        change[at] = int.from_bytes(change[at], "big") + 1 if at == 0 or len(change[1]) <= 32 else change[at] + b"\0"
+    elif way == "reads":
+        if one[2] and dice.random() < 0.5:
+            one[2].pop(dice.randrange(len(one[2])))
+        else:
+            one[2] = sorted(one[2] + [bytes([dice.randrange(17, 256)])])
+    out = hexed(rlp(accounts))
+    return None if out == text else out
 
 
 def turned(text, dice):
@@ -340,12 +428,14 @@ def turned(text, dice):
     return hexed(bytes(b))
 
 
-def spoil(dice, block, parent, uncle):
+def spoil(dice, block, parent, uncle, new_from):
     """Another block that breaks a rule, and what is wrong. `is_early` says that it shows without the parent's state."""
     call = json.loads(json.dumps(block["call"]))
     p, is_early, is_named = call[0], False, True
     kinds = ["state", "receipts", "bloom", "gas", "limit", "fee", "time", "blob gas", "requests", "number", "withdrawal", "parent"]
     kinds += ["gone", "twice", "extra", "name", "hashes", "empty"]
+    if "blockAccessList" in p:
+        kinds += ["list"] * 9
     kind = dice.choice(kinds)
     if kind == "state":
         p["stateRoot"] = dice.choice([turned(p["stateRoot"], dice), parent["call"][0]["stateRoot"] if parent["call"] else ZERO])
@@ -356,7 +446,8 @@ def spoil(dice, block, parent, uncle):
     elif kind == "gas":
         p["gasUsed"] = hex(number(p["gasUsed"]) + dice.choice([1, 21000]))
     elif kind == "limit":
-        p["gasLimit"] = hex(number(p["gasLimit"]) + dice.choice([-1, 1]) * (number(p["gasLimit"]) // 1024 + 1))
+        before = number(parent["block"]["gasLimit"])
+        p["gasLimit"] = hex(before + dice.choice([-1, 1]) * (before // 1024))
     elif kind == "fee":
         p["baseFeePerGas"] = hex(number(p["baseFeePerGas"]) + 1)
     elif kind == "time":
@@ -386,7 +477,11 @@ def spoil(dice, block, parent, uncle):
     elif kind == "empty":
         p["transactions"].append("0x")
         is_early = True
+    elif kind == "list" and (other := another_list(dice, p["blockAccessList"])):
+        p["blockAccessList"] = other
     else:
+        return None
+    if is_wrong_form(call, new_from):
         return None
     if is_named:
         p["blockHash"] = hash_of(call)
@@ -404,6 +499,12 @@ def split_rlp(data, at):
     count = size - 55
     size = int.from_bytes(data[at + 1 : at + 1 + count], "big")
     return at + 1 + count, at + 1 + count + size, is_list
+
+
+def gas_of(tx):
+    is_old = tx[0] >= 0xC0
+    fields = parts_of(tx, 0 if is_old else 1)
+    return int.from_bytes(fields[2 if is_old else 4], "big")
 
 
 def blobs_in(tx):
@@ -504,17 +605,17 @@ class Error(str):
 # A tree of blocks
 
 
-def make(program, seed):
+def make(program, seed, is_new=False):
     """Has eth-rattle build a tree. Gives the genesis, the blocks by their hashes in the order in which they were made, and the facts."""
     dice = random.Random("tree %d" % seed)
     # A long one goes beyond what the client keeps ready, 128 blocks. In a narrow one, all branches are short.
     shape = dice.choice(["bushy", "bushy", "bushy", "narrow", "long"])
     many = {"bushy": dice.randrange(30, 90), "narrow": dice.randrange(136, 150), "long": dice.randrange(180, 260)}[shape]
-    slots = tracked()
+    slots = tracked(is_new)
     keys = {who: [wide(x) for x in all] for who, all in slots.items()}
     with tempfile.TemporaryDirectory() as folder:
         with open(folder + "/genesis.json", "w") as f:
-            json.dump(start := genesis(dice), f)
+            json.dump(start := genesis(dice, is_new), f)
         client = Client("rattle", program, folder + "/genesis.json", folder + "/data")
         assert client.start(), client.said
         try:
@@ -536,6 +637,7 @@ def look(client, keys, at):
 
 def grow(client, dice, shape, many, keys, seed, start):
     ask = client.public
+    new_from = start["config"].get("amsterdamTime", NEVER)
     first = ask("eth_getBlockByNumber", "0x0", True)
     root = {"hash": first["hash"], "parent": None, "call": None, "wrong": None, "number": 0, "time": number(first["timestamp"])}
     root |= {"block": first, "receipts": [], "state": look(client, keys, "latest"), "nonces": {k: 0 for k in SENDERS}}
@@ -560,14 +662,16 @@ def grow(client, dice, shape, many, keys, seed, start):
         ]
         attributes = {"timestamp": hex(at), "prevRandao": hexed(dice.randbytes(32)), "withdrawals": gifts, "parentBeaconBlockRoot": root_word}
         attributes["suggestedFeeRecipient"] = "0x%040x" % (PLAIN | dice.randrange(24))
+        if at >= new_from:
+            attributes |= {"slotNumber": hex(at // 12), "targetGasLimit": hex(dice.choice([60_000_000, 50_000_000, 70_000_000]))}
         # Some transactions of other branches come again, if their nonces fit.
         nonces, sent, blobs = dict(parent["nonces"]), [], 0
         tried = {k: number(parent["state"][address_of(k)][0]) for k in AUTHORITIES}
         for _ in range(dice.choice([0, 1, 2, 5, 9]) if shape == "bushy" else dice.choice([0, 1, 2])):
             key = dice.choice(SENDERS)
             old = waiting.setdefault((key, nonces[key]), [])
-            tx = dice.choice(old) if old and dice.random() < 0.7 else new_transaction(dice, key, nonces[key], tried)
-            if blobs + blobs_in(tx) > 9:
+            tx = dice.choice(old) if old and dice.random() < 0.7 else new_transaction(dice, key, nonces[key], tried, new_from != NEVER)
+            if blobs + blobs_in(tx) > 9 or at < new_from and gas_of(tx) > 1 << 24:
                 continue
             blobs += blobs_in(tx)
             if tx not in old:
@@ -577,12 +681,13 @@ def grow(client, dice, shape, many, keys, seed, start):
         built = client.many([("testing_buildBlockV1", parent["hash"], attributes, [hexed(t) for t in sent], hexed(b"r%d" % len(blocks)))])[0]
         assert not isinstance(built, Error), (seed, built)
         payload = built["executionPayload"]
-        payload.pop("blockAccessList", None)
-        payload.pop("slotNumber", None)
+        if at < new_from:
+            payload.pop("blockAccessList", None)
+            payload.pop("slotNumber", None)
         call = [payload, [hexed(drive.BLOB_HASH)] * blobs, root_word, built["executionRequests"]]
         name = payload["blockHash"]
         assert name == hash_of(call), "the hash of a payload comes out otherwise here"
-        answer = client.engine("engine_newPayloadV4", *call)
+        answer = client.engine(method_of(call), *call)
         assert answer["status"] == "VALID", (seed, answer)
         chosen = client.engine("engine_forkchoiceUpdatedV3", {"headBlockHash": name, "safeBlockHash": ZERO, "finalizedBlockHash": ZERO}, None)
         assert chosen["payloadStatus"]["status"] == "VALID", (seed, chosen)
@@ -594,9 +699,9 @@ def grow(client, dice, shape, many, keys, seed, start):
         tip = new
         if dice.random() < (0.3 if shape == "bushy" else 0.15):
             uncles = [b for b in valid if b["number"] == parent["number"] and b is not parent]
-            bad = spoil(dice, new, parent, dice.choice(uncles) if uncles else None)
+            bad = spoil(dice, new, parent, dice.choice(uncles) if uncles else None, new_from)
             if bad and bad["hash"] not in blocks or bad and not bad["is_named"]:
-                answer = client.engine("engine_newPayloadV4", *bad["call"])
+                answer = client.engine(method_of(bad["call"]), *bad["call"])
                 assert answer["status"] == "INVALID", (seed, bad["wrong"], answer)
                 bad["number"] = new["number"]
                 # What has another block's name can't be found by it.
@@ -606,6 +711,8 @@ def grow(client, dice, shape, many, keys, seed, start):
                     call = json.loads(json.dumps(new["call"]))
                     call[0] |= {"parentHash": last["hash"], "blockNumber": hex(last["number"] + 1)}
                     call[0]["timestamp"] = hex(new["time"] + 12 * (last["number"] + 1 - new["number"]))
+                    if is_wrong_form(call, new_from):
+                        break
                     call[0]["blockHash"] = hash_of(call)
                     last = {"hash": call[0]["blockHash"], "parent": last["hash"], "call": call, "wrong": "ancestor", "number": last["number"] + 1}
                     last |= {"is_early": False, "is_named": True}
@@ -652,7 +759,8 @@ class Tree:
                     self.places.setdefault(one["transactionHash"], []).append((b["key"], i))
         self.valid = [k for k, b in self.blocks.items() if b["wrong"] is None]
         self.bad = [k for k, b in self.blocks.items() if b["wrong"]]
-        self.slots = tracked()
+        self.new_from = self.genesis["config"].get("amsterdamTime", NEVER)
+        self.slots = tracked(self.new_from != NEVER)
 
     def touched(self, block):
         """The accounts that a block has changed"""
@@ -820,7 +928,7 @@ class Player:
 
     def give(self, key, call=None):
         b = self.tree.blocks[key]
-        return self.judge_block(b, self.client.engine.full("engine_newPayloadV4", *b["call"]))
+        return self.judge_block(b, self.client.engine.full(method_of(b["call"]), *b["call"]))
 
     def both(self, one, two):
         """Two blocks at the same time. The second one may be the child of the first."""
@@ -828,14 +936,16 @@ class Player:
 
         def send():
             try:
-                answers.append(port.full("engine_newPayloadV4", *self.tree.blocks[two]["call"]))
+                call = self.tree.blocks[two]["call"]
+                answers.append(port.full(method_of(call), *call))
             except (OSError, ValueError, AssertionError, drive.http.client.HTTPException):
                 # The client was ended, or it has ended by itself.
                 pass
 
         beside = threading.Thread(target=send)
         beside.start()
-        answer = self.client.engine.full("engine_newPayloadV4", *self.tree.blocks[one]["call"])
+        call = self.tree.blocks[one]["call"]
+        answer = self.client.engine.full(method_of(call), *call)
         beside.join()
         if not answers:
             raise OSError("no answer to the second of two blocks at once")
@@ -908,7 +1018,10 @@ class Player:
             attributes = {"timestamp": hex(build[0]), "prevRandao": wide(build[1]), "suggestedFeeRecipient": "0x%040x" % PLAIN}
             attributes |= {"withdrawals": [{"index": "0x7", "validatorIndex": "0x1", "address": "0x%040x" % (PLAIN | 1), "amount": "0x9"}]}
             attributes["parentBeaconBlockRoot"] = wide(build[1] + 1)
-        self.judge_choice(head, safe, final, build, self.client.engine.full("engine_forkchoiceUpdatedV3", state, attributes))
+            if build[0] >= self.tree.new_from:
+                attributes |= {"slotNumber": hex(build[1] >> 8), "targetGasLimit": "0x3938700"}
+        method = "engine_forkchoiceUpdatedV4" if attributes and "slotNumber" in attributes else "engine_forkchoiceUpdatedV3"
+        self.judge_choice(head, safe, final, build, self.client.engine.full(method, state, attributes))
 
     def judge_choice(self, head, safe, final, build, answer):
         b = self.tree.blocks.get(head)
@@ -971,14 +1084,17 @@ class Player:
         return "back" if self.tree.leads_to(new, old) else "to another branch"
 
     def build(self, head, build, name):
-        out = self.client.engine("engine_getPayloadV5", name)
+        is_new = build[0] >= self.tree.new_from
+        out = self.client.engine("engine_getPayloadV6" if is_new else "engine_getPayloadV5", name)
         p = out["executionPayload"]
         wanted = {"parentHash": head, "timestamp": hex(build[0]), "prevRandao": wide(build[1]), "feeRecipient": "0x%040x" % PLAIN}
+        if is_new:
+            wanted["slotNumber"] = hex(build[1] >> 8)
         for k, v in wanted.items():
             if p[k] != v:
                 self.wrong("the built block has %s %s and not %s" % (k, p[k], v))
         call = [p, [hexed(drive.BLOB_HASH)] * sum(blobs_in(raw(t)) for t in p["transactions"]), wide(build[1] + 1), out["executionRequests"]]
-        answer = self.client.engine("engine_newPayloadV4", *call)
+        answer = self.client.engine(method_of(call), *call)
         if answer["status"] != "VALID" or hash_of(call) != p["blockHash"]:
             self.wrong("its own block on %s: %s" % (head[:10], answer))
         self.count("blocks built on the head")
@@ -1525,7 +1641,7 @@ def one(job):
     lines = []
     try:
         if not os.path.exists(path):
-            blocks, start = make(options.rattle, seed)
+            blocks, start = make(options.rattle, seed, options.amsterdam)
             save(blocks, start, seed, path)
         programs = [("ethblood", options.client)] + ([("rattle", options.beside)] if options.beside else [])
         counts, others, wrongs = play(path, seed, programs, options.kills, folder, options.more)
@@ -1561,13 +1677,14 @@ def main():
     p.add_argument("--folder", default=None, help="for data and logs; it can't be there yet, and stays only if something is wrong")
     p.add_argument("--trees", default=None, help="for `run`: where trees are kept")
     p.add_argument("--keep", action="store_true")
+    p.add_argument("--amsterdam", action="store_true", help="trees that go through this fork")
     p.add_argument("--more", default="--test-tables 200000", help="more settings for ethblood, with spaces between them")
     options = p.parse_args()
     options.more = options.more.split()
     begin = time.time()
     if options.what == "make":
         rattle, seed, path = options.rest
-        blocks, start = make(rattle, int(seed))
+        blocks, start = make(rattle, int(seed), options.amsterdam)
         save(blocks, start, int(seed), path)
         highest = max(b["number"] for b in blocks.values() if not b["wrong"])
         print("%d blocks, %d of them invalid, up to number %d, %.1f s" % (len(blocks), sum(b["wrong"] is not None for b in blocks.values()), highest, time.time() - begin))
@@ -1583,7 +1700,7 @@ def main():
         options.client, options.rattle, first, count = options.rest
         trees = options.trees or options.folder + "/trees"
         os.makedirs(trees, exist_ok=True)
-        jobs = [(options, "%s/%d.json.xz" % (trees, seed), seed) for seed in range(int(first), int(first) + int(count))]
+        jobs = [(options, "%s/%s%d.json.xz" % (trees, "amsterdam-" if options.amsterdam else "", seed), seed) for seed in range(int(first), int(first) + int(count))]
     with ProcessPoolExecutor(options.at_once) as pool:
         results = list(pool.map(one, jobs))
     totals = [Counter(), Counter()]
