@@ -132,3 +132,4 @@ Version 0.0.25. Each of these is something that the compiler has said.
   ```
 - **A function can't be the default value of a parameter.** The EVM has `read_transaction` and `read_transaction_by`, and the first calls the second with its own function.
 - **A private method of a private struct can't be called from another file of the package**, not even by a test ("no method"), though a private function can. `look_at` in `pkg/seek` is a function for that reason.
+- **The end of a range can't be an `if` with bare numbers.** `for _ in 0..if c { 2 } else { 1 } { .. }` is refused with "the literal has no type from its slot". `0..if c { 2u64 } else { 1 }` is fine.

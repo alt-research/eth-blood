@@ -1458,8 +1458,8 @@ def follow(root, key, nodes, goal):
 
 
 def ends_of(folder):
-    """The database's logs, and the note of what was written last"""
-    return [os.path.join(at, name) for at, _, names in os.walk(folder) for name in sorted(names) if re.fullmatch(r"wal-[0-9a-f]{8}\.log|last", name)]
+    """The database's logs, the note of what was written last, and the files with blocks"""
+    return [os.path.join(at, name) for at, _, names in os.walk(folder) for name in sorted(names) if re.fullmatch(r"wal-[0-9a-f]{8}\.log|last|.*\.(raw|old)", name)]
 
 
 def change(dice, folder):
@@ -1543,7 +1543,7 @@ def damage(tree, program, seed, rounds, folder, more=(), report=print):
     finally:
         client.end(dice.choice([signal.SIGTERM, signal.SIGKILL]))
     old, own, wrongs = player.heads[0], player.own, []
-    # At last, each log is removed by itself, and so is the note that says how far they went.
+    # At last, each log is removed by itself, and so are the note that says how far they went and each file with blocks.
     ends = ends_of(folder + "/whole")
     for i in range(rounds + 1 + len(ends)):
         copy = folder + "/changed"

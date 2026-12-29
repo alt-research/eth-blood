@@ -58,11 +58,17 @@ priv fn hex(x: u64) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// Writes everything in the newest log once more that no batch says was on the disk, and waits for it. Once a sync has failed, Linux takes
-/// what it couldn't write for written: whoever reads the file still sees it, and the next sync says that all is well. So a client that starts
-/// again after such a fault would go on from blocks that a loss of power still takes. Bytes that are written anew get to the disk, or the
-/// sync says that they don't.
-priv fn write_again(dir: str, mut db: kv.KvDb) needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
+/// A batch of the newest log that names bytes of a block that aren't there: its place in the file and its first sequence
+struct Hollow { at: u64, seq: u64 }
+
+/// Writes everything in the newest log once more that no batch says was on the disk, with the blocks that it names, and waits for it. Once a
+/// sync has failed, Linux takes what it couldn't write for written: whoever reads the file still sees it, and the next sync says that all is
+/// well. So a client that starts again after such a fault would go on from blocks that a loss of power still takes. Bytes that are written
+/// anew get to the disk, or the sync says that they don't.
+///
+/// The log and the files with the blocks get to the disk each by itself. So after a loss of power the log can name a block whose bytes were
+/// lost. Then this writes nothing and gives the first such batch, and that and all after it have to go.
+priv fn write_again(dir: str, mut db: kv.KvDb, archive: Archive) -> Option<Hollow> needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
     let id = db.log_id()
     // The newest batch of all says how far its log was on the disk. If it is in an older log, the newest one has none.
     let mark = read_mark(db.get(LOG_KEY)? ?? [])
@@ -76,7 +82,22 @@ priv fn write_again(dir: str, mut db: kv.KvDb) needs { std.sys.Fs } fails { kv.E
         at = frame.end
     }
     let from = place_in_log(at)
-    if from >= log.len() { return }
+    let spots: Vec<Spot> = []
+    while kv.internal.wal_frame_at(body, at) is .Some(frame) {
+        for (key, value) in move kv.internal.wal_entries(body, frame) {
+            if key.len() != PLACE_KEY_LEN || key[0] != PLACES { continue }
+            let spot = read_spot(value ?? continue) ?? fail kv.Error.Corrupt
+            // The block may have moved since, or be gone. Then nobody needs these bytes.
+            if (db.get(key)? ?? continue) != spot.encode() { continue }
+            if !archive.has_whole(spot)? { return .Some(Hollow { at: place_in_log(at), seq: frame.base_seq }) }
+            spots.push(spot)
+        }
+        at = frame.end
+    }
+    // As always, the blocks first, and then what names them
+    for it in spots { archive.write_again(it)? }
+    archive.sync()?
+    if from >= log.len() { return .None }
     let fd = std.sys.Fs.open(path, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
     while from < log.len() {
@@ -85,6 +106,35 @@ priv fn write_again(dir: str, mut db: kv.KvDb) needs { std.sys.Fs } fails { kv.E
         from += many
     }
     std.sys.Fs.sync(fd, .Stable)?
+    .None
+}
+
+/// Opens the database. If a loss of power has taken something from its newest log or from the blocks that this names, everything goes from
+/// there on, and `put_aside` says how many bytes that were.
+fn open_sound(dir: str, config: kv.Config, archive: Archive, mut put_aside: u64, mut is_hollow: bool) -> kv.KvDb needs { std.sys.Fs } fails { kv.Error } {
+    let db = try { kv.KvDb.open_mapped(dir, config)? } catch {
+        kv.Error.Corrupt => {
+            put_aside = try { repair(dir)? } catch { std.sys.IoError { .. } => fail kv.Error.Io, it => fail it } ?? fail kv.Error.Corrupt
+            kv.KvDb.open_mapped(dir, config)?
+        }
+        it => fail it
+    }
+    for _ in 0..2 {
+        let hollow = try { write_again(dir, mut db, archive)? } catch {
+            std.sys.IoError { .. } => { db.close_quiet(); fail kv.Error.Io }
+            it => { db.close_quiet(); fail it }
+        }
+        let .Some(it) = hollow else { return db }
+        is_hollow = true
+        let path = "$dir/${log_name(db.log_id().to_u64())}"
+        // No batch says that this one was on the disk. So if the power goes in here, the next start does the same.
+        db.close()?
+        put_aside += try { cut_log(dir, path, std.sys.Fs.read(path)?, it.at, it.seq)? } catch { std.sys.IoError { .. } => fail kv.Error.Io }
+        db = kv.KvDb.open_mapped(dir, config)?
+    }
+    // Everything before that batch was looked at already.
+    db.close_quiet()
+    fail kv.Error.Corrupt
 }
 
 /// Repairs the newest log. There are two if a table was on its way from memory to a file. Then the older one was on the disk before
@@ -128,10 +178,15 @@ fn repair_log(dir: str, path: str, id: u64, first: u64, secret: Option<u64>) -> 
         }
         i += 1
     }
-    std.sys.Fs.write_durable("$dir/lost-$next", log[end..log.len()], .Stable)?
+    .Some(cut_log(dir, path, log, end, next)?)
+}
+
+/// Cuts a log off at `end`, where the batch with this sequence begins, and keeps the rest in another file. Gives how many bytes that were.
+priv fn cut_log(dir: str, path: str, log: [u8], end: u64, seq: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable("$dir/lost-$seq", log[end..log.len()], .Stable)?
     let fd = std.sys.Fs.open(path, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.truncate(fd, end)?
     std.sys.Fs.sync(fd, .Stable)?
-    .Some(log.len() - end)
+    log.len() - end
 }

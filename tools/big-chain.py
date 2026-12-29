@@ -4,10 +4,13 @@
     bigstate make FOLDER apps/ethblood/dev-genesis.json ACCOUNTS SLOTS SEED
     bigstate blocks COPY apps/ethblood/dev-genesis.json ACCOUNTS SLOTS SEED COUNT FILE
     tools/big-chain.py ./ethblood FOLDER FILE ACCOUNTS SLOTS_OF_THE_LARGEST [--every 100] [--kills 5] [--readers 2] [--pause 0]
+        [--old BLOCKS,SLACK,IN_FILE]
 
-Meanwhile readers ask for balances and slots at random places. After each EVERY blocks it says how long blocks and answers took, how
+With `--old` the client keeps only so many blocks (its own `--test-history`), so that blocks get packed and given up on the way.
+
+Meanwhile readers ask for balances and slots at random places, and for older blocks with their receipts. After each EVERY blocks it says how long blocks and answers took, how
 much memory and disk the client uses, and how much it has written. After a kill the client has to have the last chosen head. At the end
-it compares balances with their proofs. It fails if anything is wrong; times it only shows.
+it compares balances with their proofs, looks for all blocks that have to be there, and lets the client examine everything. It fails if anything is wrong; times it only shows.
 """
 import argparse
 import atexit
@@ -135,14 +138,17 @@ class Client(drive.Client):
 
 
 def on_disk(folder):
-    names = [os.path.join(folder, "state", n) for n in os.listdir(folder + "/state")]
-    size = 0
-    for name in names:
-        try:
-            size += os.path.getsize(name)
-        except FileNotFoundError:
-            pass  # It was merged meanwhile.
-    return size / 1e6, sum(n.endswith(".sst") for n in names)
+    """MB of the database, how many tables that are, MB of the blocks beside it, and how many files these have, new and packed"""
+    sizes, names = [0, 0], [[], []]
+    for i, at in enumerate([folder + "/state", folder + "/state/history"]):
+        names[i] = os.listdir(at) if os.path.isdir(at) else []
+        for name in names[i]:
+            try:
+                sizes[i] += os.path.getsize(at + "/" + name) if name != "history" else 0
+            except FileNotFoundError:
+                pass  # It was merged or packed meanwhile.
+    count = lambda of, end: sum(n.endswith(end) for n in of)
+    return sizes[0] / 1e6, count(names[0], ".sst"), sizes[1] / 1e6, count(names[1], ".raw"), count(names[1], ".old")
 
 
 def main():
@@ -155,14 +161,22 @@ def main():
         p.add_argument(name, type=int, default=value)
     p.add_argument("--pause", type=float, default=0, help="seconds to wait after each block")
     p.add_argument("--more", default="", help="more settings for the client")
+    p.add_argument("--old", default="", help="how many blocks stay, how far behind the head old ones are, and how many are in a file")
     a = p.parse_args()
     dice = random.Random(a.seed)
     blocks = read_blocks(a.blocks)
-    client = Client(os.path.abspath(a.program), a.folder, a.more.split())
+    client = Client(os.path.abspath(a.program), a.folder, a.more.split() + (["--test-history", a.old] if a.old else []))
     begun_with = on_disk(a.folder)
-    print("started in %.2f s with %.0f MB in %d tables. %s" % (client.started, *begun_with, " / ".join(client.said[:-1])), flush=True)
+    print("started in %.2f s with %.0f MB in %d tables. %s" % (client.started, *begun_with[:2], " / ".join(client.said[:-1])), flush=True)
     wrong, asked, over, lock = [], [], threading.Event(), threading.Lock()
-    turn = [client.number]
+    # The numbers of blocks that surely have to be here, with their hashes
+    window, hashes = int(a.old.split(",")[0]) if a.old else 10**9, {}
+
+    def looks_right(port, number):
+        """Whether a block is here with its transactions and receipts"""
+        block, given = port("eth_getBlockByNumber", hex(number), False), port("eth_getBlockReceipts", hex(number))
+        return block["hash"] == hashes[number] and [it["transactionHash"] for it in given] == block["transactions"]
+    turn, new_ones = [client.number], []
 
     def reader(seed):
         own, port, number = random.Random(seed), None, None
@@ -175,7 +189,14 @@ def main():
                 continue
             begin = time.time()
             try:
-                if own.random() < 0.5:
+                kind, last = own.random(), len(new_ones) and new_ones[-1]
+                if kind < 0.05 and last:
+                    # The oldest ones may go while this asks.
+                    at = own.randrange(max(new_ones[0], last - window + 20), last + 1)
+                    if not looks_right(port, at):
+                        wrong.append("a reader got another block %d" % at)
+                        return
+                elif kind < 0.5:
                     port("eth_getBalance", "0x%040x" % (BASE + own.randrange(a.accounts)), "latest")
                 else:
                     k = int(2 ** (own.random() * 10)) - 1
@@ -196,7 +217,8 @@ def main():
     head = int(client.public("eth_blockNumber"), 16)
     number_of = lambda b: int.from_bytes(parts(parts(b)[0])[8], "big")
     wanted = [b for b in blocks if number_of(b) > head][: a.most]
-    hashes, first = {head: client.public("eth_getBlockByNumber", hex(head), False)["hash"]}, head + 1
+    first, new_ones[:] = head + 1, []
+    hashes[head] = client.public("eth_getBlockByNumber", hex(head), False)["hash"]
     kills = set(dice.sample(range(first, first + len(wanted)), min(a.kills, len(wanted))))
     new, chosen, whole, starts, peak = [], [], [[], [], []], [], 0
     since, disk, begin = client.use(), begun_with, time.time()
@@ -219,6 +241,7 @@ def main():
             client.choose(body["blockHash"], safe=hashes.get(number - 32, ZERO), finalized=hashes.get(number - 64, ZERO))
             new.append(t1 - t)
             chosen.append(time.time() - t1)
+            new_ones.append(number)
             i += 1
         except AssertionError as e:
             wrong.append("block %d: %s" % (number, e))
@@ -258,8 +281,8 @@ def main():
             print("  %d answers to readers: %s" % (len(answers), spread(answers)))
             print("  memory %.0f MB of its own, %.0f with files, at most %.0f. Load %.1f" % (*now[:3], os.getloadavg()[0]))
             print(
-                "  disk: %.0f MB in %d tables, %.0f kB more for each block, %.1f MB read and %.1f MB written for each block"
-                % (*grown, (grown[0] - disk[0]) * 1000 / count, (now[3] - since[3]) / count, (now[4] - since[4]) / count),
+                "  disk: %.0f MB in %d tables, and %.1f MB of blocks in %d new and %d packed files. %.0f and %.0f kB more for each block, %.1f MB read and %.1f MB written"
+                % (*grown, *((grown[k] - disk[k]) * 1000 / count for k in (0, 2)), *((now[k] - since[k]) / count for k in (3, 4))),
                 flush=True,
             )
             for all, some in zip(whole, [new, chosen, answers]):
@@ -275,6 +298,17 @@ def main():
         print("%d of 200 accounts are the same with their proofs" % count)
         if count != 200:
             wrong.append("accounts differ from their proofs")
+        last = first + i - 1
+        here, gone = range(max(first, last - window + 1), last + 1), 0
+        bad = [k for k in here if not looks_right(ask, k)]
+        for k in range(first, here[0] if here else first):
+            answer = ask.full("eth_getBlockByNumber", hex(k), False)
+            gone += answer.get("error", {}).get("code") == 4444
+            if "error" not in answer and answer["result"]["hash"] != hashes[k]:
+                bad.append(k)
+        print("%d blocks have to be here, and %d of them aren't right. Of the %d before them %d are gone" % (len(here), len(bad), len(hashes) - 1 - len(here), gone))
+        if bad:
+            wrong.append("blocks that aren't right: %s" % bad[:10])
     code = client.process.poll()
     if code is None:
         client.process.send_signal(signal.SIGTERM)
@@ -283,10 +317,15 @@ def main():
         except subprocess.TimeoutExpired:
             wrong.append("the client doesn't end")
             client.kill()
+        args = [client.program, "--genesis", drive.GENESIS, "--folder", a.folder, "--jwt-secret", a.folder + "/jwt.hex", *client.more]
+        out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print("examined: " + out.stdout.strip().split("\n")[-1])
+        if out.returncode:
+            wrong.append("a look at everything finds a fault")
     print("%d blocks in %.0f s. New blocks: %s" % (i, time.time() - begin, spread(whole[0])))
     print("  readers: %s" % spread(whole[2]))
     ready = ", then ready in %.2f to %.2f s" % (min(starts), max(starts)) if starts else ""
-    print("  %d kills%s. Memory at most %.0f MB. The disk has %.0f MB more. The client ended with %s" % (len(starts), ready, peak, on_disk(a.folder)[0] - begun_with[0], code))
+    print("  %d kills%s. Memory at most %.0f MB. The disk has %.0f MB more, and %.0f MB of blocks. The client ended with %s" % (len(starts), ready, peak, on_disk(a.folder)[0] - begun_with[0], on_disk(a.folder)[2], code))
     for it in wrong:
         print("WRONG: " + it)
     sys.exit(bool(wrong))

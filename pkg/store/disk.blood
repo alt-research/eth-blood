@@ -42,24 +42,31 @@ pub linear struct Database {
     priv ahead: Ahead
     priv last: LastFile
     priv work: Work
+    priv bounds: Bounds
 }
 
-/// What the housekeeping has to hold: one for tables, one for merges, one to change the list of files, and one to sync the log
+/// What the housekeeping has to hold: one for tables, one for merges, one to change the list of files, and one to sync the log. Whoever
+/// deals with old blocks holds `olds`, which comes before all of them.
 struct Work {
+    olds: std.sync.Shared<std.sync.Mutex<u64>>
     tables: std.sync.Shared<std.sync.Mutex<u64>>
     merges: std.sync.Shared<std.sync.Mutex<u64>>
     list: std.sync.Shared<std.sync.Mutex<u64>>
     log: std.sync.Shared<std.sync.Mutex<kv.LogFile>>
     /// Whoever syncs the log waits here for something to sync.
     written: std.sync.Shared<std.sync.Semaphore>
+    /// The files with the blocks. They get synced before the log does.
+    archive: Archive
 }
 
 fn Work.share(w: Work) -> Work {
-    Work { tables: std.sync.Shared.share(w.tables), merges: std.sync.Shared.share(w.merges), list: std.sync.Shared.share(w.list), log: std.sync.Shared.share(w.log), written: std.sync.Shared.share(w.written) }
+    Work { olds: std.sync.Shared.share(w.olds), tables: std.sync.Shared.share(w.tables), merges: std.sync.Shared.share(w.merges), list: std.sync.Shared.share(w.list), log: std.sync.Shared.share(w.log), written: std.sync.Shared.share(w.written), archive: w.archive.share() }
 }
 
 fn Work.release(move w: Work) needs { std.sys.Fs } {
-    let Work { tables, merges, list, log, written } = move w
+    let Work { olds, tables, merges, list, log, written, archive } = move w
+    archive.close()
+    std.sync.Shared.release_mutex(move olds)
     std.sync.Shared.release_mutex(move tables)
     std.sync.Shared.release_mutex(move merges)
     std.sync.Shared.release_mutex(move list)
@@ -70,15 +77,16 @@ fn Work.release(move w: Work) needs { std.sys.Fs } {
 struct Disk { inside: std.sync.Shared<std.sync.Mutex<Database>> }
 
 /// The database with tables in memory of about so many bytes. It must not write any to a file by itself.
-fn Disk.new(move db: kv.KvDb, room: u64, secret: Option<u64>) -> Disk {
+fn Disk.new(move db: kv.KvDb, room: u64, secret: Option<u64>, move archive: Archive) -> Disk {
     let work = Work {
-        tables: std.sync.Shared.new_mutex(0), merges: std.sync.Shared.new_mutex(0), list: std.sync.Shared.new_mutex(0),
-        log: std.sync.Shared.new_mutex(kv.LogFile.none()), written: std.sync.Shared.new(std.sync.Semaphore.new(0)),
+        olds: std.sync.Shared.new_mutex(0), tables: std.sync.Shared.new_mutex(0), merges: std.sync.Shared.new_mutex(0), list: std.sync.Shared.new_mutex(0),
+        log: std.sync.Shared.new_mutex(kv.LogFile.none()), written: std.sync.Shared.new(std.sync.Semaphore.new(0)), archive: move archive,
     }
     let place = Vec.new_linear<kv.KvDb>()
     place.push_linear(move db)
     Disk { inside: std.sync.Shared.new_mutex(Database {
-        db: move place, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, room, has_keeper: false, ahead: Ahead { secret }, last: LastFile.none(), work: move work,
+        db: move place, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, room, has_keeper: false, ahead: Ahead { secret }, last: LastFile.none(),
+        work: move work, bounds: Bounds { },
     }) }
 }
 
@@ -88,10 +96,12 @@ fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
     let fault: Option<kv.Error> = .None
     std.sync.Shared.release_mutex_with(move inside) { move it =>
         let Database { db, past, work, last, .. } = move it
+        // The log may name blocks that aren't on the disk yet. If they don't get there, nothing may get there that names them.
+        let is_well = try { work.archive.sync()?; true } catch { e => { fault = .Some(e); false } }
         Work.release(move work)
         last.close()
         for one in move past { let_go(mut db[0], move one) }
-        for it in move db { try { it.close()? } catch { e => fault = .Some(e) } }
+        for it in move db { if is_well { try { it.close()? } catch { e => fault = .Some(e) } } else { it.close_as_is() } }
     }
     if fault is .Some(e) { fail e }
 }
@@ -100,10 +110,11 @@ fn Disk.close_quiet(move d: Disk) needs { std.sys.Fs } {
     let Disk { inside } = move d
     std.sync.Shared.release_mutex_with(move inside) { move it =>
         let Database { db, past, work, last, .. } = move it
+        let is_well = (try work.archive.sync()).is_ok()
         Work.release(move work)
         last.close()
         for one in move past { let_go(mut db[0], move one) }
-        for it in move db { it.close_quiet() }
+        for it in move db { if is_well { it.close_quiet() } else { it.close_as_is() } }
     }
 }
 
@@ -149,11 +160,71 @@ fn read_kept(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64, key: [u
     .Some(out.into_vec())
 }
 
+/// A share of the files with the blocks
+fn archive_of(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Archive { std.sync.Shared.with_mutex(states) { mut i => i.work.archive.share() } }
+
+/// Where the parts of a block lie, if it is here
+fn spot_of(states: std.sync.Shared<std.sync.Mutex<Database>>, number: u64, hash: uint.U256) -> Option<Spot> needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(row) = read(states, place_key(number, hash))? else { return .None }
+    .Some(read_spot(row) ?? fail .Corrupt)
+}
+
+/// How often a block may move to another file while somebody wants to read it
+priv const MOST_MOVES: u64 = 8
+
+/// A part of a block, if it is here
+fn part_at(states: std.sync.Shared<std.sync.Mutex<Database>>, number: u64, hash: uint.U256, kind: u8) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    let archive = archive_of(states)
+    defer archive.close()
+    for _ in 0..MOST_MOVES {
+        let .Some(spot) = spot_of(states, number, hash)? else { return .None }
+        try { return archive.read(spot, kind)? } catch { Moved { } => {}, it => fail it }
+    }
+    fail .Corrupt
+}
+
+/// The number in the header of a block, whichever fork it is of
+fn number_in(header: [u8]) -> Option<u64> {
+    try {
+        let items = evm.read_list(header)?
+        if items.len() < 15 { .None } else { .Some(evm.read_u64(header, items[8])?) }
+    } catch { evm.NotRlp { } => .None }
+}
+
+/// The same for a block whose number has to be looked up
+fn part_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256, kind: u8) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(header) = read(states, header_key(hash))? else { return .None }
+    part_at(states, number_in(header) ?? fail .Corrupt, hash, kind)?
+}
+
+/// The hash of the list of accesses in the header of a block, if it is of Amsterdam
+fn list_hash_in(header: [u8]) -> Option<uint.U256> fails { kv.Error } {
+    try {
+        let items = evm.read_list(header)?
+        if items.len() > 21 { .Some(evm.read_exactly(header, items[21], 32)?) } else { .None }
+    } catch { evm.NotRlp { } => fail .Corrupt }
+}
+
+/// What is here of a block's list of accesses. The first block of a network comes without its list, which is empty.
+fn list_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> Listed needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(header) = read(states, header_key(hash))? else { return .NoBlock }
+    let .Some(own) = list_hash_in(header)? else { return .OfOlderFork }
+    if part_at(states, number_in(header) ?? fail .Corrupt, hash, ACCESSES_PART)? is .Some(bytes) { return .Here(move bytes) }
+    if own == evm.keccak([0xc0]) { .Here([0xc0]) } else { .NotKept }
+}
+
 /// Writes a batch: all of it, or nothing. It is on the disk after that, and so is all that was written before. Before it there may be some
-/// housekeeping, or a short pause for it.
-fn Disk.write_batch(d: Disk, mut batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+/// housekeeping, or a short pause for it. `spot` is where the block lies that the batch names, if it names one.
+fn Disk.write_batch(d: Disk, mut batch: kv.WriteBatch, spot: Option<Spot> = .None) needs { std.sys.Fs } fails { kv.Error } {
     make_room(d.inside)?
-    std.sync.Shared.with_mutex(d.inside) { mut i => i.write(mut batch, false, .None)? }
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.write(mut batch, false, .None, spot)? }
+}
+
+/// Writes the parts of a block to a file. The next batch has to name them.
+fn Disk.keep(d: Disk, number: u64, parts: [(u8, [u8])]) -> Spot needs { std.sys.Fs } fails { kv.Error } {
+    let archive = archive_of(d.inside)
+    defer archive.close()
+    archive.add(number, parts)?
 }
 
 fn Disk.put(d: Disk, key: [u8], value: [u8]) needs { std.sys.Fs } fails { kv.Error } {
@@ -196,14 +267,22 @@ fn make_room(states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.
 
 /// Begins a new log. What was in memory until now can go to a file then. None if there is nothing.
 priv fn begin_log(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Option<kv.FlushJob> needs { std.sys.Fs } fails { kv.Error } {
+    let archive = archive_of(states)
+    defer archive.close()
     let .Some(log) = std.sync.Shared.with_mutex(states, { mut i => i.db[0].begin_flush()? }) else { return .None }
+    // What the log names has to be on the disk before the log is, and that is so before the new log begins.
+    if (try archive.sync()) is .Err(_) { log.spoil() }
     log.make()
     // More batches may have come meanwhile that weren't synced. Each time fewer do, and what is left in the end is synced with the lock.
     for _ in 0..LOG_TURNS {
         if !std.sync.Shared.with_mutex(states, { mut i => i.db[0].is_behind(mut log, LOG_REST) }) { break }
+        if (try archive.sync()) is .Err(_) { log.spoil() }
         log.make()
     }
-    .Some(std.sync.Shared.with_mutex(states) { mut i => i.db[0].put_aside(move log)? })
+    .Some(std.sync.Shared.with_mutex(states) { mut i =>
+        if archive.behind() > 0 { if (try archive.sync()) is .Err(_) { log.spoil() } }
+        i.db[0].put_aside(move log)?
+    })
 }
 
 /// Writes the table in memory to a file. If somebody else does so already, this waits until that is over, and does the rest.

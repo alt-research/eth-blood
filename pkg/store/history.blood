@@ -1,0 +1,474 @@
+/// Blocks, their receipts, and what they changed, in files of their own beside the database.
+///
+/// With all that, a block of the main network has about 560 KB. In the database it would be written twice, and its room could only be had
+/// back by reading every row of the state. Here it is written once, and goes with its file.
+///
+/// A volume has the blocks of 2,048 numbers, from a multiple of that on. There can be several for the same numbers. A new one (`.raw`)
+/// takes all parts as they come, also those of blocks that don't count in the end. When all of its numbers are final, the blocks that
+/// count are copied to another one (`.old`), packed and without what they changed, and then the first one goes. See `old.blood`.
+///
+/// A row in the database says where the parts of a block lie, with a checksum for each. So nothing depends on the order in a file, and
+/// bytes that no row names are nothing. What a row names has to be there, though. So the bytes are written before the batch with the row,
+/// and synced before the log is. Then a batch that is surely on the disk names only what is surely there. For the last batches, which are
+/// not sure, opening compares the checksums.
+namespace store
+
+/// How many numbers one file has
+pub const BLOCKS_IN_FILE: u64 = 2048
+
+const BLOCK_PART: u8 = 0x62
+const RECEIPTS_PART: u8 = 0x72
+const CHANGES_PART: u8 = 0x64
+/// The list of accesses of a block of Amsterdam. Blocks from before have none.
+const ACCESSES_PART: u8 = 0x6c
+
+const FORM_OF_SPOT: u8 = 1
+const SPOT_HEAD: u64 = 9
+const PART_SIZE: u64 = 34
+/// No part can be larger than this. A block has at most 8 MiB, but its receipts and changes can have more.
+const MOST_IN_PART: u64 = 1 << 30
+
+/// Where a part lies in its file: `size` bytes, packed or not, from `at` on. `raw` is how many they are unpacked.
+struct Part { kind: u8, is_packed: bool, at: u64, size: u64, raw: u64, sum: u64 }
+
+/// Where the parts of a block lie
+struct Spot { volume: u64, parts: Vec<Part> }
+
+/// The database has the same checksum for its own blocks and for the log. It is there for bytes that a disk has lost or changed, not for
+/// somebody who wants to deceive.
+priv fn sum_of(bytes: [u8]) -> u64 { std.hash.xxh64(bytes, 0) }
+
+fn Spot.encode(s: Spot) -> Vec<u8> {
+    let out: Vec<u8> = [FORM_OF_SPOT]
+    out.push_u64_be(s.volume)
+    for it in s.parts {
+        out.push(it.kind)
+        out.push(if it.is_packed { 1 } else { 0 })
+        for n in [it.at, it.size, it.raw, it.sum] { out.push_u64_be(n) }
+    }
+    out
+}
+
+fn read_spot(bytes: [u8]) -> Option<Spot> {
+    if bytes.len() < SPOT_HEAD || (bytes.len() - SPOT_HEAD) % PART_SIZE != 0 || bytes[0] != FORM_OF_SPOT { return .None }
+    let out = Spot { volume: std.bytes.load_u64_be(bytes, 1), parts: [] }
+    let at = SPOT_HEAD
+    while at < bytes.len() {
+        let part = Part {
+            kind: bytes[at], is_packed: bytes[at + 1] == 1, at: std.bytes.load_u64_be(bytes, at + 2), size: std.bytes.load_u64_be(bytes, at + 10),
+            raw: std.bytes.load_u64_be(bytes, at + 18), sum: std.bytes.load_u64_be(bytes, at + 26),
+        }
+        if bytes[at + 1] > 1 || part.size > MOST_IN_PART || part.raw > MOST_IN_PART || part.at >= 1 << 62 { return .None }
+        out.parts.push(part)
+        at += PART_SIZE
+    }
+    .Some(out)
+}
+
+fn Spot.part(s: Spot, kind: u8) -> Option<Part> {
+    for it in s.parts { if it.kind == kind { return .Some(it) } }
+    .None
+}
+
+/// A file. Whoever reads or syncs it has a share, so it stays open for him when it goes.
+struct Volume { id: u64, first: u64, is_old: bool, fd: std.os.Fd }
+
+fn let_volume_go(move v: std.sync.Shared<Volume>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move v) { move it =>
+        let Volume { fd, .. } = move it
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// `size` is where the next part goes, `written` up to where the log names something, and `synced` how much of the file is on the disk.
+struct Entry { volume: std.sync.Shared<Volume>, size: u64, written: u64, synced: u64 }
+
+/// The files, and what the disk doesn't have yet
+struct Volumes {
+    dir: str
+    all: Vec<Entry>
+    /// The number of the next file
+    next: u64
+    /// How many files were made since the start, and how many of their names are on the disk
+    names: u64
+    synced_names: u64
+    /// Files that no row names anymore, and the entry of the database that says so for the last one of them. They go once that is in a table.
+    /// See `Archive.sweep`.
+    waiting: Vec<(u64, u64)>
+    /// Something couldn't be written or synced. Nobody knows what is on the disk then, and trying again proves nothing.
+    is_faulty: bool
+}
+
+/// The files with their locks. Nobody may ask for anything else that has a lock while holding `volumes`. `syncing` comes after the locks of
+/// the database.
+struct Archive {
+    volumes: std.sync.Shared<std.sync.Mutex<Volumes>>
+    syncing: std.sync.Shared<std.sync.Mutex<u64>>
+    /// How many numbers one file has: `BLOCKS_IN_FILE`, or fewer in a test
+    span: u64
+}
+
+/// The file that a row names isn't here anymore. Then the row says something else by now.
+@derive(Copy, Eq, Show)
+struct Moved { }
+
+priv fn hex8(n: u64) -> str {
+    let out: Vec<u8> = []
+    for i in 0..8 { out.push(b"0123456789abcdef"[n >> (28 - 4 * i) & 15]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn read_hex8(bytes: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    for b in bytes {
+        let digit: u64 = if b >= 0x30 && b <= 0x39 { b.to_u64() - 0x30 } else if b >= 0x61 && b <= 0x66 { b.to_u64() - 0x57 } else { return .None }
+        n = n * 16 + digit
+    }
+    .Some(n)
+}
+
+/// The first block's number, the file's own, and whether it is an old one
+priv fn read_name(name: str) -> Option<(u64, u64, bool)> {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() != 21 || bytes[8] != 0x2d { return .None }
+    let is_old = name.ends_with(".old")
+    if !is_old && !name.ends_with(".raw") { return .None }
+    let first = read_hex8(bytes[0..8]) ?? return .None
+    let id = read_hex8(bytes[9..17]) ?? return .None
+    .Some((first, id, is_old))
+}
+
+fn Volumes.path(v: Volumes, first: u64, id: u64, end: str) -> str { "${v.dir}/${hex8(first)}-${hex8(id)}.$end" }
+
+/// Opens the files in this folder, or makes the folder. What was never finished goes.
+fn open_archive(dir: str, span: u64 = BLOCKS_IN_FILE) -> Archive needs { std.sys.Fs } fails { kv.Error } {
+    let v = Volumes { dir: "$dir/history", all: Vec.new_linear<Entry>(), next: 1, names: 0, synced_names: 0, waiting: [], is_faulty: false }
+    let done: Result<(), std.sys.IoError> = try {
+        if !std.sys.Fs.exists(v.dir)? {
+            std.sys.Fs.make_dir_all(v.dir)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        }
+        for it in std.sys.Fs.list(v.dir)? {
+            if it.name.ends_with(".tmp") { std.sys.Fs.remove("${v.dir}/${it.name}")? }
+            let (first, id, is_old) = read_name(it.name) ?? continue
+            let fd = std.sys.Fs.open("${v.dir}/${it.name}", if is_old { .Read } else { .ReadWrite })?
+            let size = try { std.sys.Fs.size(fd)? } catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+            // How much of a new file is on the disk, only the rows can tell. See `write_again`.
+            v.all.push_linear(Entry { volume: std.sync.Shared.new(Volume { id, first, is_old, fd: move fd }), size, written: size, synced: size })
+            v.next = std.num.max(v.next, id + 1)
+        }
+    }
+    let a = Archive { volumes: std.sync.Shared.new_mutex(move v), syncing: std.sync.Shared.new_mutex(0), span }
+    if done is .Err(_) { a.close(); fail .Io }
+    a
+}
+
+fn Archive.share(a: Archive) -> Archive { Archive { volumes: std.sync.Shared.share(a.volumes), syncing: std.sync.Shared.share(a.syncing), span: a.span } }
+
+/// Lets go of a share. The last one closes the files.
+fn Archive.close(move a: Archive) needs { std.sys.Fs } {
+    let Archive { volumes, syncing, .. } = move a
+    std.sync.Shared.release_mutex(move syncing)
+    std.sync.Shared.release_mutex_with(move volumes) { move v =>
+        let Volumes { all, .. } = move v
+        for it in move all {
+            let Entry { volume, .. } = move it
+            let_volume_go(move volume)
+        }
+    }
+}
+
+/// The place in the list of the new file for these numbers. Makes one if there is none.
+priv fn Volumes.new_for(mut v: Volumes, first: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i: u64 = 0
+    for it in v.all.view_linear() {
+        if std.sync.Shared.with(it.volume, { x => x.first == first && !x.is_old }) { return i }
+        i += 1
+    }
+    let id = v.next
+    let fd = std.sys.Fs.open(v.path(first, id, "raw"), .ReadWriteCreateNew)?
+    v.next += 1
+    v.names += 1
+    v.all.push_linear(Entry { volume: std.sync.Shared.new(Volume { id, first, is_old: false, fd: move fd }), size: 0, written: 0, synced: 0 })
+    i
+}
+
+/// Nothing gets written anymore, and nothing counts as synced.
+fn Archive.fail_for_good(a: Archive) { std.sync.Shared.with_mutex(a.volumes) { mut v => v.is_faulty = true } }
+
+fn Archive.is_faulty(a: Archive) -> bool { std.sync.Shared.with_mutex(a.volumes) { mut v => v.is_faulty } }
+
+/// Room in a file for the parts of a block
+struct Room { volume: std.sync.Shared<Volume>, start: u64 }
+
+/// Writes the parts of a block, each with its kind, and says where they are. They are on the disk after the next `sync`. Only one at a
+/// time may do this. Before the log names them, `count` has to be told.
+fn Archive.add(a: Archive, number: u64, parts: [(u8, [u8])]) -> Spot needs { std.sys.Fs } fails { kv.Error } {
+    let size: u64 = 0
+    for it in parts { size += it.1.len() }
+    let Room { volume, start } = std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        if v.is_faulty { fail .Poisoned }
+        let i = v.new_for(number - number % a.span) ?? { v.is_faulty = true; fail .Io }
+        let start = v.all[i].size
+        v.all[i].size += size
+        Room { volume: std.sync.Shared.share(v.all[i].volume), start }
+    }
+    let spot = Spot { volume: std.sync.Shared.with(volume, { x => x.id }), parts: [] }
+    let at = start
+    let done: Result<(), std.sys.IoError> = std.sync.Shared.with(volume) { x => try {
+        for (kind, bytes) in parts {
+            spot.parts.push(Part { kind, is_packed: false, at, size: bytes.len(), raw: bytes.len(), sum: sum_of(bytes) })
+            if !bytes.is_empty() { std.sys.Fs.write_at(x.fd, at, bytes)? }
+            at += bytes.len()
+        }
+    } }
+    let_volume_go(move volume)
+    // Half of it may be there. The disk is full, or broken.
+    if done is .Err(_) { a.fail_for_good(); fail .Io }
+    spot
+}
+
+fn Spot.size(s: Spot) -> u64 {
+    let out: u64 = 0
+    for it in s.parts { out += it.size }
+    out
+}
+
+/// The log is about to name these bytes. From now on they have to be on the disk before it is.
+fn Archive.count(a: Archive, s: Spot) {
+    let end: u64 = 0
+    for it in s.parts { end = std.num.max(end, it.at + it.size) }
+    std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        for i in 0..v.all.len_linear() {
+            if std.sync.Shared.with(v.all[i].volume, { x => x.id }) == s.volume { v.all[i].written = std.num.max(v.all[i].written, end) }
+        }
+    }
+}
+
+/// What a sync has to do: files, up to where they have been written, and new names if there are any
+struct Due { volume: std.sync.Shared<Volume>, written: u64 }
+struct Todo { due: Vec<Due>, names: u64, dir: str }
+
+/// Brings all that was counted before this call to the disk, with the names of new files. If that fails, nothing gets written anymore.
+fn Archive.sync(a: Archive) needs { std.sys.Fs } fails { kv.Error } {
+    // One after the other: a second one could hear that all is well while the first one hears that it isn't.
+    std.sync.Shared.with_mutex(a.syncing) { mut _n =>
+        let Todo { due, names, dir } = std.sync.Shared.with_mutex(a.volumes) { mut v =>
+            if v.is_faulty { fail .Poisoned }
+            let due = Vec.new_linear<Due>()
+            for it in v.all.view_linear() { if it.written > it.synced { due.push_linear(Due { volume: std.sync.Shared.share(it.volume), written: it.written }) } }
+            Todo { due: move due, names: if v.names > v.synced_names { v.names } else { 0 }, dir: v.dir.clone() }
+        }
+        let is_well = true
+        let done: Vec<(u64, u64)> = []
+        for it in move due {
+            let Due { volume, written } = move it
+            if is_well {
+                std.sync.Shared.with(volume) { x =>
+                    if (try std.sys.Fs.sync(x.fd, .Ordered)) is .Err(_) { is_well = false } else { done.push((x.id, written)) }
+                }
+            }
+            let_volume_go(move volume)
+        }
+        if is_well && names > 0 { if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) is .Err(_) { is_well = false } }
+        std.sync.Shared.with_mutex(a.volumes) { mut v =>
+            if !is_well { v.is_faulty = true; fail .Io }
+            for i in 0..v.all.len_linear() {
+                let id = std.sync.Shared.with(v.all[i].volume, { x => x.id })
+                for (own, written) in done { if own == id { v.all[i].synced = std.num.max(v.all[i].synced, written) } }
+            }
+            v.synced_names = std.num.max(v.synced_names, names)
+        }
+    }
+}
+
+/// How many bytes wait for a sync. A new name counts as one.
+fn Archive.behind(a: Archive) -> u64 {
+    std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        let out: u64 = v.names - v.synced_names
+        for it in v.all.view_linear() { out += it.written - it.synced }
+        out
+    }
+}
+
+/// A share of the file with this number
+fn Archive.volume(a: Archive, id: u64) -> Option<std.sync.Shared<Volume>> {
+    std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        for it in v.all.view_linear() { if std.sync.Shared.with(it.volume, { x => x.id }) == id { return .Some(std.sync.Shared.share(it.volume)) } }
+        .None
+    }
+}
+
+/// The bytes of a part as they lie in the file. `Corrupt` if they aren't the ones that were written.
+fn read_part(x: Volume, part: Part) -> Vec<u8> needs { std.sys.Fs } fails { kv.Error } {
+    let bytes = try { std.sys.Fs.read_exact_at(x.fd, part.at, part.size)? } catch { e => { if e.kind == .UnexpectedEof { fail .Corrupt }; fail .Io } }
+    if sum_of(bytes) != part.sum { fail .Corrupt }
+    bytes
+}
+
+fn unpack(part: Part, move bytes: Vec<u8>) -> Vec<u8> fails { kv.Error } {
+    if !part.is_packed { return bytes }
+    let out = std.compress.zstd.decompress(bytes, part.raw) ?? fail .Corrupt
+    if out.len() != part.raw { fail .Corrupt }
+    out
+}
+
+/// A part of a block. None if this block has none of the kind.
+fn Archive.read(a: Archive, spot: Spot, kind: u8) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error, Moved } {
+    let .Some(part) = spot.part(kind) else { return .None }
+    let .Some(volume) = a.volume(spot.volume) else { fail Moved { } }
+    defer let_volume_go(move volume)
+    let got: Result<Vec<u8>, kv.Error> = std.sync.Shared.with(volume) { x => try read_part(x, part) }
+    .Some(unpack(part, (move got)?)?)
+}
+
+/// Whether all parts of a block are there as they were written
+fn Archive.has_whole(a: Archive, spot: Spot) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(volume) = a.volume(spot.volume) else { return false }
+    defer let_volume_go(move volume)
+    let got: Result<bool, kv.Error> = std.sync.Shared.with(volume) { x => try {
+        for part in spot.parts { try { let _ = read_part(x, part)? } catch { kv.Error.Corrupt => return .Ok(false), e => fail e } }
+        true
+    } }
+    got?
+}
+
+/// Writes the parts of a block once more to the same place. After a sync that failed, the system can still have bytes in memory that the disk
+/// doesn't have, and takes them for written. Only a new write makes the next sync bring them there.
+fn Archive.write_again(a: Archive, spot: Spot) needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(volume) = a.volume(spot.volume) else { fail .Corrupt }
+    defer let_volume_go(move volume)
+    // An old one was on the disk, all of it, before any row named it.
+    if std.sync.Shared.with(volume, { x => x.is_old }) { return }
+    let got: Result<(), kv.Error> = std.sync.Shared.with(volume) { x => try {
+        for part in spot.parts {
+            let bytes = read_part(x, part)?
+            if !bytes.is_empty() { let _ = std.sys.Fs.write_at(x.fd, part.at, bytes) ?? fail kv.Error.Io }
+        }
+    } }
+    got?
+    std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        // Its name can be as new as the bytes.
+        v.names += 1
+        for i in 0..v.all.len_linear() { if std.sync.Shared.with(v.all[i].volume, { x => x.id }) == spot.volume { v.all[i].synced = 0 } }
+    }
+}
+
+/// Which files there are, but for those that only wait for their end: the first block of each, its own number, and whether it is an old one.
+/// Those for the lowest blocks come first.
+fn Archive.all(a: Archive) -> Vec<(u64, u64, bool)> {
+    let out = std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        let out: Vec<(u64, u64, bool)> = []
+        for it in v.all.view_linear() {
+            let own = std.sync.Shared.with(it.volume, { x => (x.first, x.id, x.is_old) })
+            let waits = false
+            for (id, _) in v.waiting { if id == own.1 { waits = true } }
+            if !waits { out.push(own) }
+        }
+        out
+    }
+    out.sort()
+    out
+}
+
+/// No row names these files anymore. The entry `seq` of the database is the last one that says so.
+fn Archive.let_go(a: Archive, ids: [u64], seq: u64) { std.sync.Shared.with_mutex(a.volumes) { mut v => for id in ids { v.waiting.push((id, seq)) } } }
+
+/// Deletes the files that wait for it, if the rows that let go of them are in tables. As long as such a row is only in a log, the file stays,
+/// although the log was synced: some drives say so too early. If the log is lost then, the older rows count again, and their file is there.
+fn Archive.sweep(a: Archive, table_seq: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let ready: Vec<u64> = []
+    std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        let rest: Vec<(u64, u64)> = []
+        for it in v.waiting { if it.1 <= table_seq { ready.push(it.0) } else { rest.push(it) } }
+        v.waiting = rest
+    }
+    if !ready.is_empty() { a.remove(ready)? }
+}
+
+/// Takes files out of the list and deletes them. Whoever still reads one can go on. No row that is on the disk may name them.
+priv fn Archive.remove(a: Archive, ids: [u64]) needs { std.sys.Fs } fails { kv.Error } {
+    let gone = Vec.new_linear<std.sync.Shared<Volume>>()
+    let paths: Vec<str> = []
+    std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        let all = std.mem.replace(mut v.all, Vec.new_linear<Entry>())
+        for it in move all {
+            let (id, first, is_old) = std.sync.Shared.with(it.volume, { x => (x.id, x.first, x.is_old) })
+            let goes = false
+            for own in ids { if own == id { goes = true } }
+            if !goes { v.all.push_linear(move it); continue }
+            paths.push(v.path(first, id, if is_old { "old" } else { "raw" }))
+            let Entry { volume, .. } = move it
+            gone.push_linear(move volume)
+        }
+    }
+    for it in move gone { let_volume_go(move it) }
+    for path in paths { std.sys.Fs.remove(path) ?? { a.fail_for_good(); fail .Io } }
+}
+
+/// An old file while it is written. Nobody knows of it until `end`, and if the program ends before, the next start removes it.
+linear struct Packer { id: u64, first: u64, path: str, fd: std.os.Fd, size: u64, waiting: Vec<u8> }
+
+/// How many bytes go to the file at once
+priv const PIECE: u64 = 1 << 20
+
+fn Archive.new_packer(a: Archive, first: u64) -> Packer needs { std.sys.Fs } fails { kv.Error } {
+    let (id, path) = std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        if v.is_faulty { fail .Poisoned }
+        v.next += 1
+        (v.next - 1, v.path(first, v.next - 1, "tmp"))
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew) ?? { a.fail_for_good(); fail .Io }
+    Packer { id, first, path, fd: move fd, size: 0, waiting: [] }
+}
+
+priv fn Packer.write(mut p: Packer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.waiting.is_empty() { return }
+    std.sys.Fs.write_at(p.fd, p.size - p.waiting.len(), p.waiting)?
+    p.waiting = []
+}
+
+/// Puts bytes behind the others as they are, and says where they lie.
+fn Packer.add(mut p: Packer, a: Archive, kind: u8, bytes: [u8], is_packed: bool, raw: u64) -> Part needs { std.sys.Fs } fails { kv.Error } {
+    let part = Part { kind, is_packed, at: p.size, size: bytes.len(), raw, sum: sum_of(bytes) }
+    p.size += bytes.len()
+    p.waiting.push_bytes(bytes)
+    if p.waiting.len() >= PIECE { p.write() ?? { a.fail_for_good(); fail .Io } }
+    part
+}
+
+/// The same, but packed, if that makes them shorter
+fn Packer.pack(mut p: Packer, a: Archive, kind: u8, bytes: [u8]) -> Part needs { std.sys.Fs } fails { kv.Error } {
+    let packed = std.compress.zstd.compress(bytes)
+    if packed.len() < bytes.len() { p.add(a, kind, packed, true, bytes.len())? } else { p.add(a, kind, bytes, false, bytes.len())? }
+}
+
+/// Brings the file to the disk, gives it its name, and brings that to the disk too. From then on it is one of the others, and rows may name
+/// it. Gives its number.
+fn Packer.end(move p: Packer, a: Archive) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    let done: Result<(), std.sys.IoError> = try { p.write()?; std.sys.Fs.sync(p.fd, .Stable)? }
+    let Packer { id, first, path, fd, size, .. } = move p
+    std.sys.Fs.close_quiet(move fd)
+    let (own, dir) = std.sync.Shared.with_mutex(a.volumes) { mut v => (v.path(first, id, "old"), v.dir.clone()) }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        done?
+        std.sys.Fs.rename(path, own)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        std.sys.Fs.open(own, .Read)?
+    }
+    let fd = match move opened {
+        .Ok(it) => it
+        .Err(_) => { a.fail_for_good(); fail .Io }
+    }
+    std.sync.Shared.with_mutex(a.volumes) { mut v =>
+        v.all.push_linear(Entry { volume: std.sync.Shared.new(Volume { id, first, is_old: true, fd: move fd }), size, written: size, synced: size })
+    }
+    id
+}
+
+/// Gives the file up.
+fn Packer.drop(move p: Packer) needs { std.sys.Fs } {
+    let Packer { path, fd, .. } = move p
+    std.sys.Fs.close_quiet(move fd)
+    let _ = (try std.sys.Fs.remove(path)).ok()
+}

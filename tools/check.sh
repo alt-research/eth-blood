@@ -73,6 +73,7 @@ SEED=${SEED:-$((some % 100000))}
 
 step evm "$out/ethtest" --through evm --threads "$threads" $folders
 step client "$out/ethtest" --through client --threads "$threads" $folders
+part=$PART
 step disk "$out/ethtest" --through disk --part "$PART" --threads "$threads" --dir "$out" $folders
 step engine-heads "$out/enginetest" "$fixtures/blockchain_tests_engine_reorg/for_osaka" "$fixtures"/blockchain_tests_engine_reorg/for_*amsterdam*
 step engine-payloads "$out/enginetest" "$fixtures/blockchain_tests_engine/for_osaka/osaka" "$fixtures/blockchain_tests_engine/for_amsterdam/amsterdam" \
@@ -82,7 +83,11 @@ chains() { rm -rf "$out/chains"; python3 -I tools/random-chains.py "$@" --kills 
 step chains chains play "$out/ethblood" "$SEED" tools/chains/*.json.xz
 [ -z "${RATTLE:-}" ] || step new-chains chains run "$out/ethblood" "$RATTLE" "$SEED" 4 --beside "$RATTLE"
 [ -z "${RATTLE:-}" ] || step new-chains-amsterdam chains run "$out/ethblood" "$RATTLE" "$SEED" 4 --amsterdam --beside "$RATTLE"
-[ -z "$mainnet" ] || step mainnet "$out/ethtest" --part "$PART" --threads "$threads" "$mainnet"
+if [ -n "$mainnet" ]; then
+    # With fewer blocks than parts, some parts have none.
+    [ "$(find "$mainnet" -name '*.json' | wc -l)" -ge "${PART#*/}" ] || PART=1/1
+    step mainnet "$out/ethtest" --part "$PART" --threads "$threads" "$mainnet"
+fi
 wait $checking || failed="$failed check"
 [ -z "$failed" ] || { echo "wrong:$failed"; exit 1; }
-note "all is right, with the part $PART for the disk and the order $SEED of the chains"
+note "all is right, with the part $part for the disk and the order $SEED of the chains"

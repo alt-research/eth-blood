@@ -212,7 +212,7 @@ A leaf has its whole key and an extension a key that leads through it, not only 
 
 `kv` of Blood's own packages, an LSM tree. `vendor/kv` is a copy of it, since a client needs a few things that it doesn't have: `vendor/kv*.patch` are the changes, and `tools/kv.sh` makes the copy anew. The tables are at the top of `pkg/store/keys.blood`. The accounts and slots are there twice: flat, so that reading one takes one lookup, and as nodes of the tries, by their places, so that a changed node takes the old one's room.
 
-A block is one batch: accounts, slots, codes, nodes, the block, what it changed, and which block the state now belongs to. `kv` writes a batch with a checksum, so either all of it counts afterwards or nothing. The root is compared before anything is written.
+A block is one batch: accounts, slots, codes, nodes, its header, where the rest of it lies, and which block the state now belongs to. Its bytes, its receipts and what it changed lie in [files of their own](#old-blocks). `kv` writes a batch with a checksum, so either all of it counts afterwards or nothing. The root is compared before anything is written.
 
 The file `FORMAT` beside the database has the number of the format. `pkg/store/format.blood` reads it before anything else, and writes it into a new folder before the database is there. A folder with a higher number, or one below the oldest that the program knows, doesn't open: the client says which version it needs, and changes nothing. A folder without the file is from before there was a number. Whoever makes a change that an older program can't read raises `FORMAT`, and also `OLDEST_FORMAT` if the new program can't go on with older folders.
 
@@ -222,7 +222,9 @@ A block has its answer once its batch is in the log's file, before it is synced 
 
 - **One log.** Blocks, moves of the state, the choice of the head and the index of transactions are batches in the same log. What comes later never counts without what came before, so a choice of the head is never there without its block.
 - **At most 16 blocks or 64 MB wait for their sync.** Then the next batch waits for the sync that is under way, and begins one itself only if that wasn't enough. So if the disk is slower than the blocks, the blocks wait for it, and the client says so once. 16 blocks are three minutes of the main network, which a consensus client gives again in seconds, and 64 MB are about three of the largest: a block has up to 8 MB, its receipts can have as much again, and what it changes is a few MB.
-- **Nothing old goes before the new is safe.** The old log is synced in full before the first batch goes into a new one, and a table counts only after that. What a block replaces, such as old records of changes, is deleted in the block's own batch.
+- **Nothing old goes before the new is safe.** The old log is synced in full before the first batch goes into a new one, and a table counts only after that.
+- **What the log names is on the disk before the log is.** A batch says where the block's bytes lie in the files of `history`. So the files with new bytes are synced first, with the name of a new one, and then the log. If that fails, the log isn't synced either, nothing gets written anymore, and closing the client doesn't save the table in memory, since its last rows may name bytes that are lost.
+- **A start compares the bytes of the last blocks with their checksums**, those that no batch says were on the disk. The first batch that names bytes which aren't there counts like one that isn't whole: the log ends before it.
 - **A write or a sync that fails ends all writes.** From then on the consensus client gets an error and never `VALID`, also for blocks that were valid before, and the client says once on stderr why, and that it has to start again. A second sync proves nothing: Linux tells of a failed write only once to each open file, and may have dropped the bytes. So nobody opens the log anew to sync it while another sync is under way, and the one who syncs beside the answers keeps it open from one sync to the next.
 - **A start writes again what no sync has covered.** Before a new start believes what it reads from the log, it writes all of it once more that isn't noted as synced, into the same place, and syncs that (`write_again` in `pkg/store/repair.blood`). Otherwise it could read bytes from memory that the disk never got, since after a sync that failed Linux takes them for written, and a new sync would say that all is well. If that fails too, the client doesn't start.
 - **Whoever has no such syncer syncs each batch**, as `apps/replay` and the tests do.
@@ -231,7 +233,51 @@ After a loss of power any sector that wasn't synced can be missing, also one of 
 
 **A note says how far the log went.** A log that ends exactly between two batches looks whole. So does the older one of two if the newer one is missing. So after each batch the client writes 40 bytes to a file of its own, `last`: the log, its last entry, the last one that a sync covered, and the number of the block (`pkg/store/last.blood`). If the database has less than that at the next start, the client says which blocks are lost and in which log, and if a sync had covered some of it, that the disk may be damaged. The note only adds these words. It never decides what counts, nobody syncs it, and without it or with a damaged one all goes on as before. There are two places for it that take turns, so half a write leaves the one before. It costs 2.5 microseconds for each batch on a server.
 
-What this can't see: if a loss of power takes the last batches and their notes too, the client has an older head without a word about it. In a folder that a version before format 3 has written, batches say nothing about syncs. If the log of such a folder is damaged in the middle, its first start with this version keeps what comes before and says that the rest is lost, where the older version refused to open it.
+What this can't see: if a loss of power takes the last batches and their notes too, the client has an older head without a word about it.
+
+### Old blocks
+
+A block of the main network has 209 kB, its receipts 219 kB, and what it changed 136 kB, on average over 39 blocks: 4 GB a day. In an LSM tree all of it would be written at least twice, and deleting it would give nothing back until every file with large values has been read. So these three lie in the folder `history` beside the database, and the database has one row of about 150 bytes for a block that says where (`pkg/store/history.blood`, `old.blood`).
+**A block of Amsterdam has a list of accesses** (EIP-7928), which lies there as a fourth part, with its own place, length and checksum: the bytes that the header's hash covers, not made anew. It gets packed and goes with its block, siblings too. Before Amsterdam it costs nothing. `store.Listed` tells a block that has none by its fork from one whose list isn't kept, since a block from before the state that others gave may have come without it. The sizes here are without lists, as the main network has none yet.
+
+- **New blocks** go into a file `FIRST-ID.raw` as they are, one file for 2,048 numbers, also blocks that don't count in the end. Nothing is packed while a consensus client waits.
+- **Old blocks** are copied into a file `FIRST-ID.old`, packed with zstd and without what they changed, once the first number after the file is final and the head is 256 blocks further. That leaves about 111 kB a block. Then the first file goes. Siblings that don't count go with it.
+- **The oldest ones** go with their file and with the places of their transactions. Headers stay for ever, and so do the hashes of all numbers.
+
+As long as nothing is final, nothing is packed or given up. So a network without finality costs 4 GB a day. When the disk has less than 20 GB left, the client says so on stderr, with the last final block, and again after each half of that (`pkg/disk_room`). If it is full all the same, the client takes no more blocks and answers no `VALID`, and goes on after a new start once there is room.
+
+How many blocks stay is a rule of the network, not of taste. A consensus client serves the blocks of the last `MIN_EPOCHS_FOR_BLOCK_REQUESTS` epochs, and some of them keep no payloads and ask the execution client for them (`engine_getPayloadBodiesByHash` and `ByRange`).
+
+| Finalized block | Epochs | Blocks | Source |
+|---|---:|---:|---|
+| before Amsterdam | 33,024 | 1,056,768 | `MIN_EPOCHS_FOR_BLOCK_REQUESTS` in `metadata/config.yaml` of eth-clients/mainnet, sepolia and hoodi. Nethermind keeps as many (`IHistoryConfig.cs`) |
+| of Amsterdam | 14,299 | 457,568 | consensus-specs [#5680](https://github.com/ethereum/consensus-specs/pull/5680) lowers it in Gloas, and EIP-7928 wants the lists of accesses for as long |
+
+This is the default, and the least that `--history` takes. `--history all` keeps everything. By the numbers above the default is about 117 GB on the main network, which no client here has had yet.
+
+**Two bounds.** No state can go back before the *floor* (`Store.oldest`), and no block may come after one below it. From the *lowest* block on, all blocks are here with their receipts (`Store.lowest`). Both are always at the beginning of a file, except after a sync that began with a state: then the floor is that block, and the lowest one is the block after it, since it has no receipts.
+
+What happens in which order, and what a new start finds if the client ends there, be it a kill or a loss of power:
+
+| Step | If it ends right after |
+|---|---|
+| 1. The new floor is written and synced, and the finalized block with it | Nothing else has happened. The file is packed later |
+| 2. The old file is written under another name (`.tmp`) and synced | A start deletes it |
+| 3. It gets its name, and the folder is synced | No row names it. The file is packed once more, and then this one goes |
+| 4. The rows name it, 256 at a time | Some rows name one file and some the other, and both are there |
+| 5. These rows get from the log into a table, with all others that were written until then | No row names the first file anymore. It is packed once more |
+| 6. The first file is deleted | Done |
+
+| Step | If it ends right after |
+|---|---|
+| 1. The new lowest block is written and synced | Nobody gets these blocks anymore, and they are all there |
+| 2. The places of a block's transactions and the row of the block are deleted in one batch, a batch for each block | The file is still there, and the next start does the rest |
+| 3. These rows get from the log into a table | The same |
+| 4. The file is deleted | Done |
+
+**Blocks from before the state that others gave** come from the newest to the oldest, a file at a time, while new blocks go on (`store.OldBlocks`). Several files can be written at once. But a file only counts if it ends right below the lowest block. So `earliest`, which other nodes hear, goes down a file at a time, and never names a block that isn't here. The order is the same: the file, its rows with the places of the transactions, a sync, and then the lowest block. If the client ends before, the rows lead to blocks that nobody asks for, until the same blocks come again.
+
+**A log that is lost after its sync.** No loss of power does that, but a bad disk can. Then the rows from before that log count again, and they name the files that were there at that time. So a file stays until the rows that let go of it are in a table, although the log with them was synced long ago (`Archive.sweep`). The first version deleted it right after the sync, and 4 of 120 logs that were cut short left a client that had to refuse all blocks, since what its newest block had changed was in a file that was gone. Now it goes on from an older block and gets the later ones again.
 
 `store.settings()` are the settings for a client: a large table in memory, and syncs that keep the order of the writes but don't wait for the disk's own cache. A file has up to 64 MB, so a state of 350 GB has about 5,500 of them.
 
@@ -247,7 +293,7 @@ What this can't see: if a loss of power takes the last batches and their notes t
 Many tasks read at the same time, above all those that run the transactions of a block ahead. Three things keep them from waiting for one another:
 
 - A reader needs the lock for less than a microsecond, so it asks for it some hundred times before it goes to sleep. To sleep and be woken up takes much longer, and once one task sleeps, Blood's lock sends all that come after it to sleep too.
-- A lock in Blood moves what it guards out of its place and back. The database has 1,400 bytes, and if they go from core to core with each lookup, that is most of the time in the lock. So it lies in a place of its own, and only 200 bytes move.
+- A lock in Blood moves what it guards out of its place and back. The database has 1,400 bytes, and if they go from core to core with each lookup, that is most of the time in the lock. So it lies in a place of its own, and only 200 bytes move. In five turns, that took the import of 40 blocks of the main network with 12 tasks that read ahead from 91 to 73 ms a block on average, and `newPayload` for a block with 2,200 new slots from about 104 to 92 ms at the median, on a machine that had other work too (a load of 6 to 26 with 32 threads).
 - Blood doesn't let tasks share a map, so each map has a lock. All lookups pass the few files of the first three levels, and these have eight maps each. The files of the next level have two, and the many of the last one have one.
 
 **Long keys with the same beginning are a group.** The table in memory is ordered, and an entry has the first 16 bytes of its key with it. But all slots of an account agree in these, and so do the nodes of its trie. So each step of a search had to fetch a whole key from elsewhere in memory. Now all keys of more than 33 bytes with the same first 33 (the table and the account) have a number, and their entries have this number and the 8 bytes after that (`vendor/kv/groups.blood`). This also says at once if nothing of an account is in memory.

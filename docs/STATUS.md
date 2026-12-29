@@ -35,7 +35,6 @@ Blocks of Osaka, BPO1, BPO2 and Amsterdam. Those from before are "not checked". 
 
 1. Speed: tries while transactions still run, and less work after the last transaction
 2. Several cores for Amsterdam's blocks, by their access lists ([AMSTERDAM.md](AMSTERDAM.md#for-later-all-state-by-the-list))
-3. Pruning: changes, blocks and receipts stay forever so far
 
 ### Not tested
 
@@ -149,6 +148,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 | Random chains with branches (`tools/random-chains.py`), in a random order, with SIGTERM and SIGKILL, beside eth-rattle | 100 trees with 9,986 valid and 2,370 invalid blocks, 1,561 changes to another branch, 151 stops by SIGTERM and 844 by SIGKILL: 651,000 answers checked, none wrong |
 | Whole files that come in and ranges that go, as with a state from other nodes (`tools/crash.sh … fill`, `tools/torn-fill.py`) | 900 kills and 2,000 power cuts: every step that was done is there, and none is there in part. With blocks instead, 450 more kills were sound too |
 | Readers beside everything that changes the database (`pkg/store/many_tests.blood`) | 12 readers and 3,000 batches on real files, 8 seeds, with 32 buffers and with 2: each answer right |
+| Old blocks with their receipts and lists of accesses: packed once they are final, and given up behind `--history` (`pkg/store/old_tests.blood`, `tools/torn-store.py`, `tools/bad-disk.py`, `tools/big-chain.py --old`) | A kill at each of more than 200 operations and a loss of power at each write and sync in the store's tests. In the real client 3,900 cuts, 800 shortened logs and 960 faults of a disk, with files of 4 and of 16 blocks: 0 wrong. A chain of 3,000 blocks with 25 kills: the last 600 were right, and the older ones gone. [17 faults on purpose](TESTS.md#old-blocks) are noticed |
 | One changed file of the database | 3,888 tries, among them each log of the database removed by itself: never a wrong answer, and never a loss without a word |
 | Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed. Of 29 faults in the parts for branches and saving, the random chains find 28; the last one has no effect |
 | Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 9 of 9, `eels/consume-rlp` for five of the EIPs 301 of 301. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
@@ -163,11 +163,12 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 - Forks before Osaka
 - Power cuts on a real disk. `tools/torn-store.py` only makes the files that one would leave
+- Old blocks on a real network. The sizes in [DESIGN.md](DESIGN.md#old-blocks) come from 39 blocks, and the index of transactions for a million blocks, about 22 GB, is an estimate
 
 ### Known faults
 
 - No answer waits for the disk anymore, unless 16 blocks wait for it already. With 250 blocks that each fill 2,200 new slots, one every 50 ms (`tools/slow-disk.py`), `newPayload` took 61.8, 59.3 and 60.3 ms at the median in three turns with the version before, which took 65.9, 66.6 and 64.2, and `forkchoiceUpdated` 1.0, 0.8 and 0.9 instead of 3.2, 3.2 and 3.0. If each sync takes 200 ms, blocks that change little had their answers after 1.3 and 0.8 ms instead of 204 and 203. The longest `newPayload` took 112, 77 and 97 ms against 92, 149 and 75. Those blocks have a core all the time and wait for nothing: that server is up to 40 % slower at some times than at others, for both versions
-- A program from before 29 December 2026 can't open a store that a newer one has written, and only says `Error.Corrupt`. The other way works. From then on the folder has the number of its format, and a program that doesn't know it says so in words and changes nothing. Then came a third format: a folder of the second or the first one gets a new index of transactions at the first start, and has no safe and finalized block until the consensus client names them again. Its folder `index` isn't needed anymore
+- A program from before 29 December 2026 can't open a store that a newer one has written, and only says `Error.Corrupt`. The other way works. From then on the folder has the number of its format, and a program that doesn't know it says so in words and changes nothing. The fourth format has blocks, receipts and changes in files beside the database. A folder of an older format isn't brought to it: the client says so and changes nothing, and the chain has to be synced or built anew
 - With more files, a flush has the lock a little longer: 0.04 ms with 36 files, 0.37 ms with 969. A state of the main network has about 5,500
 - `state_root` leaves out accounts of a first state that have no nonce, balance and code. The specs keep them until a transaction touches them. It can't happen on a real network ([TESTS.md](TESTS.md#accounts-with-nothing-in-them))
 

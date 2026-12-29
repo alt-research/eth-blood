@@ -11,7 +11,7 @@ and it goes on without the note, which it needs for nothing. After the others
 1. no answer may be VALID, also not for blocks that were valid before, although the disk may be well again. The client says once why.
 2. After a new start (from a kill or an orderly end) it goes on from the last block that it chose, and says so.
 3. If the power goes right after that new start, that block is still there. If it goes before any new start, all blocks are there that a sync
-   had covered. Either way the client starts, knows the right state, and goes on with the next blocks.
+   had covered, one of the log and one of the block's own file. Either way the client starts, knows the right state, and goes on with the next blocks.
 
 Linux tells of a sync that failed only once. Then it takes the bytes for written: they are there to read, and the next sync says that all is
 well, but they may be gone when the power goes. So here a byte counts as lost after a failed sync, whatever later ones say, until somebody
@@ -117,7 +117,7 @@ AGAIN = bytes([SAFE, WAITS, WAITS]) + bytes(253)
 
 class Client(torn.Quiet):
     def news(self, it):
-        return self.engine.full("engine_newPayloadV4", it["executionPayload"], it["hashes"], it["root"], it["executionRequests"])
+        return torn.give(self, it)
 
     def point(self, head):
         return self.engine.full("engine_forkchoiceUpdatedV3", {"headBlockHash": head, "safeBlockHash": torn.ZERO, "finalizedBlockHash": torn.ZERO}, None)
@@ -130,8 +130,11 @@ def calls_in(log):
 
 
 def left_by(log, end=None):
-    """What became of each byte that was written, by its file, and when the last sync of a log began that went well"""
+    """What became of each byte that was written, by its file, and the moment before which all is safe: the last sync of a log that went well
+    hadn't begun yet, and nothing was in the files of blocks that isn't on the disk"""
     files, begun, sure, open_since = collections.defaultdict(bytearray), {}, 0, {}
+    # When the bytes came that are in these files and not on the disk, and how many of them were there when a sync began
+    waiting, covered = collections.defaultdict(list), {}
     for now, what, at, many, file in calls_in(log):
         if end is not None and now > end:
             break
@@ -141,15 +144,19 @@ def left_by(log, end=None):
                 all_of += bytes(at - len(all_of))
             old = all_of[at : at + many].translate(AGAIN)
             all_of[at : at + many] = old + bytes([WAITS]) * (many - len(old))
+            if "/history/" in file:
+                waiting[file].append(now)
         elif what == "begin":
             # What gets written from now on isn't covered.
-            begun[file], open_since[file] = len(all_of), now
+            begun[file], open_since[file], covered[file] = len(all_of), now, len(waiting[file])
         elif what in ("synced", "failed"):
             size = begun.pop(file, 0)
             all_of[:size] = all_of[:size].replace(bytes([WAITS]), bytes([SAFE if what == "synced" else LOST]))
-            if what == "synced" and "/wal-" in file:
-                sure = open_since[file]
-    return files, sure
+            if what == "synced":
+                del waiting[file][: covered.pop(file, 0)]
+                if "/wal-" in file:
+                    sure = open_since[file]
+    return files, min([sure, *(it[0] for it in waiting.values() if it)])
 
 
 def cut_power(client, log, to):
@@ -267,6 +274,7 @@ def main():
     program, count = os.path.abspath(sys.argv[1]), int(sys.argv[2])
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
     print("seed %d" % seed, flush=True)
+    torn.HISTORY = torn.history(seed)
     top, counts, bad = tempfile.mkdtemp(prefix="bad-disk."), collections.Counter(), 0
     try:
         with open(top + "/bad.c", "w") as f:

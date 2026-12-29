@@ -1,0 +1,113 @@
+/// How long blocks stay here with their transactions and receipts, and what happens to the index when they go.
+///
+/// Consensus clients and other nodes may ask for the blocks of a certain time, so there is a least number (docs/DESIGN.md has the sources):
+/// 33,024 epochs, and 14,299 once the finalized block is of Amsterdam. Headers stay for ever.
+namespace live
+
+pub const LEAST_BLOCKS: u64 = 33_024 * 32
+pub const LEAST_BLOCKS_FROM_AMSTERDAM: u64 = 14_299 * 32
+
+/// Which blocks stay here
+@derive(Copy, Eq, Show)
+pub enum History {
+    All,
+    /// As few as may be
+    Least,
+    /// So many up to the head, but never fewer than the least number
+    Blocks(u64),
+}
+
+/// For tests, where a short chain has to have old blocks
+@derive(Copy)
+pub struct TestHistory { pub blocks: u64, pub slack: u64, pub in_file: u64 }
+
+/// How many blocks have to stay here now. All if none.
+fn Node.window(mut n: Node) -> Option<u64> needs { std.sys.Fs } fails { rpc.Unavailable } {
+    if n.options.test_history is .Some(it) { return .Some(it.blocks) }
+    let least = match n.options.history {
+        .All => return .None
+        .Least => 0u64
+        .Blocks(many) => many
+    }
+    .Some(std.num.max(least, n.least_history()?))
+}
+
+/// How many blocks have to be here at least, as long as the finalized block is this one
+pub fn Node.least_history(mut n: Node) -> u64 needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let .Some(it) = n.heads.finalized else { return LEAST_BLOCKS }
+    let header = any_header(mut n.store, it.hash) ?? fail n.failed("no header of the finalized block")
+    if n.options.network.fork_at(header.timestamp) == .Amsterdam { LEAST_BLOCKS_FROM_AMSTERDAM } else { LEAST_BLOCKS }
+}
+
+/// Decides which blocks are old by now.
+fn Node.age(mut n: Node) needs { std.sys.Fs } fails { rpc.Unavailable } {
+    let slack = if n.options.test_history is .Some(it) { it.slack } else { store.SLACK }
+    let span = store.Span { window: n.window()?, slack }
+    let finalized: Option<u64> = if n.heads.finalized is .Some(it) { .Some(it.number) } else { .None }
+    let _ = n.store.age(n.heads.head.number, finalized, span) ?? fail n.failed("which blocks are old can't be written")
+    n.show_oldest()
+}
+
+/// The last block that isn't here with all that belongs to it, or 0 if there is none. That is what `rpc.Chain.oldest` means.
+pub fn Node.oldest(n: Node) -> u64 { n.store.lowest().saturating_sub(1) }
+
+/// Tells the front how far back the blocks go.
+fn Node.show_oldest(n: Node) {
+    let oldest = n.oldest()
+    std.sync.Shared.with_mutex(n.front) { mut f => f.oldest = oldest }
+}
+
+/// The head and the final block, for whoever has no other questions
+pub fn heads_of(front: std.sync.Shared<std.sync.Mutex<Front>>) -> rpc.Heads { std.sync.Shared.with_mutex(front) { mut f => f.heads() } }
+
+/// The places of a block's transactions, as far as the index says that they are in this block
+priv fn places_of(states: std.sync.Shared<std.sync.Mutex<store.Database>>, hash: uint.U256, block: [u8]) -> store.Notes
+    needs { std.sys.Fs, std.tasks.Tasks } fails { store.Broken } {
+    let notes = store.Notes.new()
+    let names = names_in(block) ?? fail store.Broken { what: .Block }
+    for name in names {
+        let key = key_of(name)
+        if store.note_in(states, key)? is .Some(it) && it.len() == 40 && evm.load_word(it, 0) == hash { notes.delete(key) }
+    }
+    notes
+}
+
+/// Puts the blocks that another node had below the others here, with the places of their transactions. See `store.OldBlocks.finish`.
+pub fn finish_old(
+    shared: std.sync.Shared<std.sync.Mutex<Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, move o: store.OldBlocks,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { rpc.Unavailable } {
+    let done = try o.finish(states) { hash, block => try {
+        let notes = store.Notes.new()
+        // The first block of all has no bytes, and no transactions either.
+        if !block.is_empty() { put_places(mut notes, hash, names_in(block) ?? fail store.Broken { what: .Block }) }
+        notes
+    } }
+    match done {
+        .Ok(fits) => {
+            with_node(shared) { mut n => n.show_oldest() }?
+            fits
+        }
+        .Err(_) => {
+            cant_write(shared, "old blocks can't be written to the disk")
+            fail cannot("old blocks can't be written to the disk")
+        }
+    }
+}
+
+/// Packs the blocks that are final, and gives up those that nobody has to keep, beside `keep_house` and as long as it. It ends when the
+/// tasks around it are cancelled.
+pub fn keep_old(
+    shared: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>,
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // Only a new finalized block, or a head in another file, can change what is old.
+    let seen: Option<(Option<rpc.Place>, u64)> = .None
+    while !std.tasks.scope_cancelled() {
+        let heads = heads_of(front)
+        let now = (heads.finalized, store.file_start(states, heads.head.number))
+        if seen != .Some(now) { if (try with_node(shared) { mut n => n.age()? }).is_ok() { seen = .Some(now) } }
+        let is_done = try { !store.rest_old(states) { hash, block => try places_of(states, hash, block) }? } catch {
+            store.Broken { .. } => { cant_write(shared, "old blocks can't be written to the disk"); true }
+        }
+        if is_done { std.sys.Clock.sleep(std.time.millis(200)) }
+    }
+}

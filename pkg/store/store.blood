@@ -69,6 +69,8 @@ pub linear struct Store {
     /// How many bytes `open` has put aside, since something before them hadn't got to the disk. If there are any, the last blocks may be
     /// lost.
     pub put_aside: u64
+    /// Whether that was the bytes of a block, which lie in a file of their own
+    pub is_hollow: bool
     /// How many bytes at the end of the database's log were no whole batch, so that `open` cut them off. Then the last blocks may be lost.
     pub cut_off: u64
     /// What is surely lost
@@ -79,15 +81,15 @@ pub linear struct Store {
     /// Whether other nodes' parts of a state are on their way into this store. Then the head is the one that it had before, and
     /// there is no state at all to work with.
     pub is_filling: bool
-    /// The number of the first block that is here with all that belongs to it. If it isn't 0, the state after this block came from
-    /// other nodes. Of the blocks before it, some headers may be here, and nobody can go back to them.
-    pub oldest: u64
 }
 
 /// Opens the database in this folder, or makes one. A new one has no state until `chain.begin`.
-pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fails { kv.Error, Broken } {
+pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fails { kv.Error, Broken } { Store.open_with(dir, config, BLOCKS_IN_FILE)? }
+
+/// The same with files for so many blocks, for tests. A folder needs the same number each time.
+pub fn Store.open_with(dir: str, config: kv.Config, blocks_in_file: u64) -> Store needs { std.sys.Fs } fails { kv.Error, Broken } {
     check_format(dir)?
-    let put_aside: u64 = 0
+    let (put_aside, is_hollow): (u64, bool) = (0, false)
     let secret = try { read_secret(dir)? } catch { std.sys.IoError { .. } => fail kv.Error.Io }
     let last = last_in(std.sys.Fs.read(last_file(dir)) ?? [])
     let is_missing = missing_log(dir) is .Some(_)
@@ -95,29 +97,24 @@ pub fn Store.open(dir: str, config: kv.Config) -> Store needs { std.sys.Fs } fai
     // The store decides when a table goes to a file. The database by itself would do so with the lock.
     let config = config
     config.memtable_bytes = std.num.max(8 * room, 0x4000_0000)
-    let db = try { kv.KvDb.open_mapped(dir, config)? } catch {
-        kv.Error.Corrupt => {
-            put_aside = try { repair(dir)? } catch { std.sys.IoError { .. } => fail kv.Error.Io, it => fail it } ?? fail kv.Error.Corrupt
-            kv.KvDb.open_mapped(dir, config)?
-        }
-        it => fail it
+    let archive = open_archive(dir, blocks_in_file)?
+    let opened = try open_sound(dir, config, archive, mut put_aside, mut is_hollow)
+    let db = match move opened {
+        .Ok(it) => it
+        .Err(e) => { archive.close(); fail e }
     }
-    try { write_again(dir, mut db)? } catch {
-        std.sys.IoError { .. } => { db.close_quiet(); fail kv.Error.Io }
-        it => { db.close_quiet(); fail it }
-    }
-    let (head, version) = try { read_head(mut db)? } catch { it => { db.close_quiet(); fail it } }
+    let (head, version) = try { read_head(mut db)? } catch { it => { db.close_quiet(); archive.close(); fail it } }
     let cut_off = db.stats().wal_torn_bytes
-    let first = try { db.get(oldest_key())? } catch { it => { db.close_quiet(); fail it } }
-    let db = Disk.new(move db, room, secret)
+    let bounds = try { read_bounds(mut db)? } catch { it => { db.close_quiet(); archive.close(); fail it } }
+    let db = Disk.new(move db, room, secret, move archive)
+    std.sync.Shared.with_mutex(db.inside) { mut i => i.bounds = bounds }
     // There is nothing left to sync. This only lets the database know it.
     try { let _ = sync_log(db.inside)? } catch { it => { db.close_quiet(); fail it } }
     let lost = db.begin_notes(dir, head.number, last, is_missing)
     Store {
         db: move db, trie: mpt.Trie.new(head.root), parts: .None, head,
-        codes: std.sync.Shared.new_mutex(ReadyCodes { }), put_aside, cut_off, lost,
+        codes: std.sync.Shared.new_mutex(ReadyCodes { }), put_aside, is_hollow, cut_off, lost,
         is_whole: version == VERSION, is_filling: version == FILLING,
-        oldest: if first is .Some(it) && it.len() == 8 { std.bytes.load_u64_be(it, 0) } else { 0 },
     }
 }
 
@@ -225,12 +222,12 @@ pub fn Store.header(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { st
 }
 
 pub fn Store.block(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
-    s.db.get(block_key(hash))?
+    part_of(s.db.inside, hash, BLOCK_PART)?
 }
 
 /// The receipts of a block as one RLP list, in which those with a type are strings
 pub fn Store.receipts(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
-    s.db.get(receipts_key(hash))?
+    part_of(s.db.inside, hash, RECEIPTS_PART)?
 }
 
 /// The state after this block isn't here, or it is too long ago.
@@ -265,7 +262,24 @@ pub struct Next {
     pub header: Vec<u8>
     pub block: Vec<u8>
     pub receipts: Vec<u8>
+    /// The bytes of its list of accesses (EIP-7928), just as the header's hash covers them. Nothing if it has none, or if they are lost.
+    pub accesses: Vec<u8> = []
 }
+
+/// What is here of a block's list of accesses (EIP-7928)
+@derive(std.Eq)
+pub enum Listed {
+    /// Its bytes, as they came, so the header's hash fits them
+    Here(Vec<u8>)
+    /// The header names a list, but it isn't kept: the block is too old, or it came without its list.
+    NotKept
+    /// Blocks before Amsterdam have none.
+    OfOlderFork
+    /// The block isn't here either.
+    NoBlock
+}
+
+pub fn Store.accesses(mut s: Store, hash: uint.U256) -> Listed needs { std.sys.Fs } fails { kv.Error } { list_of(s.db.inside, hash)? }
 
 /// The root of the state after these changes. Nothing is written.
 pub fn Store.root_after(mut s: Store, move changes: state.Changes) -> uint.U256
@@ -283,13 +297,13 @@ pub fn Store.root_after(mut s: Store, move changes: state.Changes) -> uint.U256
 
 /// Writes the state after a block, and the block itself. If its root is another one than the block says, nothing is
 /// written.
-pub fn Store.put(mut s: Store, move changes: state.Changes, next: Next)
+pub fn Store.put(mut s: Store, move changes: state.Changes, move next: Next)
     needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
-    s.move_to(move changes, Head { hash: next.hash, number: next.number, root: next.root }, next.batch(), true)?
+    s.move_to(move changes, Head { hash: next.hash, number: next.number, root: next.root }, kv.WriteBatch.new(), .Some(move next))?
 }
 
 /// The same with the tries made on all cores
-pub fn Store.put_with_tasks(mut s: Store, move changes: state.Changes, next: Next)
+pub fn Store.put_with_tasks(mut s: Store, move changes: state.Changes, move next: Next)
     needs { std.sys.Fs, std.tasks.Tasks } fails { kv.Error, Broken, OtherRoot } {
     if s.is_filling { fail Broken { what: .Unfinished } }
     let to = Head { hash: next.hash, number: next.number, root: next.root }
@@ -297,19 +311,10 @@ pub fn Store.put_with_tasks(mut s: Store, move changes: state.Changes, next: Nex
     let nodes: Vec<state.NodeChanges> = []
     let root = provide { Now(s.states(), s.ready_codes(), s.extent()) } { changes.apply_with_tasks(s.head.root, mut parts, mut nodes) }
     // Whatever is wrong, the other way finds out what it is.
-    if root != .Some(to.root) { return s.move_to(move changes, to, next.batch(), true)? }
-    s.write(changes, nodes, to, next.batch(), true)?
+    if root != .Some(to.root) { return s.move_to(move changes, to, kv.WriteBatch.new(), .Some(move next))? }
+    s.write(changes, nodes, to, kv.WriteBatch.new(), .Some(move next))?
     s.forget_tries()
     if parts is .Some(it) && it.len() <= MOST_NODES { s.parts = move parts }
-}
-
-/// What is written of a new block besides the state
-priv fn Next.batch(next: Next) -> kv.WriteBatch {
-    let batch = kv.WriteBatch.new()
-    batch.put(header_key(next.hash), next.header)
-    batch.put(block_key(next.hash), next.block)
-    batch.put(receipts_key(next.hash), next.receipts)
-    batch
 }
 
 /// Forgets what is in memory of the tries, for another head.
@@ -325,7 +330,7 @@ pub fn Store.back(mut s: Store) needs { std.sys.Fs } fails { kv.Error, Broken, O
     let (_, parent) = s.step_of(above)?
     let batch = kv.WriteBatch.new()
     batch.delete(number_key(s.head.number))
-    s.move_to(changes.reverse(), parent, move batch, false)?
+    s.move_to(changes.reverse(), parent, move batch, .None)?
 }
 
 /// Goes on to a block that was here before and that comes after the one whose state is here.
@@ -333,7 +338,7 @@ pub fn Store.again(mut s: Store, hash: uint.U256) needs { std.sys.Fs } fails { k
     let changes = s.changes_of(hash)?
     let (above, own) = s.step_of(hash)?
     if above != s.head.hash { fail Broken { what: .Header } }
-    s.move_to(move changes, own, kv.WriteBatch.new(), false)?
+    s.move_to(move changes, own, kv.WriteBatch.new(), .None)?
 }
 
 /// A block's parent, and the block itself as a head. The headers of all forks have these in the same places.
@@ -346,9 +351,19 @@ pub fn Store.step_of(mut s: Store, hash: uint.U256) -> (uint.U256, Head) needs {
     } catch { evm.NotRlp { } => fail Broken { what: .Header } }
 }
 
-/// Whether the block is here, with what it changed
-pub fn Store.knows(mut s: Store, hash: uint.U256) -> bool needs { std.sys.Fs } fails { kv.Error } {
-    s.db.contains(changes_key(hash))?
+/// Whether the block is here, with what it changed. Then the state after it can be reached, and others can come after it. Below the
+/// `oldest` block none can: whatever is still here of what they changed is about to go.
+pub fn Store.knows(mut s: Store, hash: uint.U256) -> bool needs { std.sys.Fs } fails { kv.Error } { s.has_part(hash, CHANGES_PART, s.oldest())? }
+
+/// Whether all of the block is here, however old it is
+pub fn Store.has_block(mut s: Store, hash: uint.U256) -> bool needs { std.sys.Fs } fails { kv.Error } { s.has_part(hash, BLOCK_PART, 0)? }
+
+priv fn Store.has_part(mut s: Store, hash: uint.U256, kind: u8, from: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(header) = s.header(hash)? else { return false }
+    let number = number_in(header) ?? fail .Corrupt
+    if number < from { return false }
+    let .Some(spot) = spot_of(s.db.inside, number, hash)? else { return false }
+    spot.part(kind) is .Some(_)
 }
 
 pub fn Store.header_of(mut s: Store, hash: uint.U256) -> evm.Header needs { std.sys.Fs } fails { kv.Error, Broken } {
@@ -360,7 +375,7 @@ pub fn Store.header_of(mut s: Store, hash: uint.U256) -> evm.Header needs { std.
 }
 
 priv fn Store.changes_of(mut s: Store, hash: uint.U256) -> state.Changes needs { std.sys.Fs } fails { kv.Error, Broken } {
-    let bytes = s.db.get(changes_key(hash))? ?? fail Broken { what: .Changes }
+    let bytes = part_of(s.db.inside, hash, CHANGES_PART)? ?? fail Broken { what: .Changes }
     try { state.read_changes(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Changes } }
 }
 
@@ -395,8 +410,8 @@ priv fn Store.confirm(mut s: Store, mut changes: state.Changes) needs { std.sys.
 }
 
 /// Makes the changes, and says that the state is now the one after `to`: all of it at once, or nothing. If the block is
-/// new, its changes are written too.
-priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move batch: kv.WriteBatch, is_new: bool)
+/// new, it is written too, with its changes.
+priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move batch: kv.WriteBatch, next: Option<Next>)
     needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
     if s.is_filling { fail Broken { what: .Unfinished } }
     // If anything fails, the trie in memory starts again from the old root.
@@ -414,16 +429,25 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
         s.confirm(mut changes)?
         fail OtherRoot { root }
     }
-    s.write(changes, nodes, to, move batch, is_new)?
+    s.write(changes, nodes, to, move batch, next)?
     s.parts = .None
     if trie.len() <= MOST_NODES { s.trie = move trie } else { s.trie = mpt.Trie.new(root) }
 }
 
 /// Writes the state after the changes, which have been put into the tries and give these nodes.
 priv fn Store.write(
-    mut s: Store, changes: state.Changes, nodes: Vec<state.NodeChanges>, to: Head, move batch: kv.WriteBatch, is_new: bool,
+    mut s: Store, changes: state.Changes, nodes: Vec<state.NodeChanges>, to: Head, move batch: kv.WriteBatch, next: Option<Next>,
 ) needs { std.sys.Fs } fails { kv.Error } {
-    if is_new { batch.put(changes_key(to.hash), changes.encode()) }
+    let spot: Option<Spot> = .None
+    if next is .Some(it) {
+        let encoded = changes.encode()
+        let parts: Vec<(u8, [u8])> = [(BLOCK_PART, it.block), (RECEIPTS_PART, it.receipts), (CHANGES_PART, encoded)]
+        if !it.accesses.is_empty() { parts.push((ACCESSES_PART, it.accesses)) }
+        let own = s.db.keep(it.number, parts)?
+        batch.put(header_key(it.hash), it.header)
+        batch.put(place_key(it.number, it.hash), own.encode())
+        spot = .Some(move own)
+    }
 
     for it in changes.accounts {
         if it.after is .Some(r) {
@@ -452,7 +476,7 @@ priv fn Store.write(
     }
     batch.put(number_key(to.number), to.hash.to_be_bytes())
     batch.put(head_key(), encode_head(to, if s.is_whole { VERSION } else { PARTIAL }))
-    s.db.write_soon(mut batch, .Some(to.number))?
+    s.db.write_soon(mut batch, .Some(to.number), spot)?
     s.head = to
 }
 
@@ -461,10 +485,11 @@ priv fn Store.write(
 pub fn Store.start_at(mut s: Store, head: Head, header: Vec<u8>) needs { std.sys.Fs } fails { kv.Error } {
     let batch = kv.WriteBatch.new()
     batch.put(header_key(head.hash), header)
-    batch.put(changes_key(head.hash), state.Changes { accounts: [], codes: [] }.encode())
+    let spot = s.db.keep(head.number, [(CHANGES_PART, state.Changes { accounts: [], codes: [] }.encode())])?
+    batch.put(place_key(head.number, head.hash), spot.encode())
     batch.put(number_key(head.number), head.hash.to_be_bytes())
     batch.put(head_key(), encode_head(head, PARTIAL))
-    s.db.write_batch(mut batch)?
+    s.db.write_batch(mut batch, .Some(spot))?
     s.head = head
     s.is_whole = false
     s.forget_tries()

@@ -1,0 +1,129 @@
+/// The files for blocks: what is written comes back, what is damaged is noticed, and what isn't synced doesn't count.
+namespace store
+
+/// Bytes that can be packed, but not to nothing, and that differ for each block and part
+priv fn bytes_for(n: u64, kind: u8, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let x = n * 0x9e37_79b9 + kind.to_u64() + 1
+    while out.len() < size {
+        x = (x % 0xffff_ffff * 0x5851_f42d) % 0xffff_fffb + 1
+        for _ in 0..(x % 7 + 1) { if out.len() < size { out.push((x >> 8 & 0xff).to_u8()) } }
+    }
+    out
+}
+
+priv fn parts_for(n: u64) -> Vec<(u8, Vec<u8>)> {
+    [(BLOCK_PART, bytes_for(n, 1, 300 + n % 50)), (RECEIPTS_PART, bytes_for(n, 2, n % 3 * 100)), (CHANGES_PART, bytes_for(n, 3, 40))]
+}
+
+/// Writes a block with this number and these bytes.
+priv fn put(a: Archive, number: u64, n: u64) -> Spot needs { std.sys.Fs } fails { kv.Error } {
+    let own = parts_for(n)
+    let spot = a.add(number, [(own[0].0, own[0].1), (own[1].0, own[1].1), (own[2].0, own[2].1)])?
+    a.count(spot)
+    spot
+}
+
+/// Whether the file has all that was written for this block
+priv fn is_as_written(a: Archive, n: u64, spot: Spot) -> bool needs { std.sys.Fs } fails { kv.Error, Moved } {
+    for it in parts_for(n) { if a.read(spot, it.0)? != .Some(it.1.clone()) { return false } }
+    a.read(spot, 0x6c)? is .None
+}
+
+/// Opens the files in `d`, and closes them afterwards.
+priv fn with_files<R>(run: |Archive| -> R fails E) -> R needs { std.sys.Fs } fails { kv.Error, E } {
+    let a = open_archive("d")?
+    defer a.close()
+    run(a)?
+}
+
+test "what was written is there, also after opening again, and rows say the same when they are read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        let spots: Vec<Spot> = []
+        // Side blocks, two ranges in turns, and the last and first number of each
+        let numbers: [u64; 7] = [2046, 2047, 2048, 2047, 2049, 4095, 4096]
+        with_files { a =>
+            for n in numbers { spots.push(put(a, n, n + spots.len() * 10_000)?) }
+            assert a.behind() > 0
+            a.sync()?
+            assert a.behind() == 0
+            for i in 0..7 {
+                assert is_as_written(a, numbers[i] + i * 10_000, spots[i])?
+                let row = spots[i].encode()
+                let again = read_spot(row) ?? fail Moved { }
+                assert again.encode() == row && is_as_written(a, numbers[i] + i * 10_000, again)?
+                assert read_spot(row[0..row.len() - 1]) is .None && read_spot([]) is .None
+            }
+        }?
+        assert std.sys.Fs.list("d/history")?.len() == 3
+        std.sys.Fs.write("d/history/00000000-00000009.tmp", [1, 2, 3])?
+        with_files { a =>
+            for i in 0..7 { assert is_as_written(a, numbers[i] + i * 10_000, spots[i])? }
+            assert std.sys.Fs.list("d/history")?.len() == 3
+            // It goes on behind what is there.
+            let more = put(a, 4094, 5)?
+            assert is_as_written(a, 5, more)? && is_as_written(a, 4095 + 50_000, spots[5])?
+        }?
+        assert std.sys.Fs.list("d/history")?.len() == 3
+    }
+}
+
+priv fn wholes(spots: [Spot]) -> (bool, bool) needs { std.sys.Fs } fails { kv.Error } { with_files { a => (a.has_whole(spots[0])?, a.has_whole(spots[1])?) }? }
+
+test "a changed or missing byte is noticed, and so is a row for a file that is gone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        let spots: Vec<Spot> = []
+        with_files { a => for n in 1..3 { spots.push(put(a, n, n)?) } }?
+        let path = "d/history/00000000-00000001.raw"
+        let good = std.sys.Fs.read(path)?
+        let bad = good.clone()
+        bad[400] = bad[400] ^ 1
+        assert wholes(spots)? == (true, true)
+        std.sys.Fs.write(path, bad.clone())?
+        let (one, two) = wholes(spots)?
+        assert one != two
+        std.sys.Fs.write(path, std.slice.to_vec(good[0..good.len() - 1]))?
+        assert wholes(spots)? == (true, false)
+        let is_corrupt = try { with_files { a => a.read(spots[1], CHANGES_PART)? }? is .Some(_) } catch { kv.Error.Corrupt => true, it => fail it }
+        assert is_corrupt
+        std.sys.Fs.remove(path)?
+        assert wholes(spots)? == (false, false)
+        let is_moved = try { with_files { a => a.read(spots[0], BLOCK_PART)? }? is .None } catch { Moved { } => true, it => fail it }
+        assert is_moved
+    }
+}
+
+test "a list of accesses that isn't kept differs from a block without one" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", kv.Config { })?
+        defer s.close_quiet()
+        let model = new_model()
+        for i in 0..5 { step(mut s, mut model, i, i)? }
+        // This header names a list, but nobody gave its bytes. The next one names the empty list, which needs no bytes.
+        let own = header(hash_of(4), s.head().root, 5)
+        // Its last bytes are the hash and the slot, which is 0.
+        let other = with_list(own, own.len() - 33, evm.keccak([0xc0]))
+        put_without_list(mut s, hash_of(5), own)?
+        s.back()?
+        put_without_list(mut s, hash_of(6), other)?
+        assert s.accesses(hash_of(1))? == .Here(accesses_in(1)) && s.accesses(hash_of(2))? == .OfOlderFork
+        // Whoever runs a block has its list, so a look at everything takes that for a fault.
+        assert s.examine()? == .Some("the list of accesses of block 5")
+        assert s.accesses(hash_of(5))? == .NotKept && s.accesses(hash_of(6))? == .Here([0xc0]) && s.accesses(hash_of(7))? == .NoBlock
+    }
+}
+
+priv fn put_without_list(mut s: Store, hash: uint.U256, own: Vec<u8>) needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
+    let root = s.head().root
+    s.put(state.Changes { accounts: [], codes: [] }, Next { hash, number: 5, root, header: own.clone(), block: [], receipts: [0xc0] })?
+}
+
+/// The same header with another hash of its list
+priv fn with_list(header: [u8], at: u64, hash: uint.U256) -> Vec<u8> {
+    let out = std.slice.to_vec(header)
+    let bytes = hash.to_be_bytes()
+    for i in 0..32 { out[at + i] = bytes[i] }
+    out
+}

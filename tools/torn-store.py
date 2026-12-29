@@ -5,7 +5,7 @@
     tools/torn-store.py logs ETHBLOOD COUNT [SEED]
     tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
 
-First a client builds a chain, with kills and starts on the way, and with small tables, so that the database saves and merges its
+First a client builds a chain that goes over the fork to Amsterdam, with kills and starts on the way, and with small tables, so that the database saves and merges its
 files all the time.
 
 `cuts` has strace write down each call of the client that changes a file. From that it makes the folder as a disk could have it if
@@ -15,11 +15,13 @@ With `names`, any of those may be missing, and not only the last ones. No usual 
 client leaves out the sync of a folder.
 
 A client answers before a block is synced, so a cut may cost the last blocks. After each cut the client has to start, know the right
-state, and go on with the next blocks. No block may be gone that was the head when a sync of the log began which ended before the cut:
-the calls say so, not the client. At most 16 blocks may be gone (MOST_LOST), and at no call may more than that wait for a sync, whether
-a cut comes there or not. The client has to say that something is lost if a write in the middle was missing and blocks are gone, and also
-if its note of what was written last speaks of later blocks. If the note was lost with them, nobody can see that, so the lines count how
-often it said so. The blocks are small: that no more than 64 MB wait is a test of pkg/store.
+state, and go on with the next blocks. The last WINDOW blocks have to be there with their transactions and receipts, and older ones have to
+be right or gone: the client keeps so few here, in files of 4, or of 16 if the seed is even, so that it packs some and gives some up on
+the way. No block may be gone that was the head before a sync of the log and one of its own file began, if both ended before the cut: the
+calls say so, not the client. At most 16 blocks may be gone (MOST_LOST), and at no call may more than that wait for a sync, whether a cut comes there or not.
+The client has to say that something is lost if a write in the middle was missing and blocks are gone, and also if its note of what was
+written last speaks of later blocks. If the note was lost with them, nobody can see that, so the lines count how often it said so. The
+blocks are small: that no more than 64 MB wait is a test of pkg/store.
 
 This needs Linux and strace, but no root and no disk of its own. What a drive loses although it has called it written isn't covered.
 
@@ -29,6 +31,9 @@ anything went into the newer one, so if it isn't whole, the client has to refuse
 gone, the client has to say that something is lost if it is, wherever the cut is. It starts, unless its list of files says that the log
 goes on.
 
+The log also says when an older block has moved to another file. If a log is cut that was synced, the older place counts again, so the file
+there may not be gone: the blocks have to be there and right here too.
+
 `mixed` puts files of two moments together, or changes two files. Then the client may refuse to start if it says why, and it may
 come back with an older head. What it may never do is to give a wrong answer or to call a right block invalid.
 
@@ -36,8 +41,10 @@ THREADS says how many clients run at once (8). The end is 1 if anything was wron
 """
 import collections
 import concurrent.futures
+import glob
 import http.client
 import itertools
+import json
 import os
 import random
 import re
@@ -50,7 +57,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from drive import GENESIS, ZERO, Client, Port, free_port, hexed, keccak, transaction
+from drive import NEWER as GENESIS, ZERO, Client, Port, free_port, hexed, keccak, transaction
 
 ME = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
 SLOTS = (1, 40, 77, 400)
@@ -61,19 +68,34 @@ CALLS = "openat,creat,write,pwrite64,writev,pwritev,pwritev2,fsync,fdatasync,ren
 CALLS += ",mkdir,mkdirat,ftruncate,truncate,fallocate,close,lseek,dup,dup2,dup3,link,linkat,copy_file_range,sendfile"
 
 
+# How many blocks the client keeps at least
+WINDOW = 20
+
+
+def history(seed):
+    """That, how far behind the head a file has to be before it is packed, and how many blocks are in one. With 4, some file gets old all the
+    time. But each time the client syncs what it notes about that, and all before it. So with 16 a missing sync elsewhere shows sooner."""
+    return "%d,5,%d" % (WINDOW, 4 if seed % 2 else 16)
+
+
+HISTORY = history(1)
+
+
 # How long a sync of the log takes longer than on this disk, in microseconds, for each of the four starts
 DELAYS = 0, 100_000, 700_000, 3_000_000
 
 
 class Quiet(Client):
-    """A client that writes its news into a file, with small tables, and maybe under strace"""
+    """A client that writes its news into a file, with small tables, and maybe under strace. Its first two blocks are of Osaka, the others of
+    Amsterdam, with lists of accesses."""
 
     calls, delay, tables = None, 0, 20_000
+    amsterdam, gas_target = json.load(open(GENESIS))["config"]["amsterdamTime"], 60_000_000
 
     def start(self):
         engine, public, secret = free_port(), free_port(), self.folder + "/jwt.hex"
         args = [self.program, "--genesis", self.genesis, "--folder", self.folder + "/data", "--jwt-secret", secret]
-        args += ["--engine-port", str(engine), "--port", str(public), "--test-tables", str(self.tables)]
+        args += ["--engine-port", str(engine), "--port", str(public), "--test-tables", str(self.tables), "--test-history", HISTORY]
         if self.calls:
             # With a slow disk, more blocks wait for their sync.
             held = ["-e", "inject=fdatasync:delay_enter=%d" % self.delay] if self.delay else []
@@ -103,9 +125,19 @@ class Quiet(Client):
             if how == signal.SIGKILL:
                 # It stops first, so that no call is halfway at the end: strace couldn't say whether that one did anything.
                 os.kill(pid, signal.SIGSTOP)
-                time.sleep(0.5)
+                still = 0
+                while still < 5:
+                    time.sleep(0.05)
+                    states = [open(it).read().rsplit(")", 1)[1].split()[0] for it in glob.glob("/proc/%d/task/*/stat" % pid)]
+                    still = still + 1 if set(states) <= {"t", "T"} else 0
         os.kill(pid, how)
         self.process.wait()
+
+
+def give(client, built):
+    """Hands a block to the client, and gives the whole answer."""
+    given = [built["executionPayload"], built["hashes"], built["root"], built["executionRequests"]]
+    return client.engine.full("engine_newPayloadV5" if "blockAccessList" in given[0] else "engine_newPayloadV4", *given)
 
 
 def state_of(client):
@@ -127,7 +159,7 @@ class Chain:
             for _ in range(dice.randrange(1, 5)):
                 to = bytes.fromhex(self.contract[2:]) if i and dice.random() < 0.7 else dice.randbytes(20)
                 data = dice.randrange(1, 40).to_bytes(32, "big")
-                client.public("eth_sendRawTransaction", transaction(nonce, to, 0, data, 2_000_000 if i else 30_000))
+                client.public("eth_sendRawTransaction", transaction(nonce, to, 0, data, 10_000_000 if i else 30_000))
                 nonce += 1
             time_of += 12
             built = client.build(head, time_of)
@@ -180,30 +212,39 @@ class Chain:
         errors = 0
         for k in range(i + 1, min(i + 1 + more, len(self.blocks))):
             head, built, _, _ = self.blocks[k]
-            given = [built["executionPayload"], built["hashes"], built["root"], built["executionRequests"]]
-            answer = client.engine.full("engine_newPayloadV4", *given)
+            answer = give(client, built)
             if "error" in answer:
                 return "a payload gets an error", first
             if answer["result"]["status"] == "INVALID":
                 return "WRONG: a right block is invalid: " + str(answer["result"]), first
             if answer["result"]["status"] != "VALID":
                 return "a payload gets " + answer["result"]["status"], first
-            state = {"headBlockHash": head, "safeBlockHash": ZERO, "finalizedBlockHash": ZERO}
+            final = self.blocks[k - 5][0] if k >= 5 else ZERO
+            state = {"headBlockHash": head, "safeBlockHash": final, "finalizedBlockHash": final}
             if "error" in client.engine.full("engine_forkchoiceUpdatedV3", state, None):
                 return "a choice gets an error", first
             if self.differs(client, k):
                 return "WRONG: another state after the next blocks: " + self.differs(client, k), first
             i = k
-        for k in range(0, i + 1, max(1, i // 8)):
+        # Some older ones, and all that have to be there
+        for k in sorted({*range(0, i + 1, max(1, i // 8)), *range(max(0, i + 1 - WINDOW), i + 1)}):
+            must, own = k + WINDOW > i, self.blocks[k]
             answer = client.public.full("eth_getBlockByNumber", hex(k + 1), False)
-            errors += "error" in answer
-            if "error" not in answer and (answer["result"] or {}).get("hash") != self.blocks[k][0]:
+            if "error" in answer or not answer["result"]:
+                errors += must
+            elif answer["result"]["hash"] != own[0]:
                 return "WRONG: another block %d" % (k + 1), first
+            sent = own[1]["executionPayload"]["transactions"]
+            answer = client.public.full("eth_getTransactionReceipt", hexed(keccak(bytes.fromhex(sent[-1][2:]))))
+            if "error" in answer or not answer["result"]:
+                errors += must
+            elif (answer["result"]["blockHash"], int(answer["result"]["transactionIndex"], 16)) != (own[0], len(sent) - 1):
+                return "WRONG: another receipt in block %d" % (k + 1), first
         client.kill()
-        args = [client.program, "--genesis", GENESIS, "--folder", client.folder + "/data", "--jwt-secret", client.folder + "/jwt.hex"]
+        args = [client.program, "--genesis", GENESIS, "--folder", client.folder + "/data", "--jwt-secret", client.folder + "/jwt.hex", "--test-history", HISTORY]
         out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if out.returncode:
-            return "goes on, but a look at everything finds a fault", first
+            return "goes on, but a look at everything finds a fault: " + re.sub(r"/\S+|\d+", "#", out.stdout.strip())[-110:], first
         return "an error for an older block" if errors else "all right", first
 
     def differs(self, client, i):
@@ -252,6 +293,10 @@ class Disk:
         self.top, self.root, self.open, self.unknown = top, File(True), {}, collections.Counter()
         # How many files have got a hole
         self.holes = 0
+        # How many files with old blocks have come, and how many files with blocks have gone
+        self.packed, self.gone = 0, 0
+        # What the client is about to do with old blocks. Each is a step in docs/DESIGN.md.
+        self.step = ""
 
     def find(self, path):
         """The folder of a path and its name there, or nothing if it isn't one of ours"""
@@ -281,6 +326,8 @@ class Disk:
                     return self.open.pop(result, None)
                 assert "O_CREAT" in args, args
                 here = File()
+                if path.endswith(".tmp") and "/history/" in path:
+                    self.step = "a file is written with packed blocks"
                 folder.later.append((None, short, here))
             elif "O_TRUNC" in args:
                 here.later.append((0, None))
@@ -296,16 +343,28 @@ class Disk:
             if old is not None or new is not None:
                 assert old is new, "a rename from folder to folder"
                 old.later.append((a, b, self.get(path)))
+                self.packed += b.endswith(".old")
+                if b.endswith(".old"):
+                    self.step = "it has its name, but the folder has no sync"
         elif name in ("unlink", "unlinkat", "rmdir"):
             folder, short = self.find(path)
             if folder is not None:
                 folder.later.append((short, None, None))
+                self.gone += short.endswith((".raw", ".old"))
+                if short.endswith((".raw", ".old")):
+                    self.step = "a file has gone, and the folder has no sync"
         elif numbers and numbers[0] in self.open:
             here = self.open[numbers[0]]
             if name == "close":
                 del self.open[numbers[0]]
             elif name in ("fsync", "fdatasync"):
                 here[0].sync(min(began.get(id(here[0]), 0), len(here[0].later)))
+                if here[0] is self.get(self.top + "/data/state/history"):
+                    # A new file for new blocks also needs such a sync.
+                    if self.step.startswith("it has"):
+                        self.step = "the rows change, and both files are there"
+                    elif self.step.startswith("a file has gone"):
+                        self.step = ""
                 # What others have counted must stay right.
                 return here[0]
             elif name == "pwrite64":
@@ -514,7 +573,8 @@ MOST_LOST = 16
 
 
 class Safe:
-    """Which blocks can't be lost anymore: those whose choice was in the log before a sync of it began that has ended"""
+    """Which blocks can't be lost anymore: those whose choice was in the log before a sync of it began that has ended, and the same for the files
+    in which blocks lie, and for the names of these"""
 
     def __init__(self, chain):
         self.told, self.waiting, self.last = [block[3] for block in chain.blocks], [], -1
@@ -524,10 +584,13 @@ class Safe:
         folder = folder and folder.with_changes(len(folder.later)).get("state")
         names = folder.with_changes(len(folder.later)) if folder else {}
         logs = {id(it): it for name, it in names.items() if name.startswith("wal-")}
+        if "history" in names:
+            blocks = names["history"]
+            logs |= {id(it): it for it in (blocks, *blocks.with_changes(len(blocks.later)).values())}
         while self.told and self.told[0] < now:
             self.told.pop(0)
             self.waiting.append([(it, it.done + len(it.later)) for it in logs.values()])
-        # A log goes only when all of it is in other files, and those are safe.
+        # A file goes only when all of it is in others, and those are safe.
         while self.waiting and all(id(it) not in logs or it.done >= many for it, many in self.waiting[0]):
             self.waiting.pop(0)
             self.last += 1
@@ -537,21 +600,24 @@ class Safe:
 def cuts(program, count, dice, top):
     chain, logs, ready = watched(program, dice, top)
     first = top + "/first"
-    safe, calls, risky, most = Safe(chain), [], [], 0
+    safe, calls, risky, most, steps = Safe(chain), [], [], 0, collections.defaultdict(list)
     for disk, seen, now, names in replay(logs, first):
         calls.append((now, names))
+        steps[disk.step].append(seen)
         waiting = chosen_before(chain, now) - safe.look(disk, now)
         if waiting > 0:
             risky.append(seen)
             most = max(most, waiting)
     # The first start makes all files in a few calls, so every fourth cut is there. Names change rarely, and that is where a fault of
-    # their order would be, so another fourth is right before or after such a call. A third one is where blocks wait for their sync.
+    # their order would be, so another fourth is right before or after such a call. A third one is where blocks wait for their sync, or at a
+    # step of the way of old blocks, each step as often as the others.
     total, early = len(calls), sum(1 for now, _ in calls if now < ready)
     changes, moments = [i for i, (_, names) in enumerate(calls) if names], collections.Counter()
     for i in range(count):
         near = min(max(dice.choice(changes) + dice.randrange(-2, 3), 0), total - 1)
-        moments[dice.randrange(early) if i % 4 == 0 else near if i % 4 == 1 else dice.choice(risky) if i % 4 == 2 and risky else dice.randrange(total)] += 1
+        moments[dice.randrange(early) if i % 4 == 0 else near if i % 4 == 1 else dice.choice(steps[dice.choice(sorted(steps))]) if i % 8 == 2 else dice.choice(risky) if i % 8 == 6 and risky else dice.randrange(total)] += 1
     counts, wrong, two, gone, number = collections.Counter(), 0, collections.Counter(), collections.Counter(), 0
+    where = collections.Counter()
 
     def one(number, how, had, safe, is_holed):
         noted = last_noted(top + "/cut%d" % number)
@@ -580,6 +646,7 @@ def cuts(program, count, dice, top):
             for _ in range(moments[seen]):
                 how = dice.choice(("none", "all", "some", "pages", "sectors", "hole", "hole", "names", "names", "any", "any", "any"))
                 folder = top + "/cut%d" % number
+                where[disk.step or "nothing happens with old blocks"] += 1
                 disk.holes = 0
                 disk.write(folder, dice, how)
                 files = files_in(folder)
@@ -602,8 +669,10 @@ def cuts(program, count, dice, top):
     in_turns(jobs(), finish)
     wrong += most > MOST_LOST
     print("%d calls, %d of them in the first start and %d while blocks waited, %d blocks, %d cuts" % (total, early, len(risky), len(chain.blocks), number))
+    print("%d files with blocks were packed, and %d went" % (disk.packed, disk.gone))
     print("at most %d blocks waited for a sync" % most + (", which is WRONG" if most > MOST_LOST else ""))
     print("cuts with " + ", ".join("%s: %d" % it for it in sorted(two.items())))
+    print("cuts while " + ", ".join("%s: %d" % it for it in sorted(where.items())))
     print("blocks that were gone: " + ", ".join("%s: %d" % it for it in sorted(gone.items())))
     return tell(counts, wrong)
 
@@ -778,6 +847,8 @@ def main():
         sys.exit(__doc__.strip())
     seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(10**6)
     print("seed %d" % seed, flush=True)
+    global HISTORY
+    HISTORY = history(seed)
     top, code = tempfile.mkdtemp(prefix="torn-store."), 1
     try:
         code = runs[sys.argv[1]](os.path.abspath(sys.argv[2]), int(sys.argv[3]), random.Random(seed), top)

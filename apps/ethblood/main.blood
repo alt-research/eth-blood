@@ -50,17 +50,28 @@ struct Settings {
     is_examining: bool = false
     /// How large the database's tables are in a test, and 0 otherwise
     test_tables: u64 = 0
+    /// Which blocks stay here with their transactions and receipts
+    history: live.History = .Least
+    test_history: Option<live.TestHistory> = .None
 }
 
 /// The client can't start.
 struct NoStart { why: str }
 
-const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|blocks] [--examine on] [--test-tables BYTES]"
+const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|blocks] [--history BLOCKS|all] [--examine on] [--test-tables BYTES] [--test-history BLOCKS,SLACK,IN_FILE]"
 
 priv fn number_of(name: str, text: str, most: u64) -> u64 fails { NoStart } {
     let n = std.num.parse_u64(text) ?? fail NoStart { why: "$name isn't a number: $text" }
     if n > most { fail NoStart { why: "$name is too high: $text" } }
     n
+}
+
+/// How many blocks stay, how far behind the head a file has to be before it's packed, and how many blocks are in one
+priv fn test_history_of(name: str, text: str) -> live.TestHistory fails { NoStart } {
+    let all: Vec<u64> = []
+    for it in text.split(",") { all.push(number_of(name, it, 1 << 32)?) }
+    if all.len() != 3 || all[2] == 0 { fail NoStart { why: "$name takes three numbers: $text" } }
+    live.TestHistory { blocks: all[0], slack: all[1], in_file: all[2] }
 }
 
 /// An address of IPv4, as in 127.0.0.1
@@ -140,6 +151,8 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
             }
             "--examine" => s.is_examining = switch_of(name, value)?
             "--test-tables" => s.test_tables = number_of(name, value, 0x1000_0000)?
+            "--history" => s.history = if value == "all" { .All } else { .Blocks(number_of(name, value, std.u64.MAX)?) }
+            "--test-history" => s.test_history = .Some(test_history_of(name, value)?)
             _ => fail NoStart { why: "unknown setting $name\n$USAGE" }
         }
         i += 2
@@ -234,6 +247,22 @@ priv fn check_natives() needs { evm.Curves, live.BlobCheck } fails { NoStart } {
 /// Files that aren't the state's: connections, logs, the index
 const OTHER_FILES: u64 = 400
 
+/// Says it when the disk gets short, since old blocks can only go when later ones are final, and a client that can't write takes no blocks.
+priv fn watch_room(folder: str, front: std.sync.Shared<std.sync.Mutex<live.Front>>) needs { std.sys.Clock, std.sys.Stdio, disk_room.Disks } {
+    let (told, turn): (Option<u64>, u64) = (.None, 0)
+    while !std.tasks.scope_cancelled() {
+        // Once a minute
+        if turn % 300 == 0 && disk_room.left(folder) is .Some(left) && disk_room.is_news(left, told) {
+            told = .Some(left)
+            let heads = live.heads_of(front)
+            let since = if heads.finalized is .Some(it) { "Block ${it.number} is the last final one, and the head is ${heads.head.number}" } else { "Nothing is final yet" }
+            std.sys.Stdio.eprintln("ethblood: the disk with $folder has only ${left >> 20} MB left. Blocks of the main network take about 4 GB a day, and old ones get packed or deleted only once later ones are final. $since. If the disk is full, this client takes no more blocks")
+        }
+        turn += 1
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
 /// The database keeps each of its files open. It's better to hear of a limit now than when a later file can't be opened.
 priv fn ask_for_files(folder: str) needs { std.sys.Fs, std.sys.Stdio, open_files.Limits } fails { NoStart } {
     let (has, limit) = (store.count_files("$folder/state"), open_files.raise())
@@ -247,10 +276,11 @@ priv fn ask_for_files(folder: str) needs { std.sys.Fs, std.sys.Stdio, open_files
 priv fn start(args: Vec<str>)
     needs {
         std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck,
-        net.Callers, net.Seeker, keys.Curve, open_files.Limits,
+        net.Callers, net.Seeker, keys.Curve, open_files.Limits, disk_room.Disks, read_ahead.Asks,
     } fails { NoStart } {
     let s = read_settings(args)?
     ask_for_files(s.folder)?
+    let _ = read_ahead.tables_in(s.folder)
     // Neither of these two checks a proof.
     if s.test_tables > 0 || s.is_examining { return go(s)? }
     // If either fails, the other ends too, even if the ports are open by then.
@@ -260,7 +290,7 @@ priv fn start(args: Vec<str>)
 priv fn go(s: Settings)
     needs {
         std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck,
-        net.Callers, net.Seeker, keys.Curve,
+        net.Callers, net.Seeker, keys.Curve, disk_room.Disks,
     } fails { NoStart } {
     let key = load_key(s.secret)?
     let random = std.sys.Random.bytes(48) ?? fail NoStart { why: "no random numbers" }
@@ -278,10 +308,19 @@ priv fn go(s: Settings)
         states: if s.has_others { 128 } else { 3 },
     }
     if s.test_tables > 0 { options.tables = .Some(store.small_tables(s.test_tables)) }
+    options.history = s.history
+    options.test_history = s.test_history
     let node = try { live.Node.open(s.folder, move options, first)? } catch {
         rpc.Unavailable { why } => fail NoStart { why: "${s.folder}: $why" }
     }
     for it in node.notes { std.sys.Stdio.eprintln("ethblood: $it") }
+    if s.history is .Blocks(many) {
+        let least = try { node.least_history()? } catch { rpc.Unavailable { why } => { node.close(); fail NoStart { why } } }
+        if many < least {
+            node.close()
+            fail NoStart { why: "--history can't be less than $least blocks now, since consensus clients and other nodes may ask for these. That is ${live.LEAST_BLOCKS} until a block of Amsterdam is final, and ${live.LEAST_BLOCKS_FROM_AMSTERDAM} from then on" }
+        }
+    }
     if s.is_examining {
         defer node.close()
         let has = node.has_state()
@@ -304,6 +343,7 @@ priv fn go(s: Settings)
             import_files(s.blocks)?
             let _ = all {
                 run(s, key, seed, shared, is_early, board)?, live.keep_house(shared, front, states), live.keep_files(shared, states),
+                live.keep_old(shared, front, states), watch_room(s.folder, front),
                 live.keep_safe(shared, front, states, { text => std.sys.Stdio.eprintln("ethblood: $text") }),
             }
             ""
@@ -322,7 +362,7 @@ pub fn main() -> u8 {
     let search = seek.Seek.new()
     provide {
         std.sys.Host, std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native(), blob_proofs.Ckzg(), std.os.Libc,
-        secp256k1.Native, curve.Native, seek.Fifth(search), net.Callers.Live, open_files.Limits,
+        secp256k1.Native, curve.Native, seek.Fifth(search), net.Callers.Live, open_files.Limits, disk_room.Disks, read_ahead.Asks,
     } {
         defer seek.Seek.close(move search)
         if !keeps_less { std.sys.Stdio.eprintln("ethblood: the C library doesn't let its heaps be limited, so more memory may stay in use") }

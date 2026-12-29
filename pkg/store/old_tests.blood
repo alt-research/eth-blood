@@ -1,0 +1,459 @@
+/// Tests of blocks that get old: packed, given up, and brought from outside
+namespace store
+
+/// A file for each four blocks, so that a short chain has old ones
+priv const FEW: u64 = 4
+priv const SHORT: Span = Span { window: .Some(10), slack: 2 }
+
+priv fn side_hash(number: u64) -> uint.U256 { small(0x5_0000_0000 + number) }
+
+/// The note that a block has in these tests, as the transactions have in the client
+priv fn own_note(hash: uint.U256) -> Notes {
+    let notes = Notes.new()
+    notes.put(hash.to_be_bytes(), [1])
+    notes
+}
+
+priv fn no_note(hash: uint.U256) -> Notes {
+    let notes = Notes.new()
+    notes.delete(hash.to_be_bytes())
+    notes
+}
+
+/// Does all that is due with old blocks.
+priv fn rest_all(mut s: Store) needs { std.sys.Fs } fails { Broken } {
+    let states = s.states()
+    defer let_go_of(move states)
+    while rest_old(states, { hash, _block => .Ok(no_note(hash)) })? { }
+}
+
+/// Blocks from the head on up to this number. Every third one has a sibling that doesn't count. Two blocks behind the head is final.
+priv fn go_on(mut s: Store, mut model: Model, end: u64, seed: u64) needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, evm.NotGiven } {
+    let from = if s.is_new() { 0 } else { s.head().number + 1 }
+    for i in from..end {
+        if i > 0 && i % 3 == 0 {
+            let head = s.head()
+            let next = Next { hash: side_hash(i), number: i, root: head.root, header: header(head.hash, head.root, i), block: [7, 7], receipts: [0xc0], accesses: accesses_in(i) }
+            s.put(state.Changes { accounts: [], codes: [] }, move next)?
+            s.back()?
+        }
+        s.write_notes(own_note(hash_of(i)))?
+        step(mut s, mut model, i, seed + 1000 * i)?
+        let _ = s.age(i, if i > 2 { .Some(i - 2) } else { .None }, SHORT)?
+        rest_all(mut s)?
+    }
+}
+
+/// The world after so many blocks, with the root of each
+priv fn model_after(blocks: u64, seed: u64) -> Model fails { evm.NotGiven } {
+    let model = new_model()
+    for i in 0..blocks { let _ = next_of(mut model, i, seed + 1000 * i)? }
+    model
+}
+
+priv fn hash_below(mut s: Store) -> uint.U256 needs { std.sys.Fs } fails { Broken } {
+    let states = s.states()
+    defer let_go_of(move states)
+    oldest_whole(states)?.1
+}
+
+/// Says what is wrong with the blocks after all that was due has been done.
+priv fn look_at_old(mut s: Store, model: Model) -> Option<str> needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, std.sys.IoError } {
+    // Files go only after a table.
+    s.db.flush()?
+    rest_all(mut s)?
+    if s.examine()? is .Some(what) { return .Some(what.clone()) }
+    let head = s.head().number
+    let (floor, lowest) = (s.oldest(), s.lowest())
+    // What both are, said in another way than in `Store.age`: the last file that begins there or before
+    let wanted: u64 = if head < 9 { 0 } else { (head - 9) / FEW * FEW }
+    if floor != (if head < 2 { 0 } else { (head - 2) / FEW * FEW }) || lowest != wanted { return .Some("the floor $floor and the lowest block $lowest with head $head") }
+    if hash_below(mut s)? != (if lowest == 0 { uint.U256.ZERO } else { hash_of(lowest - 1) }) { return .Some("the hash below the lowest block") }
+    for i in 0..head + 1 {
+        let own = header(if i == 0 { uint.U256.ZERO } else { hash_of(i - 1) }, model.roots[i], i)
+        if s.header(hash_of(i))? != .Some(own.clone()) || s.hash_at(i)? != .Some(hash_of(i)) { return .Some("the header of block $i") }
+        let is_here = i >= lowest
+        if s.block(hash_of(i))? != (if is_here { .Some(own.clone()) } else { .None }) { return .Some("block $i with the lowest block $lowest") }
+        if s.receipts(hash_of(i))? != (if is_here { .Some([0xc0]) } else { .None }) { return .Some("the receipts of block $i") }
+        let list: Listed = if i % 2 == 0 { .OfOlderFork } else if is_here { .Here(accesses_in(i)) } else { .NotKept }
+        if s.accesses(hash_of(i))? != list { return .Some("the accesses of block $i") }
+        if s.note(hash_of(i).to_be_bytes())?.is_some() != is_here { return .Some("the note of block $i") }
+        if s.knows(hash_of(i))? != (i >= floor) || s.has_block(hash_of(i))? != is_here { return .Some("what is known of block $i") }
+        if i > 0 && i % 3 == 0 && s.header(side_hash(i))?.is_some() != (i >= floor) { return .Some("the sibling of block $i") }
+    }
+    let files = files_in("/db/history")?
+    for it in files { if it.ends_with(".tmp") { return .Some("the file $it") } }
+    if files.len() != head / FEW - lowest / FEW + 1 { return .Some("${files.len()} files with the lowest block $lowest and head $head") }
+    // Back to the oldest state, and on again
+    while s.head().number > floor { s.back()? }
+    if s.head().root != model.roots[floor] { return .Some("the state of block $floor") }
+    while s.head().number < head { let n = s.head().number + 1; s.again(hash_of(n))? }
+    .None
+}
+
+test "old blocks are packed, and the oldest ones go" (first: u64) {
+    provide { std.sys.MemFs } {
+        let model = new_model()
+        for turn in 0..5 {
+            let s = Store.open_with("/db", SMALL, FEW)?
+            defer s.close_quiet()
+            for i in 1..6 {
+                go_on(mut s, mut model, 9 * turn + 2 * i, first)?
+                assert look_at_old(mut s, model)? == .None
+            }
+        }
+    }
+}
+
+/// What a program does to files before it is killed: so many operations, and nothing after them
+priv struct Left { ops: u64 }
+
+priv fn may(left: std.sync.Shared<std.sync.Mutex<Left>>) fails { std.sys.IoError } {
+    let is_over = std.sync.Shared.with_mutex(left) { mut it =>
+        if it.ops == 0 { return true }
+        it.ops -= 1
+        false
+    }
+    if is_over { fail std.sys.io_of(std.os.EIO, "killed") }
+}
+
+/// Files as they are after a kill: everything up to some operation has happened, and nothing after it.
+priv layer KilledFs(left: std.sync.Shared<std.sync.Mutex<Left>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { may(left)?; std.sys.Fs.write(path, bytes)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { may(left)?; std.sys.Fs.write_all(fd, bytes)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { may(left)?; std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { may(left)?; std.sys.Fs.truncate(fd, len)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { may(left)?; std.sys.Fs.rename(from, to)? }
+    fn remove(path: str) fails { std.sys.IoError } { may(left)?; std.sys.Fs.remove(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { may(left)?; std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { may(left)?; std.sys.Fs.rename_os(from, to)? }
+    ..
+}
+
+/// How long the chain is that gets stopped somewhere
+priv const LAST: u64 = 22
+
+/// A chain that ends early if the disk does. Gives how many blocks were on the disk, and how many were done. They wait for their sync if
+/// `is_soon` says so, as they do in the client.
+priv fn go_until(seed: u64, is_soon: bool, mut is_through: bool) -> (u64, u64) needs { std.sys.Fs } {
+    let (sure, done): (u64, u64) = (0, 0)
+    try {
+        let s = Store.open_with("/db", SMALL, FEW)?
+        defer s.close_quiet()
+        set_syncer(s.db.inside, is_soon)
+        let model = new_model()
+        for i in 0..LAST {
+            go_on(mut s, mut model, i + 1, seed)?
+            done = i + 1
+            sure = std.num.max(sure, done.saturating_sub(ahead(s.db.inside).0))
+            if is_soon && i % 7 == 6 { let _ = sync_log(s.db.inside)?; sure = done }
+        }
+        is_through = true
+    } catch { _ => () }
+    (sure, done)
+}
+
+/// Goes on with whatever is left, up to the last block. Says what is wrong. The block that was at work may be there or not.
+priv fn go_on_after(seed: u64, blocks: (u64, u64)) -> Option<str> needs { std.sys.Fs } {
+    let (sure, done) = blocks
+    try {
+        let s = Store.open_with("/db", SMALL, FEW)?
+        defer s.close_quiet()
+        let here = if s.is_new() { 0 } else { s.head().number + 1 }
+        // Going to a sibling and back takes the head back by one.
+        if here < sure || here > done + 1 { return .Some("$here blocks after $done, and $sure were on the disk") }
+        if s.examine()? is .Some(what) { return .Some("$what, right after the start") }
+        let model = model_after(here, seed)?
+        // A sibling has the root of the block before it.
+        if here > 0 && s.head().hash != hash_of(here - 1) { s.back()?; model = model_after(here - 1, seed)? }
+        if s.head().root != (if here == 0 { mpt.EMPTY_ROOT } else { model.roots[s.head().number] }) { return .Some("not the state of block ${here - 1}") }
+        // The client does this once after each start too.
+        if s.head().number > 2 { let _ = s.age(s.head().number, .Some(s.head().number - 2), SHORT)? }
+        rest_all(mut s)?
+        go_on(mut s, mut model, LAST, seed)?
+        look_at_old(mut s, model)?
+    } catch { Broken { what } => .Some("broken: $what"), OtherRoot { .. } => .Some("another root"), _ => .Some("a failure") }
+}
+
+test "a kill at any operation while blocks get old" {
+    let bad = ""
+    let at: u64 = 0
+    let is_through = false
+    while !is_through {
+        let left = std.sync.Shared.new_mutex(Left { ops: at })
+        let wrong = provide { std.sys.MemFs } {
+            let (_, done) = provide { KilledFs(left) } { go_until(3, false, mut is_through) }
+            // A kill takes nothing away.
+            go_on_after(3, (done, done))
+        }
+        std.sync.Shared.release_mutex(move left)
+        if wrong is .Some(what) { bad.push("$at: $what\n") }
+        at += 1
+    }
+    assert bad == ""
+    assert at > 200
+}
+
+/// Every `STRIDE`th write or sync from some first one on, so that many runs together get to all of them
+priv const STRIDE: u64 = 8
+
+test "a loss of power, or a fault of the disk, at a write or sync while blocks get old" (first: u64) {
+    let bad = ""
+    let many: u64 = 0
+    for how in [Failure.Before, Failure.After, Failure.Error] {
+        let at = 1 + first % STRIDE
+        let is_through = false
+        while !is_through {
+            let wrong = provide { std.sim.SimDisk } {
+                if how == .Error { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: at % 2 == 0 }) } else {
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before: how == .Before })?
+                }
+                let done = provide { std.sys.SimFs } { go_until(4, (at + first) / STRIDE % 2 == 1, mut is_through) }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: at * 7919 + first / STRIDE })?
+                provide { std.sys.SimFs } { go_on_after(4, done) }
+            }
+            if wrong is .Some(what) { bad.push("$how $at: $what\n") }
+            at += STRIDE
+            many += 1
+        }
+    }
+    assert bad == ""
+    assert many > 60
+}
+
+/// Cuts the newest log to a part of it. It had been synced, so no loss of power does that, but a bad disk can. If the log is gone or has not
+/// even its head, the store doesn't open.
+priv fn lose_log(eighths: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let logs: Vec<str> = []
+    for it in files_in("/db")? { if it.starts_with("wal-") { logs.push(it.clone()) } }
+    if logs.is_empty() { return }
+    let path = "/db/${logs[logs.len() - 1]}"
+    let bytes = std.sys.Fs.read(path)?
+    std.sys.Fs.write(path, std.slice.to_vec(bytes[0..bytes.len() * eighths / 8]))?
+}
+
+priv fn begin_with(blocks: u64, seed: u64) needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, evm.NotGiven } {
+    let s = Store.open_with("/db", SMALL, FEW)?
+    defer s.close_quiet()
+    let model = new_model()
+    go_on(mut s, mut model, blocks, seed)?
+}
+
+priv fn blocks_here() -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    let s = try { Store.open_with("/db", SMALL, FEW)? } catch { Broken { .. } => fail .Io, it => fail it }
+    defer s.close_quiet()
+    if s.is_new() { 0 } else { s.head().number + 1 }
+}
+
+// The rows before those in the lost log count again then, and lead to files that these had let go of.
+test "a log that is lost after its sync takes no block with it that an older row names" {
+    let bad = ""
+    let went_back: u64 = 0
+    for blocks in 1..LAST + 1 {
+        for eighths in [1u64, 3, 5, 7] {
+            let wrong = provide { std.sys.MemFs } {
+                begin_with(blocks, 5)?
+                lose_log(eighths)?
+                let here = blocks_here()?
+                if here < blocks { went_back += 1 }
+                go_on_after(5, (0, blocks))
+            }
+            if wrong is .Some(what) { bad.push("$blocks blocks, $eighths eighths: $what\n") }
+        }
+    }
+    assert bad == ""
+    assert went_back > 20
+}
+
+/// The block whose state came from other nodes
+priv const PIVOT: u64 = 21
+
+/// A header of the chain before the pivot. Only the pivot's root is that of a state.
+priv fn header_before(number: u64, root: uint.U256) -> Vec<u8> {
+    header(if number == 0 { uint.U256.ZERO } else { hash_of(number - 1) }, if number == PIVOT { root } else { small(5) }, number)
+}
+
+priv fn bytes_before(number: u64, what: u8) -> Vec<u8> { Vec.filled(100 + number * 37, what + number.to_u8()) }
+
+/// Gives a store the state after the pivot, with a part of the headers before it, but no blocks.
+priv fn fill_to_pivot(mut s: Store) needs { std.sys.Fs } fails { kv.Error, mpt.Missing } {
+    s.begin_fill()?
+    let f = s.filler()
+    defer f.close_quiet()
+    let root = put_state(f)?
+    let head = Head { hash: hash_of(PIVOT), number: PIVOT, root }
+    let before = Head { hash: hash_of(PIVOT - 1), number: PIVOT - 1, root: small(5) }
+    s.end_fill(head, [(before, header_before(PIVOT - 1, root)), (head, header_before(PIVOT, root))], bytes_before(PIVOT, 1))?
+}
+
+priv fn open_at_pivot() -> Store needs { std.sys.Fs } fails { kv.Error, Broken, mpt.Missing } {
+    let s = Store.open_with("/old", kv.Config { }, FEW)?
+    if s.is_filling || s.is_new() { try { fill_to_pivot(mut s)? } catch { it => { s.close_quiet(); fail it } } }
+    s
+}
+
+/// Brings the blocks from one number to another, without one of them if `without` says so, and with one of them once more if `again` does.
+/// Says whether they fit.
+priv fn bring(
+    states: std.sync.Shared<std.sync.Mutex<Database>>, root: uint.U256, from: u64, to: u64, without: Option<u64> = .None, again: Option<u64> = .None,
+) -> bool needs { std.sys.Fs } fails { Broken } {
+    let o = begin_old(states, from)?
+    let n = to
+    let done: Result<(), Broken> = try {
+        while n > from {
+            n -= 1
+            if without == .Some(n) { continue }
+            for _ in 0..if again == .Some(n) { 2u64 } else { 1 } {
+                o.add(n, hash_of(n), header_before(n, root), bytes_before(n, 1), bytes_before(n, 2), accesses_in(n))?
+            }
+        }
+    }
+    if done is .Err(e) { o.drop(); fail e }
+    o.finish(states) { hash, _block => .Ok(own_note(hash)) }?
+}
+
+/// Brings all blocks down to the first one, a file at a time.
+priv fn bring_all(mut s: Store, root: uint.U256) needs { std.sys.Fs } fails { Broken } {
+    let states = s.states()
+    defer let_go_of(move states)
+    loop {
+        let (lowest, _) = oldest_whole(states)?
+        if lowest <= 1 { break }
+        if !bring(states, root, std.num.max(file_start(states, lowest - 1), 1), lowest)? { break }
+    }
+}
+
+/// Says what is wrong. Block `lacks` came without its list of accesses.
+priv fn look_at_pivot(mut s: Store, root: uint.U256, lacks: u64 = 0) -> Option<str> needs { std.sys.Fs } fails { kv.Error, Broken } {
+    if s.examine()? is .Some(what) { return .Some(what.clone()) }
+    let lowest = s.lowest()
+    if s.oldest() != PIVOT || !s.knows(hash_of(PIVOT))? || s.knows(hash_of(PIVOT - 1))? { return .Some("the pivot isn't what it was") }
+    if s.account(small(3))? is .None { return .Some("an account") }
+    if hash_below(mut s)? != hash_of(lowest - 1) { return .Some("the hash below block $lowest") }
+    for i in lowest..PIVOT + 1 {
+        if s.header(hash_of(i))? != .Some(header_before(i, root)) || s.hash_at(i)? != .Some(hash_of(i)) { return .Some("the header of block $i") }
+        if s.block(hash_of(i))? != .Some(bytes_before(i, 1)) || s.receipts(hash_of(i))? != .Some(bytes_before(i, 2)) { return .Some("block $i") }
+        let list = s.accesses(hash_of(i))?
+        if list != (if i % 2 == 0 { .OfOlderFork } else if i == lacks { .NotKept } else { .Here(accesses_in(i)) }) { return .Some("the accesses of block $i") }
+        if s.note(hash_of(i).to_be_bytes())? is .None { return .Some("the note of block $i") }
+    }
+    .None
+}
+
+test "blocks from before the state that came from others" {
+    provide { std.sys.MemFs } {
+        {
+            let s = open_at_pivot()?
+            defer s.close_quiet()
+            let root = s.head().root
+            let states = s.states()
+            defer let_go_of(move states)
+            assert oldest_whole(states)? == (PIVOT + 1, hash_of(PIVOT)) && s.lowest() == PIVOT + 1
+            // Not from the first of a file, not up to the lowest one, and not all of them
+            assert !bring(states, root, 21, 22)? && !bring(states, root, 20, 21)? && !bring(states, root, 20, 22, .Some(20))? && !bring(states, root, 16, 20)?
+            assert s.lowest() == PIVOT + 1 && look_at_pivot(mut s, root)? == .None
+            assert bring(states, root, 20, 22)? && s.lowest() == 20 && look_at_pivot(mut s, root)? == .None
+            // They are here already.
+            assert !bring(states, root, 20, 22)?
+            // Two at a time, and the lower one is done first
+            let low = begin_old(states, 12)?
+            for n in 12..16 {
+                let list = if n == 13 { [] } else { accesses_in(n) }
+                low.add(n, hash_of(n), header_before(n, root), bytes_before(n, 1), bytes_before(n, 2), list) ?? { }
+            }
+            let (early, right) = (bring(states, root, 12, 16) ?? true, bring(states, root, 16, 20) ?? false)
+            let is_done = low.finish(states) { hash, _block => .Ok(own_note(hash)) }?
+            assert !early && right && is_done && s.lowest() == 12
+            assert look_at_pivot(mut s, root, 13)? == .None
+        }
+        let s = open_at_pivot()?
+        defer s.close_quiet()
+        let root = s.head().root
+        assert s.lowest() == 12 && look_at_pivot(mut s, root, 13)? == .None
+        bring_all(mut s, root)?
+        assert s.lowest() == 1 && look_at_pivot(mut s, root, 13)? == .None
+        assert files_in("/old/history")?.len() == 7
+    }
+}
+
+/// Opens the store after a kill, looks at it, and brings the blocks that are missing. Says what is wrong.
+priv fn bring_the_rest() -> Option<str> needs { std.sys.Fs } fails { kv.Error, Broken, mpt.Missing } {
+    let s = open_at_pivot()?
+    defer s.close_quiet()
+    let root = s.head().root
+    if look_at_pivot(mut s, root)? is .Some(what) { return .Some("${what.clone()}, right after the start") }
+    bring_all(mut s, root)?
+    if s.lowest() != 1 { .Some("block ${s.lowest()} is the lowest one") } else { look_at_pivot(mut s, root)? }
+}
+
+test "a kill at any operation while older blocks come" {
+    let bad = ""
+    let at: u64 = 0
+    let is_through = false
+    while !is_through {
+        let left = std.sync.Shared.new_mutex(Left { ops: at })
+        let wrong: Option<str> = provide { std.sys.MemFs } {
+            provide { KilledFs(left) } {
+                try {
+                    let s = open_at_pivot()?
+                    defer s.close_quiet()
+                    let root = s.head().root
+                    bring_all(mut s, root)?
+                    is_through = s.lowest() == 1
+                } catch { _ => () }
+            }
+            bring_the_rest() ?? .Some("a failure")
+        }
+        std.sync.Shared.release_mutex(move left)
+        if wrong is .Some(what) { bad.push("$at: $what\n") }
+        at += 1
+    }
+    assert bad == ""
+    assert at > 40
+}
+
+test "older blocks come to a store that began with the first one" {
+    for is_packed_before in [true, false] {
+        provide { std.sys.MemFs } {
+            let model = new_model()
+            {
+                let s = Store.open_with("/old", kv.Config { }, FEW)?
+                defer s.close_quiet()
+                step(mut s, mut model, 0, 1)?
+                fill_to_pivot(mut s)?
+                let root = s.head().root
+                if is_packed_before { rest_all(mut s)? }
+                bring_all(mut s, root)?
+                rest_all(mut s)?
+                assert s.lowest() == 0 && s.hash_at(0)? == .Some(hash_of(0)) && (s.examine_blocks()? ?? "") == ""
+            }
+            let s = Store.open_with("/old", kv.Config { }, FEW)?
+            defer s.close_quiet()
+            // The first block isn't one of those that came, and it is still what it was.
+            assert s.block(hash_of(0))? == .Some(header(uint.U256.ZERO, model.roots[0], 0)) && (s.examine_blocks()? ?? "") == ""
+            assert s.block(hash_of(1))? == .Some(bytes_before(1, 1))
+        }
+    }
+}
+
+test "older blocks with a gap, or with one of them twice, don't count" {
+    provide { std.sys.MemFs } {
+        let s = open_at_pivot()?
+        defer s.close_quiet()
+        let root = s.head().root
+        let states = s.states()
+        defer let_go_of(move states)
+        // The pivot isn't at the end of a file, so the first ones are few.
+        assert bring(states, root, file_start(states, PIVOT), PIVOT + 1)?
+        let (lowest, _) = oldest_whole(states)?
+        let first = file_start(states, lowest - 1)
+        assert lowest - first == FEW
+        for skipped in [first, first + 1, lowest - 1] {
+            assert !bring(states, root, first, lowest, .Some(skipped))?
+            assert !bring(states, root, first, lowest, .Some(skipped), .Some(if skipped == first { first + 1 } else { first }))?
+            assert s.lowest() == lowest
+        }
+        assert bring(states, root, first, lowest)? && s.lowest() == first
+    }
+}

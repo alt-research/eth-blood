@@ -12,6 +12,8 @@ pub struct Options {
     pub states: u64 = 3
     /// Other settings for the database, such as small tables in a test, where a short chain has to fill them
     pub tables: Option<kv.Config> = .None
+    pub history: History = .Least
+    pub test_history: Option<TestHistory> = .None
 }
 
 priv struct Bad { hash: uint.U256, latest_valid: Option<uint.U256> }
@@ -79,8 +81,10 @@ priv fn kept_heads(x: Index, mut s: store.Store, mut notes: Vec<str>) -> rpc.Hea
 
 /// What is missing at the end of the store, for the user, or nothing. `here` is the last block that it has, and `on` the one from which the
 /// client goes on.
-fn what_is_lost(put_aside: u64, cut_off: u64, lost: Option<store.Lost>, here: u64, on: u64) -> Option<str> {
-    let how = if put_aside > 0 {
+fn what_is_lost(put_aside: u64, is_hollow: bool, cut_off: u64, lost: Option<store.Lost>, here: u64, on: u64) -> Option<str> {
+    let how = if is_hollow {
+        "the bytes of a block never got to the disk, and the $put_aside bytes from there on in the log were put aside"
+    } else if put_aside > 0 {
         "the log had a gap, and the $put_aside bytes behind it were put aside"
     } else if cut_off > 0 {
         "the log ended within a batch, and its last $cut_off bytes were cut off"
@@ -100,7 +104,8 @@ fn what_is_lost(put_aside: u64, cut_off: u64, lost: Option<store.Lost>, here: u6
 pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { std.sys.Fs, std.tasks.Tasks } fails { rpc.Unavailable } {
     try {
         // This makes the folder as well, and what it makes is still there after a power cut.
-        let s = store.Store.open("$dir/state", if options.tables is .Some(it) { it } else { store.settings() })?
+        let in_file = if options.test_history is .Some(it) { it.in_file } else { store.BLOCKS_IN_FILE }
+        let s = store.Store.open_with("$dir/state", if options.tables is .Some(it) { it } else { store.settings() }, in_file)?
         try { s.keep_secret("$dir/state", std.bytes.load_u64_be(evm.keccak(options.secret).to_be_bytes(), 0))? } catch {
             std.sys.IoError { .. } => { s.close_quiet(); fail kv.Error.Io }
         }
@@ -120,7 +125,7 @@ pub fn Node.open(dir: str, move options: Options, first: First) -> Node needs { 
             }
             if s.hash_at(first.number)? != .Some(evm.keccak(first.header)) { fail rpc.Unavailable { why: "this folder belongs to another network" } }
             let kept = kept_heads(x, mut s, mut notes)?
-            if what_is_lost(s.put_aside, s.cut_off, s.lost, here, kept.head.number) is .Some(it) { notes.push(it) }
+            if what_is_lost(s.put_aside, s.is_hollow, s.cut_off, s.lost, here, kept.head.number) is .Some(it) { notes.push(it) }
             let _ = x.go_to(mut s, kept)?
             s.remember(options.states)
             s.hold(kept.head.hash)
@@ -212,11 +217,11 @@ fn Node.settle(mut n: Node) needs { std.sys.Fs } fails { rpc.Unavailable } {
 fn Node.known(mut n: Node, hash: uint.U256) -> rpc.Known needs { std.sys.Fs } fails { rpc.Unavailable } {
     for it in n.bad { if it.hash == hash { return .Invalid(it.latest_valid) } }
     if n.has(hash)? { return .Valid }
-    if n.store.is_filling || n.store.oldest == 0 { return .Unknown }
-    // The headers before the oldest block are linked to it, but their states are gone.
+    if n.store.is_filling || n.store.oldest() == 0 { return .Unknown }
+    // The headers before the oldest block are linked to it, but nobody can go back to their states.
     let bytes = n.header(hash)? ?? return .Unknown
     let number = (rpc.read_header(bytes) ?? return .Unknown).number
-    if number < n.store.oldest && n.number_in_store(number)? == .Some(hash) { .Valid } else { .Unknown }
+    if number < n.store.oldest() && n.number_in_store(number)? == .Some(hash) { .Valid } else { .Unknown }
 }
 
 /// The node's own reads, after which it knows if its database has a fault
@@ -333,7 +338,7 @@ priv fn Node.senders_at_head(mut n: Node) -> std.SecureMap<Key, Sender> needs { 
 fn Node.set_heads(mut n: Node, heads: rpc.Heads) needs { std.sys.Fs, std.tasks.Tasks, BlobCheck } fails { rpc.Unavailable } {
     if heads == n.heads { return }
     // To go back behind the oldest state isn't possible, and a client may skip a step back.
-    if heads.head.number < n.store.oldest { return }
+    if heads.head.number < n.store.oldest() { return }
     let is_new = heads.head.hash != n.heads.head.hash
     n.heads = heads
     if is_new {

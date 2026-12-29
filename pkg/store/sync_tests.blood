@@ -9,23 +9,62 @@ priv fn log_of(dir: str) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoEr
     (move found, size)
 }
 
-/// Copies the store as a loss of power leaves it. Of the log, `sure` bytes were on the disk. Each sector behind that is there or not, and
-/// the file may be shorter too.
-priv fn cut_power(from: str, to: str, log: str, sure: u64, mut seed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.create_dir(to)?
-    for it in std.sys.Fs.list(from)? {
-        let bytes = std.sys.Fs.read("$from/${it.name}")?
-        if it.name == log {
-            let of_eight = [0u64, 1, 4, 7][next(mut seed) % 4]
-            let at = sure
-            while at < bytes.len() {
-                let end = std.num.min((at / SECTOR + 1) * SECTOR, bytes.len())
-                if next(mut seed) % 8 < of_eight { for i in at..end { bytes[i] = 0 } }
-                at = end
-            }
-            if next(mut seed) % 3 == 0 { bytes.truncate(sure + next(mut seed) % (bytes.len() - sure + 1)) }
+/// All files below a folder, by their paths from there
+fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for it in std.sys.Fs.list(dir)? {
+        if it.kind != .Dir { out.push(it.name.clone()); continue }
+        for own in std.sys.Fs.list("$dir/${it.name}")? { out.push("${it.name}/${own.name}") }
+    }
+    out.sort()
+    out
+}
+
+/// A new folder for a copy of a store
+fn new_folder(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all("$dir/history")? }
+
+/// The file with the blocks of these tests, which have few enough for one
+priv const BLOCKS_FILE: str = "history/00000000-00000001.raw"
+
+/// How far the newest log and the blocks have come
+priv struct End { log: str, size: u64, blocks: u64 }
+
+priv fn end_of(dir: str) -> End needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (log, size) = log_of(dir)?
+    End { log: move log, size, blocks: std.sys.Fs.read("$dir/$BLOCKS_FILE")?.len() }
+}
+
+/// How much of both was surely on the disk when so many blocks were. A log that begins is on the disk, and so is all of the one before it.
+priv fn sure_end(ends: Vec<End>, sure: u64, move log: str) -> End {
+    if sure == 0 { return End { log: move log, size: kv.internal.WAL_SEG_HEADER_LEN, blocks: 0 } }
+    let at = ends[sure - 1].clone()
+    if at.log == log { at } else { End { log: move log, size: kv.internal.WAL_SEG_HEADER_LEN, blocks: at.blocks } }
+}
+
+/// Takes sectors away that weren't on the disk: some, none or most of them, and perhaps the end of the file.
+priv fn tear(mut bytes: Vec<u8>, sure: u64, mut seed: u64) {
+    let of_eight = [0u64, 1, 4, 7][next(mut seed) % 4]
+    let at = sure
+    while at < bytes.len() {
+        let end = std.num.min((at / SECTOR + 1) * SECTOR, bytes.len())
+        if next(mut seed) % 8 < of_eight { for i in at..end { bytes[i] = 0 } }
+        at = end
+    }
+    if next(mut seed) % 3 == 0 { bytes.truncate(sure + next(mut seed) % (bytes.len() - sure + 1)) }
+}
+
+/// Copies the store as a loss of power leaves it. Of the log and of the blocks, only what `sure` says was on the disk. Each sector behind
+/// that is there or not, and the files may be shorter too. The one with the blocks may not even have its name yet.
+priv fn cut_power(from: str, to: str, sure: End, mut seed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    new_folder(to)?
+    for name in files_in(from)? {
+        let bytes = std.sys.Fs.read("$from/$name")?
+        if name == sure.log { tear(mut bytes, sure.size, mut seed) }
+        if name == BLOCKS_FILE {
+            if sure.blocks == 0 && next(mut seed) % 4 == 0 { continue }
+            tear(mut bytes, sure.blocks, mut seed)
         }
-        std.sys.Fs.write("$to/${it.name}", bytes)?
+        std.sys.Fs.write("$to/$name", bytes)?
     }
 }
 
@@ -69,17 +108,16 @@ test "after a loss of power there is the state of an answered block, and no sync
         defer s.close_quiet()
         set_syncer(s.db.inside, true)
         let model = new_model()
-        // Where the log ended after each block
-        let ends: Vec<(str, u64)> = []
+        let ends: Vec<End> = []
         for i in 0..90 {
             step(mut s, mut model, i, first + 1000 * i)?
-            ends.push(log_of(dir)?)
+            ends.push(end_of(dir)?)
             let what = next(mut seed) % 40
             if what == 0 { s.rest()? } else if what < 4 { let _ = sync_log(s.db.inside)? } else if what == 4 {
                 // The program is killed, and starts again.
                 let next = "/db$i"
-                std.sys.Fs.create_dir(next)?
-                for it in std.sys.Fs.list(dir)? { std.sys.Fs.write("$next/${it.name}", std.sys.Fs.read("$dir/${it.name}")?)? }
+                new_folder(next)?
+                for it in files_in(dir)? { std.sys.Fs.write("$next/$it", std.sys.Fs.read("$dir/$it")?)? }
                 let old = std.mem.replace(mut s, Store.open(next, config)?)
                 old.close_quiet()
                 assert !std.sync.Shared.with_mutex(s.db.inside) { mut i => i.db[0].is_ahead_of_disk() }
@@ -89,34 +127,30 @@ test "after a loss of power there is the state of an answered block, and no sync
             let (waiting, _) = ahead(s.db.inside)
             assert waiting <= MOST_AHEAD
             let sure = i + 1 - waiting
-            let (log, _) = log_of(dir)?
-            // A log that begins is on the disk, and so is all of the one before it.
-            let from = if sure > 0 && ends[sure - 1].0 == log { ends[sure - 1].1 } else { kv.internal.WAL_SEG_HEADER_LEN }
+            let from = sure_end(ends, sure, log_of(dir)?.0.clone())
             for _ in 0..3 {
-                cut_power(dir, "/cut", log, from, mut seed)?
+                cut_power(dir, "/cut", from, mut seed)?
                 assert look_at_cut(model, i, sure, mut cuts) == .None
                 std.sys.Fs.remove_tree("/cut")?
             }
         }
     }
-    assert cuts.all == 270 && cuts.holes > 20 && cuts.lost > 60 && cuts.lost < 230 && cuts.most > 8 && cuts.most <= 16
+    assert cuts.all == 270 && cuts.holes > 20 && cuts.lost > 60 && cuts.lost < 262 && cuts.most > 8 && cuts.most <= 16
 }
 
 /// Blocks beside somebody who syncs all the time. Says what is wrong.
 priv fn blocks_beside(mut s: Store, first: u64, blocks: u64, mut cuts: Cuts) -> str needs { std.sys.Fs } {
     let seed = first
     let model = new_model()
-    let ends: Vec<(str, u64)> = []
+    let ends: Vec<End> = []
     try {
         for i in 0..blocks {
             step(mut s, mut model, i, first + 1000 * i)?
-            ends.push(log_of("/db")?)
+            ends.push(end_of("/db")?)
             if next(mut seed) % 9 == 0 { s.rest()? }
             // More of them may be synced by the time of the cut, but not fewer.
             let sure = i + 1 - ahead(s.db.inside).0
-            let (log, _) = log_of("/db")?
-            let from = if sure > 0 && ends[sure - 1].0 == log { ends[sure - 1].1 } else { kv.internal.WAL_SEG_HEADER_LEN }
-            cut_power("/db", "/cut", log, from, mut seed)?
+            cut_power("/db", "/cut", sure_end(ends, sure, log_of("/db")?.0.clone()), mut seed)?
             if look_at_cut(model, i, sure, mut cuts) is .Some(what) { return what }
             std.sys.Fs.remove_tree("/cut")?
         }
@@ -146,7 +180,7 @@ test "blocks go on while others are synced beside them" (first: u64) {
 
 test "no more than so many bytes wait for the disk" {
     provide { std.sys.MemFs } {
-        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { durability: .Ordered, memtable_bytes: 1 << 30 })?, 1 << 30, .None)
+        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { durability: .Ordered, memtable_bytes: 1 << 30 })?, 1 << 30, .None, open_archive("/db")?)
         defer d.close_quiet()
         set_syncer(d.inside, true)
         let part: Vec<u8> = Vec.zeroed_u8(1 << 20)
@@ -179,7 +213,7 @@ priv fn put_blocks(d: Disk, first: u8, count: u8) needs { std.sys.Fs } fails { k
 test "who has to wait only waits for the sync that is under way" {
     let is_fine = false
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { durability: .Ordered })?, 1 << 30, .None)
+        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { durability: .Ordered })?, 1 << 30, .None, open_archive("/db")?)
         defer d.close_quiet()
         set_syncer(d.inside, true)
         put_blocks(d, 0, 1)?
@@ -332,7 +366,7 @@ test "bytes in a block that look like a batch don't count" {
             for it in [77u64, 78] { s.keep_secret("/other", it)? }
             assert read_secret("/other")? == .Some(77)
         }
-        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { })?, 1 << 20, .Some(77))
+        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { })?, 1 << 20, .Some(77), open_archive("/db")?)
         defer d.close_quiet()
         set_syncer(d.inside, true)
         let id = std.sync.Shared.with_mutex(d.inside) { mut i => i.db[0].log_id().to_u64() }
@@ -369,7 +403,7 @@ test "bytes in a block that look like a batch don't count" {
 
 test "a sector that is lost among zeros counts as lost" {
     provide { std.sys.MemFs } {
-        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { })?, 1 << 20, .Some(77))
+        let d = Disk.new(kv.KvDb.open_with("/db", kv.Config { })?, 1 << 20, .Some(77), open_archive("/db")?)
         defer d.close_quiet()
         set_syncer(d.inside, true)
         put_blocks(d, 1, 1)?
@@ -495,14 +529,14 @@ test "no new log begins after a sync that has failed" {
 
 /// Copies the store as it is if the client is killed now. What the disk never got is there to read or, if the power went, reads as zeros.
 priv fn copy_folder(state: std.sync.Shared<std.sync.Mutex<Forgetful>>, from: str, to: str, has_power: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.create_dir(to)?
-    for it in std.sys.Fs.list(from)? {
-        let bytes = std.sys.Fs.read("$from/${it.name}")?
-        let inode = std.sys.Fs.stat("$from/${it.name}")?.inode
+    new_folder(to)?
+    for name in files_in(from)? {
+        let bytes = std.sys.Fs.read("$from/$name")?
+        let inode = std.sys.Fs.stat("$from/$name")?.inode
         let how = std.sync.Shared.with_mutex(state, { mut f => f.logs.remove(inode) }) ?? []
         if !has_power { for i in 0..how.len() { if !(how[i] is .OnDisk) { bytes[i] = 0 } } }
-        std.sys.Fs.write("$to/${it.name}", bytes)?
-        let new = std.sys.Fs.stat("$to/${it.name}")?.inode
+        std.sys.Fs.write("$to/$name", bytes)?
+        let new = std.sys.Fs.stat("$to/$name")?.inode
         if !how.is_empty() { std.sync.Shared.with_mutex(state) { mut f => let _ = f.logs.put(new, move how) } }
     }
 }

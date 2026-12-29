@@ -1,0 +1,395 @@
+/// What becomes of blocks when they get old.
+///
+/// A file with new blocks (`history.blood`) has everything that was run, with what it changed, so that the state can go back. Once its last
+/// number is final and far enough behind the head, nobody can go back there anymore. Then `pack` copies the blocks that count to another
+/// file, packed and without the changes, and the first file goes. Blocks that are older than the user wants (`--history`) go with their file
+/// and with the places of their transactions. Their headers stay.
+///
+/// Each step can end anywhere, and the next start goes on from what it finds:
+///
+/// 1. The floor is raised, and that is on the disk with the finalized block before anything else happens. From then on no block may come
+///    below it, and no state goes back there.
+/// 2. The old file is written under another name, synced and renamed, and then its folder is synced. Until then no row knows of it. If the
+///    program ends before, the new file is still there, and it is packed anew.
+/// 3. The rows get to know the new places, some hundred at a time. Both files are there meanwhile.
+/// 4. Once these rows are in a table and not only in the log, the first file goes. If the program ends before, it is
+///    packed once more, with the same result.
+///
+/// To give up a file, its blocks first count as gone, on the disk. Then each batch takes out one block and its transactions, so that nobody
+/// waits for it, and the file goes once that is in a table. If the program ends in between, the file is still there with the rest of its
+/// rows.
+///
+/// So whatever is lost of a log, each file that a row can name then is there.
+namespace store
+
+/// How many blocks the head has to be beyond the last number of a file that is packed. The states of 128 blocks before one of the last
+/// states can be read (`views.blood`), and that takes what these blocks changed. This is twice as many, since the head goes on meanwhile.
+pub const SLACK: u64 = 256
+/// How many rows change at once
+priv const ROWS_AT_ONCE: u64 = 256
+
+/// How far the blocks go back
+@derive(Copy, Eq, Show)
+struct Bounds {
+    /// The first block whose state can be reached. No block may come before it anymore.
+    floor: u64 = 0
+    /// From this number on, all blocks are here with their receipts.
+    lowest: u64 = 0
+    /// From this number on they should be: the first one of a file
+    wanted: u64 = 0
+}
+
+/// Which blocks a store keeps
+@derive(Copy, Eq, Show)
+pub struct Span {
+    /// How many blocks up to the head have to be here at least. All if none.
+    pub window: Option<u64>
+    /// See `SLACK`. Only tests take another one.
+    pub slack: u64 = SLACK
+}
+
+fn lowest_key() -> Vec<u8> { [0x6d, 3] }
+
+priv fn read_number(bytes: Option<Vec<u8>>) -> Option<u64> {
+    if bytes is .Some(it) && it.len() == 8 { .Some(std.bytes.load_u64_be(it, 0)) } else { .None }
+}
+
+fn read_bounds(mut db: kv.KvDb) -> Bounds needs { std.sys.Fs } fails { kv.Error } {
+    let floor = read_number(db.get(oldest_key())?) ?? 0
+    Bounds { floor, lowest: read_number(db.get(lowest_key())?) ?? floor }
+}
+
+fn put_number(mut batch: kv.WriteBatch, key: [u8], number: u64) {
+    let value: Vec<u8> = []
+    value.push_u64_be(number)
+    batch.put(key, value)
+}
+
+fn bounds_of(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Bounds { std.sync.Shared.with_mutex(states) { mut i => i.bounds } }
+
+/// The number of the first block whose state can be reached. If it isn't 0, nobody can go back to the blocks before it.
+pub fn Store.oldest(s: Store) -> u64 { bounds_of(s.db.inside).floor }
+
+/// From which number on all blocks are here, each with its receipts
+pub fn Store.lowest(s: Store) -> u64 { bounds_of(s.db.inside).lowest }
+
+/// The first number of the file that has this one
+pub fn file_start(states: std.sync.Shared<std.sync.Mutex<Database>>, number: u64) -> u64 {
+    std.sync.Shared.with_mutex(states) { mut i => number - number % i.work.archive.span }
+}
+
+/// How many numbers one file has
+pub fn blocks_in_file(states: std.sync.Shared<std.sync.Mutex<Database>>) -> u64 { std.sync.Shared.with_mutex(states) { mut i => i.work.archive.span } }
+
+/// From which number on all blocks are here, each with its receipts, and the hash of the block before that. Older ones may be here too, but
+/// not without a gap.
+pub fn oldest_whole(states: std.sync.Shared<std.sync.Mutex<Database>>) -> (u64, uint.U256) needs { std.sys.Fs } fails { Broken } {
+    let lowest = bounds_of(states).lowest
+    if lowest == 0 { return (0, uint.U256.ZERO) }
+    if read_any(states, number_key(lowest))? is .Some(bytes) {
+        let header = read_any(states, header_key(read_hash(bytes)?))? ?? fail Broken { what: .Header }
+        let items = evm.read_list(header) ?? fail Broken { what: .Header }
+        return (lowest, evm.read_exactly(header, items[0], 32) ?? fail Broken { what: .Header })
+    }
+    // Right after a state has come from other nodes, the head is the block before.
+    (lowest, read_hash(read_any(states, number_key(lowest - 1))? ?? fail Broken { what: .Header })?)
+}
+
+/// From which number on blocks should be here: the first one of a file. Everything before that is given up once it is final.
+pub fn oldest_wanted(states: std.sync.Shared<std.sync.Mutex<Database>>) -> u64 { bounds_of(states).wanted }
+
+/// Changes the bounds, on the disk and in memory at once, and brings all that was written before to the disk too. Others may move them at the
+/// same time: one gives up blocks at the end, another brings older ones. So `change` sees them with the lock. Says whether it changed them.
+priv fn Disk.move_bounds(d: Disk, change: |Bounds| -> Bounds) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    make_room(d.inside)?
+    std.sync.Shared.with_mutex(d.inside) { mut i =>
+        let old = i.bounds
+        let new = change(old)
+        if new == old { return false }
+        if new.floor != old.floor || new.lowest != old.lowest {
+            let batch = kv.WriteBatch.new()
+            put_number(mut batch, oldest_key(), new.floor)
+            put_number(mut batch, lowest_key(), new.lowest)
+            i.write(mut batch, false, .None, .None)?
+        }
+        i.bounds = new
+        true
+    }
+}
+
+/// Decides what is old by now. `finalized` is the number of the last block that is final, and `head` that of the one that was chosen last.
+/// Nobody may run blocks meanwhile. Says whether anything has changed.
+pub fn Store.age(mut s: Store, head: u64, finalized: Option<u64>, span: Span) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    if s.is_filling || !s.is_whole { return false }
+    let head = std.num.min(head, s.head.number)
+    let wanted = if span.window is .Some(many) { file_start(s.db.inside, (head + 1).saturating_sub(many)) } else { 0 }
+    let floor = file_start(s.db.inside, std.num.min(finalized ?? 0, head.saturating_sub(span.slack)))
+    // The choice of the finalized block is in the log before this, so the sync covers both.
+    s.db.move_bounds { old =>
+        let new = Bounds { floor: std.num.max(old.floor, floor), lowest: old.lowest, wanted: std.num.max(old.wanted, wanted) }
+        // Nothing goes that isn't final.
+        new.lowest = std.num.max(old.lowest, std.num.min(new.wanted, new.floor))
+        new
+    }?
+}
+
+/// A block of a file
+priv struct Placed { number: u64, hash: uint.U256, spot: Spot }
+
+/// The rows of a file's numbers, in their order
+priv fn placed_in(d: Disk, first: u64, end: u64) -> Vec<Placed> needs { std.sys.Fs } fails { kv.Error } {
+    let (from, to): (Vec<u8>, Vec<u8>) = ([PLACES], [PLACES])
+    from.push_u64_be(first)
+    to.push_u64_be(end)
+    let out: Vec<Placed> = []
+    let is_right = true
+    d.each_from(from, to) { key, row =>
+        if key.len() == PLACE_KEY_LEN && read_spot(row) is .Some(spot) {
+            out.push(Placed { number: std.bytes.load_u64_be(key, 1), hash: end_word(key), spot })
+        } else { is_right = false }
+        true
+    }?
+    if !is_right { fail .Corrupt }
+    out
+}
+
+/// The last entry of the database
+priv fn Disk.last_seq(d: Disk) -> u64 { std.sync.Shared.with_mutex(d.inside) { mut i => i.db[0].last_seq() } }
+
+/// The hash of the block with this number that counts
+priv fn hash_that_counts(d: Disk, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(bytes) = d.get(number_key(number))? else { return .None }
+    if bytes.len() != 32 { fail .Corrupt }
+    .Some(evm.load_word(bytes, 0))
+}
+
+/// A part as it lies in its file
+priv fn raw_part(archive: Archive, spot: Spot, part: Part) -> Vec<u8> needs { std.sys.Fs } fails { kv.Error } {
+    // Whoever takes files away does nothing else meanwhile, so it is there.
+    let .Some(volume) = archive.volume(spot.volume) else { fail .Corrupt }
+    defer let_volume_go(move volume)
+    let got: Result<Vec<u8>, kv.Error> = std.sync.Shared.with(volume) { x => try read_part(x, part) }
+    (move got)?
+}
+
+/// Copies the blocks of these numbers that count to an old file, and then lets go of the files that had them. False if the program is about
+/// to end, and then it's as if nothing had happened.
+priv fn pack(d: Disk, archive: Archive, first: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let rows = placed_in(d, first, first + archive.span)?
+    let p = archive.new_packer(first)?
+    // Where the blocks lie then, or nothing for those that don't count
+    let places: Vec<Option<Spot>> = []
+    let done: Result<(), kv.Error> = try {
+        for row in rows {
+            if std.tasks.scope_cancelled() { break }
+            if hash_that_counts(d, row.number)? != .Some(row.hash) { places.push(.None); continue }
+            let spot = Spot { volume: p.id, parts: [] }
+            for part in row.spot.parts {
+                if part.kind == CHANGES_PART { continue }
+                let bytes = raw_part(archive, row.spot, part)?
+                spot.parts.push(if part.is_packed { p.add(archive, part.kind, bytes, true, part.raw)? } else { p.pack(archive, part.kind, bytes)? })
+            }
+            places.push(.Some(spot))
+        }
+    }
+    if done is .Err(e) { p.drop(); fail e }
+    if places.len() < rows.len() { p.drop(); return false }
+    let id = p.end(archive)?
+    let at: u64 = 0
+    while at < rows.len() {
+        let batch = kv.WriteBatch.new()
+        let end = std.num.min(at + ROWS_AT_ONCE, rows.len())
+        for i in at..end {
+            let key = place_key(rows[i].number, rows[i].hash)
+            if places[i] is .Some(it) { batch.put(key, it.encode()) } else {
+                batch.delete(key)
+                batch.delete(header_key(rows[i].hash))
+            }
+        }
+        d.write_soon(mut batch, .None)?
+        at = end
+    }
+    let gone: Vec<u64> = []
+    for (start, own, _) in archive.all() { if start == first && own != id { gone.push(own) } }
+    archive.let_go(gone, d.last_seq())
+    true
+}
+
+/// Gives up the blocks of these numbers. False if the program is about to end. Then the next start does the rest.
+priv fn give_up(d: Disk, archive: Archive, first: u64, forget: |uint.U256, [u8]| -> Result<Notes, Broken>) -> bool needs { std.sys.Fs } fails { kv.Error, Broken } {
+    for row in placed_in(d, first, first + archive.span)? {
+        if std.tasks.scope_cancelled() { return false }
+        // If a block can't be read anymore, the places of its transactions stay, and lead nowhere.
+        let block = try { archive.read(row.spot, BLOCK_PART)? } catch { kv.Error.Corrupt => .None, Moved { } => .None, it => fail it } ?? []
+        let batch = if block.is_empty() { kv.WriteBatch.new() } else { (move forget(row.hash, block))?.into_batch() }
+        batch.delete(place_key(row.number, row.hash))
+        d.write_soon(mut batch, .None)?
+    }
+    let gone: Vec<u64> = []
+    for (start, own, _) in archive.all() { if start == first { gone.push(own) } }
+    archive.let_go(gone, d.last_seq())
+    true
+}
+
+/// Packs one file that is old enough, or gives one up, as `Store.age` has decided. Says whether there may be more. `forget` gets the hash
+/// and the bytes of a block that goes, and says which notes go with it. This can take a minute, and nobody waits for it.
+pub fn rest_old(states: std.sync.Shared<std.sync.Mutex<Database>>, forget: |uint.U256, [u8]| -> Result<Notes, Broken>) -> bool needs { std.sys.Fs } fails { Broken } {
+    let d = Disk { inside: std.sync.Shared.share(states) }
+    defer d.close_quiet()
+    let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
+    defer Work.release(move work)
+    try {
+        std.sync.Shared.with_mutex(work.olds) { mut _n =>
+            work.archive.sweep(std.sync.Shared.with_mutex(states, { mut i => i.db[0].table_seq() }))?
+            let b = bounds_of(states)
+            for (first, _, is_old) in work.archive.all() {
+                let end = first + work.archive.span
+                if end <= b.lowest && end <= b.wanted { return give_up(d, work.archive, first, forget)? }
+                if !is_old && end <= b.floor { return pack(d, work.archive, first)? }
+            }
+            false
+        }
+    } catch { Broken { what } => fail Broken { what }, _ => fail Broken { what: .Disk } }
+}
+
+/// Reads all blocks and compares their checksums. Says what is wrong with them, if anything is: a row whose bytes aren't there, or a block
+/// that is missing between the lowest one and the head.
+fn Store.examine_blocks(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
+    let b = bounds_of(s.db.inside)
+    let archive = archive_of(s.db.inside)
+    defer archive.close()
+    // The next one that has to come. The first block that a store begins with can have any number.
+    let next = b.lowest
+    let from: Vec<u8> = [PLACES]
+    let wrong: Option<str> = .None
+    loop {
+        let rows: Vec<Placed> = []
+        s.db.each_from(from, [PLACES + 1]) { key, row =>
+            if key.len() != PLACE_KEY_LEN || read_spot(row) is .None { wrong = .Some("the place of a block"); return false }
+            let spot = read_spot(row) ?? return false
+            rows.push(Placed { number: std.bytes.load_u64_be(key, 1), hash: end_word(key), spot })
+            rows.len() < ROWS_AT_ONCE
+        }?
+        if wrong is .Some(_) { return wrong }
+        for it in rows {
+            if !archive.has_whole(it.spot)? { return .Some("the bytes of block ${it.number}") }
+            // Every block that was run here has its list, and nobody else has compared the bytes with the header since then.
+            if it.number > b.floor {
+                let named = list_hash_in(s.header(it.hash)? ?? fail .Corrupt)?
+                let kept: Option<uint.U256> = if s.accesses(it.hash)? is .Here(bytes) { .Some(evm.keccak(bytes)) } else { .None }
+                if named != kept { return .Some("the list of accesses of block ${it.number}") }
+            }
+            if it.number < b.lowest || it.number > s.head.number || hash_that_counts(s.db, it.number)? != .Some(it.hash) { continue }
+            if it.number != next { return .Some("block $next isn't here") }
+            if it.spot.part(BLOCK_PART) is .None || it.spot.part(RECEIPTS_PART) is .None { return .Some("a part of block $next") }
+            if it.number > b.floor && it.spot.part(CHANGES_PART) is .None { return .Some("what block $next changed") }
+            next += 1
+        }
+        if rows.is_empty() { break }
+        from = place_key(rows[rows.len() - 1].number, rows[rows.len() - 1].hash)
+        from.push(0)
+    }
+    if next != std.num.max(s.head.number + 1, b.lowest) { .Some("block $next isn't here") } else { .None }
+}
+
+/// Blocks from before those that are here, on their way into a file. They can come in any order, and several such files can be written at
+/// the same time, also while new blocks come. Nobody sees any of it before `finish`.
+pub linear struct OldBlocks { priv packer: Packer, priv archive: Archive, priv first: u64, priv rows: Vec<Came> }
+
+priv struct Came { number: u64, hash: uint.U256, header: Vec<u8>, spot: Spot }
+
+/// Begins with the blocks from this number on: the first one of a file (`file_start`), or 1, since nobody has to bring the network's first block.
+pub fn begin_old(states: std.sync.Shared<std.sync.Mutex<Database>>, first: u64) -> OldBlocks needs { std.sys.Fs } fails { Broken } {
+    let archive = archive_of(states)
+    let begun = try archive.new_packer(first - first % archive.span)
+    match move begun {
+        .Ok(packer) => OldBlocks { packer: move packer, archive: move archive, first, rows: [] }
+        .Err(_) => { archive.close(); fail Broken { what: .Disk } }
+    }
+}
+
+/// Takes a block with its receipts, as `Next` has them. Whoever calls this has compared them with the header, and the header with its hash.
+pub fn OldBlocks.add(mut o: OldBlocks, number: u64, hash: uint.U256, header: [u8], block: [u8], receipts: [u8], accesses: [u8] = []) needs { std.sys.Fs } fails { Broken } {
+    let spot = Spot { volume: o.packer.id, parts: [] }
+    try {
+        spot.parts.push(o.packer.pack(o.archive, BLOCK_PART, block)?)
+        spot.parts.push(o.packer.pack(o.archive, RECEIPTS_PART, receipts)?)
+        if !accesses.is_empty() { spot.parts.push(o.packer.pack(o.archive, ACCESSES_PART, accesses)?) }
+    } catch { _ => fail Broken { what: .Disk } }
+    o.rows.push(Came { number, hash, header: std.slice.to_vec(header), spot })
+}
+
+/// Gives them up.
+pub fn OldBlocks.drop(move o: OldBlocks) needs { std.sys.Fs } {
+    let OldBlocks { packer, archive, .. } = move o
+    packer.drop()
+    archive.close()
+}
+
+/// Puts the blocks below the others that are here, and then `lowest` is their first number. False if they don't fit there: there is a gap, or
+/// others have come or gone meanwhile. Then nobody sees any of it. `name` gets the hash and the bytes of a block, and says which notes come
+/// with it.
+pub fn OldBlocks.finish(move o: OldBlocks, states: std.sync.Shared<std.sync.Mutex<Database>>, name: |uint.U256, [u8]| -> Result<Notes, Broken>) -> bool
+    needs { std.sys.Fs } fails { Broken } {
+    let d = Disk { inside: std.sync.Shared.share(states) }
+    defer d.close_quiet()
+    let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
+    defer Work.release(move work)
+    let OldBlocks { packer, archive, first, rows } = move o
+    defer archive.close()
+    rows.sort_by_key { it => it.number }
+    try {
+        std.sync.Shared.with_mutex(work.olds) { mut _n =>
+            let before = bounds_of(states).lowest
+            if !fits(d, first, rows) { packer.drop(); return false }
+            let ready = try keep_changes(d, mut packer, archive, mut rows)
+            if ready is .Err(e) { packer.drop(); fail e }
+            let id = packer.end(archive)?
+            for row in rows {
+                // It is read once more, so what goes into the index is what is in the file.
+                let block = try { archive.read(row.spot, BLOCK_PART)? } catch { Moved { } => .None, it => fail it } ?? fail kv.Error.Corrupt
+                let batch = (move name(row.hash, block))?.into_batch()
+                batch.put(header_key(row.hash), row.header)
+                batch.put(number_key(row.number), row.hash.to_be_bytes())
+                batch.put(place_key(row.number, row.hash), row.spot.encode())
+                d.write_soon(mut batch, .None)?
+            }
+            // The first block of all is here if the store began with it.
+            let lowest = if first == 1 && spot_of(states, 0, hash_that_counts(d, 0)? ?? uint.U256.ZERO)? is .Some(_) { 0 } else { first }
+            // The rows before this get synced with it. If others have moved the bounds meanwhile, the blocks don't fit there anymore. Their
+            // rows stay until somebody brings these blocks again, or until they are too old.
+            if !d.move_bounds({ old => if old.lowest == before { Bounds { lowest, ..old } } else { old } })? { return false }
+            // Older files for the same numbers, from another time, unless something is still in them: the network's first block isn't one of
+            // these. A new file stays in any case, since blocks go into it.
+            let start = first - first % archive.span
+            let named: Vec<u64> = [id]
+            for it in placed_in(d, start, start + archive.span)? { named.push(it.spot.volume) }
+            let gone: Vec<u64> = []
+            for (own_start, own, is_old) in archive.all() { if own_start == start && is_old && !named.contains(own) { gone.push(own) } }
+            archive.let_go(gone, d.last_seq())
+            true
+        }
+    } catch { Broken { what } => fail Broken { what }, _ => fail Broken { what: .Disk } }
+}
+
+/// Whether these are the blocks right before the lowest one, all of them from this number on
+priv fn fits(d: Disk, first: u64, rows: Vec<Came>) -> bool {
+    let b = bounds_of(d.inside)
+    let span = std.sync.Shared.with_mutex(d.inside) { mut i => i.work.archive.span }
+    if first != 1 && first % span != 0 || first < b.wanted && first != 1 || first == 1 && b.wanted > 0 { return false }
+    if first >= b.lowest || rows.len() != b.lowest - first { return false }
+    for i in 0..rows.len() { if rows[i].number != first + i { return false } }
+    true
+}
+
+/// The block whose state came from other nodes has a mark that the state can be reached, and that has to stay with it.
+priv fn keep_changes(d: Disk, mut packer: Packer, archive: Archive, mut rows: Vec<Came>) needs { std.sys.Fs } fails { kv.Error } {
+    let floor = bounds_of(d.inside).floor
+    for i in 0..rows.len() {
+        if rows[i].number < floor { continue }
+        let .Some(old) = spot_of(d.inside, rows[i].number, rows[i].hash)? else { continue }
+        let .Some(part) = old.part(CHANGES_PART) else { continue }
+        let bytes = unpack(part, raw_part(archive, old, part)?)?
+        rows[i].spot.parts.push(packer.pack(archive, CHANGES_PART, bytes)?)
+    }
+}
