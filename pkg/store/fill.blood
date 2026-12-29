@@ -22,7 +22,7 @@ pub fn FillBatch.node(mut b: FillBatch, owner: Option<uint.U256>, place: mpt.Pla
 
 pub fn FillBatch.no_node(mut b: FillBatch, owner: Option<uint.U256>, place: mpt.Place) { b.batch.delete(node_key(owner, place)) }
 
-pub fn FillBatch.code(mut b: FillBatch, hash: uint.U256, bytes: [u8]) { b.batch.put(code_key(hash), bytes) }
+pub fn FillBatch.code(mut b: FillBatch, hash: uint.U256, bytes: [u8]) { b.batch.put(code_key(hash), code_row(evm.Code.of(std.slice.to_vec(bytes), hash))) }
 
 /// Whatever the one who fills it wants to know after a restart
 pub fn FillBatch.note(mut b: FillBatch, bytes: [u8]) { b.batch.put(note_key(), bytes) }
@@ -86,10 +86,11 @@ pub fn Store.begin_fill(mut s: Store) needs { std.sys.Fs } fails { kv.Error } {
     }
     s.is_whole = false
     s.is_filling = true
+    s.recent.clear()
     s.forget_tries()
 }
 
-pub fn Store.filler(s: Store) -> Filler requires s.is_filling { Filler { db: Disk { inside: s.db.inside.share() } } }
+pub fn Store.filler(s: Store) -> Filler requires s.is_filling { Filler { db: Disk.of(s.db.inside.share()) } }
 
 pub fn Filler.close(move f: Filler) needs { std.sys.Fs } fails { kv.Error } {
     let Filler { db } = move f
@@ -123,10 +124,11 @@ pub fn Store.end_fill(mut s: Store, head: Head, headers: Vec<(Head, Vec<u8>)>, b
     // Of this one there are no receipts.
     put_number(mut batch, lowest_key(), head.number + 1)
     // First in memory: whoever brings older blocks has to see that they don't fit anymore before he writes over this.
-    std.sync.Shared.with_mutex(s.db.inside) { mut i => i.bounds = Bounds { floor: head.number, lowest: head.number + 1, wanted: i.bounds.wanted } }
+    std.sync.Shared.with(s.db.late) { l => l.set_bounds(Bounds { floor: head.number, lowest: head.number + 1, wanted: l.bounds().wanted }) }
     batch.delete(note_key())
     s.db.write_batch(mut batch, .Some(spot))?
     s.head = head
+    s.recent.clear()
     s.is_whole = true
     s.is_filling = false
     s.forget_tries()
@@ -266,15 +268,20 @@ pub fn Filler.has_code(f: Filler, hash: uint.U256) -> bool needs { std.sys.Fs } 
 /// Codes in the order of their hashes, from this one on, up to so many bytes
 pub fn Filler.codes(f: Filler, from: uint.U256, most: u64) -> Codes needs { std.sys.Fs } fails { kv.Error } {
     let out = Codes { all: [], is_cut: false }
-    let size: u64 = 0
+    let (size, is_sound) = (0u64, true)
     f.scan(code_key(from), [0x64]) { key, value =>
         if size > most {
             out.is_cut = true
             return false
         }
         size += 32 + value.len()
-        out.all.push((word_at(key, 1), std.slice.to_vec(value)))
+        let .Some(bytes) = (try code_bytes(std.slice.to_vec(value))).ok() else {
+            is_sound = false
+            return false
+        }
+        out.all.push((word_at(key, 1), move bytes))
         true
     }?
+    if !is_sound { fail .Corrupt }
     out
 }

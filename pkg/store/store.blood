@@ -8,6 +8,8 @@ pub struct Broken { pub what: What }
 @derive(Copy, Eq, Show)
 pub enum What {
     Head, Account, Slot, Code, Node, Header, Block, Changes, Root, Disk,
+    /// What comes after the answer to a block couldn't be written (late.blood). The block itself is safe from the end of the client.
+    Late,
     /// The state is still on its way: see fill.blood.
     Unfinished,
     /// The folder has another format: see format.blood.
@@ -64,12 +66,22 @@ pub fn small_tables(bytes: u64) -> kv.Config {
     }
 }
 
+/// What is asked about a block right after it was put. This needs no database then.
+priv struct Recent { hash: uint.U256, number: u64, header: Vec<u8> }
+/// How many of them are in memory. After a block, somebody asks for its parent too.
+priv const MOST_RECENT: u64 = 4
+
 pub linear struct Store {
     priv db: Disk
     /// What is known of the trie of accounts, in one piece or in parts, whichever the last block used
     priv trie: mpt.Trie
     priv parts: Option<mpt.Parts>
     priv head: Head
+    /// The last blocks that were put, the newest last
+    priv recent: Vec<Recent>
+    /// The head for which `remember` was called last
+    priv remembered: uint.U256
+    priv choices: Choices
     priv codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>
     /// How many bytes `open` has put aside, since something before them hadn't got to the disk. If there are any, the last blocks may be
     /// lost.
@@ -112,26 +124,31 @@ pub fn Store.open_with(dir: str, config: kv.Config, blocks_in_file: u64) -> Stor
     let cut_off = db.stats().wal_torn_bytes
     let bounds = try { read_bounds(mut db)? } catch { it => { db.close_quiet(); archive.close(); fail it } }
     let db = Disk.new(move db, room, secret, move archive)
-    std.sync.Shared.with_mutex(db.inside) { mut i => i.bounds = bounds }
+    std.sync.Shared.with(db.late) { l => l.set_bounds(bounds) }
     // There is nothing left to sync. This only lets the database know it.
     try { let _ = sync_log(db.inside)? } catch { it => { db.close_quiet(); fail it } }
     let lost = db.begin_notes(dir, head.number, last, is_missing)
-    Store {
-        db: move db, trie: mpt.Trie.new(head.root), parts: .None, head,
+    let s = Store {
+        db: move db, trie: mpt.Trie.new(head.root), parts: .None, head, recent: [], remembered: uint.U256.ZERO, choices: Choices.none(),
         codes: std.sync.Shared.new_mutex(ReadyCodes.new(secret)), put_aside, is_hollow, cut_off, lost,
         is_whole: version == VERSION, is_filling: version == FILLING,
     }
+    // What the last program had promised
+    try { s.go_on()?; s.open_choices(dir)? } catch { it => { s.close_quiet(); fail it } }
+    s
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } fails { kv.Error } {
-    let Store { db, codes, .. } = move s
+    let Store { db, codes, choices, .. } = move s
     std.sync.Shared.release_mutex(move codes)
+    choices.close()
     db.close()?
 }
 
 pub fn Store.close_quiet(move s: Store) needs { std.sys.Fs } {
-    let Store { db, codes, .. } = move s
+    let Store { db, codes, choices, .. } = move s
     std.sync.Shared.release_mutex(move codes)
+    choices.close()
     db.close_quiet()
 }
 
@@ -194,13 +211,13 @@ pub fn Store.slot(mut s: Store, address: uint.U256, key: uint.U256) -> uint.U256
 /// The code with this hash
 pub fn Store.code(mut s: Store, hash: uint.U256) -> Vec<u8> needs { std.sys.Fs } fails { kv.Error, Broken } {
     if hash == state.NO_CODE { return [] }
-    s.db.get(code_key(hash))? ?? fail Broken { what: .Code }
+    code_bytes(s.db.get(code_key(hash))? ?? fail Broken { what: .Code })?
 }
 
 /// The same, ready to run. It has to come back in the end (`give_back`), or the next one who needs it has to read it again.
 pub fn Store.ready_code(mut s: Store, hash: uint.U256) -> evm.Code needs { std.sys.Fs } fails { kv.Error, Broken } {
     if take_code(s.codes, hash) is .Some(it) { return move it }
-    evm.Code.of(s.code(hash)?, hash)
+    ready_from(hash, s.db.get(code_key(hash))? ?? fail Broken { what: .Code })?
 }
 
 /// Takes back all codes that `give` has given to a world, so that the next one has them. They aren't there anymore afterwards, only their
@@ -208,15 +225,21 @@ pub fn Store.ready_code(mut s: Store, hash: uint.U256) -> evm.Code needs { std.s
 pub fn Store.give_back(s: Store, mut w: evm.World, mut codes: Vec<evm.Code>) { put_codes(s.codes, w.give_back(mut codes)) }
 
 /// Keeps the state that is here now readable, besides those before it, at most so many in all.
-pub fn Store.remember(mut s: Store, most: u64) requires most > 0 {
-    if s.is_whole && !s.is_new() { s.db.remember(s.head, most) }
+pub fn Store.remember(mut s: Store, most: u64) needs { std.sys.Fs } requires most > 0 {
+    if !s.is_whole || s.is_new() { return }
+    s.db.remember(s.head, most)
+    s.remembered = s.head.hash
 }
 
 /// Keeps the state after this block until another one is held, if it is among those. If not, this says so.
-pub fn Store.hold(mut s: Store, hash: uint.U256) -> bool { s.db.hold(hash) }
+pub fn Store.hold(mut s: Store, hash: uint.U256) -> bool needs { std.sys.Fs } {
+    // If its state is still being written, it will be here, since `remember` waits for the same.
+    if hash == s.head.hash && hash == s.remembered && std.sync.Shared.with(s.db.late, { l => l.push_if_busy(Job.Hold(hash)) }) { return true }
+    s.db.hold(hash)
+}
 
 /// How many states can be read
-pub fn Store.remembered(s: Store) -> u64 { s.db.count() }
+pub fn Store.remembered(s: Store) -> u64 needs { std.sys.Fs } { s.db.count() }
 
 /// The same as `rest`, for whoever has only the store
 pub fn Store.rest(mut s: Store) needs { std.sys.Fs } fails { Broken } {
@@ -226,6 +249,7 @@ pub fn Store.rest(mut s: Store) needs { std.sys.Fs } fails { Broken } {
 }
 
 pub fn Store.header(mut s: Store, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    if s.find_recent(hash) is .Some(k) { return .Some(s.recent[k].header.clone()) }
     s.db.get(header_key(hash))?
 }
 
@@ -250,6 +274,7 @@ pub fn Store.node(mut s: Store, owner: Option<uint.U256>, place: mpt.Place) -> O
 
 /// The hash of the block with this number among those that lead to the block whose state is here
 pub fn Store.hash_at(mut s: Store, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { kv.Error, Broken } {
+    if number == s.head.number && s.find_recent(s.head.hash) is .Some(_) { return .Some(s.head.hash) }
     let .Some(bytes) = s.db.get(number_key(number))? else { return .None }
     .Some(read_hash(bytes)?)
 }
@@ -320,7 +345,7 @@ pub fn Store.put_with_tasks(mut s: Store, move changes: state.Changes, mut draft
     let root = provide { Now(s.states(), s.ready_codes(), s.extent()) } { changes.apply_with_tasks(s.head.root, mut parts, mut drafts, mut nodes) }
     // Whatever is wrong, the other way finds out what it is.
     if root != .Some(to.root) { return s.move_to(move changes, to, kv.WriteBatch.new(), .Some(move next))? }
-    s.write(changes, nodes, to, kv.WriteBatch.new(), .Some(move next))?
+    s.write(move changes, move nodes, to, kv.WriteBatch.new(), .Some(move next))?
     s.forget_tries()
     if parts is .Some(it) && it.len() <= MOST_NODES { s.parts = move parts }
 }
@@ -361,7 +386,10 @@ pub fn Store.step_of(mut s: Store, hash: uint.U256) -> (uint.U256, Head) needs {
 
 /// Whether the block is here, with what it changed. Then the state after it can be reached, and others can come after it. Below the
 /// `oldest` block none can: whatever is still here of what they changed is about to go.
-pub fn Store.knows(mut s: Store, hash: uint.U256) -> bool needs { std.sys.Fs } fails { kv.Error } { s.has_part(hash, CHANGES_PART, s.oldest())? }
+pub fn Store.knows(mut s: Store, hash: uint.U256) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    if s.find_recent(hash) is .Some(k) && s.recent[k].number >= s.oldest() { return true }
+    s.has_part(hash, CHANGES_PART, s.oldest())?
+}
 
 /// Whether all of the block is here, however old it is
 pub fn Store.has_block(mut s: Store, hash: uint.U256) -> bool needs { std.sys.Fs } fails { kv.Error } { s.has_part(hash, BLOCK_PART, 0)? }
@@ -382,7 +410,7 @@ pub fn Store.header_of(mut s: Store, hash: uint.U256) -> evm.Header needs { std.
     } catch { evm.NotRlp { } => fail Broken { what: .Header } }
 }
 
-priv fn Store.changes_of(mut s: Store, hash: uint.U256) -> state.Changes needs { std.sys.Fs } fails { kv.Error, Broken } {
+fn Store.changes_of(mut s: Store, hash: uint.U256) -> state.Changes needs { std.sys.Fs } fails { kv.Error, Broken } {
     let bytes = part_of(s.db.inside, hash, CHANGES_PART)? ?? fail Broken { what: .Changes }
     try { state.read_changes(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Changes } }
 }
@@ -419,7 +447,7 @@ priv fn Store.confirm(mut s: Store, mut changes: state.Changes) needs { std.sys.
 
 /// Makes the changes, and says that the state is now the one after `to`: all of it at once, or nothing. If the block is
 /// new, it is written too, with its changes.
-priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move batch: kv.WriteBatch, next: Option<Next>)
+fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move batch: kv.WriteBatch, move next: Option<Next>)
     needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot } {
     if s.is_filling { fail Broken { what: .Unfinished } }
     // If anything fails, the trie in memory starts again from the old root.
@@ -437,55 +465,41 @@ priv fn Store.move_to(mut s: Store, move changes: state.Changes, to: Head, move 
         s.confirm(mut changes)?
         fail OtherRoot { root }
     }
-    s.write(changes, nodes, to, move batch, next)?
+    s.write(move changes, move nodes, to, move batch, move next)?
     s.parts = .None
     if trie.len() <= MOST_NODES { s.trie = move trie } else { s.trie = mpt.Trie.new(root) }
 }
 
-/// Writes the state after the changes, which have been put into the tries and give these nodes.
+/// Writes the state after the changes, which have been put into the tries and give these nodes. A new block is on its way to the disk after
+/// that, and the state after it may come later (`late`).
 priv fn Store.write(
-    mut s: Store, changes: state.Changes, nodes: Vec<state.NodeChanges>, to: Head, move batch: kv.WriteBatch, next: Option<Next>,
+    mut s: Store, move changes: state.Changes, move nodes: Vec<state.NodeChanges>, to: Head, move batch: kv.WriteBatch, move next: Option<Next>,
 ) needs { std.sys.Fs } fails { kv.Error } {
-    let spot: Option<Spot> = .None
-    if next is .Some(it) {
-        let encoded = changes.encode()
-        let parts: Vec<(u8, [u8])> = [(BLOCK_PART, it.block), (RECEIPTS_PART, it.receipts), (CHANGES_PART, encoded)]
-        if !it.accesses.is_empty() { parts.push((ACCESSES_PART, it.accesses)) }
-        let own = s.db.keep(it.number, parts)?
-        batch.put(header_key(it.hash), it.header)
-        batch.put(place_key(it.number, it.hash), own.encode())
-        spot = .Some(move own)
+    let version = if s.is_whole { VERSION } else { PARTIAL }
+    let .Some(it) = move next else {
+        // Codes never go, so those of a block that was here before are still there.
+        for code in changes.codes { put_code(mut batch, code.bytes) }
+        add_state(mut batch, changes, nodes, to, version)
+        s.db.write_soon(mut batch, .Some(to.number))?
+        s.head = to
+        return
     }
-
-    for it in changes.accounts {
-        if it.after is .Some(r) {
-            batch.put(account_key(it.key), r.encode())
-        } else {
-            batch.delete(account_key(it.key))
-        }
-        for slot in it.slots {
-            if slot.after.is_zero() {
-                batch.delete(slot_key(it.key, slot.key))
-            } else {
-                batch.put(slot_key(it.key, slot.key), state.encode_value(slot.after))
-            }
-        }
-    }
-    for code in changes.codes { put_code(mut batch, code.bytes) }
-    // If a place is there twice, the database keeps the later one.
-    for some in nodes {
-        for node in some.nodes {
-            if node.bytes.is_empty() {
-                batch.delete(node_key(some.owner, node.place))
-            } else {
-                batch.put(node_key(some.owner, node.place), node.bytes)
-            }
-        }
-    }
-    batch.put(number_key(to.number), to.hash.to_be_bytes())
-    batch.put(head_key(), encode_head(to, if s.is_whole { VERSION } else { PARTIAL }))
-    s.db.write_soon(mut batch, .Some(to.number), spot)?
+    let encoded = changes.encode()
+    let parts: Vec<(u8, [u8])> = [(BLOCK_PART, it.block), (RECEIPTS_PART, it.receipts), (CHANGES_PART, encoded)]
+    if !it.accesses.is_empty() { parts.push((ACCESSES_PART, it.accesses)) }
+    let spot = s.db.keep(it.number, parts)?
+    batch.put(header_key(it.hash), it.header)
+    batch.put(place_key(it.number, it.hash), spot.encode())
+    s.db.write_block(mut batch, spot, move changes, move nodes, to, version)?
     s.head = to
+    let Next { header, .. } = move it
+    if s.recent.len() >= MOST_RECENT { let _ = try s.recent.remove(0) }
+    s.recent.push(Recent { hash: to.hash, number: to.number, header: move header })
+}
+
+priv fn Store.find_recent(s: Store, hash: uint.U256) -> Option<u64> {
+    for k in 0..s.recent.len() { if s.recent[k].hash == hash { return .Some(k) } }
+    .None
 }
 
 /// Starts a new store that isn't whole, with a head whose state isn't here. `Store.fill` brings the parts of it that are needed. This is
@@ -499,6 +513,7 @@ pub fn Store.start_at(mut s: Store, head: Head, header: Vec<u8>) needs { std.sys
     batch.put(head_key(), encode_head(head, PARTIAL))
     s.db.write_batch(mut batch, .Some(spot))?
     s.head = head
+    s.recent.clear()
     s.is_whole = false
     s.forget_tries()
 }
@@ -518,7 +533,10 @@ pub fn Store.fill(mut s: Store, owner: Option<uint.U256>, parts: Vec<mpt.Seen>) 
 
 /// Puts a code under its own hash, whatever hash somebody says it has. Nobody who reads it later compares that again (`keep_code`), so a
 /// wrong code in here would give wrong results for good. A code that is missing is noticed.
-priv fn put_code(mut batch: kv.WriteBatch, bytes: [u8]) { batch.put(code_key(evm.keccak(bytes)), bytes) }
+fn put_code(mut batch: kv.WriteBatch, bytes: [u8]) {
+    let code = evm.Code.new(std.slice.to_vec(bytes))
+    batch.put(code_key(code.hash), code_row(code))
+}
 
 /// Puts codes into a store that isn't whole.
 pub fn Store.fill_codes(mut s: Store, codes: Vec<state.NewCode>) needs { std.sys.Fs } fails { kv.Error } {

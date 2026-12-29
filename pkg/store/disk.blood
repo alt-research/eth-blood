@@ -42,7 +42,9 @@ pub linear struct Database {
     priv ahead: Ahead
     priv last: LastFile
     priv work: Work
-    priv bounds: Bounds
+    /// What waits to be done with the database, and why nothing can be done anymore
+    priv late: std.sync.Shared<Late>
+    priv fault: Option<kv.Error>
 }
 
 /// What the housekeeping has to hold: one for tables, one for merges, one to change the list of files, and one to sync the log. Whoever
@@ -53,49 +55,57 @@ struct Work {
     merges: std.sync.Shared<std.sync.Mutex<u64>>
     list: std.sync.Shared<std.sync.Mutex<u64>>
     log: std.sync.Shared<std.sync.Mutex<kv.LogFile>>
-    /// Whoever syncs the log waits here for something to sync.
-    written: std.sync.Shared<std.sync.Semaphore>
     /// The files with the blocks. They get synced before the log does.
     archive: Archive
 }
 
 fn Work.share(w: Work) -> Work {
-    Work { olds: std.sync.Shared.share(w.olds), tables: std.sync.Shared.share(w.tables), merges: std.sync.Shared.share(w.merges), list: std.sync.Shared.share(w.list), log: std.sync.Shared.share(w.log), written: std.sync.Shared.share(w.written), archive: w.archive.share() }
+    Work { olds: std.sync.Shared.share(w.olds), tables: std.sync.Shared.share(w.tables), merges: std.sync.Shared.share(w.merges), list: std.sync.Shared.share(w.list), log: std.sync.Shared.share(w.log), archive: w.archive.share() }
 }
 
 fn Work.release(move w: Work) needs { std.sys.Fs } {
-    let Work { olds, tables, merges, list, log, written, archive } = move w
+    let Work { olds, tables, merges, list, log, archive } = move w
     archive.close()
     std.sync.Shared.release_mutex(move olds)
     std.sync.Shared.release_mutex(move tables)
     std.sync.Shared.release_mutex(move merges)
     std.sync.Shared.release_mutex(move list)
     std.sync.Shared.release_mutex_with(move log) { move it => it.close() }
-    std.sync.Shared.release(move written)
 }
 
-struct Disk { inside: std.sync.Shared<std.sync.Mutex<Database>> }
+struct Disk { inside: std.sync.Shared<std.sync.Mutex<Database>>, late: std.sync.Shared<Late> }
+
+/// The database behind this lock
+fn Disk.of(move states: std.sync.Shared<std.sync.Mutex<Database>>) -> Disk {
+    let late = std.sync.Shared.with_mutex(states) { mut i => std.sync.Shared.share(i.late) }
+    Disk { inside: move states, late: move late }
+}
 
 /// The database with tables in memory of about so many bytes. It must not write any to a file by itself.
 fn Disk.new(move db: kv.KvDb, room: u64, secret: Option<u64>, move archive: Archive) -> Disk {
     let work = Work {
         olds: std.sync.Shared.new_mutex(0), tables: std.sync.Shared.new_mutex(0), merges: std.sync.Shared.new_mutex(0), list: std.sync.Shared.new_mutex(0),
-        log: std.sync.Shared.new_mutex(kv.LogFile.none()), written: std.sync.Shared.new(std.sync.Semaphore.new(0)), archive: move archive,
+        log: std.sync.Shared.new_mutex(kv.LogFile.none()), archive: move archive,
     }
     let place = Vec.new_linear<kv.KvDb>()
     place.push_linear(move db)
-    Disk { inside: std.sync.Shared.new_mutex(Database {
+    let late = std.sync.Shared.new(Late.new())
+    let own = std.sync.Shared.share(late)
+    Disk { late: move late, inside: std.sync.Shared.new_mutex(Database {
         db: move place, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, room, has_keeper: false, ahead: Ahead { secret }, last: LastFile.none(),
-        work: move work, bounds: Bounds { },
+        work: move work, late: move own, fault: .None,
     }) }
 }
 
 /// Closes the database, or lets the last one do it who still has it.
 fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
-    let Disk { inside } = move d
+    let Disk { inside, late: mine } = move d
+    let_late_go(move mine)
     let fault: Option<kv.Error> = .None
+    if (try settle(inside)) is .Err(e) { fault = .Some(e) }
     std.sync.Shared.release_mutex_with(move inside) { move it =>
-        let Database { db, past, work, last, .. } = move it
+        let Database { db, past, work, last, late, .. } = move it
+        let_late_go(move late)
         // The log may name blocks that aren't on the disk yet. If they don't get there, nothing may get there that names them.
         let is_well = try { work.archive.sync()?; true } catch { e => { fault = .Some(e); false } }
         Work.release(move work)
@@ -107,9 +117,12 @@ fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
 }
 
 fn Disk.close_quiet(move d: Disk) needs { std.sys.Fs } {
-    let Disk { inside } = move d
+    let Disk { inside, late: mine } = move d
+    let_late_go(move mine)
+    let _ = try settle(inside)
     std.sync.Shared.release_mutex_with(move inside) { move it =>
-        let Database { db, past, work, last, .. } = move it
+        let Database { db, past, work, last, late, .. } = move it
+        let_late_go(move late)
         let is_well = (try work.archive.sync()).is_ok()
         Work.release(move work)
         last.close()
@@ -142,7 +155,7 @@ priv fn soon<R: ?Discard>(states: std.sync.Shared<std.sync.Mutex<Database>>, run
 /// What the database has for a key. The lock is taken only for a look into memory, so that many tasks can read at the same time.
 fn read(states: std.sync.Shared<std.sync.Mutex<Database>>, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
     let out = std.bytes.Bytes.new()
-    let begun = (move soon(states, { mut i => try i.db[0].look(key, mut out) }))?
+    let begun = (move soon(states, { mut i => try { i.settle()?; i.db[0].look(key, mut out)? } }))?
     if !begun.finish(key, mut out)? { return .None }
     .Some(out.into_vec())
 }
@@ -151,6 +164,8 @@ fn read(states: std.sync.Shared<std.sync.Mutex<Database>>, key: [u8]) -> Option<
 fn read_kept(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
     let out = std.bytes.Bytes.new()
     let begun = (move soon(states, { mut i =>
+        // Whoever sees an old state doesn't need what waits. But after a fault there is no state anymore.
+        if i.fault is .Some(e) { return std.Result<kv.Look, kv.Error>.Err { error: e } }
         match i.place_of(id) {
             .Some(at) => try i.db[0].look_at(key, i.past.view_linear()[at].snap, mut out)
             .None => std.Result<kv.Look, kv.Error>.Err { error: .Usage }
@@ -217,7 +232,7 @@ fn list_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -
 /// housekeeping, or a short pause for it. `spot` is where the block lies that the batch names, if it names one.
 fn Disk.write_batch(d: Disk, mut batch: kv.WriteBatch, spot: Option<Spot> = .None) needs { std.sys.Fs } fails { kv.Error } {
     make_room(d.inside)?
-    std.sync.Shared.with_mutex(d.inside) { mut i => i.write(mut batch, false, .None, spot)? }
+    std.sync.Shared.with_mutex(d.inside) { mut i => i.settle()?; i.write(mut batch, false, .None, spot)? }
 }
 
 /// Writes the parts of a block to a file. The next batch has to name them.
@@ -269,7 +284,7 @@ fn make_room(states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.
 priv fn begin_log(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Option<kv.FlushJob> needs { std.sys.Fs } fails { kv.Error } {
     let archive = archive_of(states)
     defer archive.close()
-    let .Some(log) = std.sync.Shared.with_mutex(states, { mut i => i.db[0].begin_flush()? }) else { return .None }
+    let .Some(log) = std.sync.Shared.with_mutex(states, { mut i => i.settle()?; i.db[0].begin_flush()? }) else { return .None }
     // What the log names has to be on the disk before the log is, and that is so before the new log begins.
     if (try archive.sync()) is .Err(_) { log.spoil() }
     log.make()
@@ -328,6 +343,7 @@ pub fn set_keeper(states: std.sync.Shared<std.sync.Mutex<Database>>, is_here: bo
 /// Writes the table in memory to a file if it is full enough for that. In a calm moment that is sooner.
 pub fn rest_tables(states: std.sync.Shared<std.sync.Mutex<Database>>, is_calm: bool) needs { std.sys.Fs } fails { Broken } {
     let is_due = std.sync.Shared.with_mutex(states) { mut i =>
+        if (try i.settle()) is .Err(_) { fail Broken { what: .Disk } }
         let (used, aside) = i.db[0].fill()
         aside > 0 || used >= i.room / (if is_calm { CALM_PART } else { BUSY_PART })
     }
@@ -352,6 +368,7 @@ fn Disk.compact_step(d: Disk) -> bool needs { std.sys.Fs } fails { kv.Error } { 
 /// Merges all files into as few as there can be, and holds the lock as long.
 fn Disk.compact(d: Disk) needs { std.sys.Fs } fails { kv.Error } {
     std.sync.Shared.with_mutex(d.inside) { mut i =>
+        i.settle()?
         i.db[0].compact()?
         i.db[0].remap_tables()?
     }
@@ -363,9 +380,12 @@ fn Disk.each(d: Disk, prefix: [u8], each: |[u8], [u8]| -> ()) needs { std.sys.Fs
 }
 
 /// Keeps the state that is here now, which is the one after this block, besides those before it, at most so many in all.
-fn Disk.remember(d: Disk, head: Head, most: u64) { std.sync.Shared.with_mutex(d.inside) { mut i => i.remember(head, most) } }
+fn Disk.remember(d: Disk, head: Head, most: u64) needs { std.sys.Fs } {
+    if std.sync.Shared.with(d.late, { l => l.push_if_busy(Job.Remember { head, most }) }) { return }
+    std.sync.Shared.with_mutex(d.inside) { mut i => if (try i.settle()).is_ok() { i.remember(head, most) } }
+}
 
-priv fn Database.remember(mut i: Database, head: Head, most: u64) {
+fn Database.remember(mut i: Database, head: Head, most: u64) {
     let old = std.mem.replace(mut i.past, Vec.new_linear<Kept>())
     // The same state can come again after the head has gone back. It counts once.
     let left = old.len_linear() + 1
@@ -403,11 +423,12 @@ fn Database.place_of(i: Database, id: u64) -> Option<u64> {
 }
 
 /// How many states can be read
-fn Disk.count(d: Disk) -> u64 { std.sync.Shared.with_mutex(d.inside) { mut i => i.past.len_linear() } }
+fn Disk.count(d: Disk) -> u64 needs { std.sys.Fs } { std.sync.Shared.with_mutex(d.inside) { mut i => let _ = try i.settle(); i.past.len_linear() } }
 
 /// The newest kept state with this root
-fn Disk.with_root(d: Disk, root: uint.U256) -> Option<u64> {
+fn Disk.with_root(d: Disk, root: uint.U256) -> Option<u64> needs { std.sys.Fs } {
     std.sync.Shared.with_mutex(d.inside) { mut i =>
+        if (try i.settle()) is .Err(_) { return .None }
         let found: Option<u64> = .None
         for it in i.past.view_linear() { if it.head.root == root { found = .Some(it.id) } }
         found
@@ -415,16 +436,18 @@ fn Disk.with_root(d: Disk, root: uint.U256) -> Option<u64> {
 }
 
 /// Keeps the state after this block until another one is held. False if it isn't here.
-fn Disk.hold(d: Disk, hash: uint.U256) -> bool {
-    std.sync.Shared.with_mutex(d.inside) { mut i =>
-        let is_here = false
-        for it in i.past.view_linear() { if it.head.hash == hash { i.held = .Some(it.id); is_here = true } }
-        is_here
-    }
+fn Disk.hold(d: Disk, hash: uint.U256) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(d.inside) { mut i => (try i.settle()).is_ok() && i.hold(hash) }
+}
+
+fn Database.hold(mut i: Database, hash: uint.U256) -> bool {
+    let is_here = false
+    for it in i.past.view_linear() { if it.head.hash == hash { i.held = .Some(it.id); is_here = true } }
+    is_here
 }
 
 /// What a kept state has for a key
 fn Disk.get_in(d: Disk, id: u64, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } { read_kept(d.inside, id, key)? }
 
 /// Compares each page of the database's filters and indices with its checksum. Lookups compare only those that they need.
-fn Disk.check_ends(d: Disk) -> u64 needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.db[0].check_ends()? } }
+fn Disk.check_ends(d: Disk) -> u64 needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.settle()?; i.db[0].check_ends()? } }

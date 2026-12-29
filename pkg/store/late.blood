@@ -1,0 +1,313 @@
+/// Writes that come after the answer. A block counts once its bytes are in their file (`history`) and the log has a small batch that names
+/// it: its header, where it lies, that it comes next, and its new codes. The state after it is as good as here then, since the block's bytes
+/// say what it changed. To write that state takes a fifth of the time of a block, so it waits here, and nobody waits for it.
+///
+/// Whoever takes the lock of the database to look at it, or to write, first does what waits here (`Database.settle`). So nobody can see
+/// that something was late, and all of it gets into the log in its order. As a rule whoever syncs the log is the first.
+///
+/// If the program ends before that, the next one finds the block that comes next, and brings the state to it (`Store.go_on`). If such a
+/// write fails, nobody can read or write anything anymore: others have heard already that the block is valid, so the state before it
+/// must not pass for the last one.
+///
+/// The consensus client chooses a block right after it has run. Such a choice doesn't wait for the state either, and still outlives the
+/// program once it is answered: it stands in a small file until it is in the log (`Choices`).
+///
+/// All of this is for a store with somebody who syncs its log. Without him, whatever is written is on the disk before anything goes on.
+namespace store
+
+/// What waits
+priv enum Job {
+    /// The state after a block whose bytes are here
+    State { changes: state.Changes, nodes: Vec<state.NodeChanges>, to: Head, version: u64 }
+    /// A choice, and its number
+    Choice { batch: kv.WriteBatch, number: u64 }
+    /// See `Disk.remember` and `Disk.hold`.
+    Remember { head: Head, most: u64 }
+    Hold(uint.U256)
+}
+
+priv struct Jobs { all: std.VecDeque<Job>, is_busy: bool = false }
+
+/// What the owner of the store can get at while somebody else has the database
+struct Late {
+    priv jobs: std.sync.Mutex<Jobs>
+    priv bounds: std.sync.Mutex<Bounds>
+    /// The number of the last choice that is in the log
+    priv chosen: std.sync.Atomic<u64>
+    /// Whoever syncs the log waits here for something to do.
+    written: std.sync.Semaphore
+}
+
+fn Late.new() -> Late {
+    Late {
+        jobs: std.sync.Mutex.new(Jobs { all: std.VecDeque.new() }), bounds: std.sync.Mutex.new(Bounds { }), chosen: std.sync.Atomic.new(0),
+        written: std.sync.Semaphore.new(0),
+    }
+}
+
+/// Lets go of what several share.
+fn let_late_go(move all: std.sync.Shared<Late>) {
+    std.sync.Shared.release_with(move all) { move it =>
+        let Late { jobs, bounds, .. } = move it
+        let _ = jobs.into_inner()
+        let _ = bounds.into_inner()
+    }
+}
+
+fn Late.bounds(l: Late) -> Bounds { l.bounds.with { mut b => b } }
+
+fn Late.set_bounds(l: Late, new: Bounds) { l.bounds.with { mut b => b = new } }
+
+/// Whether something waits, or is being done now
+fn Late.is_busy(l: Late) -> bool { l.jobs.with { mut j => j.is_busy || !j.all.is_empty() } }
+
+priv fn Late.push(l: Late, move job: Job) {
+    let it = Option.Some(move job)
+    l.jobs.with { mut j => if move std.mem.replace(mut it, .None) is .Some(own) { j.all.push_back(move own) } }
+    l.written.release(1)
+}
+
+/// Does this after what waits. False if nothing does.
+fn Late.push_if_busy(l: Late, move job: Job) -> bool {
+    let it = Option.Some(move job)
+    l.jobs.with { mut j =>
+        if !j.is_busy && j.all.is_empty() { return false }
+        if move std.mem.replace(mut it, .None) is .Some(own) { j.all.push_back(move own) }
+        true
+    }
+}
+
+/// Takes out the next job. Until there is none anymore, it counts as busy.
+priv fn Late.next(l: Late) -> Option<Job> {
+    l.jobs.with { mut j =>
+        let next = j.all.pop_front()
+        j.is_busy = next is .Some(_)
+        next
+    }
+}
+
+/// Does what waits. Whoever takes the lock of the database for more than its settings calls this first. After a fault it always fails.
+fn Database.settle(mut i: Database) needs { std.sys.Fs } fails { kv.Error } {
+    if i.fault is .Some(e) { fail e }
+    loop {
+        let .Some(job) = std.sync.Shared.with(i.late, { l => l.next() }) else { return }
+        try { i.do_late(move job)? } catch { e => {
+            i.fault = .Some(e)
+            std.sync.Shared.with(i.late) { l => l.jobs.with { mut j => j = Jobs { all: std.VecDeque.new() } } }
+            fail e
+        } }
+    }
+}
+
+/// Whether the first thing that failed was what waits here, and not a write or a sync before that. After those the log takes nothing anymore.
+fn Database.has_failed_late(i: Database) -> bool { if i.fault is .Some(e) { !(e is .Poisoned) } else { false } }
+
+/// `Database.settle` for whoever needs the lock for nothing else
+fn settle(states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(states) { mut i => i.settle()? } }
+
+priv fn Database.do_late(mut i: Database, move job: Job) needs { std.sys.Fs } fails { kv.Error } {
+    match move job {
+        .State { changes, nodes, to, version } => {
+            let batch = kv.WriteBatch.new()
+            add_state(mut batch, changes, nodes, to, version)
+            batch.delete(next_key())
+            // The block itself is in the log already.
+            i.write(mut batch, true, .None, .None)?
+        }
+        .Choice { batch, number } => {
+            let own = move batch
+            i.write(mut own, true, .None, .None)?
+            std.sync.Shared.with(i.late) { l => l.chosen.store(number, .Release) }
+        }
+        .Remember { head, most } => i.remember(head, most)
+        .Hold(hash) => { let _ = i.hold(hash) }
+    }
+}
+
+/// Puts the state after the changes into a batch, without new codes. They have been put into the tries and gave these nodes.
+fn add_state(mut batch: kv.WriteBatch, changes: state.Changes, nodes: Vec<state.NodeChanges>, to: Head, version: u64) {
+    for it in changes.accounts {
+        if it.after is .Some(r) {
+            batch.put(account_key(it.key), r.encode())
+        } else {
+            batch.delete(account_key(it.key))
+        }
+        for slot in it.slots {
+            if slot.after.is_zero() {
+                batch.delete(slot_key(it.key, slot.key))
+            } else {
+                batch.put(slot_key(it.key, slot.key), state.encode_value(slot.after))
+            }
+        }
+    }
+    // If a place is there twice, the database keeps the later one.
+    for some in nodes {
+        for node in some.nodes {
+            if node.bytes.is_empty() {
+                batch.delete(node_key(some.owner, node.place))
+            } else {
+                batch.put(node_key(some.owner, node.place), node.bytes)
+            }
+        }
+    }
+    batch.put(number_key(to.number), to.hash.to_be_bytes())
+    batch.put(head_key(), encode_head(to, version))
+}
+
+/// Writes that a block is here and comes next, and leaves the state after it for later. If there is nobody who would do that, all of it gets
+/// written now.
+fn Disk.write_block(
+    d: Disk, mut batch: kv.WriteBatch, spot: Spot, move changes: state.Changes, move nodes: Vec<state.NodeChanges>, to: Head, version: u64,
+) needs { std.sys.Fs } fails { kv.Error } {
+    d.make_way()?
+    for code in changes.codes { put_code(mut batch, code.bytes) }
+    let late = Option.Some(Job.State { changes: move changes, nodes: move nodes, to, version })
+    std.sync.Shared.with_mutex(d.inside) { mut i =>
+        i.settle()?
+        if i.ahead.has_syncer {
+            batch.put(next_key(), to.hash.to_be_bytes())
+            i.write(mut batch, true, .Some(to.number), .Some(spot.clone()))?
+            std.sync.Shared.with(i.late) { l => if move std.mem.replace(mut late, .None) is .Some(job) { l.push(move job) } }
+        } else if move std.mem.replace(mut late, .None) is .Some(.State { changes, nodes, .. }) {
+            add_state(mut batch, changes, nodes, to, version)
+            i.write(mut batch, true, .Some(to.number), .Some(spot.clone()))?
+        }
+    }
+}
+
+/// Goes on to the block that came next when the program ended, if there is one. If that can't be, the block is as good as never seen.
+fn Store.go_on(mut s: Store) needs { std.sys.Fs } fails { kv.Error, Broken } {
+    let .Some(bytes) = s.db.get(next_key())? else { return }
+    let hash = read_hash(bytes)?
+    try {
+        let changes = s.changes_of(hash)?
+        let (above, own) = s.step_of(hash)?
+        if above != s.head.hash { fail Broken { what: .Header } }
+        let batch = kv.WriteBatch.new()
+        batch.delete(next_key())
+        s.move_to(move changes, own, move batch, .None)?
+    } catch {
+        Broken { .. } | OtherRoot { .. } => {
+            let batch = kv.WriteBatch.new()
+            batch.delete(next_key())
+            if s.header(hash)? is .Some(header) && number_in(header) is .Some(number) { batch.delete(place_key(number, hash)) }
+            batch.delete(header_key(hash))
+            s.db.write_batch(mut batch)?
+        }
+        it => fail it
+    }
+}
+
+// ---- choices
+
+/// No choice is longer than this.
+priv const MOST_CHOICE: u64 = 4096
+/// Its size, its number, the newest block when it was made, and the checksum of all of these and the batch
+priv const CHOICE_HEAD: u64 = 56
+
+/// The choices that may not be in the log yet, one after the other in a file. Each has a number, and so has its batch in the log. Nobody syncs
+/// the file: the log is what outlives a loss of power. If the log has lost the block that was the newest one, the choice is lost with it, as if
+/// both were in the log.
+linear struct Choices { priv fd: Option<std.os.Fd>, priv number: u64, priv end: u64 }
+
+priv fn choices_file(dir: str) -> str { "$dir/choices" }
+
+fn Choices.none() -> Choices { Choices { fd: Option<std.os.Fd>.None, number: 0, end: 0 } }
+
+fn Choices.close(move c: Choices) needs { std.sys.Fs } {
+    let Choices { fd, .. } = move c
+    if move fd is .Some(it) { std.sys.Fs.close_quiet(move it) }
+}
+
+priv struct Record { number: u64, after: uint.U256, batch: Vec<u8> }
+
+priv fn as_record(number: u64, after: uint.U256, batch: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(batch.len)
+    out.push_u64_be(number)
+    out.push_bytes(after.to_be_bytes())
+    out.push_u64_be(std.hash.fnv1a(out) ^ std.hash.fnv1a(batch))
+    out.push_bytes(batch)
+    out
+}
+
+/// The records from the beginning of the file on whose numbers follow one another. Others are older or damaged.
+priv fn read_records(file: [u8]) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let at: u64 = 0
+    while file.len - at >= CHOICE_HEAD {
+        let size = std.bytes.load_u64_be(file, at)
+        let number = std.bytes.load_u64_be(file, at + 8)
+        if size > MOST_CHOICE || size > file.len - at - CHOICE_HEAD || !out.is_empty() && number != out[out.len() - 1].number + 1 { break }
+        let bytes = file[at + CHOICE_HEAD..at + CHOICE_HEAD + size]
+        let after = word_at(file, at + 16)
+        if as_record(number, after, bytes)[..CHOICE_HEAD] != file[at..at + CHOICE_HEAD] { break }
+        out.push(Record { number, after, batch: std.slice.to_vec(bytes) })
+        at += CHOICE_HEAD + size
+    }
+    out
+}
+
+/// A batch out of the bytes that it gives with `view_of`: for each entry a 1 if it puts something and a 2 if it deletes it, the sizes of the key
+/// and the value, and both
+priv fn as_batch(bytes: [u8]) -> Option<kv.WriteBatch> {
+    let out = kv.WriteBatch.new()
+    let at: u64 = 0
+    while at < bytes.len {
+        if bytes.len - at < 9 { return .None }
+        let key = std.bytes.load_u32_le(bytes, at + 1).to_u64()
+        let value = std.bytes.load_u32_le(bytes, at + 5).to_u64()
+        let from = at + 9
+        if key + value > bytes.len - from { return .None }
+        match bytes[at] {
+            1 => out.put(bytes[from..from + key], bytes[from + key..from + key + value])
+            2 => out.delete(bytes[from..from + key])
+            _ => return .None
+        }
+        at = from + key + value
+    }
+    .Some(out)
+}
+
+/// Writes the choices into the log that the last program had answered and that aren't there yet, and begins the file anew.
+fn Store.open_choices(mut s: Store, dir: str) needs { std.sys.Fs } fails { kv.Error } {
+    let done = read_number(s.db.get(choice_key())?) ?? 0
+    let last = done
+    let file: Option<Vec<u8>> = (try std.sys.Fs.read(choices_file(dir))).ok()
+    for Record { number, after, batch: bytes } in read_records(file ?? []) {
+        if number <= done { continue }
+        if !after.is_zero() && !s.db.contains(header_key(after))? { break }
+        let .Some(batch) = as_batch(bytes) else { break }
+        s.db.write_batch(mut batch)?
+        last = number
+    }
+    std.sync.Shared.with(s.db.late) { l => l.chosen.store(last, .Release) }
+    let fd = try {
+        // Numbers that the log has lost come again. So an old choice may never come back with one, not even after the next loss of power.
+        if file is .Some(bytes) && bytes.is_empty() { } else { std.sys.Fs.write_durable(choices_file(dir), [], .Stable)? }
+        Option.Some { value: std.sys.Fs.open(choices_file(dir), .ReadWrite)? }
+    } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+    let old = std.mem.replace(mut s.choices, Choices { fd: move fd, number: last, end: 0 })
+    old.close()
+}
+
+/// Writes notes that stand for themselves: they are right whether what was written before them is there or not. While the state of a block
+/// waits to be written, this doesn't wait for it. Either way they outlive the program once this returns.
+pub fn Store.write_choice(mut s: Store, move n: Notes) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = n.into_batch()
+    let chosen = std.sync.Shared.with(s.db.late) { l => if l.is_busy() { Option.Some(l.chosen.load(.Acquire)) } else { Option<u64>.None } }
+    let .Some(done) = chosen else { return s.db.write_soon(mut batch, .None)? }
+    let number = s.choices.number + 1
+    put_number(mut batch, choice_key(), number)
+    let record = as_record(number, s.head.hash, batch.view_of())
+    // What is in the log already may be written over.
+    let at = if done == s.choices.number { 0 } else { s.choices.end }
+    let is_kept = batch.byte_len() <= MOST_CHOICE && if s.choices.fd is .Some(fd) {
+        (std.sys.Fs.write_at(fd, at, record) ?? 0) == record.len()
+    } else { false }
+    if !is_kept { return s.db.write_soon(mut batch, .None)? }
+    s.choices.number = number
+    s.choices.end = at + record.len()
+    let job = Option.Some(Job.Choice { batch: move batch, number })
+    std.sync.Shared.with(s.db.late) { l => if move std.mem.replace(mut job, .None) is .Some(own) { l.push(move own) } }
+}

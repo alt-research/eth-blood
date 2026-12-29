@@ -1,0 +1,46 @@
+/// How a code lies in the database: its bytes, then where its jumps may go (`evm.Code.targets`), and a byte that says whether it is modest
+/// (`evm.Code.is_modest`). To find the targets of 24 KB takes three times as long as to read them, and a block can call 22,500 contracts that
+/// aren't in memory. Reth and Geth know this problem too: they keep the targets in memory or beside the code.
+///
+/// A wrong target is a wrong result, and neither the code's hash nor a root would show it. kv has a checksum for all that it reads, and
+/// `Store.examine` finds the targets anew.
+namespace store
+
+/// The numbers with the targets, for a code of this length
+priv fn count_numbers(len: u64) -> u64 { len / 64 + 1 }
+
+fn code_row(code: evm.Code) -> Vec<u8> {
+    let targets = code.targets()
+    let out: Vec<u8> = Vec.with_capacity(code.len + 8 * targets.len + 1)
+    out.push_bytes(code.view())
+    for it in targets { out.push_u64_le(it) }
+    out.push(if code.is_modest { 1 } else { 0 })
+    out
+}
+
+/// How many bytes the code in a row of this length has. There is just one length that fits.
+priv fn code_len(row: u64) -> Option<u64> {
+    if row < 9 { return .None }
+    let len = (row - 9) / 72 * 64 + (row - 9) % 72
+    if (row - 9) % 72 < 64 && len + 8 * count_numbers(len) + 1 == row { .Some(len) } else { .None }
+}
+
+/// The code alone
+fn code_bytes(move row: Vec<u8>) -> Vec<u8> fails { Broken } {
+    let len = code_len(row.len()) ?? fail Broken { what: .Code }
+    row.truncate(len)
+    row
+}
+
+/// The code ready to run. Nobody hashes it again: that took 74 µs for 24 KB, more than all else about a call. kv has a checksum for all that it
+/// reads, and whoever puts a code there makes sure that it has this hash. Those that come from other nodes are compared in `net`
+/// (`sort_parts`), and once more when the sync ends. `Store.examine` compares each.
+fn ready_from(hash: uint.U256, move row: Vec<u8>) -> evm.Code fails { Broken } {
+    let len = code_len(row.len()) ?? fail Broken { what: .Code }
+    let flag = row[row.len() - 1]
+    if flag > 1 { fail Broken { what: .Code } }
+    let targets: Vec<u64> = Vec.with_capacity(count_numbers(len))
+    for i in 0..count_numbers(len) { targets.push(std.bytes.load_u64_le(row, len + 8 * i)) }
+    row.truncate(len)
+    evm.Code.with_targets(move row, hash, move targets, flag == 1)
+}

@@ -117,8 +117,9 @@ A block that wasn't checked can't become the head either: `forkchoiceUpdated` an
 
 The head, the safe and the finalized block are written down with each `forkchoiceUpdated`, and are there again after a restart, also after a kill. A block that was run but never chosen isn't the head then.
 
-`VALID` comes once the block is in the file of the database's log, and a sync follows right after ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)). So a kill
-loses nothing, and a loss of power can take the last blocks, 16 at most. They are gone together with the choices that came after them, so the head, the safe and
+`VALID` comes once the block's bytes are in their file and a batch that names it is in the file of the database's log. The state after the block is written right
+after the answer, and then a sync follows ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)). If the client ends in between, the next start brings the state there
+from the block's bytes. So a kill loses nothing, and a loss of power can take the last blocks, 16 at most. They are gone together with the choices that came after them, so the head, the safe and
 the finalized block are always blocks that are here.
 
 If the disk fails, whatever the consensus client asks for gets an error, "the database has a fault: ... The client has to start again", and nothing is `VALID`

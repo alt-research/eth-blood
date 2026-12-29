@@ -65,13 +65,15 @@ fn put_number(mut batch: kv.WriteBatch, key: [u8], number: u64) {
     batch.put(key, value)
 }
 
-fn bounds_of(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Bounds { std.sync.Shared.with_mutex(states) { mut i => i.bounds } }
+fn bounds_of(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Bounds { std.sync.Shared.with_mutex(states) { mut i => std.sync.Shared.with(i.late) { l => l.bounds() } } }
+
+fn Disk.bounds(d: Disk) -> Bounds { std.sync.Shared.with(d.late) { l => l.bounds() } }
 
 /// The number of the first block whose state can be reached. If it isn't 0, nobody can go back to the blocks before it.
-pub fn Store.oldest(s: Store) -> u64 { bounds_of(s.db.inside).floor }
+pub fn Store.oldest(s: Store) -> u64 { s.db.bounds().floor }
 
 /// From which number on all blocks are here, each with its receipts
-pub fn Store.lowest(s: Store) -> u64 { bounds_of(s.db.inside).lowest }
+pub fn Store.lowest(s: Store) -> u64 { s.db.bounds().lowest }
 
 /// The first number of the file that has this one
 pub fn file_start(states: std.sync.Shared<std.sync.Mutex<Database>>, number: u64) -> u64 {
@@ -103,7 +105,8 @@ pub fn oldest_wanted(states: std.sync.Shared<std.sync.Mutex<Database>>) -> u64 {
 priv fn Disk.move_bounds(d: Disk, change: |Bounds| -> Bounds) -> bool needs { std.sys.Fs } fails { kv.Error } {
     make_room(d.inside)?
     std.sync.Shared.with_mutex(d.inside) { mut i =>
-        let old = i.bounds
+        i.settle()?
+        let old = std.sync.Shared.with(i.late) { l => l.bounds() }
         let new = change(old)
         if new == old { return false }
         if new.floor != old.floor || new.lowest != old.lowest {
@@ -112,7 +115,7 @@ priv fn Disk.move_bounds(d: Disk, change: |Bounds| -> Bounds) -> bool needs { st
             put_number(mut batch, lowest_key(), new.lowest)
             i.write(mut batch, false, .None, .None)?
         }
-        i.bounds = new
+        std.sync.Shared.with(i.late) { l => l.set_bounds(new) }
         true
     }
 }
@@ -154,7 +157,7 @@ priv fn placed_in(d: Disk, first: u64, end: u64) -> Vec<Placed> needs { std.sys.
 }
 
 /// The last entry of the database
-priv fn Disk.last_seq(d: Disk) -> u64 { std.sync.Shared.with_mutex(d.inside) { mut i => i.db[0].last_seq() } }
+priv fn Disk.last_seq(d: Disk) -> u64 needs { std.sys.Fs } fails { kv.Error } { std.sync.Shared.with_mutex(d.inside) { mut i => i.settle()?; i.db[0].last_seq() } }
 
 /// The hash of the block with this number that counts
 priv fn hash_that_counts(d: Disk, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { kv.Error } {
@@ -211,7 +214,7 @@ priv fn pack(d: Disk, archive: Archive, first: u64) -> bool needs { std.sys.Fs }
     }
     let gone: Vec<u64> = []
     for (start, own, _) in archive.all() { if start == first && own != id { gone.push(own) } }
-    archive.let_go(gone, d.last_seq())
+    archive.let_go(gone, d.last_seq()?)
     true
 }
 
@@ -227,14 +230,14 @@ priv fn give_up(d: Disk, archive: Archive, first: u64, forget: |uint.U256, [u8]|
     }
     let gone: Vec<u64> = []
     for (start, own, _) in archive.all() { if start == first { gone.push(own) } }
-    archive.let_go(gone, d.last_seq())
+    archive.let_go(gone, d.last_seq()?)
     true
 }
 
 /// Packs one file that is old enough, or gives one up, as `Store.age` has decided. Says whether there may be more. `forget` gets the hash
 /// and the bytes of a block that goes, and says which notes go with it. This can take a minute, and nobody waits for it.
 pub fn rest_old(states: std.sync.Shared<std.sync.Mutex<Database>>, forget: |uint.U256, [u8]| -> Result<Notes, Broken>) -> bool needs { std.sys.Fs } fails { Broken } {
-    let d = Disk { inside: std.sync.Shared.share(states) }
+    let d = Disk.of(std.sync.Shared.share(states))
     defer d.close_quiet()
     let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
     defer Work.release(move work)
@@ -255,7 +258,7 @@ pub fn rest_old(states: std.sync.Shared<std.sync.Mutex<Database>>, forget: |uint
 /// Reads all blocks and compares their checksums. Says what is wrong with them, if anything is: a row whose bytes aren't there, or a block
 /// that is missing between the lowest one and the head.
 fn Store.examine_blocks(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { kv.Error } {
-    let b = bounds_of(s.db.inside)
+    let b = s.db.bounds()
     let archive = archive_of(s.db.inside)
     defer archive.close()
     // The next one that has to come. The first block that a store begins with can have any number.
@@ -331,7 +334,7 @@ pub fn OldBlocks.drop(move o: OldBlocks) needs { std.sys.Fs } {
 /// with it.
 pub fn OldBlocks.finish(move o: OldBlocks, states: std.sync.Shared<std.sync.Mutex<Database>>, name: |uint.U256, [u8]| -> Result<Notes, Broken>) -> bool
     needs { std.sys.Fs } fails { Broken } {
-    let d = Disk { inside: std.sync.Shared.share(states) }
+    let d = Disk.of(std.sync.Shared.share(states))
     defer d.close_quiet()
     let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
     defer Work.release(move work)
@@ -366,7 +369,7 @@ pub fn OldBlocks.finish(move o: OldBlocks, states: std.sync.Shared<std.sync.Mute
             for it in placed_in(d, start, start + archive.span)? { named.push(it.spot.volume) }
             let gone: Vec<u64> = []
             for (own_start, own, is_old) in archive.all() { if own_start == start && is_old && !named.contains(own) { gone.push(own) } }
-            archive.let_go(gone, d.last_seq())
+            archive.let_go(gone, d.last_seq()?)
             true
         }
     } catch { Broken { what } => fail Broken { what }, _ => fail Broken { what: .Disk } }
@@ -374,7 +377,7 @@ pub fn OldBlocks.finish(move o: OldBlocks, states: std.sync.Shared<std.sync.Mute
 
 /// Whether these are the blocks right before the lowest one, all of them from this number on
 priv fn fits(d: Disk, first: u64, rows: Vec<Came>) -> bool {
-    let b = bounds_of(d.inside)
+    let b = d.bounds()
     let span = std.sync.Shared.with_mutex(d.inside) { mut i => i.work.archive.span }
     if first != 1 && first % span != 0 || first < b.wanted && first != 1 || first == 1 && b.wanted > 0 { return false }
     if first >= b.lowest || rows.len() != b.lowest - first { return false }
@@ -384,7 +387,7 @@ priv fn fits(d: Disk, first: u64, rows: Vec<Came>) -> bool {
 
 /// The block whose state came from other nodes has a mark that the state can be reached, and that has to stay with it.
 priv fn keep_changes(d: Disk, mut packer: Packer, archive: Archive, mut rows: Vec<Came>) needs { std.sys.Fs } fails { kv.Error } {
-    let floor = bounds_of(d.inside).floor
+    let floor = d.bounds().floor
     for i in 0..rows.len() {
         if rows[i].number < floor { continue }
         let .Some(old) = spot_of(d.inside, rows[i].number, rows[i].hash)? else { continue }

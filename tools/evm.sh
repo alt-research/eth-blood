@@ -12,13 +12,14 @@
 #   vendor/evm-maps.patch    keeps what a trace has seen in ordered maps, since a contract chooses the keys
 #   vendor/evm-notes.patch   a transaction of Amsterdam that runs ahead brings its notes for the list of accesses
 #   vendor/evm-sums.patch    MULMOD divides by a reciprocal, and EXP takes four bits of the exponent at a time
+#   vendor/evm-targets.patch  the store keeps with a code where its jumps may go
 #
 # evm-blood is a private repository, so this needs a clone of it.
 #
 #   tools/evm.sh check CLONE            says whether vendor/evm is just that
 #   tools/evm.sh update CLONE [COMMIT]  makes vendor/evm anew, at another commit if one is given
 set -eu
-[ $# -ge 2 ] || { sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,21s/^# \{0,1\}//p' "$0"; exit 2; }
 clone=$(cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 commit=${3:-$(cat "$root/vendor/evm.commit")}
@@ -28,7 +29,7 @@ trap 'rm -rf "$new"' EXIT
 git -C "$clone" archive "$commit" evm LICENSE > "$new/evm.tar"
 tar -xf "$new/evm.tar" -C "$new"
 mv "$new/LICENSE" "$new/evm/LICENSE"
-for part in evm evm-ahead evm-faults evm-trace evm-messages evm-codes evm-deposits evm-lend evm-maps evm-notes evm-sums; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
+for part in evm evm-ahead evm-faults evm-trace evm-messages evm-codes evm-deposits evm-lend evm-maps evm-notes evm-sums evm-targets; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
 case $1 in
 check)
     diff -r "$new/evm" "$root/vendor/evm" && echo "vendor/evm is evm-blood at $commit with its patches"

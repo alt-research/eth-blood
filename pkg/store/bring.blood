@@ -8,7 +8,7 @@ namespace store
 /// brings it to the disk, or `leave` throws it away. Several can be under way, each in its own task. What isn't in the database when the
 /// program ends goes away at the next start.
 pub fn new_file(states: std.sync.Shared<std.sync.Mutex<Database>>) -> kv.FileMaker needs { std.sys.Fs } fails { kv.Error } {
-    let place = std.sync.Shared.with_mutex(states) { mut i => i.db[0].new_place()? }
+    let place = std.sync.Shared.with_mutex(states) { mut i => i.settle()?; i.db[0].new_place()? }
     kv.FileMaker.new(place)?
 }
 
@@ -16,6 +16,10 @@ pub fn new_file(states: std.sync.Shared<std.sync.Mutex<Database>>) -> kv.FileMak
 /// that was written before. False if they can't be taken, since there is already something between the first and the last key of one of
 /// them, or since two of them overlap. Something deleted counts too, so clear the range first.
 pub fn add_files(states: std.sync.Shared<std.sync.Mutex<Database>>, move files: Vec<kv.NewFile>) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    if (try settle(states)) is .Err(e) {
+        for it in move files { it.leave() }
+        fail e
+    }
     let work = std.sync.Shared.with_mutex(states) { mut i => i.work.share() }
     defer Work.release(move work)
     let (c, is_refused) = std.sync.Shared.with_mutex(work.list) { mut _n =>
@@ -37,6 +41,7 @@ pub fn clear_ranges(states: std.sync.Shared<std.sync.Mutex<Database>>, ranges: V
         loop {
             let done = std.sync.Shared.with_mutex(work.list) { mut _n =>
                 let begun = std.sync.Shared.with_mutex(states) { mut i =>
+                    i.settle()?
                     let is_in_memory = false
                     for r in ranges { is_in_memory = is_in_memory || i.db[0].is_in_memory(r)? }
                     if is_in_memory { Option<kv.ClearJob>.None } else { Option.Some { value: i.db[0].begin_clear(ranges.clone()) } }
@@ -56,10 +61,11 @@ pub fn clear_ranges(states: std.sync.Shared<std.sync.Mutex<Database>>, ranges: V
 /// is the key to go on with, or none if there are no more. It may stop earlier than `each` says, so go on until there is no key.
 pub fn rows(states: std.sync.Shared<std.sync.Mutex<Database>>, from: [u8], to: [u8], each: |[u8], [u8]| -> bool) -> Option<Vec<u8>>
     needs { std.sys.Fs } fails { kv.Error } {
-    if std.sync.Shared.with_mutex(states, { mut i => i.db[0].rows(from, to)? }) is .Some(r) { return r.each(each)? }
+    if std.sync.Shared.with_mutex(states, { mut i => i.settle()?; i.db[0].rows(from, to)? }) is .Some(r) { return r.each(each)? }
     // Some files aren't mapped, so this holds the lock.
     let next: Option<Vec<u8>> = .None
     std.sync.Shared.with_mutex(states) { mut i =>
+        i.settle()?
         let _ = i.db[0].scan_each_while(.Some(from), .Some(to)) { key, value =>
             let goes_on = each(key, value)
             if !goes_on {

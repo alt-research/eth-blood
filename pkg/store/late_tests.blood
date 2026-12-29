@@ -1,0 +1,267 @@
+/// Tests of what gets written after the answer
+namespace store
+
+/// Copies the store as a kill leaves it: all that was written is there.
+priv fn kill_now(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    new_folder(to)?
+    for name in files_in(from)? { std.sys.Fs.write("$to/$name", std.sys.Fs.read("$from/$name")?)? }
+}
+
+priv fn is_busy(s: Store) -> bool { std.sync.Shared.with(s.db.late) { l => l.is_busy() } }
+
+priv fn choice(value: u8) -> Notes {
+    let n = Notes.new()
+    n.put([7], [value])
+    n
+}
+
+/// A store with some blocks, the state of the last of which waits
+priv fn with_blocks(dir: str, mut model: Model, blocks: u64, seed: u64) -> Store needs { std.sys.Fs } fails { kv.Error, Broken, OtherRoot, evm.NotGiven } {
+    let s = Store.open(dir, SMALL)?
+    set_syncer(s.db.inside, true)
+    try { for i in 0..blocks { step(mut s, mut model, i, seed + i)?; s.remember(3) } } catch { it => { s.close_quiet(); fail it } }
+    s
+}
+
+test "after a kill the state of the last block is there, and the choice that was answered" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let model = new_model()
+        let s = with_blocks("/db", mut model, 5, seed)?
+        defer s.close_quiet()
+        assert is_busy(s)
+        // One that is in the log by the usual way, then two beside it
+        let before = hash_of(3)
+        assert s.knows(before)? && s.hash_at(4)? == .Some(hash_of(4)) && is_busy(s)
+        assert s.hold(hash_of(4)) && is_busy(s)
+        for i in 1u8..4 {
+            s.write_choice(choice(i))?
+            assert is_busy(s)
+            kill_now("/db", "/kill$i")?
+            let k = Store.open("/kill$i", SMALL)?
+            defer k.close_quiet()
+            assert k.head() == s.head && k.head().root == model.roots[4]
+            assert k.note([7])? == .Some([i])
+            assert !k.db.contains(next_key())?
+            assert k.examine()? is .None
+            // It goes on as if nothing had happened.
+            let other = model.clone()
+            step(mut k, mut other, 5, seed + 5)?
+            k.back()?
+            k.back()?
+            assert k.head().hash == hash_of(3)
+        }
+        // Once all is written, the file of the choices begins anew, and an old one in it doesn't count anymore.
+        settle(s.db.inside)?
+        assert !is_busy(s)
+        s.write_notes(choice(9))?
+        kill_now("/db", "/later")?
+        let k = Store.open("/later", SMALL)?
+        defer k.close_quiet()
+        assert k.note([7])? == .Some([9])
+        step(mut s, mut model, 5, seed + 5)?
+        s.write_choice(choice(10))?
+        assert read_records(std.sys.Fs.read("/db/choices")?).len() == 1
+        assert s.note([7])? == .Some([10]) && !is_busy(s)
+    }
+}
+
+test "whoever reads a state sees the whole one, also while it waits" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let model = new_model()
+        let s = with_blocks("/db", mut model, 6, seed)?
+        defer s.close_quiet()
+        let states = s.states()
+        defer let_go_of(move states)
+        assert is_busy(s)
+        let root = state_at(states, hash_of(5)) { v => evm.keccak(node_in(states, v, .None, mpt.Place.new(uint.U256.ZERO, 0))?) }?
+        assert root == model.roots[5] && !is_busy(s)
+        assert s.remembered() == 3
+    }
+}
+
+test "a damaged file of choices only loses what is damaged" {
+    let whole: Vec<u8> = []
+    for i in 5u64..9 {
+        let n = choice(i.to_u8())
+        n.delete([8, 8])
+        whole.push_bytes(as_record(i, hash_of(i), n.into_batch().view_of()))
+    }
+    let size = whole.len() / 4
+    let all = read_records(whole)
+    assert all.len() == 4
+    for i in 0..4u64 {
+        let batch = as_batch(all[i].batch) ?? kv.WriteBatch.new()
+        assert batch.len() == 2 && std.slice.eq(batch.view_of(), all[i].batch) && all[i].number == i + 5 && all[i].after == hash_of(i + 5)
+    }
+    for at in 0..whole.len() {
+        let spoiled = whole.clone()
+        spoiled[at] ^= 1
+        assert read_records(spoiled).len() == at / size
+        assert read_records(whole[..at]).len() == at / size
+    }
+    // One that doesn't follow is older.
+    let old: Vec<u8> = []
+    for i in [8u64, 9, 4] { old.push_bytes(as_record(i, uint.U256.ZERO, [])) }
+    assert read_records(old).len() == 2
+    assert as_batch([1, 1, 0, 0, 0, 1, 0, 0, 0, 5]) is .None && as_batch([3, 0, 0, 0, 0, 0, 0, 0, 0]) is .None && as_batch([1]) is .None
+}
+
+test "a choice is gone if the block before it is" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let model = new_model()
+        let s = with_blocks("/db", mut model, 4, seed)?
+        defer s.close_quiet()
+        settle(s.db.inside)?
+        // The log as a loss of power could leave it, with the file of the choices as it was later
+        kill_now("/db", "/cut")?
+        step(mut s, mut model, 4, seed + 4)?
+        s.write_choice(choice(1))?
+        assert is_busy(s) && read_records(std.sys.Fs.read("/db/choices")?).len() == 1
+        kill_now("/db", "/whole")?
+        std.sys.Fs.write("/cut/choices", std.sys.Fs.read("/db/choices")?)?
+        for (dir, has) in [("/cut", Option<Vec<u8>>.None), ("/whole", .Some([1]))] {
+            let k = Store.open(dir, SMALL)?
+            defer k.close_quiet()
+            assert k.note([7])? == has && k.knows(hash_of(4))? == !has.is_none()
+            // Its number comes again with another choice, so the file has to be empty.
+            assert std.sys.Fs.read("$dir/choices")?.is_empty()
+        }
+    }
+}
+
+/// Opens a store that was killed while a block's state waited, on a disk that fails at one write or sync, and cuts the power then. Whatever
+/// the next start finds, it is a whole state. Says what is wrong, and whether the first start came through.
+priv fn start_and_fall(at: u64, mut is_through: bool) -> Option<str> needs { std.sim.Disk } fails { std.sys.IoError } {
+    let model = new_model()
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    provide { std.sys.SimFs } {
+        try {
+            let s = with_blocks("/db", mut model, 4, 40)?
+            defer s.close_quiet()
+            s.write_choice(choice(1))?
+            if !is_busy(s) { return .Some("nothing waits") }
+            kill_now("/db", "/cut")?
+            // What the kill left gets to the disk before the program starts again.
+            for name in files_in("/cut")? { std.sys.Fs.write_durable("/cut/$name", std.sys.Fs.read("/cut/$name")?, .Stable)? }
+        } catch { _ => return .Some("the first program fails") }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: at % 2 == 0 })
+        try { let k = Store.open("/cut", SMALL)?; k.close_quiet(); is_through = true } catch { _ => () }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        std.sim.Disk.crash(at)
+        try {
+            let k = Store.open("/cut", SMALL)?
+            defer k.close_quiet()
+            if k.head().number != 3 || k.head().root != model.roots[3] { return .Some("block ${k.head().number}") }
+            if k.note([7])? != .Some([1]) { return .Some("the choice is lost") }
+            k.examine()?
+        } catch { Broken { what } => .Some("broken: $what"), it => .Some("the database says $it") }
+    }
+}
+
+test "a start that goes on to the last block can fail at any write" {
+    let bad = ""
+    // The first ones are writes of the first program, which goes well.
+    let (at, calm, failed): (u64, u64, u64) = (1, 0, 0)
+    while calm < 12 || failed == 0 {
+        let is_through = false
+        if provide { std.sim.SimDisk } { start_and_fall(at, mut is_through)? } is .Some(what) { bad.push("$at: $what\n") }
+        if is_through { calm += 1 } else { calm = 0; failed += 1 }
+        at += 1
+    }
+    assert bad == ""
+    assert failed > 10
+}
+
+test "a state that can't be written takes all others with it" {
+    provide { std.sim.SimDisk } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        provide { std.sys.SimFs } {
+            let model = new_model()
+            let s = with_blocks("/db", mut model, 5, 9)?
+            defer s.close_quiet()
+            let states = s.states()
+            defer let_go_of(move states)
+            settle(states)?
+            step(mut s, mut model, 5, 14)?
+            // Somebody reads the state of the block before when the disk fails.
+            state_at(states, hash_of(4)) { v =>
+                let _ = account_in(states, v, small(1000))?
+                step(mut s, mut model, 6, 15)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+                assert (try settle(states)).is_err()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert (try account_in(states, v, small(1000))).is_err()
+            }?
+            assert !can_read(mut s) && try { state_at(states, hash_of(6)) { _v => () }?; false } catch { _ => true }
+            assert (try s.write_choice(choice(3))).is_err() && !can_step(mut s, mut model, 7, 16)
+        }
+    }
+}
+
+/// A disk on which nothing goes wrong (0), no write works (1), no sync does (2), or no sync after the next one (3)
+priv layer SickFs(how: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sync.Shared.with(how, { it => it.load(.Acquire) }) == 1 { fail std.sys.io_of(std.os.ENOSPC, "a file") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        let is = std.sync.Shared.with(how) { it => it.load(.Acquire) }
+        if is == 2 { fail std.sys.io_of(std.os.EIO, "a file") }
+        if is == 3 { std.sync.Shared.with(how) { it => it.store(2, .Release) } }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    ..
+}
+
+priv fn fault_of_sync(states: std.sync.Shared<std.sync.Mutex<Database>>) -> str needs { std.sys.Fs } {
+    try { sync_soon(states)?; "none" } catch { Broken { what } => "$what" }
+}
+
+test "a sync that fails isn't taken for a late write that does" {
+    for (way, wanted) in [(1u64, "What.Late"), (2, "What.Disk"), (3, "What.Disk")] {
+        let how: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0)
+        defer std.sync.Shared.release_atomic(move how)
+        provide { std.sys.MemFs } { provide { SickFs(how) } {
+            let model = new_model()
+            let s = with_blocks("/db", mut model, 5, 9)?
+            defer s.close_quiet()
+            let states = s.states()
+            defer let_go_of(move states)
+            settle(states)?
+            step(mut s, mut model, 5, 14)?
+            std.sync.Shared.with(how) { it => it.store(way, .Release) }
+            if way != 3 { std.r#test.assert_eq_str("at first", fault_of_sync(states), wanted) } else {
+                // The file with the blocks gets synced, and the log doesn't. One more block comes meanwhile. So its state waits, and can't be written after that, but this isn't the cause.
+                assert (try sync_log_and(states) { assert can_step(mut s, mut model, 6, 15) && is_busy(s) }).is_err()
+            }
+            // It stays that way, however the disk is now.
+            std.sync.Shared.with(how) { it => it.store(0, .Release) }
+            std.r#test.assert_eq_str("later", fault_of_sync(states), wanted)
+        } }
+    }
+}
+
+test "an examination finds a wrong target for a jump, and a block that comes next" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let model = new_model()
+        let s = with_blocks("/db", mut model, 12, seed)?
+        defer s.close_quiet()
+        assert s.examine()? is .None
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = []
+        s.db.each([0x63]) { key, row => rows.push((std.slice.to_vec(key), std.slice.to_vec(row))) }?
+        let found: u64 = 0
+        for (key, row) in rows {
+            for back in [1u64, 9] {
+                let wrong = row.clone()
+                wrong[row.len() - back] ^= 1
+                s.db.put(key, wrong)?
+                // Codes that no account has anymore stay, and nobody looks at them.
+                if s.examine()? is .Some(what) { assert what == "where the jumps of a code go"; found += 1 }
+            }
+            s.db.put(key, row)?
+        }
+        assert found > 0 && s.examine()? is .None
+        s.db.put(next_key(), hash_of(12).to_be_bytes())?
+        assert s.examine()? == .Some("a block that comes next")
+    }
+}
