@@ -81,14 +81,14 @@ The specifications say little about these answers, so Geth 1.17.12 is the measur
 
 The four that differ are on purpose: `BLOCKHASH` in a block with a later number, an account that Geth's `prestateTracer` lists though nothing changed there (twice), and settings that don't go together for a block without transactions, see below. Seed 53 found a fault first: if a caller of `eth_simulateV1` left the fee recipient of a block empty, it stayed in the state, and so the state root was another one than Geth's. Any call touches the recipient, even if the fee is nothing. The errors in other words are access lists that never settle, but for one, which comes from that `BLOCKHASH`: Geth goes on until its 30 s are over, ethblood stops after 32 rounds. Not compared are Geth's entries in `diffMode` for accounts that exist neither before nor after, which have only `codeHash` 0. ethblood leaves them out. After the change of the gas for new state, seeds 1 to 6 and 21 to 23 ran again: 39,637 answers, none different, and 16 errors in other words.
 
-The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode, looks at what that did, and goes on, so the rules are the same code as without a watcher. All official tests of states and blocks from Osaka to Amsterdam give the same results with every message watched: 76,503 passed, 0 failed, 0 skipped. Of six deliberate faults in the watcher, its own tests find five. Only the comparison with Geth would find the sixth, a wrong reason for a SELFDESTRUCT that lacks gas. If nobody watches, the EVM looks once at the start of a message whether somebody does. The number of instructions in its main loop stays the same.
+The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode, looks at what that did, and goes on, so the rules are the same code as without a watcher. All official tests of states and blocks from Osaka to Amsterdam give the same results with every message watched: 76,503 passed, 0 failed, 0 skipped, both with each step and in the faster way below. Of six deliberate faults in the watcher, its own tests find five. Only the comparison with Geth would find the sixth, a wrong reason for a SELFDESTRUCT that lacks gas. Only a trace of each step needs that. For the others, `callTracer`, `prestateTracer` and `eth_createAccessList`, a second copy of the code covers just the opcodes that name an account or a slot, start other code or copy the code, and the EVM runs all others in a row. A contract that spends 16 million gas on arithmetic and jumps took `eth_createAccessList` 1.3 s before and takes 11 ms now, as long as `eth_call`. If nobody watches, the EVM looks once at the start of a message whether somebody does. The number of instructions in its main loop stays the same.
 
 | | Limit |
 |---|---|
 | Gas | 50 million, and since Amsterdam 150 million more for new state, as for calls |
 | Memory of one trace | 64 MiB, then an error. A log of steps gets there after a few hundred thousand steps |
 | Bytes of the answer | 128 MiB |
-| Opcodes that are watched for one request | 20 million, then an error. That takes 1.6 s on a laptop and 4 s on a server |
+| Opcodes that are watched one by one for one request | 20 million, then an error. That takes 1.6 s on a laptop and 4 s on a server |
 
 Deliberate differences and limits:
 

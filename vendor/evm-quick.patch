@@ -1,0 +1,270 @@
+Whoever watches a message without wanting each step gets most of it at the usual speed.
+
+--- a/reads_tests.blood
++++ b/reads_tests.blood
+@@ -783,10 +783,13 @@
+     }
+ }
+ 
+-/// What a transaction gives and changes, in a whole world, in one that asks, and in one where somebody watches. All have to say the same.
++/// What a transaction gives and changes, in a whole world, in one that asks, and where somebody watches each step or only the places. All have to say the same.
+ priv fn transact_all(all: Vec<Held>, coinbase: uint.U256, tx: Transaction, fork: Fork = .Osaka) -> str {
+     let said: Vec<str> = []
+-    for (way, is_seen) in [(Way.Whole, false), (Way.Asked, false), (Way.Asked, true)] {
++    let looks: Vec<(Way, Option<Look>)> = [
++        (Way.Whole, .None), (Way.Asked, .None), (Way.Asked, .Some(ALL_OF_IT)), (Way.Asked, .Some(Look { calls: true, places: true })),
++    ]
++    for (way, look) in looks {
+         let codes: Vec<Code> = [Code.empty()]
+         let w = world_of(way, mut codes, all)
+         let env = bench_env()
+@@ -794,7 +797,7 @@
+         env.fork = fork
+         if fork != .Osaka { w.start_notes() }
+         let m = Machine.new()
+-        if is_seen { m.trace = .Some(Trace.new(ALL_OF_IT)) }
++        if look is .Some(it) { m.trace = .Some(Trace.new(it)) }
+         said.push(try {
+             let result = provide { NoCurves } {
+                 m.transact(mut codes, mut env, Used { }, mut w, tx) { v, c, want => give(mut v, mut c, all, want) }?
+@@ -817,6 +820,7 @@
+     }
+     if said[0] != said[1] { return "whole\n${said[0]}\n---- and not\n${said[1]}" }
+     if said[1] != said[2] { return "alone\n${said[1]}\n---- and watched\n${said[2]}" }
++    if said[1] != said[3] { return "alone\n${said[1]}\n---- and watched without its steps\n${said[3]}" }
+     said[0].clone()
+ }
+ 
+--- a/trace.blood
++++ b/trace.blood
+@@ -2,6 +2,9 @@
+ /// its code in which every byte is an opcode that nobody knows, but for the one whose turn it is and what belongs to it. So `run` fails
+ /// right after that one, and an opcode that fails leaves the frame as it found it. So a trace can't differ from what the EVM does, and a
+ /// machine that nobody watches looks at that once for each message.
++///
++/// Whoever doesn't want each step gets most of it for the usual time: a second copy covers only the opcodes that name accounts, slots or other
++/// codes, and `run` runs all others in a row.
+ namespace evm
+ 
+ /// What to write down
+@@ -18,7 +21,7 @@
+     pub returned: bool = false
+     /// How many bytes of all this are kept, about
+     pub most: u64 = 0x1000_0000
+-    /// How many opcodes may run. One that is watched takes 20 to 200 times as long as it does alone, and without this only gas is a limit.
++    /// How many opcodes may run, of those that are watched one by one. Such a one takes 20 to 200 times as long as it does alone, and without this only gas is a limit.
+     pub turns: u64 = std.u64.MAX
+ }
+ 
+@@ -104,7 +107,7 @@
+     pub fault: Option<Fault>
+     /// There was more than `Look.most`. What is here is of no use then.
+     pub is_too_long: bool
+-    /// How many opcodes ran
++    /// How many opcodes ran one by one, and pieces of code between them
+     pub turns: u64
+     /// There were more than `Look.turns`, so the message ended there and lost all its gas. Nobody knows what would have come of it.
+     pub is_cut: bool
+@@ -299,6 +302,30 @@
+     .Ends { exit, fault: if exit == .Reverted { .Some(Fault.Reverted) } else { .None } }
+ }
+ 
++/// Runs the top frame up to the next opcode that has to be watched, which is none here, or to its end. `quick` is the copy that covers only those.
++priv fn Machine.hurry(
++    mut m: Machine, codes: Vec<Code>, env: Env, mut w: World, mut t: Trace, quick: u64, halt: Option<view Halt>,
++) -> Option<Turn> needs { Curves } {
++    let d = m.frames.len() - 1
++    let (own, had) = (m.frames[d].code, w.logs.len())
++    m.frames[d].code = quick
++    let exit = run(codes, env, mut m.stacks[d], mut m.frames[d], mut w, halt)
++    m.frames[d].code = own
++    t.log(w, had)
++    if exit == .Lacks { return .Some(.Again) }
++    let pc = m.frames[d].pc
++    if exit == .Failed && codes[quick].bytes[pc] != codes[own].bytes[pc] { return .None }
++    .Some(.Ends {
++        exit, fault: if exit == .Failed { .Some(why(codes, env.fork, w, m.frames[d], m.stacks[d])) } else if exit == .Reverted { .Some(Fault.Reverted) } else { .None },
++    })
++}
++
++/// Whether an opcode has to be watched though nobody wants each step: it names an account or a slot, starts another code or ends the account, or it
++/// copies from the code, which is the covered one here.
++priv fn is_watched(op: u8) -> bool {
++    match op { 0x31 | 0x39 | 0x3b | 0x3c | 0x3f | 0x54 | 0x55 | 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa | 0xff => true, _ => false }
++}
++
+ /// The end of a message that couldn't pay for what comes before its first frame. `nonce` is its caller's.
+ fn Machine.not_run(mut m: Machine, message: Message, nonce: u64, fault: Fault) -> Ending {
+     if std.mem.replace(mut m.trace, .None) is .Some(seen) {
+@@ -335,6 +362,7 @@
+     m.frames[0].state = state
+     // Where the covered copy of each code is
+     let copies: std.Map<u64, u64> = std.Map.new()
++    let quick: std.Map<u64, u64> = std.Map.new()
+     let is_again = false
+     loop {
+         if w.must_end(halt) { fail Halted { } }
+@@ -348,13 +376,26 @@
+         t.turns += 1
+         let d = m.frames.len() - 1
+         let own = m.frames[d].code
+-        let copy = copies.get_cloned(own) ?? NOT_HERE
+-        if copy == NOT_HERE {
+-            copy = codes.len()
+-            let _ = copies.put(own, copy)
+-            codes.push(codes[own].covered())
++        let turn: Option<Turn> = .None
++        if !t.look.steps {
++            let copy = quick.get_cloned(own) ?? NOT_HERE
++            if copy == NOT_HERE {
++                copy = codes.len()
++                let _ = quick.put(own, copy)
++                codes.push(codes[own].partly_covered())
++            }
++            turn = m.hurry(codes, env, mut w, mut t, copy, halt)
+         }
+-        let (exit, fault) = match m.turn(mut codes, env, mut w, mut t, copy, is_again, halt) {
++        if turn is .None {
++            let copy = copies.get_cloned(own) ?? NOT_HERE
++            if copy == NOT_HERE {
++                copy = codes.len()
++                let _ = copies.put(own, copy)
++                codes.push(codes[own].covered())
++            }
++            turn = .Some(m.turn(mut codes, env, mut w, mut t, copy, is_again, halt))
++        }
++        let (exit, fault) = match turn ?? Turn.On {
+             .On => { is_again = false; continue }
+             .Again => {
+                 is_again = true
+@@ -435,3 +476,18 @@
+ priv fn Code.covered(c: Code) -> Code {
+     Code { bytes: Vec.filled(c.bytes.len(), COVER), len: c.len, jumps: c.jumps.clone(), hash: c.hash, is_modest: c.is_modest }
+ }
++
++/// The same code in which only those opcodes are covered that have to be watched. What belongs to another opcode stays.
++priv fn Code.partly_covered(c: Code) -> Code {
++    let bytes = c.bytes.clone()
++    let (i, is_taken) = (0u64, false)
++    while i < c.len {
++        let op = c.bytes[i]
++        if !is_taken && is_watched(op) { bytes[i] = COVER }
++        // DUPN, SWAPN and EXCHANGE have a byte behind them that isn't run, though jumps know nothing of that. If it could be another opcode with
++        // bytes behind it, they fail.
++        is_taken = !is_taken && op >= 0xe6 && op <= 0xe8
++        i += if op >= 0x60 && op <= 0x7f { op.to_u64() - 0x5e } else { 1 }
++    }
++    Code { bytes: move bytes, len: c.len, jumps: c.jumps.clone(), hash: c.hash, is_modest: c.is_modest }
++}
+--- a/trace_tests.blood
++++ b/trace_tests.blood
+@@ -23,6 +23,21 @@
+     (said, std.mem.take(mut m.trace))
+ }
+ 
++/// All that a trace has seen besides the steps
++priv fn besides_steps(t: Trace) -> str {
++    let lines: Vec<str> = ["${t.fault} ${t.accounts.len()} ${t.slots.len()} ${t.is_too_long} ${t.is_cut}"]
++    for it in t.accounts.keys_cloned() { lines.push("account $it ${t.accounts.get_cloned(it)}") }
++    for it in t.slots.keys_cloned() { lines.push("slot ${it.0} ${it.1} ${t.slots.get_cloned(it)}") }
++    for it in t.delegates.keys_cloned() { lines.push("delegate $it") }
++    for it in t.created.keys_cloned() { lines.push("created $it") }
++    for it in t.destroyed.keys_cloned() { lines.push("destroyed $it") }
++    for c in t.calls {
++        lines.push("call ${c.op} ${c.parent} ${c.many} ${c.from} ${c.to} ${c.value} ${c.input} ${c.gas} ${c.gas_left} ${c.state_gas} ${c.state_used} ${c.regular_used} ${c.output} ${c.fault}")
++    }
++    for l in t.logs { lines.push("log ${l.call} ${l.position} ${l.index} ${l.begun} ${l.log.address} ${l.log.topics} ${l.log.data}") }
++    std.text.join(lines, "\n")
++}
++
+ /// Where a watched run of this code differs from one that nobody watches, for each gas up to one more than it needs, and each third from 10,000 on
+ priv fn watching_changes(home: str, most: u64) -> Option<str> {
+     if watching_changes_in(.Osaka, home, most) is .Some(what) { return .Some("Osaka, $what") }
+@@ -38,6 +53,10 @@
+         let (seen, trace) = watched(all, gas, .Some(ALL_OF_IT), fork)
+         if alone != seen { return .Some("gas $gas\n$alone\n---- and watched\n$seen") }
+         let .Some(t) = trace else { return .Some("gas $gas: the trace is gone") }
++        // Whoever doesn't want the steps sees all else just so.
++        let (soon, short) = watched(all, gas, .Some(Look { calls: true, places: true }), fork)
++        if alone != soon { return .Some("gas $gas\n$alone\n---- and watched without its steps\n$soon") }
++        if short is .Some(it) && besides_steps(it) != besides_steps(t) { return .Some("gas $gas\n${besides_steps(t)}\n---- and without steps\n${besides_steps(it)}") }
+         // It ends as the trace says, and each step begins with what the last one of its frame has left.
+         if alone.starts_with("ok true") != (t.fault is .None) { return .Some("gas $gas: ${t.fault}, but $alone") }
+         for i in 1..t.steps.len() {
+@@ -69,13 +88,19 @@
+ 
+ test "watching changes nothing: STATICCALL" { assert watching_calls_changes("fa") == .None }
+ 
+-test "watching changes nothing: a call that has the memory of its caller" {
+-    for to in [CONTRACT, TO_CONTRACT, BUILTIN, NOT_THERE] {
+-        // Takes 4 kB of memory with something in it, passes 2,304 bytes on, and reads what is there afterwards.
+-        let code = "5f19610fe0526107006101006109006102005f${push_address(to)}5af1610fe0515f5261010051602052606060405ff3"
+-        assert watching_changes(code, 9000) == .None
+-    }
++/// The same for a call that has the memory of its caller
++priv fn watching_loans_changes(to: uint.U256) -> Option<str> {
++    // Takes 4 kB of memory with something in it, passes 2,304 bytes on, and reads what is there afterwards.
++    watching_changes("5f19610fe0526107006101006109006102005f${push_address(to)}5af1610fe0515f5261010051602052606060405ff3", 9000)
+ }
++
++test "watching changes nothing: a call that has the memory of its caller, to a contract" { assert watching_loans_changes(CONTRACT) == .None }
++
++test "watching changes nothing: a call that has the memory of its caller, to another account's code" { assert watching_loans_changes(TO_CONTRACT) == .None }
++
++test "watching changes nothing: a call that has the memory of its caller, to a precompiled contract" { assert watching_loans_changes(BUILTIN) == .None }
++
++test "watching changes nothing: a call that has the memory of its caller, to an account that isn't there" { assert watching_loans_changes(NOT_THERE) == .None }
+ 
+ test "watching changes nothing: jumps, copies of the own code, logs, slots and an end by itself" {
+     // A loop of three rounds that copies the code, writes a log and a slot each time
+@@ -199,7 +224,7 @@
+     let all = held("60015f555b600456", 9)
+     let ways: Vec<(u64, bool)> = [(5, true), (3000, true), (std.u64.MAX, false)]
+     for (turns, is_cut) in ways {
+-        let (seen, trace) = watched(all, 100_000, .Some(Look { turns }))
++        let (seen, trace) = watched(all, 100_000, .Some(Look { steps: true, turns }))
+         let t = trace ?? Trace.new(Look { })
+         assert t.is_cut == is_cut && t.turns > 0 && (!is_cut || t.turns == turns)
+         // It looks like one that has run out of gas.
+@@ -207,6 +232,41 @@
+     }
+ }
+ 
++test "only opcodes that name a place are watched one by one if nobody wants the steps" {
++    // A loop without an end, of 12 gas a round
++    let (_, trace) = watched(held("5b5f56", 9), 1_000_000, .Some(Look { calls: true, places: true }))
++    let t = trace ?? Trace.new(Look { })
++    assert t.fault == .Some(.OutOfGas) && !t.is_cut && t.turns < 5
++    // The balance of an account in each round, the first time for 2,600 and then for 100. Such a run can be cut.
++    let loops = "5b5f31505f56"
++    let (_, all) = watched(held(loops, 9), 100_000, .Some(Look { places: true }))
++    let t = all ?? Trace.new(Look { })
++    assert t.turns > 500 && t.turns < 3000 && t.accounts.keys_cloned() == [ZERO]
++    let (_, cut) = watched(held(loops, 9), 100_000, .Some(Look { places: true, turns: 50 }))
++    assert (cut ?? Trace.new(Look { })).is_cut
++}
++
++test "watching changes nothing: opcodes with a byte behind them, and bytes that only look like opcodes" {
++    // Bytes behind PUSH that look like SLOAD, SSTORE and CODECOPY, on the stack, in memory and in a slot
++    assert watching_changes("625455396131395f52595f5fa05f5560205ff3", 50_000) == .None
++    // DUPN, SWAPN and EXCHANGE, each with a byte behind it that looks like BALANCE, CODECOPY, CALL or another. DUPN and SWAPN reach up to 230 words down.
++    let words = ""
++    for i in 0..240 { words.push("61${hex_of(i)}") }
++    let many: u64 = 0
++    for code in ["e631", "e639", "e6f1", "e731", "e739", "e7f1", "e831", "e839", "e8f1", "e65b", "e754", "e860"] {
++        let all = held("$words${code}5f525f545f5260205ff3", 9)
++        for fork in [Fork.Osaka, Fork.Amsterdam] {
++            for gas in [719u64, 720, 722, 723, 725, 730, 740, 60_000] {
++                let (alone, _) = watched(all, gas, .None, fork)
++                assert alone == watched(all, gas, .Some(ALL_OF_IT), fork).0 && alone == watched(all, gas, .Some(Look { calls: true, places: true }), fork).0
++                if alone.starts_with("ok true") { many += 1 }
++            }
++        }
++    }
++    // All go through in Amsterdam but for the two that fail by their byte, and none before.
++    assert many == 10
++}
++
+ test "what slots held, also if the message had to wait for them, and no step twice" {
+     // Writes 7 into slot 5 and reads it again
+     let (_, trace) = watched(held("6007600555600554", 9), 100_000, .Some(ALL_OF_IT))
