@@ -205,6 +205,15 @@ With 25 million, making the files was the limit, and with 90 million the nodes t
 
 The same with 90 million values, and with 8 GB of memory for the source and the client together, page cache included. The two states have 32 GB on the disk. 921 blocks changed 10,200 nodes each, and 3.0 million nodes were healed in 304 s. That is 9,700 a second, against 15,900 above, and the source was busy all the time. The last look took 45 s and found everything right. The fill took 39 minutes there, but that says nothing about the client: it waits in this test when the source can't make its blocks fast enough.
 
+*With lists of accesses instead* (`syncspeed sync .. lists`), again 25 million values and 900 blocks, with 5,800 changed nodes each. Both ways took turns, two times each, while other work kept 20 to 50 threads busy:
+
+| | After the fill | Last look | Both | Nodes |
+|---|---|---|---|---|
+| `snap/1`: ask for nodes | 102, 99 s | 14, 13 s | 115, 112 s | 1.5 million asked |
+| `snap/2`: put changes in | 7, 5 s | 18, 15 s | 26, 20 s | 1.7 million made anew, none asked |
+
+The lists of 833 blocks came during the fill, which therefore has a little more to fetch. The source and the client share one machine, and the source needs most of the time to find nodes. So this shows what the client itself saves, and that the others have less work, but not the time on a real network.
+
 *Mainnet* has 2.13 billion values, by the sync of eth-rattle. By these numbers the fill would take 1.7 to 2.4 hours, healing 3 to 11 minutes and the last look 15 to 25 minutes, with 330 GB on the disk. For that the others have to give 13 to 18 MB a second. Nobody has tried it. There the state is also much larger compared to the memory than in any test here, so healing could take longer.
 
 What it doesn't do yet:
