@@ -81,6 +81,21 @@ A block starts with an empty world and gets each account, slot and code from the
 
 The idea that the EVM asks its caller, with codes apart from accounts and found by their hashes, is that of revm's `Database`. Keeping the value from the state beside the one that changes is like Geth's `stateObject`. Unlike there, an error stops the opcode at once: Geth goes on with a zero and looks at the error later. Blood's closures can fail with the caller's own error, so no type for errors is needed in between.
 
+### Reading ahead by the list of accesses
+
+Since Amsterdam, a payload brings the list of all accounts and slots that its block looks at, with what the block writes there (EIP-7928). While the block runs, up to all helpers read these from the disk, each with the code of its account, and then make the tries of the slots that change (`pkg/chain/listed.blood`). No transaction runs ahead of such a block yet. On a disk of a cloud, where 16 readers get three times as much as one, that halves the time of a block that nothing is in memory for ([TESTS.md](TESTS.md#lists-that-are-made-to-cost-time)).
+
+**The list is a hint and never decides anything.** The values come from the state itself, and the block makes a list of its own, which has to have the hash of the header in the end. A trie that was made ahead is only taken for the very same changes (`state.Draft`). So a wrong list costs reads that nobody needs, and nothing else.
+
+**A list that is made to cost time.** Its sender can name whatever he likes, since the block turns out to be invalid only at its end. So:
+
+- Nobody reads ahead by a list that has more than a byte for each 20 gas of the block's limit. The longest right one has far less.
+- `access_list.decode` refuses more than one account or slot for each 2,000 gas, as the rule of the block itself does.
+- The readers stop when the block is over, whether it was valid or not.
+- They also stop once the block has asked for more than 64 things that the list doesn't name (`Helpers.notice`). A right list names all that the block asks for, except what the client reads for itself, or for an instruction that then can't pay.
+- They copy at most half a byte of codes for each gas of the block's limit, as all runs ahead of an older block together do.
+- One task helps for each 4 KB of the list, so a small block doesn't wake all of them.
+
 ## Transactions that run ahead
 
 While a block runs, other tasks run its transactions ahead, each in a world of its own (`Machine.run_apart`). The block goes through its transactions in order as before. It takes what a transaction has left if everything that it depended on is still the same (`World.agrees`), and else runs it again. So whatever runs ahead only has to be fast. It never has to be right, and the order of the tasks can't change what comes out. If two results could be told apart, the block has compared too little.

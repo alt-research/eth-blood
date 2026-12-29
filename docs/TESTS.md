@@ -568,6 +568,28 @@ The programs take turns on linked copies of the folder, once with nothing of it 
 
 So a start takes as long as the state is large ([DESIGN.md](DESIGN.md#what-grows-with-the-state)). In the same turns the version before, which asked for the last 128th of each table ahead, took 0.44 to 0.60 s for the second state and 3.50 to 3.78 s for the third.
 
+### Lists that are made to cost time
+
+```
+tools/hostile-lists.py FOLDER BLOCKS ACCOUNTS TURNS ETHBLOOD [ETHBLOOD...]
+```
+
+A client that reads ahead by a block's list of accesses can be sent a list that names other things ([DESIGN.md](DESIGN.md#reading-ahead-by-the-list-of-accesses)). The tool changes the lists of six blocks from `bigstate blocks`, on the state with 2 million accounts and nothing of it in the system's memory. Each block comes with the wrong list first, and has to be refused for it, and then as it is. 29 December 2026, 5 turns, so 30 blocks for each number. Others worked on the machine too: a load of 7 to 66 with 32 threads, the same for both programs since they take turns.
+
+| The list | Without reading ahead: half under, longest | With it: half under, longest |
+|---|---:|---:|
+| Right | 790, 1,121 ms | 384, 650 ms |
+| Only accounts that the block doesn't look at | 777, 1,031 ms | 757, 1,061 ms |
+| The right ones, and as many other accounts as it may have | 722, 962 ms | 167, 833 ms |
+| The same, but the others come first | 793, 1,406 ms | 188, 1,515 ms |
+| The right ones, and as many slots of the largest account | 797, 1,498 ms | 206, 486 ms |
+
+A wrong list may not make a block slower than the slowest right one with as much gas. The longest block of each program is the first one after a start, and those with others first took 1.5 s with reading ahead and 1.4 s without it. The slowest right one took 1.1 s here, and 1.2 s in an earlier run. So a wrong list can't gain anything that this shows, but the bound holds only about as well as these times repeat.
+
+For blocks whose values are in the system's memory, the list saves time too, since the tries are made beside the block: 700 blocks on the state with 1 million accounts, each program four times in turns, took 31.5 to 34.8 ms at the median without reading ahead, and 17.2 to 20.2 ms with it.
+
+**What decides that a wrong list changes nothing** are the official tests, not this tool. All 54,125 tests of blocks for Amsterdam passed four times, three of them with tasks that wait at random places, and all 5,147 through the Engine API.
+
 ## Hive
 
 [Hive](https://github.com/ethereum/hive) starts clients in Docker and asks them over HTTP, as a consensus client does.

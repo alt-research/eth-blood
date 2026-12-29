@@ -164,6 +164,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 | One changed file of the database | 3,888 tries, among them each log of the database removed by itself: never a wrong answer, and never a loss without a word |
 | Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed. Of 29 faults in the parts for branches and saving, the random chains find 28; the last one has no effect |
 | Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 9 of 9, `eels/consume-rlp` for five of the EIPs 301 of 301. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
+| Reading ahead by the list of accesses of a block of Amsterdam ([DESIGN.md](DESIGN.md#reading-ahead-by-the-list-of-accesses)) | All official tests for Amsterdam pass with it, also with tasks that wait at random places. A block that nothing is in memory for takes 384 ms instead of 790 at the median, and one with all in memory 17 to 20 instead of 32 to 35. Lists that are made to cost time don't make a block slower than that without them ([TESTS.md](TESTS.md#lists-that-are-made-to-cost-time)) |
 | Most of this before a push, with the tests in all packages | `tools/check.sh`, about seven minutes on a busy machine |
 
 ### Next
