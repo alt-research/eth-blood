@@ -37,7 +37,7 @@ The list that comes with a payload is only hashed, since that hash belongs to th
 
 **What counts as looked at.** An instruction has to have paid for it first. What a frame has looked at stays in the list if the frame fails. What the client reads for itself, or ahead of the payment, doesn't count. The EVM keeps that apart from what it has loaded, by `World.touch`, and so must everything that runs a part of a block by itself.
 
-**The state is read ahead by the list, and no transaction runs ahead yet.** Several tasks read all accounts, slots and codes that the list names while the block runs, and then make the tries of the slots that it changes ([DESIGN.md](DESIGN.md#reading-ahead-by-the-list-of-accesses)). The helpers of Osaka would need to hand on what they have looked at, and have none of that. So `Chain.team` gives such a block nobody who runs transactions. The list makes that possible too, see [below](#for-later-all-transactions-by-the-list).
+**The state is read ahead by the list, and the transactions run ahead by it.** Several tasks read all accounts, slots and codes that the list names while the block runs, and make the tries of the slots that it changes. Others run its transactions, each with the state that the list says it will find ([DESIGN.md](DESIGN.md#by-the-list-of-accesses)). They leave what they have looked at together with their writes, and the block takes both, in order. None of them believes the list: a run is taken only if the block itself has the same values at that place.
 
 ## Building blocks
 
@@ -57,7 +57,7 @@ Read in December 2026: Geth 1.17.12, Reth 2.12.1, Nethermind at 8b187c8 and eth-
 |---|---|---|---|---|---|
 | Rules of a list | after decoding, in a second pass | after decoding | in the decoder and in a pass that makes no objects | while decoding, order at the end | none needed for a verdict. The decoder checks all while it reads |
 | Building it | tables by address, sorted at the end | in the state's journal, from parts in order | a slice for each transaction, merged in order | ordered trees | notes of each part, sorted once |
-| Transactions at the same time | yes, each on its own state with the list laid over the parent's | yes, a pool of workers. Their results are taken in order | yes, a bounded pool of processors | yes, by a plan made from the list | not yet |
+| Transactions at the same time | yes, each on its own state with the list laid over the parent's | yes, a pool of workers. Their results are taken in order | yes, a bounded pool of processors | yes, by a plan made from the list | yes, each on what the list says. The block takes their results in order, if they still fit |
 | State root | beside the run, from the list | beside the run, from the list | beside the run, from the list | the nodes for it are read ahead, by the list | after the run |
 | Checking the list | built again, hashes compared | built again, hashes compared | transaction by transaction, stops at the first difference | part by part, stops at the first difference | built again, hashes compared |
 | Two kinds of gas | a pair that is passed along with each call | in its EVM | a policy as a type parameter | a meter with both | a second counter in each frame |
@@ -68,20 +68,20 @@ Three things that follow from it for us:
 2. **Reth runs nothing twice.** A transaction that looks at something the list doesn't name makes the block invalid at that place. That is right as long as what is missing was really looked at by the rules.
 3. **Nobody trusts the list for a verdict.** All of them compare it with what the run has done, also when the root is right.
 
-## For later: all transactions by the list
+## All transactions by the list
 
-`pkg/chain` reads what the list names already. And if each transaction starts with what the list says, and leaves what the list says, all of them can run at once. `access_list.decode` reads such lists already, with all rules that the list alone can show: one way to write each number, rising order of accounts, slots and parts, no slot both changed and only read, no changed slot without a change, parts that the block has, the size of codes, and the limit of entries. It stops at the first fault. It takes 1.5 ms for a list of 2 MB with 30,000 slots on a laptop, and 53 ms for the worst one, 2.5 million changes of three bytes each in 7.4 MB. Neither the rules nor `decode` limit how many changes a slot has beyond one for each part, so whoever takes lists from strangers has to limit their size first.
+If each transaction starts with what the list says, and leaves what the list says, all of them can run at once. `access_list.decode` reads such lists, with all rules that the list alone can show: one way to write each number, rising order of accounts, slots and parts, no slot both changed and only read, no changed slot without a change, parts that the block has, the size of codes, and the limit of entries. It stops at the first fault. It takes 1.5 ms for a list of 2 MB with 30,000 slots on a laptop, and 53 ms for the worst one, 2.5 million changes of three bytes each in 7.4 MB. Neither the rules nor `decode` limit how many changes a slot has beyond one for each part. So a list with more than a byte for each 20 gas of the block isn't read at all. No block can pay for so many bytes.
 
-One rule makes this safe: **the list of a payload is only a claim until the block has run.** It may decide what is loaded early. It never decides what counts as read, or as empty:
+One rule makes this safe: **the list of a payload is only a claim until the block has run.** It may decide what is loaded early, and with what somebody begins. It never decides what counts as read, or as empty:
 
 - What the list names and the database lacks is loaded as "isn't there" by asking the database, never because the list has nothing about it.
-- What a run asks for and the list doesn't name is read when the EVM asks for it, as today, and the block goes on, and the comparison at the end refuses the block. Or it refuses at once, but only if the EVM can tell what it has looked at by the rules from what it has only prepared.
+- What a run asks for and the list doesn't name is read when the EVM asks for it, as today, and the block goes on, and the comparison at the end refuses the block. After 64 such things nobody goes by the list anymore.
 - The list that is compared at the end comes from what the EVM has noted, not from what was loaded.
 - The limit of one item for 2,000 gas is checked before anything is loaded. So a list can't make the client read more than about 30,000 things for a block with 60 million gas.
-- Codes: a list can name many more accounts with long codes than the block can run. Their codes should be loaded when they are first needed, or up to a limit.
+- Codes: a list can name many more accounts with long codes than the block can run. So they are read ahead only up to half a byte for each gas of the block, and those that run ahead have the same limit together.
 
 ## What is missing
 
 - **Lists of blocks that weren't run here.** EIP-7928 says that the client MUST keep the lists for at least 14,299 epochs, about 64 days, and give them to the consensus client (`engine_getPayloadBodiesByHashV2`). The store keeps the list of each block that was run here as long as the block, with the bytes that the header's hash covers (`store.accesses_of`, [DESIGN.md](DESIGN.md#old-blocks)). Blocks from before the start of a sync with a state come with them from nodes that speak eth/71, and without them from others. Then the answer has null in their place. That isn't harmless: Lighthouse 9.0.0 and Lodestar 2.1.1 delete the payloads of final blocks and get them back with this call when another node or their own API wants them. While the store kept no lists, Lighthouse behind Geth and behind eth-rattle gave back all 28 payloads of the first final epoch after the fork, and behind ethblood none: `PayloadBodyMissingBlockAccessList`. No official test shows this. Since then it gets all of them, and so does Lodestar ([RPC.md](RPC.md#over-the-fork-to-amsterdam)).
-- **Several cores** for one block, see above.
+- **The root while the block still runs.** The list has all changes of a block, so the tries could be done before the last transaction is. Only those of the slots are made ahead now. Then what the block has written itself would have to be compared with the list first.
 - **`snap/2`** with lists between nodes ([NET.md](NET.md)).

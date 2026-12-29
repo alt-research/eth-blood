@@ -24,8 +24,8 @@ Blocks of Osaka, BPO1, BPO2 and Amsterdam. Those from before are "not checked". 
 | Real blocks of the main network, each with a witness and no state | 147 of 147 are valid, from 26,687,119 on. With one node or code of the witness taken away, 40 times for each block: 5,874 times the client says which one is missing, 6 times the block is valid without it, and never anything else |
 | The same 147 blocks, one after the other through the database, which gets the parts of the state from the witnesses (`apps/replay`) | All 147 come to the root that their headers say. Going back isn't possible there, since no witness has the nodes for it |
 | Transactions that run ahead on other cores | Works for the import into the database and for blocks that come with a witness (`Chain.check_alone`). [DESIGN.md](DESIGN.md) has the rules, all that a transaction can depend on, and what a hostile block can do |
-| Whether that ever changes a result | All 17,867 official tests of blocks and three hostile ones: 17,870 passed, 0 failed (`tools/reads.sh`, with 6 and with 17 cores). Each transaction also runs by itself, after it was stopped at three questions (68,841 stops), and each block again with 1, 2, 5 and 16 helpers, with random pauses, wrong guesses and stops, and with runs ahead that end at once, somewhere, never or by the clock: 146,524 times. New random blocks, written and judged by eth-rattle, with many transactions between a few accounts: 120,743 blocks, 679,030 transactions, 0 failed |
-| The same for the import into the database | All 35,803 official tests of blocks for Osaka, BPO1, BPO2 and the changes between them, each on its own database: 0 failed, 0 skipped, in each of six ways: with 1, 5 and 16 helpers, with and without random pauses, wrong guesses and stops, and with the files on a disk. The 54,125 for Amsterdam, where nothing runs ahead yet: 0 failed. 12 random trees of blocks with branches, with 8 kills and 3 damaged files each, came to what eth-rattle's client says |
+| Whether that ever changes a result | All 17,867 official tests of blocks and three hostile ones: 17,870 passed, 0 failed (`tools/reads.sh`, with 6 and with 17 cores). Each transaction also runs by itself, after it was stopped at three questions (68,841 stops), and each block again with 1, 2, 5 and 16 helpers, with random pauses, wrong guesses and stops, and with runs ahead that end at once, somewhere, never or by the clock: 146,524 times. New random blocks, written and judged by eth-rattle, with many transactions between a few accounts: 120,743 blocks, 679,030 transactions, 0 failed. The 54,133 blocks of Amsterdam also ran 81,813 times with their own list of accesses and 102,587 times with a wrong one: 0 failed |
+| The same for the import into the database | All 35,803 official tests of blocks for Osaka, BPO1, BPO2 and the changes between them, each on its own database: 0 failed, 0 skipped, in each of six ways: with 1, 5 and 16 helpers, with and without random pauses, wrong guesses and stops, and with the files on a disk. The 54,125 for Amsterdam, with their lists of accesses: 0 failed. 12 random trees of blocks with branches, with 8 kills and 3 damaged files each, came to what eth-rattle's client says |
 | Blocks full of small transactions | On 32 cores where nothing else ran, 2,857 transfers take 22.1 ms from one sender (20.3 without helpers) and 48.6 from as many senders (63.4 without). 550 calls of a token take 13.9 ms from one sender (12.9 without) and 20.5 from as many senders (21.5 without). With one sender alone, helpers cost 0 to 2 ms ([DESIGN.md](DESIGN.md#what-a-run-ahead-leaves)) |
 | Memory for codes | 256 MB at most, with all that belongs to a code. A test puts 299 blocks with six new contracts each on a store with a small limit: codes leave the memory again and again, and each one comes back from the database, also after the last block was taken back and put again, and after a new start |
 | A disk that fails while many tasks read | Whatever a dead disk doesn't give is unknown, and never nothing or 0 (`pkg/store/look_tests.blood`). Of 16 deliberate faults in the import the tests notice 15. The last one only costs time |
@@ -37,7 +37,7 @@ Blocks of Osaka, BPO1, BPO2 and Amsterdam. Those from before are "not checked". 
 ### Next
 
 1. Speed: tries while transactions still run, and less work after the last transaction
-2. Several cores for Amsterdam's blocks, by their access lists ([AMSTERDAM.md](AMSTERDAM.md#for-later-all-transactions-by-the-list))
+2. The root of Amsterdam's blocks beside their run, by their access lists ([AMSTERDAM.md](AMSTERDAM.md#all-transactions-by-the-list))
 
 ### Not tested
 
@@ -103,7 +103,7 @@ The fork of 26 January 2027. [AMSTERDAM.md](AMSTERDAM.md) says what changes, how
 | The real program from Osaka into the fork, back over it and in again, with a kill (`tools/drive.py ETHBLOOD amsterdam`) | 18 checks passed, 0 failed |
 | A heavy block of 60 million gas through `newPayload`, new to the client, on a busy server | 2,800 transfers 94 ms at the median, 326 transfers to new accounts 38 ms, 17,000 new addresses asked for their balance 65 ms, as many slots 42 ms, a loop 65 ms. All on one core, but for the signers |
 | Access lists of older blocks | Kept as long as the blocks that were run here, and the consensus client gets them (`engine_getPayloadBodiesByHashV2` and `ByRangeV2`) |
-| Several cores for one block | Missing |
+| Several cores for one block | Works, by its list of accesses, which nobody has to believe ([DESIGN.md](DESIGN.md#by-the-list-of-accesses)) |
 
 ## Engine API and JSON-RPC
 

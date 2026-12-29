@@ -132,6 +132,7 @@ Most transactions change balances that others change too: the miner's, or that o
 | The miner | Nothing special: each fee is added like any other ether | all; and a balance that a contract asks for |
 | The gas and the blobs that are left in the block | `Run.has_room` | the room that is left in the block |
 | What the protocol's own calls have written before the first transaction | They are in the block's world, so these slots are compared like others | the official tests for EIP-2935 and EIP-4788 |
+| The transaction's number, in the block's own list of accesses | A run ahead leaves its notes without it, and `World.take` puts it in. A balance that nobody has looked at may have been another one: what was added or taken is the same, so the notes move with it | all that a transaction leaves is taken |
 | Withdrawals, and the calls of the two queues | They come after the last transaction, and nothing runs ahead of them | - |
 | Transient storage, warm accounts and slots, refunds | They begin anew with each transaction | transactions that have nothing to do with each other |
 | Number, time, prices, hashes of blocks | They are the same for the whole block | - |
@@ -155,6 +156,25 @@ A run ahead has a price beside the transaction's own work: somebody writes down 
 - **Only news that may matter wakes somebody.** If nobody has begun a transaction that comes later, a changed guess makes nothing old (`Signals.furthest`)
 - **What a lock guards is small.** Blood moves all of it out of its place and back at every look ([BLOOD.md](BLOOD.md)), and tasks without work look at all places. What a transaction has left takes some hundred bytes, so it lies in a list of one behind the lock.
 - **Some begin with the largest.** A third of the helpers take the transactions with the highest gas limits first (`large_ones`), since the block waits longest for one of those that has only just begun when its turn comes. Another third looks at the simple ones first. The last helper begins with what every block reads after its transactions: the two queues, and the accounts that get withdrawals.
+
+- **The block begins with its first transaction itself.** Nobody could be done with it by then
+
+### By the list of accesses
+
+Since Amsterdam a block comes with a list of all that its transactions look at and change, with each change and the number of the transaction that makes it (EIP-7928). So whoever has the list knows what each transaction will find, before any of them has run (`pkg/chain/told.blood`). With it nothing depends on anything: 48 transactions of one sender that all write the same slot run on 16 cores at once.
+
+**The list is a guess like all others.** The header has only its hash, so whoever makes a block can write into it what he likes. The block takes a run only if `World.agrees`, as ever, and at the end it compares the list that it has made itself with the header's hash. If the list is right, all guesses are right. If it is wrong, the block is invalid, and it finds that out by what it does itself. Nothing is refused because of something that the list says or leaves out, but a list that can't be read or that is longer than the gas allows.
+
+What is different from a run with the guesses of the others:
+
+- It begins at once, also after others of the same sender, and tells nobody what it has written. It doesn't run again either: the list doesn't change.
+- **Once the block has come to a transaction, its run goes by what the block has** (`Asked.is_here`). It compares what it has read so far, and ends if something is wrong. What it reads from then on comes from the block and no longer from the list.
+- **The first lie that shows ends it** (`Signals.was_misled`): when the block can't take a run that went by the list, or when it has asked for more than 64 accounts or slots that the list doesn't name. From then on nobody reads ahead by the list, and everything runs by the guesses of the others, as in Osaka.
+- Some lies show before a run even begins. An account without a nonce and without a code can't have slots, so if the list says otherwise, nobody runs with that. A code that the block itself sets isn't guessed, with a list or without one.
+
+All limits [below](#what-a-hostile-block-can-do) hold for these runs too, since a list may be right and the block hostile nevertheless, or the list a lie.
+
+`apps/reads` runs each valid block of Amsterdam once more with its own list and with up to four wrong ones (`apps/reads/wrong.blood`): with other values, nonces and balances, without an account or a slot, with changes that come sooner or later, and with codes and slots that nobody writes. The receipts, the block's own list and the root have to be the same each time.
 
 ### What a run ahead leaves
 
@@ -228,7 +248,7 @@ So blocks of 70 ms and more lose up to 13 %, and shorter ones up to 20 %. One ki
 
 Before all runs ahead together had a limit for codes, blocks with long codes were the worst: 12 tasks copied 170 MB for transactions that each ask for the sizes of 84 other codes, and that took up to 1.9 times as long as alone.
 
-Without a jump there are fewer chances to stop, so more blocks have one step again and again in a line, as long as the code or the gas allows. On a laptop with 5 helpers these blocks take 12 ms alone. Before EXP and reads of the state asked, 300 transactions with EXP made it 32 ms, and with SLOAD of slots that nobody had read 27 ms. Now all of them, with EXP, SLOAD, CODECOPY, MCOPY, LOG0, MULMOD, additions and growing memory, take at most 13.3 ms. That holds for codes of 24,576 bytes. Amsterdam allows longer ones.
+Without a jump there are fewer chances to stop, so more blocks have one step again and again in a line, as long as the code or the gas allows. On a laptop with 5 helpers these blocks take 12 ms alone. Before EXP and reads of the state asked, 300 transactions with EXP made it 32 ms, and with SLOAD of slots that nobody had read 27 ms. Now all of them, with EXP, SLOAD, CODECOPY, MCOPY, LOG0, MULMOD, additions and growing memory, take at most 13.3 ms. That holds for codes of 24,576 bytes. Amsterdam allows 65,536, and [has blocks of its own](AMSTERDAM.md#what-a-hostile-block-costs).
 
 Code that runs in a creation may be twice as long. 21 transactions of 16 million gas, each with 49,152 bytes of EXP, SLOAD or long hashes in a line, take 10 to 10.5 ms alone and 1.15 to 1.2 times that with 12 helpers.
 
