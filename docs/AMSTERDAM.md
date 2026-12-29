@@ -82,7 +82,7 @@ One rule makes this safe: **the list of a payload is only a claim until the bloc
 
 ## What a hostile block costs
 
-Each kind here fills a block of 60 million gas with one thing (`tools/heavy-blocks.py`). Before the fork a transaction could have 16.7 million gas at most, so most kinds have four of them with 15 million each. The time is that of `engine_newPayloadV5` at the client's port, with the block's own list beside it: milliseconds, the median of 5 turns. The client has seen neither the block nor what it reads, and the state is in the system's memory. All ran on a server with 32 threads, bound to 16 or to 4 of them, with eth-rattle v0.3.1 in turns. Others used the server too, so a turn only counted while they kept fewer than 6 cores busy. 29 December 2026. The rows for balances, sizes of codes, new slots, new values and codes that are called once were measured again after the database's format 6. All of it is from before a block's helpers read without the database's lock, so where the table names that lock, it speaks of the version that was measured.
+Each kind here fills a block of 60 million gas with one thing (`tools/heavy-blocks.py`). Before the fork a transaction could have 16.7 million gas at most, so most kinds have four of them with 15 million each. The time is that of `engine_newPayloadV5` at the client's port, with the block's own list beside it: milliseconds, the median of 5 turns. The client has seen neither the block nor what it reads, and the state is in the system's memory. All ran on a server with 32 threads, bound to 16 or to 4 of them, with eth-rattle v0.3.1 in turns. Others used the server too, so a turn only counted while they kept fewer than 6 cores busy. 29 December 2026. The rows for balances, sizes of codes, new slots, new values and codes that are called once were measured again after the database's format 6. All of it is from before a block's helpers read without the database's lock. The small table below says what that has changed.
 
 | What the block does | ethblood, 16 | 4 | eth-rattle, 16 | 4 | What limits it here |
 |---|--:|--:|--:|--:|---|
@@ -92,9 +92,9 @@ Each kind here fills a block of 60 million gas with one thing (`tools/heavy-bloc
 | Hashes of 32 bytes | 172 | 190 | 246 | 254 | the same |
 | MULMOD by four words | 137 | 140 | 153 | 157 | the same |
 | Deposits | 122 | 121 | 133 | 132 | 2 MB of requests, 4 MB as text, that come with the block. One task makes them again and compares |
-| Authorizations (EIP-7702) | 112 | 176 | 68 | 149 | 7,200 signatures, a payload of 1.7 MB, and the one lock of the database |
+| Authorizations (EIP-7702) | 112 | 176 | 68 | 149 | 7,200 signatures and a payload of 1.7 MB |
 | DIV, MOD, SDIV and SMOD by four words | 88 | 87 | 123 | 120 | four transactions |
-| Balances of new addresses | 87 | 78 | 95 | 104 | a list of 0.5 MB, 1 MB as text, and the same lock |
+| Balances of new addresses | 87 | 78 | 95 | 104 | a list of 0.5 MB, 1 MB as text, and the one lock of the database |
 | Logs with nothing in them | 83 | 82 | 119 | 114 | hashes for the bloom filter |
 | Logs with four topics | 82 | 81 | 151 | 140 | hashes for the bloom filter |
 | Sizes of codes at new addresses | 76 | 80 | 90 | 102 | as for balances |
@@ -110,6 +110,17 @@ Each kind here fills a block of 60 million gas with one thing (`tools/heavy-bloc
 | 800 codes of 64 KB, each called once, and nothing else | 29 | 45 | 30 | 30 | reading 52 MB |
 | 2 MB of memory for an address without code | 28 | 27 | 35 | 33 | four transactions |
 | Small steps, EXP, one slot again and again, memory for a call that fails, memory that comes back, transfers to new accounts, requests | 7 to 24 | 7 to 35 | 10 to 73 | 9 to 71 | |
+
+Then a block's helpers got a way to read without the lock (`kv.Front`), and a trie of slots with many changes became the work of several tasks. All kinds ran again with both versions in turns, by the rules of both forks, with 16 cores and nothing else on the server: 5 turns each, the median. These are the kinds that differ:
+
+| What the block does, milliseconds | Amsterdam, before | after | Osaka, before | after |
+|---|--:|--:|--:|--:|
+| New values for slots | 40.6 | 27.8 | 76.5 | 50.0 |
+| Balances of new addresses | 83.0 | 70.5 | 51.3 | 49.1 |
+| Sizes of codes at new addresses | 76.1 | 66.9 | 50.9 | 47.2 |
+| Authorizations | 116.5 | 107.7 | 49.3 | 48.4 |
+
+For all others the two are the same within what the turns of one version differ. So the lock wasn't what limits authorizations: without it they take 8 % less, and the client still keeps only 4.5 cores busy.
 
 - **The worst of these takes half a second, a twenty-fourth of a slot.** Before transactions ran side by side by the list, the proofs took 1.6 s, signatures 1.0 s and long hashes 0.9 s. Kinds that mostly read the state got slower by up to 18 % with that, and no kind by more than a quarter and a millisecond.
 - **Four transactions keep four cores busy at most**, however many there are. Blocks with more and smaller transactions use more of them.

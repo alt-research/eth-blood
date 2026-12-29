@@ -99,7 +99,9 @@ All 147 blocks at hand, from 26,687,119 on, are `passed`. The client reads just 
 | What | Compared | Different |
 |---|---:|---:|
 | Random blocks through the import (`client`), seeds 11 to 13 | 352,880 blocks: 77,543 valid for both, 275,337 refused by both | 0 |
+| The same with the version whose helpers read without the lock of the database, seeds 770011 and 770012 | 117,790 blocks: 26,066 valid for both, 91,724 refused by both | 0 |
 | Random blocks of Amsterdam through the import, seeds 880001 and 880002 | 136,020 blocks: 36,256 valid for both, 99,764 refused by both | 0 |
+| The same with the version whose helpers read without the lock, seed 770013 | 56,090 blocks: 14,875 valid for both, 41,215 refused by both | 0 |
 | The first block of Amsterdam, after one of BPO2, through the import, seed 880003 | 100,420 blocks: 22,250 valid for both, 78,170 refused by both | 0 |
 | Both kinds as payloads through the Engine API, many with a wrong access list, seed 880004 | 55,965 payloads: 16,940 valid for both, 38,438 refused by both, and 587 without a verdict | 0 |
 | Changed official tests on the EVM (`evm`), seeds 11 to 13 | 300,000: 294,891 with the same result, 5,109 refused by both | 0 |
