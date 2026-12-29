@@ -911,6 +911,17 @@ The six were: the builder stops although the cheapest transaction still has room
 
 34 more were put into what runs ahead by the list of accesses, and into the notes that a run ahead leaves for the block's own list. They ran only against the tests of `pkg/chain`. 25 were noticed at once and 8 by nobody at first; now there is a test for each. The last one leaves out what is read ahead for the end of a block, and that only costs time.
 
+**66 faults in what runs ahead of a block**, in the EVM's notes, the import, the drafts of tries and the reads without a lock, one at a time (December 2026). For each, a part of the official tests of blocks ran (17,463 at most), random blocks (4,760), blocks made to mislead helpers (10), and the packages' own tests. 60 were noticed: by a wrong result, or by a program that ends early. Six weren't, and this is why, from reading the code:
+
+| Fault | Why no test sees it |
+|---|---|
+| A run began with a code at an account, and the block finds none there. That isn't compared | Within a block only a delegation can go (EIP-7702), and then the nonce changes too, which is compared |
+| SELFDESTRUCT itself doesn't count as a look at the balance | Its opcode already does, before it runs. Without both, 17 random blocks and a test fail |
+| Those who guess don't hear of a new code | They guess wrong then, and a guess is always compared. Only time is lost |
+| The result of a run that was stopped counts | Each stop also ends the run with an error, so there is no result. This check is a second one |
+| A changed guess wakes nobody | The helpers find it out later. Only time is lost |
+| A draft of a trie with fewer slots than the block changes gets by the first comparison | The next one looks for each slot of the block in the draft, and one is missing there |
+
 One of the tests for this had said nothing: it imported a block again and again with another list each time, but the store knew the block after the first time, and the chain doesn't run a block twice. Now each import has a block with other extra data.
 
 A client that dies on some blocks, and one that never ends on them, each gave 7 failures for the 7 tests with such blocks, and the other 591 in the same files passed.
