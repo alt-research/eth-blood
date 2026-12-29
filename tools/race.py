@@ -3,16 +3,18 @@
 
     tools/race.py FOLDER ROUNDS NAME=KIND:PROGRAM... [settings]
 
-    settings: --cpus FIRST-LAST (all), --pause MS (0), --cold, --blocks N (all), --wait S (5) after the start, --work FOLDER,
-              --more "NAME=OPTIONS"
+    settings: --cpus FIRST-LAST (all), --pause MS (0), --cold, --blocks N (all), --warm N (0) first blocks that don't count,
+              --wait S (5) after the start, --work FOLDER, --more "NAME=OPTIONS"
 
-FOLDER has `genesis.json` and `blocks.jsonl`, as `tools/real-blocks.sh` makes them. KIND is ethblood or rattle. Each program first makes
-its files from the genesis, once. Each turn then starts from a copy of these: either the system has just read all of it (the usual way),
-or it has forgotten it (`--cold`). The program gets each block with `engine_newPayloadV4`, which has to say VALID, and is then told that
-this is the head. After each block there is a pause, in which it can do what it has put off.
+FOLDER has `genesis.json` and `blocks.jsonl`, as `tools/real-blocks.sh` makes them. KIND is ethblood, rattle, geth, reth or ethrex. The
+last three need a chain that begins with block 0. They have the settings that they come with, but for what `Other` below adds: no other
+nodes, ports on this machine only, and blocks that are run and not fetched. Each program first makes its files from the genesis, once.
+Each turn then starts from a copy of these: either the system has just read all of it (the usual way), or it has forgotten it (`--cold`).
+The program gets each block with `engine_newPayloadV4`, which has to say VALID, and is then told that this is the head. After each block
+there is a pause, in which it can do what it has put off.
 
-What it says is the time until the answer, as the one who asks sees it: for the block alone, and with the choice of the head. For each
-block the middle one of its turns counts.
+What it says is the time until the answer, as the one who asks sees it: for the block, for the choice of the head, and for both. For each
+block the middle one of its turns counts. The last lines have the middle block of each round, which shows how much rounds differ.
 """
 import argparse
 import importlib.util
@@ -21,6 +23,7 @@ import os
 import shutil
 import signal
 import statistics
+import subprocess
 import sys
 import time
 
@@ -33,6 +36,29 @@ from drive import token
 
 NAMES = "parentHash _ feeRecipient stateRoot _ receiptsRoot logsBloom _ blockNumber gasLimit gasUsed timestamp extraData prevRandao _ baseFeePerGas _ blobGasUsed excessBlobGas parentBeaconBlockRoot _".split()
 NUMBERS = {"blockNumber", "gasLimit", "gasUsed", "timestamp", "baseFeePerGas", "blobGasUsed", "excessBlobGas"}
+
+
+class Other(chains.Client):
+    """Geth, Reth or ethrex, which see nobody else"""
+
+    def command(self, engine, public):
+        here, ports = "127.0.0.1", (str(engine), str(public))
+        jwt = ["--authrpc.jwtsecret", self.jwt, "--authrpc.addr", here, "--authrpc.port", ports[0], "--http.addr", here, "--http.port", ports[1]]
+        if self.kind == "geth":
+            if not os.path.exists(self.folder):
+                with open(self.log, "ab") as log:
+                    subprocess.run([self.program, "init", "--datadir", self.folder, self.genesis], stdout=log, stderr=log, check=True)
+            alone = ["--nodiscover", "--maxpeers", "0", "--port", "0", "--nat", "none", "--ipcdisable", "--syncmode", "full"]
+            return [self.program, "--datadir", self.folder, "--http"] + jwt + alone
+        if self.kind == "reth":
+            alone = ["--disable-discovery", "--max-outbound-peers", "0", "--max-inbound-peers", "0", "--addr", here, "--port", "0", "--nat", "none"]
+            logs = ["--ipcdisable", "--log.file.directory", self.folder + "/logs"]
+            return [self.program, "node", "--chain", self.genesis, "--datadir", self.folder, "--http"] + jwt + alone + logs
+        return [self.program, "--network", self.genesis, "--datadir", self.folder, "--p2p.disabled", "--syncmode", "full"] + jwt
+
+
+def client_of(kind, *rest):
+    return (Other if kind in ("geth", "reth", "ethrex") else chains.Client)(kind, *rest)
 
 
 def items(data, at):
@@ -115,11 +141,13 @@ def run(client, bodies, pause):
 
 
 def say(name, times):
-    whole = sorted(a for a, _ in times)
-    both = [a + b for a, b in times]
+    whole, heads, both = sorted(a for a, _ in times), [b for _, b in times], sorted(a + b for a, b in times)
     print(
-        "%-12s block: mean %.1f ms, half under %.1f, 95 of 100 under %.1f, longest %.1f; with the head: mean %.1f"
-        % (name, statistics.mean(whole), statistics.median(whole), whole[len(whole) * 95 // 100], whole[-1], statistics.mean(both)),
+        "%-12s block: mean %.1f ms, half under %.1f, 95 of 100 under %.1f, longest %.1f; the head: mean %.1f, half under %.1f; both: mean %.1f, half under %.1f, 95 of 100 under %.1f"
+        % (
+            name, statistics.mean(whole), statistics.median(whole), whole[len(whole) * 95 // 100], whole[-1],
+            statistics.mean(heads), statistics.median(heads), statistics.mean(both), statistics.median(both), both[len(both) * 95 // 100],
+        ),
         flush=True,
     )
 
@@ -133,6 +161,7 @@ def main():
     parser.add_argument("--pause", type=float, default=0)
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--blocks", type=int)
+    parser.add_argument("--warm", type=int, default=0)
     parser.add_argument("--wait", type=float, default=5)
     parser.add_argument("--work", default="race")
     parser.add_argument("--more", action="append", default=[])
@@ -158,7 +187,7 @@ def main():
         kind, program = rest.split(":", 1)
         base = "%s/%s-first" % (s.work, name)
         shutil.rmtree(base, ignore_errors=True)
-        client = chains.Client(kind, program, genesis, base, more.get(name, ()))
+        client = client_of(kind, program, genesis, base, more.get(name, ()))
         begin = time.time()
         assert client.start(1800), client.said
         took = time.time() - begin
@@ -173,7 +202,7 @@ def main():
             folder = "%s/%s-now" % (s.work, name)
             shutil.rmtree(folder, ignore_errors=True)
             shutil.copytree(base, folder)
-            client = chains.Client(kind, program, genesis, folder, more.get(name, ()))
+            client = client_of(kind, program, genesis, folder, more.get(name, ()))
             get_ready(folder, s.cold)
             assert client.start(1800), client.said
             time.sleep(s.wait)
@@ -182,7 +211,7 @@ def main():
             pid = client.process.pid
             before = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
             try:
-                times[name].append(run(client, bodies, s.pause / 1000))
+                times[name].append(run(client, bodies, s.pause / 1000)[s.warm :])
                 after = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
                 peak = of_process(pid, "VmHWM:")
             finally:
@@ -193,7 +222,11 @@ def main():
     print("The middle one of the turns for each block:")
     for name, *_ in programs:
         turns = times[name]
-        say(name, [tuple(statistics.median(turn[i][part] for turn in turns) for part in (0, 1)) for i in range(len(bodies))])
+        say(name, [tuple(statistics.median(turn[i][part] for turn in turns) for part in (0, 1)) for i in range(len(turns[0]))])
+    print("Half of the blocks of each round took less than so many ms, for the block and for both:")
+    for name, *_ in programs:
+        rounds = [(statistics.median(a for a, _ in turn), statistics.median(a + b for a, b in turn)) for turn in times[name]]
+        print("%-12s %s | %s" % (name, *(" ".join("%.1f" % one[part] for one in rounds) for part in (0, 1))), flush=True)
 
 
 if __name__ == "__main__":

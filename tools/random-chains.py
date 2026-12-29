@@ -569,16 +569,18 @@ class Client:
             f.write("0x" + self.secret.hex())
         self.log = folder + ".log"
 
+    def command(self, engine, public):
+        if self.kind == "ethblood":
+            command = [self.program, "--genesis", self.genesis, "--folder", self.folder, "--jwt-secret", self.jwt]
+            return command + ["--engine-port", str(engine), "--port", str(public)]
+        os.makedirs(self.folder, exist_ok=True)
+        command = [self.program, "--genesis", self.genesis, "--data", self.folder, "--jwt", self.jwt, "--testing", "on"]
+        return command + ["--engine", "127.0.0.1:%d" % engine, "--rpc", "127.0.0.1:%d" % public]
+
     def start(self, patience=60):
         """Says whether it runs. If not, its last words are in `said`."""
         engine, public = free_port(), free_port()
-        if self.kind == "ethblood":
-            command = [self.program, "--genesis", self.genesis, "--folder", self.folder, "--jwt-secret", self.jwt]
-            command += ["--engine-port", str(engine), "--port", str(public)]
-        else:
-            os.makedirs(self.folder, exist_ok=True)
-            command = [self.program, "--genesis", self.genesis, "--data", self.folder, "--jwt", self.jwt, "--testing", "on"]
-            command += ["--engine", "127.0.0.1:%d" % engine, "--rpc", "127.0.0.1:%d" % public]
+        command = self.command(engine, public)
         with open(self.log, "ab") as log:
             begin = log.tell()
             self.process = subprocess.Popen(command + self.more, stdout=log, stderr=log)
