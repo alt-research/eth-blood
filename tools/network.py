@@ -2,7 +2,7 @@
 """A small private network of real consensus clients, each with ethblood or another execution client behind it.
 
     tools/network.py make FOLDER NODE... [--slot-ms 3000] [--ethblood PROGRAM] [--rattle PROGRAM] [--amsterdam EPOCH] [--gas-limit 60000000]
-                               [--cores 3] [--early] [--find] [--name NAME]
+                               [--cores 3] [--early] [--find] [--name NAME] [--own-keys] [--on 16-31] [--memory 4,3] [--el-cores 2]
     tools/network.py start FOLDER [NUMBER...]        # all of a node, or of all nodes
     tools/network.py stop | kill | go FOLDER NUMBER PART [--checkpoint]      # PART is el, cl or vc
     tools/network.py wipe FOLDER NUMBER PART          # stops it and deletes its data
@@ -12,7 +12,7 @@
     tools/network.py remove FOLDER
 
 A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96, or with 0 for a node that only follows. The
-execution client is ethblood, geth or rattle (eth-rattle's client). Behind that can come how it gets to the head, `blocks` or `snap`, and how
+execution client is ethblood, geth, nethermind, reth or rattle (eth-rattle's client). Behind that can come how it gets to the head, `blocks` or `snap`, and how
 many KB in a second it gets from other nodes at most: ethblood/lighthouse/0/snap/20. Others don't know the address of such a slow node, so it
 connects to them, through a relay in its own box. Its consensus client isn't slowed down. The network begins 45 s after `make`, with Osaka and Fulu from its
 first block, and two changes of the number of blobs in epochs 1 and 6. With --amsterdam, Amsterdam and Gloas come in that epoch, and the
@@ -34,6 +34,10 @@ It needs Docker. Every container and the network have names that begin with "ebl
 node share the network of a small container (`box`), since ethblood listens on 127.0.0.1 only. So each part can be stopped by itself.
 Node N has JSON-RPC on port 2N545, the Engine API on 2N551 and the API of its consensus client on 2N052. With --name, the names begin with
 that one instead, and the ports with 1.
+
+The keys of the validators and of the accounts with money are the same ones in each such network, and everybody knows them. With --own-keys,
+this network gets new ones, which are in its net.json only. --on names the cores of the machine that all containers together may use, and
+--memory how many GB each execution client and each consensus client gets, so that a network leaves room for others on the same machine.
 """
 import argparse
 import json
@@ -53,6 +57,8 @@ IMAGES = {
     "ethblood": "ubuntu:24.04",
     "rattle": "ubuntu:24.04",
     "geth": "ethereum/client-go:v1.17.12",
+    "nethermind": "nethermindeth/nethermind:master",
+    "reth": "ghcr.io/paradigmxyz/reth:latest",
     "lighthouse": "sigp/lighthouse:v9.0.0",
     "teku": "consensys/teku:26.12.1",
     "lodestar": "chainsafe/lodestar:v2.1.1",
@@ -60,8 +66,8 @@ IMAGES = {
 MNEMONIC = "sleep moment list remain like wall lake industry canvas wonder ecology elite duck salad naive syrup frame brass utility club odor country obey pudding"
 # Cores for a consensus client, see above
 CORES = 3
-# Accounts with money: those of the private keys 1 to 60
-RICH = 60
+# Accounts with money: those of the private keys 1 to 80, or this many after the first one with --own-keys
+RICH = 80
 
 # Lets the machine reach what listens on 127.0.0.1 in the box
 RELAY = """
@@ -150,11 +156,11 @@ def fetch(url, timeout=3):
         return json.load(answer)
 
 
-def rich_addresses():
+def rich_addresses(before=0):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from drive import keccak, times
 
-    return ["0x" + keccak(b"".join(x.to_bytes(32, "big") for x in times(k)))[12:].hex() for k in range(1, RICH + 1)]
+    return ["0x" + keccak(b"".join(x.to_bytes(32, "big") for x in times(before + k)))[12:].hex() for k in range(1, RICH + 1)]
 
 
 def enode(i, ip, port=30303):
@@ -174,16 +180,19 @@ def cores_for_each(nodes, wanted):
     return min(wanted, have)
 
 
-def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas_limit, cores, early, find):
+def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas_limit, cores, early, find, own_keys=False, limits=None):
     cores = cores_for_each(len(nodes), cores)
     os.makedirs(folder + "/config")
     os.makedirs(folder + "/genesis")
     parts = [{"way": "", "slow": 0, **dict(zip(("el", "cl", "validators", "way", "slow"), n.split("/")))} for n in nodes]
     count = sum(int(p["validators"]) for p in parts)
+    mnemonic, before = MNEMONIC, 0
+    if own_keys:
+        mnemonic, before = docker("run", "--rm", "--network", "none", "--entrypoint", "/app/eth2-val-tools", IMAGES["keys"], "mnemonic").split("\n")[-1], secrets.randbits(200)
     begin = int(time.time()) + 45
     values = {
         "CHAIN_ID": 3151908,
-        "EL_AND_CL_MNEMONIC": MNEMONIC,
+        "EL_AND_CL_MNEMONIC": mnemonic,
         "SLOT_DURATION_MS": slot_ms,
         "NUMBER_OF_VALIDATORS": count,
         "GENESIS_TIMESTAMP": begin,
@@ -201,7 +210,7 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas
         "BPO_2_BASE_FEE_UPDATE_FRACTION": 11684671,
         **({"GLOAS_FORK_EPOCH": amsterdam} if amsterdam else {}),
         **({"ELECTRA_FORK_EPOCH": 1, "FULU_FORK_EPOCH": 3, "BPO_1_EPOCH": 3, "BPO_2_EPOCH": 3} if early else {}),
-        "EL_PREMINE_ADDRS": json.dumps({a: {"balance": "1000000ETH"} for a in rich_addresses()}),
+        "EL_PREMINE_ADDRS": json.dumps({a: {"balance": "1000000ETH"} for a in rich_addresses(before)}),
     }
     with open(folder + "/config/values.env", "w") as f:
         f.writelines("export %s='%s'\n" % it for it in values.items())
@@ -217,16 +226,16 @@ def make(folder, nodes, slot_ms, programs, alone, scores, amsterdam, second, gas
         if p["validators"]:
             docker("run", "--rm", "--name", name_of(second) + "-keys", "--network", "none", "--user", me(), "-v", mount(str(i), "/out"), "--entrypoint",
                    "/app/eth2-val-tools", IMAGES["keys"], "keystores", "--insecure", "--prysm-pass", "x", "--out-loc", "/out/keys",
-                   "--source-mnemonic", MNEMONIC, "--source-min", str(first), "--source-max", str(first + p["validators"]))
+                   "--source-mnemonic", mnemonic, "--source-min", str(first), "--source-max", str(first + p["validators"]))
         first += p["validators"]
     with open(folder + "/jwt.hex", "w") as f:
         f.write("0x" + secrets.token_hex(32))
     for name, program in programs.items():
         if any(p["el"] == name for p in parts):
             shutil.copy(program, folder + "/" + name)
-    with open(folder + "/net.json", "w") as f:
+    with open(folder + "/net.json", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
         json.dump({"nodes": parts, "begin": begin, "slot_ms": slot_ms, "alone": alone, "scores": scores, "second": second, "amsterdam": amsterdam,
-                   "gas_limit": gas_limit, "cores": cores, "early": early, "find": find}, f)
+                   "gas_limit": gas_limit, "cores": cores, "early": early, "find": find, "before": before, "limits": limits or {}}, f)
     docker("network", "create", name_of(second) + "-net")
     print("begins in %d s" % (begin - time.time()))
 
@@ -236,6 +245,7 @@ class Network:
         self.folder = os.path.abspath(folder)
         self.scores, self.second, self.gas_limit, self.cores = False, False, 60_000_000, CORES
         self.early = self.find = False
+        self.limits, self.before = {}, 0
         self.__dict__.update(json.load(open(folder + "/net.json")))
         self.name, self.from_checkpoint = name_of(self.second), False
         self.net = self.name + "-net"
@@ -243,6 +253,9 @@ class Network:
     def port(self, i, own):
         """The port of 127.0.0.1 for one of node i's, which are 545, 551 and 52"""
         return {False: 20000, True: 30000}.get(self.second, 10000) + 1000 * i + own
+
+    def on(self):
+        return ["--cpuset-cpus", self.limits["on"]] if self.limits.get("on") else []
 
     def ip(self, i):
         return docker("inspect", "-f", '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % self.net, "%s-%d-box" % (self.name, i))
@@ -261,7 +274,7 @@ class Network:
         if docker("ps", "-aq", "-f", "name=^%s-%d-box$" % (self.name, i)):
             return
         ports = [(self.port(i, own), inside) for own, inside in ((545, 18545), (551, 18551), (52, 5052))]
-        docker("run", "-d", "--name", "%s-%d-box" % (self.name, i), "--network", self.net, "--cpus", "0.5", "--memory", "256m", "--user", me(),
+        docker("run", "-d", "--name", "%s-%d-box" % (self.name, i), *self.on(), "--network", self.net, "--cpus", "0.5", "--memory", "256m", "--user", me(),
                # For `cut`, which changes the routes of this small network only
                "--cap-add", "NET_ADMIN",
                *[x for out, own in ports for x in ("-p", "127.0.0.1:%d:%d" % (out, own))], IMAGES["box"], "python3", "-c", RELAY)
@@ -335,6 +348,21 @@ class Network:
                 "/net/rattle", "--genesis", "/net/genesis/metadata/genesis.json", "--data", "/own/data", "--jwt", "/net/jwt.hex",
                 "--engine", "127.0.0.1:8551", "--rpc", "127.0.0.1:8545", "--sync", "snap" if way == "snap" else "full", "--listen", "0.0.0.0:30303", "--public", self.ip(i),
             ] + (["--peers", ",".join(others)] if others else [])
+        if kind == "nethermind":
+            return kind, [
+                "--config=none", "--Init.ChainSpecPath=/net/genesis/metadata/genesis.json", "--datadir=/own/data", "--Init.LogDirectory=/own/logs",
+                "--KeyStore.KeyStoreDirectory=/own/keystore", "--KeyStore.TestNodeKey=%064x" % (0xEB00 + i), "--Init.DiscoveryEnabled=false",
+                "--Network.StaticPeers=" + ",".join(others), "--Network.ExternalIp=" + self.ip(i), "--Network.P2PPort=30303", "--JsonRpc.Enabled=true", "--JsonRpc.Host=127.0.0.1",
+                "--JsonRpc.Port=8545", "--JsonRpc.EngineHost=127.0.0.1", "--JsonRpc.EnginePort=8551", "--JsonRpc.JwtSecretFile=/net/jwt.hex",
+                "--JsonRpc.EnabledModules=net,eth,web3,debug,txpool,admin,trace", "--Blocks.TargetBlockGasLimit=%d" % self.gas_limit, "--Blocks.MinGasPrice=1",
+                "--Sync.SnapSync=%s" % ("true" if way == "snap" else "false"), "--Sync.FastSync=%s" % ("true" if way == "snap" else "false"),
+            ]
+        if kind == "reth":
+            return kind, [
+                "node", "--chain=/net/genesis/metadata/genesis.json", "--datadir=/own/data", "--http", "--http.port=8545", "--http.api=admin,net,eth,web3,debug,txpool,trace",
+                "--authrpc.jwtsecret=/net/jwt.hex", "--disable-discovery", "--p2p-secret-key-hex=%064x" % (0xEB00 + i), "--nat=extip:" + self.ip(i),
+                "--builder.gaslimit=%d" % self.gas_limit, "--ipcdisable", "--log.file.max-files=0", "--color=never",
+            ] + (["--trusted-peers=" + ",".join(others)] if others else [])
         if kind == "geth":
             with open("%s/%d/el/geth.toml" % (self.folder, i), "w") as f:
                 f.write("[Node.P2P]\nStaticNodes = %s\n" % json.dumps([] if self.find else others))
@@ -416,9 +444,10 @@ class Network:
             return
         # Seldom more than 6 cores together. With one core for each consensus client, Teku fell further behind after a cut and said
         # DATA_NOT_AVAILABLE for minutes, and Lighthouse needed minutes for 60 blocks.
-        cores = "%.1f" % min(2, 4.5 / len(self.nodes))
-        limits = {"el": (cores, "6g"), "cl": ("%g" % self.cores, "4g"), "vc": ("0.5", "1g")}[part]
-        docker("run", "-d", "--name", name, "--network", "container:%s-%d-box" % (self.name, i), "--user", me(), "--cpus", limits[0], "--memory", limits[1],
+        cores = "%.1f" % (self.limits.get("el_cores") or min(2, 4.5 / len(self.nodes)))
+        el_memory, cl_memory = ("%gg" % x for x in self.limits.get("memory") or (6, 4))
+        limits = {"el": (cores, el_memory), "cl": ("%g" % self.cores, cl_memory), "vc": ("0.5", "1g")}[part]
+        docker("run", "-d", "--name", name, *self.on(), "--network", "container:%s-%d-box" % (self.name, i), "--user", me(), "--cpus", limits[0], "--memory", limits[1],
                "-e", "HOME=/own", "-e", "JAVA_OPTS=-Xmx2g", "-v", self.folder + ":/net:ro", "-v", "%s/%d/%s:/own" % (self.folder, i, part),
                "-v", "%s/%d/keys:/keys" % (self.folder, i), "--log-opt", "max-size=50m", IMAGES[kind], *command)
 
@@ -472,12 +501,17 @@ def main():
     p.add_argument("--name", help="another name, and ports 1N545, 1N551 and 1N052")
     p.add_argument("--early", action="store_true", help="the network begins with Cancun")
     p.add_argument("--find", action="store_true", help="Geth finds the others by discovery")
+    p.add_argument("--own-keys", action="store_true", help="new keys that nobody else knows")
+    p.add_argument("--on", metavar="CORES", help="only these cores of the machine, such as 16-31")
+    p.add_argument("--memory", metavar="GB,GB", type=lambda x: [float(y) for y in x.split(",")], help="for each execution client and each consensus client at most")
+    p.add_argument("--el-cores", type=float, help="for each execution client at most")
     a = p.parse_args()
     if a.early and any(not it.startswith("geth/") for it in a.rest) and a.what == "make":
         sys.exit("only Geth can run the first blocks of such a network")
     folder = os.path.abspath(a.folder)
     if a.what == "make":
-        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.name or a.second, a.gas_limit, a.cores, a.early, a.find)
+        return make(folder, a.rest, a.slot_ms, {"ethblood": a.ethblood, "rattle": a.rattle}, a.alone, a.scores, a.amsterdam, a.name or a.second, a.gas_limit, a.cores, a.early, a.find, a.own_keys,
+                    {"on": a.on, "memory": a.memory, "el_cores": a.el_cores})
     net = Network(folder)
     net.from_checkpoint = a.checkpoint
     if a.what == "start":

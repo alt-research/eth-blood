@@ -49,8 +49,9 @@ class Run:
             net = json.load(f)
         self.kinds = [n["el"] + "/" + n["cl"] for n in net["nodes"]]
         self.builders = {i for i, n in enumerate(net["nodes"], 1) if int(n["validators"])}
-        self.count, self.begin, self.slot, self.name = len(self.kinds), net["begin"], net["slot_ms"] / 1000, "ebl-b" if net.get("second") else "ebl"
-        self.ports = 30000 if net.get("second") else 20000
+        self.count, self.begin, self.slot = len(self.kinds), net["begin"], net["slot_ms"] / 1000
+        self.name, self.ports = {False: ("ebl", 20000), True: ("ebl-b", 30000)}.get(net.get("second", False), (net.get("second"), 10000))
+        self.before = net.get("before", 0)
         # Teku runs its validators itself.
         self.has_validators = net["nodes"][0]["cl"] != "teku" and net["nodes"][0]["validators"] not in (0, "0")
         self.senders, self.events, self.took, self.turns = {}, collections.Counter(), collections.defaultdict(list), [collections.Counter() for _ in self.kinds]
@@ -231,7 +232,7 @@ class Run:
         for i in range(1, self.count + 1):
             if i not in self.senders or self.senders[i].poll() is not None:
                 self.senders[i] = subprocess.Popen(
-                    [sys.executable, HERE + "/traffic.py", "send", "http://127.0.0.1:%d" % self.port(i), str(i * 11 - 10), self.setup, "--seconds", "900", "--pause", "0.4", *self.more],
+                    [sys.executable, HERE + "/traffic.py", "send", "http://127.0.0.1:%d" % self.port(i), str(self.before + i * 11 - 10), self.setup, "--seconds", "900", "--pause", "0.4", *self.more],
                     stdout=open("%s/sent-%d.txt" % (self.folder, i), "a"), stderr=subprocess.STDOUT)
 
     def wait(self, seconds):
