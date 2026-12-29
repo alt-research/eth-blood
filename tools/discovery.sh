@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs tools/discovery.py in a container without a network, with Geth from its image.
 #
-#   tools/discovery.sh FOLDER ETHBLOOD GENESIS GETH-IMAGE [v4|v5|on|v4-6|v5-6|on-6 ..]
+#   tools/discovery.sh FOLDER ETHBLOOD GENESIS GETH-IMAGE [v4|v5|on|v4-6|v5-6|on-6|name ..]
 set -euo pipefail
 [ $# -ge 4 ] || { sed -n '2,4p' "$0"; exit 2; }
 work=$(mkdir -p "$1" && cd "$1" && pwd); tools=$(cd "$(dirname "$0")" && pwd); me="$(id -u):$(id -g)"

@@ -2,10 +2,13 @@
 """Lets real clients find each other with only one discovery protocol. Each knows one node's record at the start, and in the end all have
 to be connected with all. Run it in a place without a network, such as tools/discovery.sh makes: everything is on this machine.
 
-    tools/discovery.py ./ethblood GENESIS FOLDER [--geth ./geth] [v4|v5|on|v4-6|v5-6|on-6 ..]
+    tools/discovery.py ./ethblood GENESIS FOLDER [--geth ./geth] [v4|v5|on|v4-6|v5-6|on-6|name ..]
 
 With `on`, clients use both protocols. With `-6`, they have only IPv6 addresses. With Geth, it is tried in both roles: as the node that everybody knows, and as two of those that
 look for others.
+
+With `name`, the first node speaks only v5, and the other one gets its name (enode://..) without the record. It can't ask it anything then, but it
+has to call it.
 """
 import concurrent.futures
 import json
@@ -108,6 +111,23 @@ def meet(folder, version, first, others, seconds=90):
             it.process.wait()
 
 
+def call(folder):
+    global port
+    nodes = []
+    try:
+        nodes.append(Blood(folder + "/0", port, "v5", None))
+        nodes.append(Blood(folder + "/1", port + 10, "on", nodes[0].ask("admin_nodeInfo")["enode"]))
+        port += 20
+        begun = time.time()
+        while time.time() < begun + 30 and not nodes[1].peers():
+            time.sleep(0.5)
+        check("one that knows only the name of a node with v5: connected after %.1f s" % (time.time() - begun), nodes[1].peers(), "not connected")
+    finally:
+        for it in nodes:
+            it.process.send_signal(signal.SIGKILL)
+            it.process.wait()
+
+
 args = sys.argv[1:]
 PROGRAM, GENESIS, folder = [os.path.abspath(it) for it in args[:3]]
 GETH, versions = None, []
@@ -118,7 +138,11 @@ while rest:
         GETH = os.path.abspath(rest.pop(0))
     else:
         versions.append(it)
-for version in versions or ["v4", "v5"]:
+for version in versions or ["v4", "v5", "name"]:
+    if version == "name":
+        shutil.rmtree(folder + "/name", ignore_errors=True)
+        call(folder + "/name")
+        continue
     ways = [(Blood, [Blood, Blood, Blood])]
     if GETH:
         ways += [(Geth, [Blood, Blood, Blood]), (Blood, [Geth, Geth]), (Geth, [Geth, Blood, Blood])]
