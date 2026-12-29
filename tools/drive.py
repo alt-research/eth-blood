@@ -286,8 +286,10 @@ class Client:
     def kill(self):
         self.process.send_signal(signal.SIGKILL)
         self.process.wait()
-        faults = [it.strip() for it in getattr(self, "said", []) if "blood trap" in it or "has ended" in it]
-        if self.is_quiet and faults:
+        said = getattr(self, "said", [])
+        lines = said().split("\n") if callable(said) else said
+        faults = [it.strip() for it in lines if "blood trap" in it or "has ended" in it]
+        if getattr(self, "is_quiet", True) and faults:
             check("no process of the client has a fault", False, faults)
 
     def first(self):

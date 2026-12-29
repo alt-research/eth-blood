@@ -84,6 +84,9 @@ WRITER = bytes.fromhex("60285b8043018160003502556001900380600257" + "00")
 CREATE = b"\x60" + bytes([len(WRITER)]) + b"\x80\x60\x09\x5f\x39\x5f\xf3" + WRITER
 CALLS = "openat,creat,write,pwrite64,writev,pwritev,pwritev2,fsync,fdatasync,rename,renameat,renameat2,unlink,unlinkat,rmdir"
 CALLS += ",mkdir,mkdirat,ftruncate,truncate,fallocate,close,lseek,dup,dup2,dup3,link,linkat,copy_file_range,sendfile"
+# These say which thread belongs to which process.
+STARTS = "clone", "clone3", "fork", "vfork"
+CALLS += "," + ",".join(STARTS)
 
 
 # How many blocks the client keeps at least
@@ -530,14 +533,46 @@ class Disk:
         return out
 
 
+def others_in(path):
+    """The threads of all processes but the first one. The public port has a process of its own, whose files have the same numbers."""
+    parts, begun = {}, {}  # Of each thread the one that has started it, and whether both are one process
+    first = None
+    for line in open(path):
+        first = first or line.split(" ", 1)[0]
+        if not re.match(r"\d+ +[\d.]+ (<\.\.\. )?(clone|clone3|fork|vfork)\b", line):
+            continue
+        pid, text = line.split(" ", 1)[0], line.rstrip("\n")
+        if text.endswith("<unfinished ...>"):
+            begun[pid] = text
+            continue
+        text = begun.pop(pid, "") + text if " resumed>" in text else text
+        new = re.search(r"\) += (\d+)", text)
+        if new:
+            parts[new[1]] = pid, "CLONE_FILES" in text or "CLONE_THREAD" in text
+
+    def is_own(pid):
+        while pid != first:
+            if pid not in parts:
+                raise SystemError("nobody has started the thread " + pid)
+            pid, is_same = parts[pid]
+            if not is_same:
+                return False
+        return True
+
+    return {pid for pid in parts if not is_own(pid)}
+
+
 def calls_in(path):
-    """The calls of a file of strace in the order of their ends, each with the time of its end and the name, and before that its begin"""
-    begun = {}
+    """The calls of the client in a file of strace, in the order of their ends, each with the time of its end and the name, and before that its
+    begin. What the process of the public port does isn't there, since it has nothing to do with the folder."""
+    begun, others = {}, others_in(path)
     for line in open(path):
         m = re.match(r"(\d+) +([\d.]+) (.*)\n", line)
-        if not m or m[3].startswith(("---", "+++")):
+        if not m or m[3].startswith(("---", "+++")) or m[1] in others:
             continue
         pid, now, text = m[1], float(m[2]), m[3]
+        if re.match(r"(<\.\.\. )?(clone|clone3|fork|vfork)\b", text):
+            continue
         if text.endswith("<unfinished ...>"):
             begun[pid] = text[: -len("<unfinished ...>")]
             yield now, "begin", pid, None

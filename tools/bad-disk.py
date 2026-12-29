@@ -221,7 +221,7 @@ def came_to_log(log, choices):
 def cut_power(client, log, to):
     """A copy of the client's folder without what the disk never got"""
     files, sure = left_by(log)
-    shutil.copytree(client.folder, to, ignore=lambda _, names: [n for n in names if n == "LOCK"])
+    shutil.copytree(client.folder, to, ignore=lambda _, names: [n for n in names if n in ("LOCK", "public.sock")])
     gone = 0
     for file, how in files.items():
         path = to + file.removeprefix(client.folder)

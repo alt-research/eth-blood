@@ -603,9 +603,11 @@ class Client:
         return False
 
     def tail(self, begin=0):
+        """What the program has said since then. The end is enough of a long list, but what is lost stands at its beginning."""
         with open(self.log, "rb") as log:
             log.seek(begin)
-            return log.read().decode(errors="replace").strip()[-600:]
+            text = log.read().decode(errors="replace").strip()
+            return text if len(text) < 6000 else text[:3000] + " ... " + text[-3000:]
 
     def end(self, how):
         if self.process and self.process.poll() is None:
@@ -1591,7 +1593,7 @@ def damage(tree, program, seed, rounds, folder, more=(), report=print):
     for i in range(rounds + 1 + len(ends)):
         copy = folder + "/changed"
         shutil.rmtree(copy, ignore_errors=True)
-        shutil.copytree(folder + "/whole", copy)
+        shutil.copytree(folder + "/whole", copy, ignore=shutil.ignore_patterns("*.sock"))
         # The first copy stays as it is, so that a fault of the test shows.
         if i > rounds:
             path = ends[i - rounds - 1].replace(folder + "/whole", copy)
@@ -1613,7 +1615,7 @@ def damage(tree, program, seed, rounds, folder, more=(), report=print):
                 result = look_after(player, client, tree, dice, old, own)
                 if result != "wasn't affected":
                     if not ("lost" in said or "damage" in said or "aside" in said):
-                        raise Wrong("it %s, and didn't say so: %s" % (result, said[-300:]))
+                        raise Wrong("it %s, and didn't say so: %s" % (result, said[-900:]))
                     result += ", and said so"
         except Noticed:
             result = "gave an error"
