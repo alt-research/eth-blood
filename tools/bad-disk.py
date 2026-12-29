@@ -5,8 +5,9 @@
 
 One client builds a chain. Then COUNT others get its blocks, each on a disk that fails at some moment: a sync that fails once, or all from
 then on, a write that fails once, a disk that is full from then on, a write that takes only half of its bytes, or a write of the client's
-note of how far its log goes (the file `last`) that fails once. The last two are no faults: the client writes the rest with a second call,
-and it goes on without the note, which it needs for nothing. After the others
+note of how far its log goes (the file `last`) that fails once, or a write of a choice of the head that isn't in the log yet (`choices`).
+The last three are no faults: the client writes the rest with a second call, it goes on without the note, which it needs for nothing, and
+it waits with the choice until that is in the log. After the others
 
 1. no answer may be VALID, also not for blocks that were valid before, although the disk may be well again. The client says once why.
 2. After a new start (from a kill or an orderly end) it goes on from the last block that it chose, and says so.
@@ -39,8 +40,8 @@ spec = importlib.util.spec_from_file_location("torn_store", here + "/torn-store.
 torn = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(torn)
 
-KINDS = "one sync", "all syncs", "one write", "full disk", "half a write", "the note"
-HARMLESS = "half a write", "the note"
+KINDS = "one sync", "all syncs", "one write", "full disk", "half a write", "the note", "the choice"
+HARMLESS = "half a write", "the note", "the choice"
 # The calls count once the file BAD_ARM is there. Each one is written down after it, and a sync before it as well.
 LIBRARY = r"""
 #define _GNU_SOURCE
@@ -53,20 +54,50 @@ LIBRARY = r"""
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-static _Atomic long syncs, writes, notes;
+static _Atomic long syncs, writes, notes, choices;
 static _Atomic int is_full;
 static void note(const char *what, int fd, long at, long many) {
     static int log = -1;
     int before = errno;
     char from[64], file[512], line[800];
     struct timespec t;
-    if (log < 0) log = open(getenv("BAD_LOG"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (log < 0) {
+        log = open(getenv("BAD_LOG"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        /* A kill may have cut the last line of the program before. */
+        if (write(log, "\n", 1) < 0) abort();
+    }
     clock_gettime(CLOCK_REALTIME, &t);
     snprintf(from, sizeof from, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(from, file, sizeof file - 1);
     file[n < 0 ? 0 : n] = 0;
     n = snprintf(line, sizeof line, "%ld.%06ld %s %ld %ld %s\n", (long)t.tv_sec, t.tv_nsec / 1000, what, at, many, file);
     if (write(log, line, n) < 0) abort();
+    errno = before;
+}
+/* What gets into a log of the database, so that somebody can see when a choice of the head got there */
+static void note_bytes(int fd, long at, const unsigned char *b, long n) {
+    static int log = -1;
+    int before = errno;
+    char from[64], file[512], name[600];
+    snprintf(from, sizeof from, "/proc/self/fd/%d", fd);
+    ssize_t k = readlink(from, file, sizeof file - 1);
+    file[k < 0 ? 0 : k] = 0;
+    if (strstr(file, "/wal-")) {
+        snprintf(name, sizeof name, "%s.bytes", getenv("BAD_LOG"));
+        if (log < 0) {
+            log = open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            /* A kill may have cut the last line of the program before. */
+            if (write(log, "\n", 1) < 0) abort();
+        }
+        char *line = malloc(2 * n + sizeof file + 64), *to = line;
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        to += sprintf(to, "%ld.%06ld %ld ", (long)t.tv_sec, t.tv_nsec / 1000, at);
+        for (long i = 0; i < n; i++) { *to++ = "0123456789abcdef"[b[i] >> 4]; *to++ = "0123456789abcdef"[b[i] & 15]; }
+        to += sprintf(to, " %s\n", file);
+        if (write(log, line, to - line) < 0) abort();
+        free(line);
+    }
     errno = before;
 }
 /* Whether this call is the one, or one after it if they all fail */
@@ -76,10 +107,12 @@ static int is_turn(_Atomic long *count, const char *one, const char *other, cons
     long now = atomic_fetch_add(count, 1) + 1, turn = atol(getenv("BAD_AT"));
     return ((!strcmp(kind, one) || !strcmp(kind, other)) && now == turn) || (!strcmp(kind, all) && now >= turn);
 }
+/* 1 for the client's note, and 2 for the choices that aren't in the log */
 static int is_note(int fd) {
     char from[64], file[512];
     snprintf(from, sizeof from, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(from, file, sizeof file);
+    if (n > 8 && !memcmp(file + n - 8, "/choices", 8)) return 2;
     return n > 5 && !memcmp(file + n - 5, "/last", 5);
 }
 #define NEXT(name) static __typeof__(name) *real; if (!real) real = (__typeof__(name) *)dlsym(RTLD_NEXT, #name)
@@ -98,7 +131,7 @@ ssize_t pwrite(int fd, const void *b, size_t n, off_t at) {
     const char *kind = getenv("BAD_KIND");
     int before = errno, noted = is_note(fd);
     errno = before;
-    int fails = noted ? is_full || is_turn(&notes, "the note", "the note", "") : is_turn(&writes, "one write", "half a write", "full disk");
+    int fails = noted == 2 ? is_full || is_turn(&choices, "the choice", "the choice", "") : noted ? is_full || is_turn(&notes, "the note", "the note", "") : is_turn(&writes, "one write", "half a write", "full disk");
     int is_half = fails && !strcmp(kind, "half a write");
     if (fails && !strcmp(kind, "full disk")) is_full = 1;
     if (fails && !is_half) {
@@ -106,6 +139,7 @@ ssize_t pwrite(int fd, const void *b, size_t n, off_t at) {
         errno = strcmp(kind, "full disk") ? EIO : ENOSPC;
         return -1;
     }
+    note_bytes(fd, at, b, is_half ? n / 2 : n);
     ssize_t out = real(fd, b, is_half ? n / 2 : n, at);
     note(is_half ? "half" : "wrote", fd, at, out);
     return out;
@@ -125,8 +159,11 @@ class Client(torn.Quiet):
 
 def calls_in(log):
     for line in open(log):
-        now, what, at, many, file = line.rstrip("\n").split(" ", 4)
-        yield float(now), what, int(at), int(many), file
+        parts = line.split(" ", 4)
+        # A kill can cut a line, even a short one, where a page of the file ends. That's the same as a kill right before it.
+        if len(parts) == 5 and line.endswith("\n"):
+            now, what, at, many, file = parts
+            yield float(now), what, int(at), int(many), file.rstrip("\n")
 
 
 def left_by(log, end=None):
@@ -157,6 +194,28 @@ def left_by(log, end=None):
                 if "/wal-" in file:
                     sure = open_since[file]
     return files, min([sure, *(it[0] for it in waiting.values() if it)])
+
+
+def came_to_log(log, choices):
+    """When each choice of the head got into a log, or never. Its answer can come before that, when it's only in the file `choices`, which
+    nobody syncs. So a sync covers a choice only if it began after this. A client that never writes them there must not get away with it, so
+    the caller looks at that."""
+    files, out = collections.defaultdict(bytearray), [float("inf")] * len(choices)
+    for line in open(log + ".bytes") if os.path.exists(log + ".bytes") else ():
+        parts = line.split(" ", 3)
+        # A kill can cut a line. Then the write that it speaks of never began.
+        if len(parts) < 4 or not line.endswith("\n"):
+            continue
+        now, at, data, file = parts[0], parts[1], parts[2], parts[3].rstrip("\n")
+        it, at, data = files[file], int(at), bytes.fromhex(data)
+        it += bytes(max(0, at - len(it)))
+        it[at : at + len(data)] = data
+        # Each sector of the log but the first begins with a byte of its own.
+        plain = bytes(it[:512]) + b"".join(it[i + 1 : i + 512] for i in range(512, len(it), 512))
+        for k, choice in enumerate(choices):
+            if out[k] == float("inf") and choice in plain:
+                out[k] = float(now)
+    return out
 
 
 def cut_power(client, log, to):
@@ -238,7 +297,11 @@ def one_case(program, chain, top, number, kind, turn, dice):
         # The power goes before a new start.
         cut = folder + "/cut"
         gone, sure = cut_power(client, log, cut)
-        least = max([k for told, k in chosen if told < sure], default=-1)
+        came = came_to_log(log, [bytes.fromhex(chain.blocks[k][0][2:]) + (k + 1).to_bytes(8, "big") for _, k in chosen])
+        least = max([k for (told, k), there in zip(chosen, came) if told < sure and there < sure], default=-1)
+        # What waits for the log waits only until the next block, and at most the last one can never have come there.
+        if any(there == float("inf") for there in came[: -2]):
+            wrong.append("choices never came to the log: %s" % [k + 1 for (_, k), there in zip(chosen, came) if there == float("inf")])
         what, first = chain.judge(program, cut, 6)
         if what != "all right" or first < least:
             wrong.append("after a power cut before a new start: %s, from %s, and %d had been synced" % (what, first, least))
@@ -299,7 +362,7 @@ def main():
             if not is_right and bad <= 10:
                 print(what, flush=True)
 
-        jobs = ((one_case, program, chain, top, i, KINDS[i % len(KINDS)], dice.randrange(1, 40), random.Random(seed * 1000 + i)) for i in range(count))
+        jobs = ((one_case, program, chain, top, i, KINDS[i % len(KINDS)], dice.randrange(1, 10 if KINDS[i % len(KINDS)] == "the choice" else 40), random.Random(seed * 1000 + i)) for i in range(count))
         torn.in_turns(jobs, finish)
     finally:
         if bad and os.environ.get("KEEP"):

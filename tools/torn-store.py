@@ -3,6 +3,7 @@
 
     tools/torn-store.py cuts ETHBLOOD COUNT [SEED]
     tools/torn-store.py branches ETHBLOOD COUNT [SEED]
+    tools/torn-store.py kills ETHBLOOD COUNT [SEED]
     tools/torn-store.py logs ETHBLOOD COUNT [SEED]
     tools/torn-store.py mixed ETHBLOOD COUNT [SEED]
     tools/torn-store.py logs-branches|mixed-branches ETHBLOOD COUNT [SEED]
@@ -31,6 +32,12 @@ This needs Linux and strace, but no root and no disk of its own. What a drive lo
 more on another branch, with other transactions, and comes back. So a cut can also leave the head on the other branch, or where they
 part. The state has to be right there too, and the way back to the first branch has to work.
 
+`kills` takes the folder of the same chain as it was between two calls, with all that was written until then, synced or not. That is what a
+kill at that moment leaves. Each write takes up to 30 ms there. Most of the moments are at the answer to a block or to a choice of the head,
+before the client has written anything more: it leaves some things for later (`pkg/store/late.blood`), and a kill finds out whether it
+can do without them. The lines say how many kills came while something was left. Nothing that was chosen may be gone then, the client may not
+say that something is, and it has to take the next block. Before that, `--examine on` has to find nothing wrong in a copy.
+
 `logs` cuts off the end of one of the database's logs at any byte, or removes it, with everything else as it was at some moment. There can
 be two: the older one while its table goes to a file, and a newer one for what comes meanwhile. The older one was on the disk before
 anything went into the newer one, so if it isn't whole, the client has to refuse, and leave it as it is. If the newest one is cut or
@@ -48,6 +55,7 @@ from before that can lie beside those from after it.
 
 THREADS says how many clients run at once (8). The end is 1 if anything was wrong, and KEEP=1 keeps the folders of such cases.
 """
+import bisect
 import collections
 import concurrent.futures
 import functools
@@ -93,13 +101,15 @@ HISTORY = history(1)
 
 # How long a sync of the log takes longer than on this disk, in microseconds, for each of the four starts
 DELAYS = 0, 100_000, 700_000, 3_000_000
+# The same for each write where the program is killed. What the client leaves for later would be there before anybody can ask for the next thing.
+WRITES = 0, 2_000, 10_000, 30_000
 
 
 class Quiet(Client):
     """A client that writes its news into a file, with small tables, and maybe under strace. Its first two blocks are of Osaka, the others of
     Amsterdam, with lists of accesses."""
 
-    calls, delay, tables = None, 0, 20_000
+    calls, delay, tables, slow = None, 0, 20_000, 0
     amsterdam, gas_target = json.load(open(GENESIS))["config"]["amsterdamTime"], 60_000_000
 
     def start(self):
@@ -109,7 +119,8 @@ class Quiet(Client):
         if self.calls:
             # With a slow disk, more blocks wait for their sync.
             held = ["-e", "inject=fdatasync:delay_enter=%d" % self.delay] if self.delay else []
-            args = ["strace", *held, "-f", "-qq", "-ttt", "-xx", "-s", "1000000000", "-e", "trace=" + CALLS, "-o", self.calls] + args
+            held += ["-e", "inject=pwrite64:delay_enter=%d" % self.slow] if self.slow else []
+            args = ["strace", *held, "-f", "-qq", "-ttt", "-T", "-xx", "-s", "1000000000", "-e", "trace=" + CALLS, "-o", self.calls] + args
         with open(self.folder + "/said.txt", "w") as said:
             self.process = subprocess.Popen(args, stderr=said, stdout=said)
         until = time.time() + 60
@@ -164,6 +175,13 @@ def differs(client, state):
     return ""
 
 
+def look_at_all(program, folder):
+    """What `--examine on` finds wrong, or nothing"""
+    args = [program, "--genesis", GENESIS, "--folder", folder + "/data", "--jwt-secret", folder + "/jwt.hex", "--test-history", HISTORY]
+    out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return re.sub(r"/\S+|\d+", "#", out.stdout.strip())[-110:] if out.returncode else ""
+
+
 class Chain:
     """Blocks with their payloads, and what is true after each. `after` is called after each of them. With `forks` there are other branches."""
 
@@ -173,6 +191,8 @@ class Chain:
         self.aside = {}
         # Each choice of a head in turn: which block, when the client had said yes, and whether it was a new one
         self.choices = []
+        # When each block had its answer
+        self.valid = []
         # The account's nonce after each block, and how much more the last transaction with a nonce has paid than the first one
         nonces, self.times = [], {}
         head, time_of = client.first()
@@ -186,9 +206,11 @@ class Chain:
                 nonce += 1
             time_of += 12
             built = client.build(head, time_of)
+            self.valid.append(time.time())
             head = built["executionPayload"]["blockHash"]
             safe = self.blocks[-1][0] if self.blocks else ZERO
-            client.choose(head, safe=safe, finalized=self.blocks[-5][0] if i >= 5 else ZERO)
+            # To check a final block that is named, the client looks into the database, and so the state after the block gets there first.
+            client.choose(head, safe=safe, finalized=self.blocks[-5][0] if i >= 5 and dice.random() < 0.4 else ZERO)
             told = time.time()
             if i == 0:
                 raw = bytes.fromhex(built["executionPayload"]["transactions"][0][2:])
@@ -206,7 +228,7 @@ class Chain:
         """Goes back from block `i`, on another branch, and back to block `i`."""
         back = dice.randrange(1, 4)
         start, many = i - back, dice.randrange(1, back + 2)
-        head, finalized = self.blocks[start][0], self.blocks[i - 5][0]
+        head, finalized = self.blocks[start][0], self.blocks[i - 5][0] if dice.random() < 0.4 else ZERO
         client.choose(head, finalized=finalized)
         self.choices.append((head, time.time(), False))
         assert state_of(client) == self.blocks[start][2], "going back leads to another state"
@@ -222,6 +244,7 @@ class Chain:
                 client.public("eth_sendRawTransaction", transaction(nonce, bytes.fromhex(self.contract[2:]), 0, data, 10_000_000, times=self.times[nonce]))
                 nonce += 1
             built = client.build(head, time_of - 12 * back + 12 * k + 13)
+            self.valid.append(time.time())
             head = built["executionPayload"]["blockHash"]
             client.choose(head, finalized=finalized)
             self.choices.append((head, time.time(), True))
@@ -314,10 +337,9 @@ class Chain:
             if body and (body["transactions"], body["blockAccessList"]) != (sent["transactions"], sent.get("blockAccessList")):
                 return "WRONG: another body or list of accesses of block %d" % (k + 1), first
         client.kill()
-        args = [client.program, "--genesis", GENESIS, "--folder", client.folder + "/data", "--jwt-secret", client.folder + "/jwt.hex", "--test-history", HISTORY]
-        out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if out.returncode:
-            return "goes on, but a look at everything finds a fault: " + re.sub(r"/\S+|\d+", "#", out.stdout.strip())[-110:], first
+        fault = look_at_all(client.program, client.folder)
+        if fault:
+            return "goes on, but a look at everything finds a fault: " + fault, first
         return "an error for an older block" if errors else "all right", first
 
     def number(self, choice):
@@ -507,7 +529,7 @@ class Disk:
 
 
 def calls_in(path):
-    """The calls of a file of strace in the order of their ends, each with the time and the name, and before that its begin"""
+    """The calls of a file of strace in the order of their ends, each with the time of its end and the name, and before that its begin"""
     begun = {}
     for line in open(path):
         m = re.match(r"(\d+) +([\d.]+) (.*)\n", line)
@@ -528,6 +550,8 @@ def calls_in(path):
                 continue
         else:
             yield now, "begin", pid, None
+            took = re.search(r" <([\d.]+)>$", text)
+            now += float(took[1]) if took else 0
         call = re.match(r"(\w+)\((.*)\) += (-?\d+)", text)
         if call and int(call[3]) >= 0:
             yield now, call[1], pid, (call[2], int(call[3]))
@@ -544,19 +568,19 @@ def tell(counts, wrong):
     return 1 if wrong else 0
 
 
-def watched(program, dice, top, forks=False):
+def watched(program, dice, top, forks=False, slow=False):
     """A chain of 64 blocks, with all calls that made its files, and the moment of the first start's end"""
     client = Quiet.__new__(Quiet)
     os.mkdir(top + "/first")
     client.program, client.folder, client.genesis, client.calls = program, top + "/first", GENESIS, top + "/calls0"
-    delays = dice.sample(DELAYS, len(DELAYS))
+    delays, writes = dice.sample(DELAYS, len(DELAYS)), dice.sample(WRITES, len(WRITES)) if slow else [0] * len(DELAYS)
     # Each start gets twelve blocks, and the one with the slowest disk gets 28, so that more would wait there than may.
     ends = list(itertools.accumulate(28 if it == max(DELAYS) else 12 for it in delays))[:-1]
 
     def start():
         # A table that becomes a file has the log synced before. So there are few of them where many blocks shall wait, and none with
         # the slowest disk.
-        client.delay = delays.pop(0)
+        client.delay, client.slow = delays.pop(0), writes.pop(0)
         client.tables = 20_000 if client.delay < 200_000 else 1_000_000 if client.delay < max(DELAYS) else 16_000_000
         client.start()
 
@@ -624,12 +648,15 @@ def in_turns(jobs, finish):
             finish(*it.result())
 
 
-def last_noted(folder):
-    """The block that the client's note of what was written last speaks of, or None"""
+def note_of(folder):
     try:
-        data = open(folder + "/data/state/last", "rb").read()
+        return last_noted(open(folder + "/data/state/last", "rb").read())
     except OSError:
         return None
+
+
+def last_noted(data):
+    """How far the client's note says that the database goes: the log and its last entry, or None"""
     best = None
     for at in (0, 512):
         words = [int.from_bytes(data[at + i : at + i + 8], "big") for i in range(0, 40, 8)]
@@ -638,7 +665,12 @@ def last_noted(folder):
             sum_of = (sum_of ^ b) * 0x100000001B3 % 2**64
         if len(data) >= at + 40 and sum_of == words[4] and (best is None or words[1:3] > best[1:3]):
             best = words
-    return best and best[3]
+    return best and tuple(best[:2])
+
+
+def says_so(folder):
+    """Whether the client says that something is lost"""
+    return re.search("lost|put aside|damaged", open(folder + "/said.txt").read()) is not None
 
 
 def chosen_before(chain, now):
@@ -648,12 +680,45 @@ def chosen_before(chain, now):
 MOST_LOST = 16
 
 
+def plain(it, many):
+    """What a log says after that many of its changes. Each of its sectors but the first begins with a byte of its own."""
+    data = it.with_changes(many)
+    return bytes(data[:512]) + b"".join(data[i + 1 : i + 512] for i in range(512, len(data), 512))
+
+
+def choices_in(file):
+    """The choices in the file `choices`, each with its number. What was there before stays until something is written over it, and then the
+    numbers don't follow one another."""
+    at, last = 0, None
+    while at + 56 <= len(file):
+        size, number = (int.from_bytes(file[at + i : at + i + 8], "big") for i in (0, 8))
+        if size > 4096 or at + 56 + size > len(file) or last is not None and number != last + 1:
+            return
+        yield number, bytes(file[at + 56 : at + 56 + size])
+        at, last = at + 56 + size, number
+
+
+def logs_of(disk):
+    """The logs of the client's database, the older one first"""
+    data = disk.get(disk.top + "/data")
+    folder = data and data.with_changes(len(data.later)).get("state")
+    names = folder.with_changes(len(folder.later)) if folder else {}
+    return [it for name, it in sorted(names.items()) if name.startswith("wal-")]
+
+
 class Safe:
     """Which choices can't be lost anymore: those that were in the log before a sync of it began that has ended, and the same for the files
-    in which blocks lie, and for the names of these"""
+    in which blocks lie, and for the names of these. A choice can be answered while it is only in the file `choices`, which nobody syncs. It
+    counts from when the log has it too."""
 
     def __init__(self, chain):
-        self.told, self.waiting, self.last = [it[1] for it in chain.choices], [], -1
+        self.told, self.waiting, self.last = [(bytes.fromhex(it[0][2:]) + chain.number(k).to_bytes(8, "big"), it[1]) for k, it in enumerate(chain.choices)], [], -1
+        # How long each one could be lost after its answer, in seconds, and how many were only in that file at first
+        self.times, self.aside, self.number = [], 0, 0
+        # How many changes each log had before the call that comes now
+        self.before = {}
+        # The last choice that the log had when the client noted how far it goes, for each of its notes
+        self.noted, self.changes = {}, None
 
     def look(self, disk, now):
         folder = disk.get(disk.top + "/data")
@@ -663,14 +728,50 @@ class Safe:
         if "history" in names:
             blocks = names["history"]
             logs |= {id(it): it for it in (blocks, *blocks.with_changes(len(blocks.later)).values())}
-        while self.told and self.told[0] < now:
-            self.told.pop(0)
-            self.waiting.append([(it, it.done + len(it.later)) for it in logs.values()])
+        own = [it for name, it in names.items() if name.startswith("wal-")]
+        while self.told and self.told[0][1] < now:
+            head, told = self.told.pop(0)
+            record = names["choices"].with_changes(len(names["choices"].later)) if "choices" in names else b""
+            # The choice begins with the head and its number, and the safe block follows.
+            choice = None
+            for number, batch in choices_in(record):
+                if number > self.number:
+                    self.number, at = number, batch.find(b"xh" + head)
+                    choice = batch[at + 2 : at + 82] if at >= 0 else None
+            self.waiting.append([[(it, it.done + self.needed(it)) for it in logs.values()], choice, told])
+            place = self.place(own, choice) if choice else (own, 0)
+            self.aside += place is None or place[1] > self.before.get(id(place[0]), 0)
+        for it in self.waiting:
+            place = self.place(own, it[1]) if it[1] else None
+            if place:
+                it[0].append(place)
+                it[1] = None
+        self.before = {id(it): it.done + len(it.later) for it in own}
+        note = names.get("last")
+        if note and self.changes != (id(note), note.done + len(note.later)):
+            self.changes = id(note), note.done + len(note.later)
+            in_log = self.last + len(list(itertools.takewhile(lambda it: not it[1], self.waiting)))
+            self.noted.setdefault(last_noted(note.with_changes(len(note.later))), in_log)
         # A file goes only when all of it is in others, and those are safe.
-        while self.waiting and all(id(it) not in logs or it.done >= many for it, many in self.waiting[0]):
-            self.waiting.pop(0)
+        while self.waiting and not self.waiting[0][1] and all(id(it) not in logs or it.done >= many for it, many in self.waiting[0][0]):
+            self.times.append(now - self.waiting.pop(0)[2])
             self.last += 1
         return self.last
+
+    @staticmethod
+    def needed(it):
+        """How many of the changes that aren't safe have to be. A file that has only gone may come back."""
+        return max((i + 1 for i, change in enumerate(it.later) if change[1] is not None), default=0) if it.is_folder else len(it.later)
+
+    @staticmethod
+    def place(logs, choice):
+        """In which log a choice is, and how many of its changes have to be safe for that"""
+
+        for it in logs:
+            if choice in plain(it, len(it.later)):
+                # A choice can be in two writes, one part in each.
+                return it, it.done + next(i for i in range(len(it.later) + 1) if choice in plain(it, i))
+        return None
 
 
 def branches(program, count, dice, top):
@@ -698,23 +799,23 @@ def cuts(program, count, dice, top, forks=False):
         moments[dice.randrange(early) if i % 4 == 0 else near if i % 4 == 1 else dice.choice(steps[dice.choice(sorted(steps))]) if i % 8 == 2 else dice.choice(risky) if i % 8 == 6 and risky else dice.randrange(total)] += 1
     counts, wrong, two, gone, number = collections.Counter(), 0, collections.Counter(), collections.Counter(), 0
     where, heads = collections.Counter(), collections.Counter()
+    noted = safe.noted
 
     def one(number, how, had, safe, is_holed):
-        noted = last_noted(top + "/cut%d" % number)
+        note = note_of(top + "/cut%d" % number)
         # The next choice may have been in the log already, although the client hadn't said so.
         what, first = chain.judge(program, top + "/cut%d" % number, 6, had + 1)
         if first is None:
             return number, how, what, 0, False
-        speaks = re.search("lost|put aside", open(top + "/cut%d/said.txt" % number).read()) is not None
+        speaks = says_so(top + "/cut%d" % number)
         if first < safe:
             what += ", but %d choices are gone that had been synced" % (safe - first)
         elif chain.new_ones(first, had) > MOST_LOST:
             what += ", but %d blocks are gone" % chain.new_ones(first, had)
         elif had > first and is_holed and not speaks:
             what += ", but blocks are gone behind a hole, and it says nothing"
-        elif noted is not None and noted > chain.number(first) + 1 and not speaks:
-            # The block after the head was chosen before the one after that was written.
-            what += ", but its note knows of block %d, and it says nothing" % noted
+        elif note is not None and noted[note] > first and not speaks:
+            what += ", but by its note the log had %d more choices, and it says nothing" % (noted[note] - first)
         elif what == "all right" and had > first:
             what += ", without the last blocks" + (", as it says" if speaks else "")
         heads["on another branch" if first >= 0 and chain.choices[first][0] in chain.aside else "on the first branch"] += 1
@@ -755,9 +856,80 @@ def cuts(program, count, dice, top, forks=False):
         print("%d blocks on other branches. Heads after a cut: %s" % (len(chain.aside), ", ".join("%s %d" % it for it in sorted(heads.items()))))
     print("%d files with blocks were packed, and %d went" % (disk.packed, disk.gone))
     print("at most %d blocks waited for a sync" % most + (", which is WRONG" if most > MOST_LOST else ""))
+    times = sorted(safe.times)
+    print("a choice could be lost for %.1f ms after its answer in the middle, and for %.0f at most. %d of %d were answered before the log had them" % (
+        1000 * times[len(times) // 2], 1000 * times[-1], safe.aside, len(chain.choices)))
     print("cuts with " + ", ".join("%s: %d" % it for it in sorted(two.items())))
     print("cuts while " + ", ".join("%s: %d" % it for it in sorted(where.items())))
     print("blocks that were gone: " + ", ".join("%s: %d" % it for it in sorted(gone.items())))
+    return tell(counts, wrong)
+
+
+# How the log says that a block comes next whose state isn't there, and that it is there now (`next_key` in pkg/store)
+COMES, CAME = b"\x01\x02\0\0\0\x20\0\0\0m\x04", b"\x02\x02\0\0\0\0\0\0\0m\x04"
+
+
+def kills(program, count, dice, top):
+    chain, calls, _ = watched(program, dice, top, True, True)
+    first, times = top + "/first", []
+    for _, _, now, _ in replay(calls, first):
+        times.append(now)
+    last = len(times) - 1
+    # The last call before each answer, and those of them after which the state of a block isn't in the log yet, or a choice isn't
+    before = lambda told: bisect.bisect_left(times, told) - 1
+    blocks = {before(told) for told in chain.valid}
+    choices = {before(told): bytes.fromhex(head[2:]) + chain.number(k).to_bytes(8, "big") for k, (head, told, _) in enumerate(chain.choices)}
+    no_state, no_choice = [], []
+    for disk, seen, _, _ in replay(calls, first):
+        if seen in blocks or seen in choices:
+            log = b"".join(plain(it, len(it.later)) for it in logs_of(disk))
+            if log.rfind(COMES) > log.rfind(CAME):
+                no_state.append(seen)
+            if seen in choices and b"xh" + choices[seen] not in log:
+                no_choice.append(seen)
+    moments, answers = collections.Counter(), sorted(blocks | set(choices))
+    for i in range(count):
+        near = dice.choice((no_state or answers) if i % 5 < 2 else (no_choice or answers) if i % 5 < 4 else answers)
+        moments[dice.randrange(last) if i % 10 == 9 else min(near + dice.randrange(1, 4), last) if i % 10 == 4 else near] += 1
+    counts, wrong, number = collections.Counter(), 0, 0
+
+    def one(number, had):
+        # First somebody looks at everything in a copy, before any block can cover up what is wrong.
+        look = top + "/look%d" % number
+        shutil.copytree(top + "/kill%d" % number, look)
+        fault = look_at_all(program, look)
+        shutil.rmtree(look)
+        what, first = chain.judge(program, top + "/kill%d" % number, 6, had + 1)
+        if fault:
+            what += ", but a look at everything finds a fault: " + fault
+        if first is not None and first < had:
+            what += ", but %d choices are gone" % (had - first)
+        elif says_so(top + "/kill%d" % number):
+            what += ", but it says that something is lost"
+        return number, what
+
+    def jobs():
+        nonlocal number
+        for disk, seen, _, _ in replay(calls, first):
+            for _ in range(moments[seen]):
+                disk.write(top + "/kill%d" % number, dice, "all")
+                # Nothing happens until the next call has its end.
+                yield one, number, chosen_before(chain, times[seen + 1] if seen < last else float("inf"))
+                number += 1
+
+    def finish(number, what):
+        nonlocal wrong
+        counts["kill", what] += 1
+        wrong += what != "all right"
+        if what != "all right" and wrong <= 10:
+            print("kill %d: %s" % (number, what), "| said:", open(top + "/kill%d/said.txt" % number).read()[:600], flush=True)
+        if what == "all right" or not os.environ.get("KEEP"):
+            shutil.rmtree(top + "/kill%d" % number)
+
+    in_turns(jobs(), finish)
+    print("%d calls, %d choices, %d of them of a block on another branch, %d kills" % (len(times), len(chain.choices), len(chain.aside), number))
+    print("%d times the state wasn't in the log at an answer, and %d kills were there. %d times the choice wasn't, and %d kills were there" % (
+        len(no_state), sum(moments[it] for it in set(no_state)), len(no_choice), sum(moments[it] for it in set(no_choice))))
     return tell(counts, wrong)
 
 
@@ -798,7 +970,7 @@ def logs(program, count, dice, top, forks=False):
         what, first = chain.judge(program, folder, 6, had + 1)
         said, now = open(folder + "/said.txt").read(), files_in(folder)
         lost = had - first if first is not None else 0
-        speaks = re.search(r"lost|put aside|damaged", said) is not None
+        speaks = says_so(folder)
         is_right, starts = False, not what.startswith("doesn't start")
         if which in ("newest", "newest gone"):
             is_right = what == "all right" and (lost <= 0 or speaks)
@@ -926,7 +1098,7 @@ def mixed(program, count, dice, top, forks=False):
 
 
 def main():
-    runs = {"cuts": cuts, "branches": branches, "logs": logs, "mixed": mixed}
+    runs = {"cuts": cuts, "branches": branches, "kills": kills, "logs": logs, "mixed": mixed}
     runs |= {name + "-branches": functools.partial(runs[name], forks=True) for name in ("logs", "mixed")}
     if len(sys.argv) not in (4, 5) or sys.argv[1] not in runs:
         sys.exit(__doc__.strip())
