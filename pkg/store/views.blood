@@ -21,6 +21,13 @@ pub struct View {
     pub block: Head
     /// What is different there, if the snapshot is of a later block
     priv older: Option<Older>
+    /// The snapshot for lookups that don't need the lock of the database
+    priv front: Option<kv.Front>
+}
+
+priv fn View.read(v: View, states: std.sync.Shared<std.sync.Mutex<Database>>, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } {
+    let .Some(f) = v.front else { return read_in(states, v.id, key)? }
+    read_front(f, key)?
 }
 
 /// The database for others, who can read in it with what is here, but can't write. Each has to release it with `let_go_of`.
@@ -44,7 +51,7 @@ fn read_any(states: std.sync.Shared<std.sync.Mutex<Database>>, key: [u8]) -> Opt
 pub fn state_at<T: ?Discard>(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256, run: |View| -> T fails E) -> T
     needs { std.sys.Fs } fails { E, Broken, NoState } {
     let v = open_view(states, hash)?
-    defer close_view(states, v.id)
+    defer close_view(states, move v)
     run(v)?
 }
 
@@ -54,14 +61,14 @@ pub fn open_view(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U
     let id = pin(states, hash) ?? pin_later(states, block)?
     errdefer unpin(states, id)
     let older = changes_after(states, id, block)?
-    View { id, block, older: move older }
+    View { id, block, older: move older, front: front_at(states, id) }
 }
 
-/// `id` is `View.pinned`.
-pub fn close_view(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64) needs { std.sys.Fs } { unpin(states, id) }
-
-/// The number of the snapshot that a view reads. Several views can have the same one, and each has to close it once.
-pub fn View.pinned(v: View) -> u64 { v.id }
+pub fn close_view(states: std.sync.Shared<std.sync.Mutex<Database>>, move v: View) needs { std.sys.Fs } {
+    let View { id, front, .. } = move v
+    if move front is .Some(f) { f.close() }
+    unpin(states, id)
+}
 
 priv fn head_in(header: [u8], hash: uint.U256) -> Head fails { Broken } {
     try {
@@ -115,14 +122,14 @@ priv fn changes_after(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64
 pub fn account_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256) -> Option<state.Record> needs { std.sys.Fs } fails { Broken } {
     let key = state.account_key(address)
     if v.older is .Some(o) { if o.accounts.get_cloned(key) is .Some(it) { return it } }
-    let bytes = read_in(states, v.id, account_key(key))? ?? return .None
+    let bytes = v.read(states, account_key(key))? ?? return .None
     try { .Some(state.read_record(bytes)?) } catch { evm.NotRlp { } => fail Broken { what: .Account } }
 }
 
 pub fn slot_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, address: uint.U256, key: uint.U256) -> uint.U256 needs { std.sys.Fs } fails { Broken } {
     let (own, place) = (state.account_key(address), state.slot_key(key))
     if v.older is .Some(o) { if o.slots.get_cloned((own, place)) is .Some(it) { return it } }
-    let bytes = read_in(states, v.id, slot_key(own, place))? ?? return uint.U256.ZERO
+    let bytes = v.read(states, slot_key(own, place))? ?? return uint.U256.ZERO
     try { state.read_value(bytes)? } catch { evm.NotRlp { } => fail Broken { what: .Slot } }
 }
 
@@ -154,7 +161,7 @@ pub fn give_from(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, mut
 pub fn node_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, owner: Option<uint.U256>, place: mpt.Place) -> Vec<u8>
     needs { std.sys.Fs } fails { Broken, NoState } {
     if v.older is .Some(_) { fail NoState { } }
-    read_in(states, v.id, node_key(owner, place))? ?? fail Broken { what: .Node }
+    v.read(states, node_key(owner, place))? ?? fail Broken { what: .Node }
 }
 
 /// The nodes in which the tries of an older state differ from those of the later one that is here: the trie of accounts, and the one of one
@@ -173,7 +180,7 @@ pub fn make_nodes(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, ad
         // An old record has the root of its slots, so only this account's slots themselves have to go back.
         let before: Option<state.Record> = .None
         if key == own && after is .Some(_) {
-            if read_in(states, v.id, account_key(key))? is .Some(bytes) { before = .Some(state.read_record(bytes) ?? fail Broken { what: .Account }) }
+            if v.read(states, account_key(key))? is .Some(bytes) { before = .Some(state.read_record(bytes) ?? fail Broken { what: .Account }) }
             older.slots.for_each_range(.Included((key, uint.U256.ZERO)), .Included((key, uint.U256.MAX))) { of, old =>
                 slots.push(state.SlotChange { key: of.1, before: uint.U256.ZERO, after: old })
             }
@@ -186,7 +193,7 @@ pub fn make_nodes(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, ad
     let root = try {
         back.apply(mut accounts, mut nodes) { owner, missing =>
             if evm.Curves.is_stopped() { fail NoState { } }
-            read_in(states, v.id, node_key(owner, missing.place))? ?? fail Broken { what: .Node }
+            v.read(states, node_key(owner, missing.place))? ?? fail Broken { what: .Node }
         }?
     } catch {
         mpt.BadNode { } => fail Broken { what: .Node }
@@ -209,7 +216,7 @@ pub fn node_among(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, ma
     needs { std.sys.Fs } fails { Broken } {
     let key = node_key(owner, place)
     if made.nodes.get_cloned(key) is .Some(bytes) { return bytes }
-    read_in(states, v.id, key)? ?? fail Broken { what: .Node }
+    v.read(states, key)? ?? fail Broken { what: .Node }
 }
 
 /// Whether this state has its own snapshot, and so its nodes
@@ -220,7 +227,7 @@ pub fn hashes_before(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View,
     let all: Vec<uint.U256> = []
     for i in 1..=most {
         if i > v.block.number { break }
-        let bytes = read_in(states, v.id, number_key(v.block.number - i))? ?? break
+        let bytes = v.read(states, number_key(v.block.number - i))? ?? break
         all.push(read_hash(bytes)?)
     }
     all
@@ -229,7 +236,7 @@ pub fn hashes_before(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View,
 /// The hash of the block with this number, if it leads to the one of this state or is that one
 pub fn hash_in(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, number: u64) -> Option<uint.U256> needs { std.sys.Fs } fails { Broken } {
     if number > v.block.number { return .None }
-    if read_in(states, v.id, number_key(number))? is .Some(bytes) { .Some(read_hash(bytes)?) } else { .None }
+    if v.read(states, number_key(number))? is .Some(bytes) { .Some(read_hash(bytes)?) } else { .None }
 }
 
 pub fn header_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } { read_any(states, header_key(hash))? }

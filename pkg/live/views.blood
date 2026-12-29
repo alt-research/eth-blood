@@ -46,18 +46,18 @@ priv struct Opened { all: Vec<Place>, next: u64 }
 /// A place that is free if it has no view
 priv struct Place { id: u64, view: Option<std.sync.Shared<store.View>> }
 
-priv fn Opened.put(mut o: Opened, move v: std.sync.Shared<store.View>) -> u64 {
+/// Gives its number, and what was in its place, which is nothing.
+priv fn Opened.put(mut o: Opened, move v: std.sync.Shared<store.View>) -> (u64, Option<std.sync.Shared<store.View>>) {
     let id = o.next
     o.next += 1
     for i in 0..o.all.len() {
         if o.all[i].view is .None {
             o.all[i].id = id
-            if std.mem.replace(mut o.all[i].view, .Some(move v)) is .Some(old) { std.sync.Shared.release(move old) }
-            return id
+            return (id, std.mem.replace(mut o.all[i].view, .Some(move v)))
         }
     }
     o.all.push(Place { id, view: .Some(move v) })
-    id
+    (id, .None)
 }
 
 priv fn Opened.take(mut o: Opened, id: u64) -> Option<std.sync.Shared<store.View>> {
@@ -80,41 +80,46 @@ pub layer OwnViews(states: std.sync.Shared<std.sync.Mutex<store.Database>>): Vie
     fn open(hash: uint.U256) -> Seen fails { store.Broken, store.NoState } {
         let v = store.open_view(states, hash)?
         let block = v.block
-        Seen { id: put_view(opened, std.sync.Shared.new(move v)), block }
+        Seen { id: put_view(states, opened, std.sync.Shared.new(move v)), block }
     }
     fn close(id: u64) {
         let found = std.sync.Shared.with_mutex(opened) { mut o => o.take(id) }
         if move found is .Some(v) { close_one(states, move v) }
     }
     fn account(id: u64, address: uint.U256) -> Option<state.Record> fails { store.Broken } {
-        in_view(opened, id) { v => try store.account_in(states, v, address) }?
+        in_view(states, opened, id) { v => try store.account_in(states, v, address) }?
     }
     fn slot(id: u64, address: uint.U256, key: uint.U256) -> uint.U256 fails { store.Broken } {
-        in_view(opened, id) { v => try store.slot_in(states, v, address, key) }?
+        in_view(states, opened, id) { v => try store.slot_in(states, v, address, key) }?
     }
     fn code(hash: uint.U256) -> Vec<u8> fails { store.Broken } { store.code_as_kept(states, hash)? }
     fn hashes(id: u64, most: u64) -> Vec<uint.U256> fails { store.Broken } {
-        in_view(opened, id) { v => try store.hashes_before(states, v, most) }?
+        in_view(states, opened, id) { v => try store.hashes_before(states, v, most) }?
     }
     fn node(id: u64, owner: Option<uint.U256>, place: mpt.Place) -> Vec<u8> fails { store.Broken, store.NoState } {
-        in_view(opened, id) { v => node_or_none(states, v, owner, place) }? ?? fail store.NoState { }
+        in_view(states, opened, id) { v => node_or_none(states, v, owner, place) }? ?? fail store.NoState { }
     }
 }
 
 /// Reads in an open state, without the lock.
-priv fn in_view<T: ?Discard>(opened: std.sync.Shared<std.sync.Mutex<Opened>>, id: u64, run: |store.View| -> Result<T, store.Broken>) -> T fails { store.Broken } {
+priv fn in_view<T: ?Discard>(
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, opened: std.sync.Shared<std.sync.Mutex<Opened>>, id: u64, run: |store.View| -> Result<T, store.Broken>,
+) -> T needs { std.sys.Fs } fails { store.Broken } {
     let found = std.sync.Shared.with_mutex(opened) { mut o => o.get(id) }
     let .Some(v) = move found else { fail store.Broken { what: .Head } }
-    defer std.sync.Shared.release(move v)
+    defer close_one(states, move v)
     match std.sync.Shared.with(v, run) {
         .Ok(it) => it
         .Err(why) => fail why
     }
 }
 
-priv fn put_view(opened: std.sync.Shared<std.sync.Mutex<Opened>>, move v: std.sync.Shared<store.View>) -> u64 {
-    defer std.sync.Shared.release(move v)
-    std.sync.Shared.with_mutex(opened) { mut o => o.put(std.sync.Shared.share(v)) }
+priv fn put_view(states: std.sync.Shared<std.sync.Mutex<store.Database>>, opened: std.sync.Shared<std.sync.Mutex<Opened>>, move v: std.sync.Shared<store.View>) -> u64
+    needs { std.sys.Fs } {
+    defer close_one(states, move v)
+    let (id, old) = std.sync.Shared.with_mutex(opened) { mut o => o.put(std.sync.Shared.share(v)) }
+    if move old is .Some(it) { close_one(states, move it) }
+    id
 }
 
 priv fn node_or_none(states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, owner: Option<uint.U256>, place: mpt.Place) -> Result<Option<Vec<u8>>, store.Broken>
@@ -132,7 +137,7 @@ priv fn close_all(states: std.sync.Shared<std.sync.Mutex<store.Database>>, move 
     }
 }
 
+/// Gives one share back. The last one closes the view, which may be somebody who still reads in it.
 priv fn close_one(states: std.sync.Shared<std.sync.Mutex<store.Database>>, move v: std.sync.Shared<store.View>) needs { std.sys.Fs } {
-    store.close_view(states, std.sync.Shared.with(v, { it => it.pinned() }))
-    std.sync.Shared.release(move v)
+    std.sync.Shared.release_with(move v) { move it => store.close_view(states, move it) }
 }
