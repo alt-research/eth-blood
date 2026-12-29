@@ -820,7 +820,7 @@ With hive at 28abc34d and tests@v21.0.3, on 28 and 29 December 2026:
 | `devp2p`: `snap/1` | 3 | 2 | 0 |
 | `devp2p`: `snap/2` | 4 | 0 | 0 |
 | `ethereum/engine` | 0 | 0 | 378: they begin with older forks |
-| `ethereum/rpc-compat` | 0 | 0 | all: its chain begins with older forks |
+| `ethereum/rpc-compat`, with [a chain that begins with Osaka](#json-rpc-with-a-chain-that-this-client-can-run) | 391 | 9 | 70: they ask about older forks |
 
 For `devp2p`, the numbers have each start of the client as a test, and a start whose tests didn't all pass isn't counted as one more failure.
 
@@ -844,6 +844,28 @@ The chains of these two simulators begin with older forks. So `chains.sh` puts n
 A comparison of the answers of both clients showed one fault that no test counts by itself, since `AccountRange` fails in any case. After an import of 600 blocks from a file, this client still gave others the state of the first block. It held that state until the import was over, with all that the blocks had written over since. Now a long import chooses its head every 128 blocks.
 
 The syncs showed another one. This client never got a block from Nethermind and Erigon, though the others did. Hive names the source only as a first node (`--bootnodes`), and this client waited for its answer over discovery v4, which neither of them gives. It can't ask a node over v5 of which it has no record. Now it also calls the first nodes that have a port for connections (`tools/discovery.py .. name`), and gets all blocks from both. It also gets the state from Nethermind then, which Geth doesn't here.
+
+### JSON-RPC, with a chain that this client can run
+
+```
+git clone https://github.com/ethereum/execution-apis
+tools/hive/rpc-tests.sh HIVE execution-apis      # needs Docker
+./hive --client eth-blood,go-ethereum --sim ethereum/rpc-compat
+```
+
+The tests of execution-apis are questions with the answers of Geth, about a chain that goes through all forks. `rpc-tests.sh` makes the chain and all answers anew, with the same tools and the version of Geth that execution-apis names (c76d4bb, at execution-apis 074c220). The chain has Osaka from the first block, BPO1 from block 15, BPO2 from block 30 and Amsterdam from block 45 to 60. Of the 470 tests, 400 can be made. The other 70 ask for a block before an older fork, or for a transaction that this chain doesn't have. They are in `HIVE/workspace/rpc/left-out.txt`, each with the reason.
+
+| | Passed | Failed |
+|---|---:|---:|
+| This client | 391 | 9 |
+| Geth as hive takes it (07542c4, nine days newer) | 341 | 59 |
+
+- The nine are all the tests of `testing_buildBlockV1` and `testing_commitBlockV1`, which this client doesn't have. They build blocks for tests and are not for users.
+- Geth's 59 are tests of `eth_simulateV1`. In the version of the answers, calls that name no gas share 50 million. In the newer image they get all of the block, 100 million here. The gas is part of the transaction, so its hash and that of the block differ too. That is a setting, and nobody is wrong. This client does what the answers have.
+- The simulator compares 348 answers in full, but not the texts of errors. For the other 52 (most of the traces, estimates and prices) it only looks whether the answer has the right form. [RPC.md](RPC.md#traces-access-lists-and-simulated-blocks) says how traces and estimates were compared with Geth's.
+- None of the answers that are compared in full has one of the places where Geth is [known to be wrong](RPC.md#traces-access-lists-and-simulated-blocks): a call with a later block's number that asks for `BLOCKHASH`, a precompile that was moved, or the rewards of `eth_feeHistory` since Amsterdam. If one had, this client would fail there.
+
+With hivechain's own first block, which has a difficulty, Geth answers calls on it by the rules of London, though the settings name Osaka. So this chain begins with a difficulty of 0, as all networks do that begin after the merge.
 
 The simulators don't know the names of this client's errors. So they only look whether a block is refused, and not why. `ethtest` compares the reasons.
 
