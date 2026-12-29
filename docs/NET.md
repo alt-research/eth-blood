@@ -69,7 +69,7 @@ With EIP-8070, transactions with blobs come without them, and `GetCells` asks fo
 - `eth/72` in the devp2p repository as of 11 December 2026, where the cells of an answer stand blob after blob,
 - and for two things that these texts leave open, their open pull requests. Column i is the bit `i % 8` of the byte `i / 8` ([devp2p#293](https://github.com/ethereum/devp2p/pull/293)). The announced size of such a transaction is the one without blobs ([devp2p#281](https://github.com/ethereum/devp2p/pull/281)). Geth 1.17.12 does both.
 
-Of the released clients, Geth 1.17.12 and ethrex 35 offer `eth/72`. Reth 2.12.1 has the code and offers only 71.
+Of the released clients, Geth 1.17.12, Nethermind 2.3.0 and ethrex 35 offer `eth/72`. This client was tried only with Geth. Reth 2.12.1 has the code and offers only 71.
 
 **What this node does.** It always takes whole blobs, and gives all that it has:
 
@@ -84,6 +84,15 @@ Of the released clients, Geth 1.17.12 and ethrex 35 offer `eth/72`. Reth 2.12.1 
 - *Take only some columns*, as the EIP means it. The pool, `engine_getBlobs` and the making of blocks would have to live with parts of blobs. So this node costs the network as much as before, and a node that counts could hold that against it.
 - Put a blob together from any 64 cells. So it takes nothing from nodes that have only some columns.
 - Look at nonce, fee and balance before it asks for the blobs. `eth/72` would make that possible.
+
+**Why not yet only a part** (looked at again on 29 December 2026). The rules are settled enough: EIP-8070 has not changed since 23 November, and Geth 1.17.12 and Nethermind 2.3.0 both follow it by default. They take all of a blob with a chance of 15 %, and otherwise only the columns that their consensus client keeps, once two nodes have offered the whole. Lighthouse names its columns in `forkchoiceUpdatedV4`. Two questions about the messages are still open in devp2p, 281 and 293 above, but Geth has answers for both. Against it speaks what it brings and costs here:
+
+- *It saves little.* A block has 14 blobs at the target, so all blobs of the network are about 150 KB in a second. A node that takes an eighth of 85 % of them saves about 110 KB in a second of what it receives.
+- *A node that makes blocks gains nothing.* The EIP wants it to take every blob whole.
+- *It reaches far into other parts.* The pool would hold transactions that no block of this node can have, and later ones of the same account would have to wait behind them. `engine_getBlobs` would have to tell apart what is whole and what isn't. When the consensus client keeps other columns, the pool has to ask for those too.
+- *It would add a way to be cheated*: somebody can offer a transaction whose blobs nobody has whole.
+
+Taking blobs from nodes that have only some columns would be of more use first, if few nodes nearby have whole ones. How often that happens, only a public network can show.
 
 ## In the client
 

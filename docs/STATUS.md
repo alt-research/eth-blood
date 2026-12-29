@@ -219,7 +219,7 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 ### Next
 
 1. A sync from a public network, which is prepared for Hoodi and needs a yes
-2. Only a part of the columns of blobs
+2. Only a part of the columns of blobs, once a public network has shown what it would bring. [Why not now](NET.md#blobs-in-cells-eth72)
 
 ### Not tested
 
