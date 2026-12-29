@@ -14,6 +14,10 @@ Blocks of Osaka, BPO1, BPO2 and Amsterdam. Those from before are "not checked". 
 | A folder of an older format | Is refused in words, and stays as it is. Nothing converts it, so the chain has to be synced or imported into a new folder. `tools/formats.py` tries it with two versions, in both directions |
 | The same with the whole client on Linux, by the calls that it made (`tools/torn-store.py`) | 1,200 power cuts, with syncs that take up to 3 s: 0 wrong, 931 lost nothing, 136 lost one block, 43 lost 2 to 4 and 90 lost 5 to 16. If its last blocks are gone, the client says which and in which file, unless the note of how far its log went is lost with them: 800 more cuts and 500 logs that were cut or removed, 0 wrong ([TESTS.md](TESTS.md#power-cuts-and-files-that-dont-belong-together)) |
 | Real kills | 1,400 with SIGKILL at random moments, in 14 stores of about 200 blocks that were synced beside their answers: sound after each, and nothing lost (`tools/crash.sh`). 800 more while whole files go in. Before that, 1,900 with a sync of each block |
+| A start on a large state | 0.12 s with 17.7 GB of which nothing is in the system's memory, instead of 3.3 s. A page of a filter or an index is compared with its checksum when a lookup first needs it. One changed bit anywhere in these pages is noticed there, and no answer is ever wrong (`vendor/kv/pages_tests.blood`): seven faults on purpose, in each of which some page wasn't compared, all fail that test |
+| Little memory | The client needs no more memory of its own for a larger state: 300 to 400 MB after 200 blocks on 17.7 GB. With a limit of 800 MB in all, blocks with 2,000 reads at random places take about twice as long as without one, and with 400 MB three times, right each time. **Whether 8 GB are enough for the main network isn't tested** ([DESIGN.md](DESIGN.md#what-grows-with-the-state)) |
+| `--examine on` | Goes through the state in order and needs little memory, also for a large state: 2.2 GB in 116 s with a limit of 300 MB. That is with one core, so 350 GB would take hours |
+| Power cuts while the chain changes its branch (`tools/torn-store.py branches`) | 2,700 cuts, 0 wrong. A client that never syncs its log fails 31 of 300 |
 | A database with something wrong in it | `Broken`, never an invalid block and never a built block with a wrong root. Tried with single wrong entries in the tables of accounts, slots and nodes |
 | Import of blocks | All official tests of blocks for Osaka, BPO1 and BPO2 (tests@v21.0.3) on a database in memory: 17,867 passed, 0 failed, 0 skipped. After each test the whole database was compared with tries made anew, and the head went back to the first block and on again |
 | Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes. In 9 tests with a block of the largest size a transaction is left out, since the builder keeps a few bytes free |
@@ -170,7 +174,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 ### Next
 
 1. The rest of hive: all of `eels/consume-rlp`, and `devp2p` with a chain that begins with Osaka
-2. Power cuts and files from different moments with branches too. `tools/torn-store.py` does it with a chain without any
+2. Files from different moments of a chain with branches. `tools/torn-store.py` has cuts for such a chain, but its other two ways only know a line
 
 ### Not tested
 
@@ -181,7 +185,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 ### Known faults
 
 - No answer waits for the disk anymore, unless 16 blocks wait for it already. With 250 blocks that each fill 2,200 new slots, one every 50 ms (`tools/slow-disk.py`), `newPayload` took 61.8, 59.3 and 60.3 ms at the median in three turns with the version before, which took 65.9, 66.6 and 64.2, and `forkchoiceUpdated` 1.0, 0.8 and 0.9 instead of 3.2, 3.2 and 3.0. If each sync takes 200 ms, blocks that change little had their answers after 1.3 and 0.8 ms instead of 204 and 203. The longest `newPayload` took 112, 77 and 97 ms against 92, 149 and 75. Those blocks have a core all the time and wait for nothing: that server is up to 40 % slower at some times than at others, for both versions
-- A program from before 29 December 2026 can't open a store that a newer one has written, and only says `Error.Corrupt`. The other way works. From then on the folder has the number of its format, and a program that doesn't know it says so in words and changes nothing. The fourth format has blocks, receipts and changes in files beside the database. A folder of an older format isn't brought to it: the client says so and changes nothing, and the chain has to be synced or built anew
+- A program from before 29 December 2026 can't open a store that a newer one has written, and only says `Error.Corrupt`. The other way works. From then on the folder has the number of its format, and a program that doesn't know it says so in words and changes nothing. The fourth format has blocks, receipts and changes in files beside the database, and the fifth a checksum for each page of a table's filter and index. A folder of an older format isn't brought to it: the client says so and changes nothing, and the chain has to be synced or built anew
 - With more files, a flush has the lock a little longer: 0.04 ms with 36 files, 0.37 ms with 969. A state of the main network has about 5,500
 - `state_root` leaves out accounts of a first state that have no nonce, balance and code. The specs keep them until a transaction touches them. It can't happen on a real network ([TESTS.md](TESTS.md#accounts-with-nothing-in-them))
 

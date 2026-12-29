@@ -296,7 +296,7 @@ A block is one batch: accounts, slots, codes, nodes, its header, where the rest 
 
 The file `FORMAT` beside the database has the number of the format. `pkg/store/format.blood` reads it before anything else, and writes it into a new folder before the database is there. A folder with a higher number, or one below the oldest that the program knows, doesn't open: the client says which version it needs, and changes nothing. A folder without the file is from before there was a number. Whoever makes a change that an older program can't read raises `FORMAT`, and also `OLDEST_FORMAT` if the new program can't go on with older folders.
 
-**Format 4 opens no older folder, and doesn't convert one.** The client refuses it in words, also with `--examine on`, and leaves every file as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder ([TESTS.md](TESTS.md#folders-of-another-version)).
+**Format 5 opens no older folder, and doesn't convert one.** The client refuses it in words, also with `--examine on`, and leaves every file as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder ([TESTS.md](TESTS.md#folders-of-another-version)).
 
 ### What is on the disk when
 
@@ -384,20 +384,25 @@ All files of the database are mapped into memory: the old ones when it opens, an
 
 - If the disk can't read a page of the index, the system ends the client (SIGBUS) instead of giving it an error to report. No wrong answer comes of it. A file that is shorter than it should be is found when the store opens, which a test shows, and a file never changes afterwards.
 - Each file stays open and is mapped at least twice, once for lookups and once for ranges and merges. Most systems allow a program 1,024 open files unless it asks for more. So the client asks for as many as it may have, as programs in Go do, and if that isn't enough for its state it doesn't start and says how many it needs. Linux allows 65,530 maps by default, enough for a state of about 1.5 TB.
-- The index of all files is in memory, 16 bytes for each block of a table. It grows with the state: about 1.4 GB for one of 350 GB.
 - With every change of the list of files, the list is written anew, about 200 bytes for each file. That takes longer with more files, but not with the lock.
 
 ### What grows with the state
 
 A lookup, a block and a merge step grow with the logarithm of the state at most. These grow with the state itself:
 
-- **The time of a start.** `kv` compares the checksums of each table's filter and index when it opens the table, and it opens all of them, one after the other. That is about 3.5 % of the state: 628 MB of 17.7 GB. So a start on a state that the system has nothing of in memory takes 0.17 s with 0.6 GB, 0.4 s with 2.3 GB and 3.5 s with 17.7 GB, on a disk of a cloud with 180 MB a second, and 0.8 s if those 17.7 GB were open before ([TESTS.md](TESTS.md#a-start-on-a-large-state)). A state of 350 GB would need 12 GB, which is more than a minute on that disk. Nobody has tried that.
-- **The index and the filters in memory**, which the system can drop and read again since they are mapped. 103 MB of the client's own memory were taken after a start with 17.7 GB, and less than 30 MB with 2.3 GB.
+- **The filters and the indexes**, about 3.5 % of the state: 628 MB of 17.7 GB, and by that 12 GB of 350 GB. They are mapped, so the system decides which pages of them stay in memory, and can drop and read them again. The client keeps none of it in memory of its own.
+- **The time of a start**, but only by the last page of each table, which the client asks for all at once. On 17.7 GB in 293 tables that is 7 MB, and the client answers after 0.12 s with nothing in the system's memory. A state of 350 GB would have about 5,500 tables ([TESTS.md](TESTS.md#a-start-on-a-large-state)).
 - **The list of files**, 200 bytes for each, written anew with each change, and two maps and an open file for each table.
 
-Before the database opens, the client asks the system for just these parts of all tables (`store.ask_for_ends`), so that the disk gives them in one go: first the last page of each table, and from what is in there exactly the filter and the index. On 2.3 GB that takes a fifth off a start, and on 17.7 GB only 2 %, since the disk is at its limit there anyway.
+**Each page of a filter and an index has a checksum of its own.** A table ends with a list of them, 8 bytes for each 4 KB of the file, and the footer has the checksum of the list. So a start compares only the footers and the lists, and a lookup compares the pages that it reads, if nobody has done so since the start (`vendor/kv/sst/pages.blood`, `LookTable.compare`). A page that isn't as it was written fails the lookup with `Corrupt`, before anybody believes a word of it: a filter with a wrong bit would say that an account isn't there. Scans, merges and `--examine on` compare what they read in the same way. Before that, the footer had one checksum over all of a table's filter and index, so a start had to read all of them, 3.5 s with 17.7 GB, and more than a minute with 350 GB.
 
-The way out is to compare a table's filter and index when something first needs them, as Pebble does, or right after the start beside everything else. That isn't done.
+What this doesn't see: a page is compared once in the life of a process. If the system drops it and reads it again, nobody compares it a second time. The blocks with the values are compared with each read from the file.
+
+**The search in an index begins with a guess.** Nearly all keys begin with a hash, so where a key lies between the first and the last one of its table says within a page or two where its row is. From there the search goes away in longer and longer steps, and then in halves. So a lookup in a table that nobody has touched yet reads two or three pages of the index and not one for each halving, and nothing of an index has to be in the program's memory. For a state of 350 GB that would have been 1.4 GB. It saved no time that could be measured.
+
+**What that means for 8 or 16 GB of memory.** Of its own the client needs no more for a larger state: 300 to 400 MB after 200 blocks, whatever the size. The rest of the machine's memory holds pages of its files, and there the size counts. With 350 GB, the filters and indexes have 12 GB. So they fit into 16 GB, but hardly anything beside them does, and in 8 GB they don't. A lookup whose pages aren't there needs up to three reads instead of one: the filter, the index, the block. It stays right, only slower.
+
+The nearest that was measured is the state of 17.7 GB with a limit of 800 MB, where 0.5 GB are left for the files, 2.8 % of the state. That is as much as a machine with about 11 GB has for one of 350 GB. Once the first 50 were done, blocks with 2,000 reads and 1,000 changes at random places took 360 to 550 ms at the median, and 210 to 290 ms without a limit. With 400 MB, which is what one with 3 GB would have, they took 570 to 840 ms ([TESTS.md](TESTS.md#a-start-on-a-large-state)). No block of the main network is like that: its transactions use the same accounts and contracts again and again, and a block there takes 12 seconds to come. So 16 GB should be enough also beside a consensus client, which needs some of them for itself, and 8 GB for this client alone. But that isn't measured, and it needs a sync of the main network to say more. If it isn't enough, the lowest level could go without a filter, since most of what is asked for is there, or have larger blocks and by that a smaller index. Of 627 MB for 17.7 GB, 265 are filters, 130 the rows of the index and 232 the first keys of all blocks. If these keys only had as many bytes as it takes to tell two blocks apart, that would save 90 MB, and needs no new format.
 
 ### Beside other clients' databases
 
@@ -410,9 +415,9 @@ These are the choices in their code, not a comparison of speed. Pebble is what G
 | When a write is on the disk | After the answer, 16 blocks or 64 MB later at most | Not asked for (`NoSync`). Geth writes its own journal and freezer beside it | With each transaction (`Durable`), or up to a minute later if somebody chooses `SafeNoSync` | At each saved state |
 | Merges | One at a time, beside the blocks | As many as there are cores | None. Free pages are used again, and the file never gets smaller by itself | A copy without what nobody needs |
 | Filters | All levels | 10 bits for each key, none in the last level | None | For keys that aren't there |
-| A start reads | The filters and indexes of all tables | The size of each file. A table is opened when it is first needed | The first pages | The logs since the last base, about 256 MB at most |
+| A start reads | The last 16 KB of each table. Filters and indexes are read when a lookup first needs them | The size of each file. A table is opened when it is first needed | The first pages | The logs since the last base, about 256 MB at most |
 
-What follows from it: a read costs as much as in the others or less, and a key that isn't there costs no read, which Pebble has to pay for in its last level. Merges are slower than Pebble's when much is written at once, as in a sync, since only one runs. A start is slower than all others' on a large state.
+What follows from it: a read costs as much as in the others or less, and a key that isn't there costs no read, which Pebble has to pay for in its last level. Merges are slower than Pebble's when much is written at once, as in a sync, since only one runs. A start is as fast as theirs, since it doesn't read what it doesn't need yet.
 
 A node from the database isn't compared with its hash when a block is written, since a wrong one leads to a wrong root anyway. Only if the root is wrong, everything is done once more with all nodes compared. If the database is at fault, the error is `Broken` and not an invalid block. For a block that is being built nobody knows the right root, so there the nodes are always compared.
 

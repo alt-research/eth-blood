@@ -227,7 +227,7 @@ def main():
     kills = set(dice.sample(range(first, first + len(wanted)), min(a.kills, len(wanted))))
     new, chosen, whole, starts, peak = [], [], [[], [], []], [], 0
     since, disk, begin = client.use(), begun_with, time.time()
-    i = 0
+    i, sent, foreign = 0, 0, []
     while i < len(wanted) and not wrong:
         body, root = payload(*wanted[i])
         number = first + i
@@ -235,6 +235,7 @@ def main():
             kills.discard(number)
             # At any time while the block runs, or while it is chosen, or during the housekeeping after that
             threading.Timer(dice.random() * 0.4, client.process.send_signal, [signal.SIGKILL]).start()
+            sent += 1
         try:
             t = time.time()
             status = client.engine("engine_newPayloadV5" if "blockAccessList" in body else "engine_newPayloadV4", body, [], root, [])
@@ -261,6 +262,9 @@ def main():
             if code != -signal.SIGKILL:
                 wrong.append("the client ended by itself with %s at block %d: %s" % (code, number, client.said[-3:]))
                 break
+            if len(starts) >= sent:
+                foreign.append(number)  # This tool didn't do it. The system does, if there is a limit of memory.
+                sent += 1
             client = Client(client.program, a.folder, client.more, client.genesis)
             starts.append(client.started)
             at = int(client.public("eth_blockNumber"), 16)
@@ -339,6 +343,8 @@ def main():
     print("  readers: %s" % spread(whole[2]))
     ready = ", then ready in %.2f to %.2f s" % (min(starts), max(starts)) if starts else ""
     print("  %d kills%s. Memory at most %.0f MB. The disk has %.0f MB more, and %.0f MB of blocks. The client ended with %s" % (len(starts), ready, peak, on_disk(a.folder)[0] - begun_with[0], on_disk(a.folder)[2], code))
+    if foreign:
+        wrong.append("something else killed the client at blocks %s. Has it too little memory?" % foreign)
     for it in wrong:
         print("WRONG: " + it)
     sys.exit(bool(wrong))
