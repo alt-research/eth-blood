@@ -176,7 +176,7 @@ These differ between the clients, and the specification allows both. They are co
 - A block whose parent is missing: this client says SYNCING and forgets the block. eth-rattle keeps it and runs it once the parent comes, so later it may know a block that this client doesn't.
 - The child of an invalid block: INVALID, or SYNCING if the client doesn't remember the parent. This client remembers the last 256 invalid blocks, and none after a start.
 - A state that isn't kept any more: the error for exactly that is fine, a wrong value or another error isn't.
-- An access list whose parts are right and whose order is wrong: this client names the last valid block, eth-rattle none.
+- An access list whose parts are right and whose order is wrong: this client and Geth name the last valid block, eth-rattle none.
 
 ### Results
 

@@ -151,7 +151,7 @@ There were two measurements, an hour apart, and in each the programs took turns.
 | Encoding and writing the changes | 9 | 39 |
 | All | 54 | 120 |
 
-- **Transfers from one sender became slower** with the change that runs transactions ahead and makes the tries on several cores: 51 to 60 ms instead of 27 to 29 (three times five rounds of each program, in turns). A transfer runs in a few microseconds, so there is little to win for another core. Blocks with contracts aren't in this table.
+- **Transfers that run ahead made the check slower**, 51 to 60 ms instead of 27 to 29 for one sender, since a transfer runs in a few microseconds. Core has changed that since: what only moves ether doesn't run ahead any more, and both blocks are quicker than before, 27.6 and 74.0 ms ([DESIGN.md](DESIGN.md#which-transactions-run-ahead-and-who-runs-them)). The tables above are from before that change.
 - **An address is hashed about six times** in a block with many senders: when the account is read, for what has changed, and for each row that is written. That is a sixth of the 313 million instructions of the thread that takes the block in.
 
 In what is left of a choice, a third is the store that takes the rows of the list of transactions, and a quarter is the pool, which forgets what the block has.
