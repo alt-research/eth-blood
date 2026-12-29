@@ -563,8 +563,8 @@ priv fn run_turn(
         let start = std.perf.now_ns()
         let mine = std.sync.Shared.share(ends)
         let most = if shake % 4 == 1 { stop_at(shake, i, count) } else { std.u64.MAX }
+        let asked = Asked { }
         let left = provide { Until(move mine, at, most) } { {
-            let asked = Asked { }
             let has_come = false
             run_ahead(mut m, mut shelf, mut env, tx, parts, at, key, shake, mut asked, look) { asked =>
                 // Until the block is here, more may change.
@@ -588,7 +588,8 @@ priv fn run_turn(
             it.ran.push(Ran.new(move own))
             it.turn = .Done
         }
-        it.times = count + 1
+        // It would load as much again.
+        it.times = if asked.has_much_code() { MOST_REFUSALS } else { count + 1 }
         s.seen[i].store(now, .SeqCst)
         true
     }
@@ -596,11 +597,20 @@ priv fn run_turn(
     done ?? false
 }
 
-/// What somebody has guessed for a transaction that runs ahead, or that there was nothing to guess
+/// What somebody has guessed for a transaction that runs ahead, or that there was nothing to guess, and how many bytes of codes it needed
+/// that its task didn't have yet
 struct Asked {
     accounts: Vec<(uint.U256, Option<evm.AccountLeft>)> = []
     slots: Vec<(SlotName, Option<uint.U256>)> = []
+    code: u64 = 0
 }
+
+/// A transaction that needs more codes than this doesn't run ahead: 85 of the longest ones. The block has each code once for all of its
+/// transactions, but each task has to load it for itself. If all transactions of a block ask for the sizes of the same 600 long codes, the
+/// block needs a tenth of the time of its helpers for each, and to wait for them took it three times as long.
+const MOST_CODE: u64 = 0x20_0000
+
+fn Asked.has_much_code(a: Asked) -> bool { a.code > MOST_CODE }
 
 /// Whether the guesses for a transaction are still the same. If only what was added to a balance is another one, that may not matter.
 @derive(Copy, Eq)
@@ -637,7 +647,7 @@ fn run_ahead(
 ) -> Option<evm.Left> needs { evm.Curves } {
     let done = m.run_apart(mut env, tx, key) { mut w, mut codes, want =>
         // Without an answer the run ends, and gives nothing.
-        if evm.Curves.is_stopped() || !goes_on(asked) { return }
+        if evm.Curves.is_stopped() || !goes_on(asked) || asked.has_much_code() { return }
         put_guess(mut w, mut codes, mut shelf, want, parts, at, shake, mut asked, look)
     }
     let .Some(left) = move done else { return .None }
@@ -720,7 +730,12 @@ priv fn put_guess(
             asked.slots.push((SlotName { address, key }, guess))
             if guess is .Some(value) { w.guess_slot(address, key, value) } else { put(mut w, mut codes, want, find(parts, want, look)) }
         }
-        .Code { hash, .. } => put(mut w, mut codes, want, shelf.take(hash) ?? look(want))
+        .Code { hash, .. } => {
+            if shelf.take(hash) is .Some(own) { put(mut w, mut codes, want, move own); return }
+            let found = look(want)
+            if found is .Code { code, .. } { asked.code += code.len }
+            put(mut w, mut codes, want, move found)
+        }
     }
 }
 
