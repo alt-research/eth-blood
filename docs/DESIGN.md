@@ -168,7 +168,7 @@ What is different from a run with the guesses of the others:
 
 - It begins at once, also after others of the same sender, and tells nobody what it has written. It doesn't run again either: the list doesn't change.
 - **Once the block has come to a transaction, its run goes by what the block has** (`Asked.is_here`). It compares what it has read so far, and ends if something is wrong. What it reads from then on comes from the block and no longer from the list.
-- **The first lie that shows ends it** (`Signals.was_misled`): when the block can't take a run that went by the list, or when it has asked for more than 64 accounts or slots that the list doesn't name. From then on nobody reads ahead by the list, and everything runs by the guesses of the others, as in Osaka.
+- **The first lie that shows ends it** (`Signals.was_misled`): when the block can't take a run that went by the list to its end, or when it has asked for more than 64 accounts or slots that the list doesn't name. From then on nobody reads ahead by the list, and everything runs by the guesses of the others, as in Osaka.
 - Some lies show before a run even begins. An account without a nonce and without a code can't have slots, so if the list says otherwise, nobody runs with that. A code that the block itself sets isn't guessed, with a list or without one.
 
 All limits [below](#what-a-hostile-block-can-do) hold for these runs too, since a list may be right and the block hostile nevertheless, or the list a lie.
