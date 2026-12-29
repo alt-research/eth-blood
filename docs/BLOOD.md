@@ -106,6 +106,22 @@ Version 0.0.25. Each of these is something that the compiler has said.
   500,000 looks by each of 1, 4 and 12 tasks took 128, 523 and 856 ns each with the first and 81, 296 and 440 with the second. `std.mem.size_of<T>()` says how large a struct is. The client's database had 1,616 bytes there. Now it has about 200, which, with the next point and more maps for each file, brought a full block from 105 to 88 ms.
 - **A lock sends waiting tasks to sleep almost at once.** They look 40 times, and not at all if another one sleeps already. To sleep and be woken up takes longer than most looks. If a lock is held for less than a microsecond, ask some hundred times first with `is_locked` and `try_with`, as `soon` does in `pkg/store/disk.blood`.
 - **Tasks can't share a map of a file.** `std.ReadMap` and `std.SharedReadMap` are declared `linear`, so each map needs a lock. For a file that all read, map it several times.
+- **`std.hash.wyhash` has collisions that anybody can write down, whatever the seed is.** It multiplies word by word, and a word of 8 bytes that equals its public constant makes the state 0, so everything before it is forgotten. With this, 100 keys have one hash:
+
+  ```
+  test "one hash for all" {
+      let same: Vec<u64> = []
+      for i in 0..100u64 {
+          let key: Vec<u8> = Vec.filled(16u64, i.to_u8())
+          for j in 0..8u64 { key[8 + j] = (0xe703_7ed1_a0b4_28db >> 8 * j & 255).to_u8() }
+          same.push(std.hash.wyhash(key, 7))
+          assert same[i] == same[0]
+      }
+  }
+  ```
+
+  A secret seed doesn't help, and neither does mixing the finished hash with a secret. `std.crypto.SipKey.hash13` is the one for keys that others choose. `kv` uses `wyhash` for the filters of its files ([what that costs](DESIGN.md#keys-that-others-choose)).
+- **`std.Map` and `std.Set` have no seed either**, as their description says: the hash is multiplied by a public number. 40,000 keys that somebody chose take 1.3 s to put in, and any others 1 ms. For keys that others choose there is `std.SecureMap`.
 - **`std.SecureMap` gives a place only to text and bytes.** `with_value_mut` changes a value at its place, but only `index_of_str_opt` and `index_of_slice_opt` find one. With another type of key, a value has to be taken out and put back, or the map holds places in a list of one's own, as in `pkg/live/pool.blood`.
 - **`match` can't bind a part of an enum so that it can change.** `match turn { .Done { left, times, seen } => { seen = now } }` changes a copy or is refused. Put what changes into a struct beside the enum.
 - **glibc keeps gigabytes.** The runtime sets glibc's threshold for `mmap` to 32 MiB once, so every buffer below that lives in the heap of a thread, which keeps it. With 151 threads and answers of 2 to 30 MB, the client held 5.3 GB, and 1.7 GB with `MALLOC_ARENA_MAX=4`. `std.mem.trim_heap` would have to be called again and again. `pkg/heap` sets the limits with three lines of C instead, after the runtime has made its own settings.

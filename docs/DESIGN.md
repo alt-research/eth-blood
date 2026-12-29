@@ -303,7 +303,36 @@ A block is one batch: accounts, slots, codes, nodes, its header, where the rest 
 
 The file `FORMAT` beside the database has the number of the format. `pkg/store/format.blood` reads it before anything else, and writes it into a new folder before the database is there. A folder with a higher number, or one below the oldest that the program knows, doesn't open: the client says which version it needs, and changes nothing. A folder without the file is from before there was a number. Whoever makes a change that an older program can't read raises `FORMAT`, and also `OLDEST_FORMAT` if the new program can't go on with older folders.
 
-**Format 6 opens no older folder, and doesn't convert one.** The client refuses it in words, also with `--examine on`, and leaves every file as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder. [TESTS.md](TESTS.md#how-long-a-new-folder-takes) says how long that takes.
+**Format 7 goes on with a folder of format 6,** and with none that is older. The first start writes 7 into `FORMAT`, also one with `--examine on`, and from then on the older version refuses the folder: whoever may want to go back makes a copy before. The files stay as they are until a merge writes them anew, and only then their filters have a secret ([why](#keys-that-others-choose)). `bigstate renew FOLDER GENESIS` does that with all files at once while the client is stopped. It needs as much room again as the files have.
+
+A folder from before format 6 is refused in words, also with `--examine on`, and every file stays as it is. So the older version still goes on with that folder. To use the new one, sync or import the chain into another folder. [TESTS.md](TESTS.md#how-long-a-new-folder-takes) says how long that takes.
+
+### Keys that others choose
+
+Anybody can make a contract and write slots with the numbers that he likes, or send names in a request. If a table finds a key by a hash that everybody knows, he may choose keys that all lie in one place, and then each lookup there goes through all of them. So each table whose keys others choose has a hash with a secret, SipHash-1-3, or an order instead of a hash. December 2026:
+
+| Table | Who chooses the keys | How a key is found | At worst |
+|---|---|---|---|
+| Index of the fronts (`vendor/kv/front.blood`) | Anybody: slots, and with work the addresses of accounts and the hashes of codes | SipHash, with the folder's secret | Even |
+| Filters of the files, since format 7 (`vendor/kv/sst/filter.blood`) | The same | SipHash. Each file has the secret of the folder that it was made in | A file is looked into for 1 of 100 keys that it doesn't have |
+| Filters of files from before format 7 | The same | `wyhash` with a number that everybody knows | Each file whose range has the key is looked into: see below |
+| Tables in memory of the database (`memtable.blood`) | The same | One of four parts by `wyhash`, and in there a list in order | All keys in one part: a few steps more |
+| What a flush or a merge puts together by account (`groups.blood`) | Addresses, only with 2^64 tries for the trick of `wyhash` | `wyhash`, with another number after 128 steps for one key | Made anew once for each such number |
+| Accounts and slots of a block (`vendor/evm/world.blood`), and all that is guessed or read ahead (`pkg/chain`) | Anybody | SipHash, a secret of the process | Even. For the 64 locks of the guesses a fixed product chooses, so many tasks can be led to one lock |
+| Codes that are ready (`pkg/store/look.blood`), codes and nodes of a witness (`pkg/chain/witness.blood`) | Anybody | SipHash, the folder's secret, or one of the process | Even |
+| Waiting transactions, senders, blobs (`pkg/live`, `pkg/senders`) | Anybody | SipHash, a secret of the process | Even |
+| Nodes, calls, sessions, announced transactions (`pkg/net`, `pkg/peers`, `pkg/seek`, `vendor/discv5`) | Anybody | SipHash, a secret of the process | Even |
+| Codes that a sync asks for (`pkg/snap/look.blood`) | Anybody, and the node that answers | SipHash, a secret of the process | Even |
+| Answers that the public port keeps (`pkg/apart/memory.blood`) | Anybody | SipHash, a secret of the process | Even |
+| Names in a JSON object (`pkg/rpc`) | Anybody | One after the other, in the order that they came | 10,000 accounts or slots in one request: 0.16 to 0.18 s on a Mac |
+| Headers, hashes and tips of blocks (`pkg/live/notes.blood`, `pkg/rpc/desk.blood`) | Whoever makes blocks, by trying hashes | `std.Map`, without a secret | At most 12,288 and 50,000 blocks that are valid. Each hash costs a try, and each key a block |
+| Numbers of blocks, files, places and questions (`pkg/peers/desk.blood`, `pkg/seek`, `pkg/snap/heal.blood`, `pkg/rpc_server`, `vendor/kv`, `vendor/evm`) | Nobody else: the client counts them | `std.Map`, without a secret | - |
+
+`std.Map` and `std.Set` have no secret, and with chosen keys they are slow at once ([BLOOD.md](BLOOD.md)). The secret of the folder is in `state/secret`, 64 random bits from the first start. Those of the process are new with each start.
+
+**Why not `wyhash` with a secret.** It mixes 8 bytes at a time by multiplying them, and if they equal a constant that everybody can read, the product is 0, and with it everything before is forgotten, whatever the secret is. The number of a slot is 32 bytes that anybody chooses. So one can write down as many slots of a contract with one hash as one likes, without a single try. In the index of the fronts, a slot that isn't there took 788 µs among 120,000 of those before that had a secret, and 0.67 µs since then (a Mac, one task). `vendor/kv/front_tests.blood` has the test.
+
+**What the filters cost.** One such slot in each file is enough, and then its filter says of all others that they may be there. So for a slot that is in no file, one of each level is searched, and all of level 0. FILTERS
 
 ### What is on the disk when
 
@@ -325,6 +354,12 @@ After a loss of power any sector that wasn't synced can be missing, also one of 
 **A note says how far the log went.** A log that ends exactly between two batches looks whole. So does the older one of two if the newer one is missing. So after each batch the client writes 40 bytes to a file of its own, `last`: the log, its last entry, the last one that a sync covered, and the number of the block (`pkg/store/last.blood`). If the database has less than that at the next start, the client says which blocks are lost and in which log, and if a sync had covered some of it, that the disk may be damaged. The note only adds these words. It never decides what counts, nobody syncs it, and without it or with a damaged one all goes on as before. There are two places for it that take turns, so half a write leaves the one before. It costs 2.5 microseconds for each batch on a server.
 
 What this can't see: if a loss of power takes the last batches and their notes too, the client has an older head without a word about it.
+
+**SIGTERM ends the client within a second, and waits for nothing.** A kill loses nothing that had an answer, so there is nothing to do before the end. A client that first closed its files would wait for the disk, and with a disk that doesn't answer it would never end. So the signal's handler (`pkg/ending`) writes the line `ethblood: SIGTERM, so the client ends` to stderr and leaves with 0. If nobody reads stderr, that line can't be written, and then the system's clock ends the client after one second. What no sync has covered is in the hands of the system then, as after a kill: it is lost only if the power goes too. `tools/bad-disk.py` ends clients this way on disks that fail and on disks whose syncs never end ([TESTS.md](TESTS.md#a-disk-that-fails)).
+
+One thing no program can change. While Linux itself is inside a call to a disk that doesn't answer, it lets no process go, and that holds for SIGKILL as for SIGTERM. The process stays until the disk answers or its driver gives up. The files are safe then too, but the new start has to wait for that, since the old process still has the folder's lock. This is from what Linux says about itself: no test here has such a disk.
+
+**One task says that there is a fault, and does nothing else** (`live.tell_fault`). Before, the task that syncs did that too, and while it waited for a sync, it couldn't say what others had found.
 
 ### The state after a block comes after the answer
 
