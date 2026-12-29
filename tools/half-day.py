@@ -128,27 +128,30 @@ class Run(long_run.Run):
             time.sleep(8)
 
     def times(self):
-        """Median times of `newPayload` of the other client, minute by minute, with the time of each"""
-        out = []
-        with open(self.a.watch, errors="replace") as f:
-            for line in f:
-                it = re.match(r"(\d\d):(\d\d):\d\d head .*newPayload: \d+, (\d+) ms", line)
-                if it:
-                    out.append(int(it[3]))
-        return out
+        """Median times of `newPayload` of the other client, minute by minute"""
+        try:
+            with open(self.a.watch, errors="replace") as f:
+                return [int(it[1]) for it in (re.match(r"\d\d:\d\d:\d\d head .*newPayload: \d+, (\d+) ms", line) for line in f) if it]
+        except OSError:
+            return []
 
     def beside(self):
         """Stops this network if the other client on the machine suffers from it"""
         if not self.a.watch:
             return
         before = self.times()[-180:]
-        usual = statistics.median(before)
-        self.say("the other client's newPayload took %g ms in the %d minutes before" % (usual, len(before)))
+        usual = self.a.usual or statistics.median(before)
+        self.say("the other client's newPayload took %g ms before" % usual)
         begun = len(self.times())
         while not self.is_over:
             time.sleep(600)
-            since = self.times()[begun:]
-            if len(since) >= 30:
+            all = self.times()
+            # Shorter than before if somebody started that client and its log again
+            begun = begun if len(all) >= begun else 0
+            since = all[begun:]
+            if len(since) < 30:
+                self.say("    the other client's newPayload: only %d minutes are known, so nothing is checked" % len(since))
+            else:
                 now = statistics.median(since[-30:])
                 self.say("    the other client's newPayload: %g ms in the last 30 minutes, %g before, %g since the start" % (now, usual, statistics.median(since)))
                 if now > usual * 4 / 3 + 1:
@@ -333,6 +336,7 @@ def main():
     p.add_argument("--load", type=float, default=1)
     p.add_argument("--on")
     p.add_argument("--watch")
+    p.add_argument("--usual", type=float, metavar="MS", help="what `newPayload` of the other client took before, if this isn't the first run beside it")
     p.add_argument("--compare-last", type=int, default=1500)
     a = p.parse_args()
     run = Run(a)
