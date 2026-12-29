@@ -75,12 +75,12 @@ fn Work.release(move w: Work) needs { std.sys.Fs } {
     std.sync.Shared.release_mutex_with(move log) { move it => it.close() }
 }
 
-struct Disk { inside: std.sync.Shared<std.sync.Mutex<Database>>, late: std.sync.Shared<Late> }
+struct Disk { inside: std.sync.Shared<std.sync.Mutex<Database>>, late: std.sync.Shared<Late>, place: std.sync.Shared<Where> }
 
 /// The database behind this lock
 fn Disk.of(move states: std.sync.Shared<std.sync.Mutex<Database>>) -> Disk {
     let late = std.sync.Shared.with_mutex(states) { mut i => std.sync.Shared.share(i.late) }
-    Disk { inside: move states, late: move late }
+    Disk { inside: move states, late: move late, place: std.sync.Shared.new(Where.new()) }
 }
 
 /// The database with tables in memory of about so many bytes. It must not write any to a file by itself.
@@ -94,7 +94,7 @@ fn Disk.new(move db: kv.KvDb, room: u64, secret: Option<u64>, move archive: Arch
     place.push_linear(move db)
     let late = std.sync.Shared.new(Late.new())
     let own = std.sync.Shared.share(late)
-    Disk { late: move late, inside: std.sync.Shared.new_mutex(Database {
+    Disk { place: std.sync.Shared.new(Where.new()), late: move late, inside: std.sync.Shared.new_mutex(Database {
         db: move place, past: Vec.new_linear<Kept>(), next: 0, pins: [], held: .None, room, has_keeper: false, puts_off: false, ahead: Ahead { secret }, last: LastFile.none(),
         work: move work, late: move own, fault: .None,
     }) }
@@ -102,7 +102,8 @@ fn Disk.new(move db: kv.KvDb, room: u64, secret: Option<u64>, move archive: Arch
 
 /// Closes the database, or lets the last one do it who still has it.
 fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
-    let Disk { inside, late: mine } = move d
+    let Disk { inside, late: mine, place } = move d
+    std.sync.Shared.release(move place)
     let_late_go(move mine)
     let fault: Option<kv.Error> = .None
     if (try settle(inside)) is .Err(e) { fault = .Some(e) }
@@ -120,7 +121,8 @@ fn Disk.close(move d: Disk) needs { std.sys.Fs } fails { kv.Error } {
 }
 
 fn Disk.close_quiet(move d: Disk) needs { std.sys.Fs } {
-    let Disk { inside, late: mine } = move d
+    let Disk { inside, late: mine, place } = move d
+    std.sync.Shared.release(move place)
     let_late_go(move mine)
     let _ = try settle(inside)
     std.sync.Shared.release_mutex_with(move inside) { move it =>
@@ -251,7 +253,7 @@ fn list_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -
 /// Writes a batch: all of it, or nothing. It is on the disk after that, and so is all that was written before. Before it there may be some
 /// housekeeping, or a short pause for it. `spot` is where the block lies that the batch names, if it names one.
 fn Disk.write_batch(d: Disk, mut batch: kv.WriteBatch, spot: Option<Spot> = .None) needs { std.sys.Fs } fails { kv.Error } {
-    make_room(d.inside)?
+    make_room(d.inside, d.place)?
     std.sync.Shared.with_mutex(d.inside) { mut i => i.settle()?; i.write(mut batch, false, .None, spot)? }
 }
 
@@ -288,17 +290,25 @@ priv fn Database.need(i: Database) -> Need {
 
 /// Does what has to be done before a batch: nothing at all, as a rule. If a keeper does the housekeeping, but can't keep up, then batches
 /// become slower, and in the end they wait for it.
-fn make_room(states: std.sync.Shared<std.sync.Mutex<Database>>) needs { std.sys.Fs } fails { kv.Error } {
+fn make_room(states: std.sync.Shared<std.sync.Mutex<Database>>, place: std.sync.Shared<Where>) needs { std.sys.Fs } fails { kv.Error } {
     match std.sync.Shared.with_mutex(states, { mut i => i.need() }) {
         .Nothing => {}
         .Table => {
+            at(place, TABLE)
             write_table(states)?
             if !std.sync.Shared.with_mutex(states, { mut i => i.has_keeper || i.puts_off }) { while merge(states)? { } }
         }
-        .Merge => { let _ = merge(states)? }
-        .Pause { ns } => { let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.nanos(ns)) }
+        .Merge => { at(place, MERGE); let _ = merge(states)? }
+        .Pause { ns } => {
+            at(place, REST)
+            let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.nanos(ns))
+        }
     }
+    at(place, LOG)
 }
+
+/// The block at work, if there is one, is at this now.
+fn at(place: std.sync.Shared<Where>, what: u64) { std.sync.Shared.with(place) { w => w.go(what) } }
 
 /// Begins a new log. What was in memory until now can go to a file then. None if there is nothing.
 priv fn begin_log(states: std.sync.Shared<std.sync.Mutex<Database>>) -> Option<kv.FlushJob> needs { std.sys.Fs } fails { kv.Error } {

@@ -225,6 +225,21 @@ SIGNED = SIGNED % (_digest.hex(), 27 + _odd, _r, _s)
 PROOF = "01e798154708fe7789429634053cbf9f99b619f9f084048927333fce637f549b564c0a11a0f704f4fc3e8acfe0f8245f0ad1347b378fbf96e206da11a5d36306"
 PROOF += "24d25032e67a7e6a4910df5834b8fe70e6bcfeeac0352434196bdf4b2485d5a18f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca2"
 PROOF += "5f26936857bc3a7c2539ea8ec3a952b7873033e038326e87ed3e1276fd140253fa08e9fc25fb2d9a98527fc22a2c9612fbeafdad446cbc7bcdbdcd780af2c16a"
+
+
+def in_a_line(name, what, step, least=60000):
+    """The same work in transactions that each count one up in slot 0, which they read before it. Without a list of accesses they have to run
+    one after the other, whatever a client runs ahead."""
+    before = step[0] + " 0 sload :a " + step[1]
+    code = before + " %d gas gt @a jumpi 1 add 0 sstore stop" % least
+    named(name + "_in_a_line", what + ", in transactions that depend on each other", lambda is_new: ({HOME: code}, calls()))
+
+
+PLACED = " ".join("0x%s %d mstore" % (PROOF[i : i + 64], i // 2) for i in range(0, 384, 64))
+in_a_line("proofs", "proofs of blobs", (PLACED, "0 0 192 0 10 gas staticcall pop"), 90000)
+in_a_line("signatures", "signatures", (SIGNED, "32 0 128 0 1 gas staticcall pop"))
+in_a_line("long_hashes", "hashes of a megabyte", ("", "0xfffff 0 keccak 0 mstore"), 300000)
+in_a_line("hashes", "hashes of 32 bytes", ("", "32 0 keccak 0 mstore " * 20))
 DEPOSITS = bytes.fromhex("00000000219ab540356cbb839cbe05303d7705fa")
 
 

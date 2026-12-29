@@ -273,6 +273,8 @@ def main():
             hashes[number] = body["blockHash"]
             client.choose(body["blockHash"], safe=hashes.get(number - 32, ZERO), finalized=hashes.get(number - 64, ZERO))
             new.append(t1 - t)
+            if t1 - t > 1:
+                print("  block %d took %.1f s, until %.1f" % (number, t1 - t, time.time()), flush=True)
             chosen.append(time.time() - t1)
             new_ones.append(number)
             i, counted = i + 1, counted + 1

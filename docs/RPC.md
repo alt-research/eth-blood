@@ -135,6 +135,8 @@ If the disk fails, whatever the consensus client asks for gets an error, "the da
 anymore, also no block that was valid before. The client doesn't end by itself, but it says the same once on stderr. When it starts again, it writes everything
 once more that no sync has covered, and says from which block it goes on ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)).
 
+A block that takes 2 seconds or more gets a line on stderr that says where the time went, such as `block 17 took 2.3 s: 2.3 s until the disk had those before it`. The parts can be: reading the block, waiting for the node, running it with all that it reads, the root, its file, the log with the wait for the lock of the database, the sync of blocks before it, a table that has to go to a file, a merge, and a rest because the housekeeping is behind. Someone looks every 20 ms what the block is at (`pkg/store/where.blood`), so the parts are not exact, and those below 0.05 s are left out.
+
 If the folder was damaged or has lost something, the client says so on stderr when it starts, with one line for each: a gap in the log (what is behind it goes
 into a file), a batch that is cut off at its end, a log that is missing or ends too early, with the blocks that are lost, and a head, safe or finalized block that isn't there anymore. The index of transactions and the last choice are in the same
 database as the blocks. A damaged one isn't repaired: the client doesn't start, or it answers with errors. `tools/random-chains.py play ... --damage 40` changes the files 40 times for each chain and looks at that.

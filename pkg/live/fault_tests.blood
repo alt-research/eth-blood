@@ -210,3 +210,76 @@ test "the client says that it has a fault, also while a sync doesn't end, or if 
         }
     }
 }
+
+/// Whether the line says that this took between 2 and 10 seconds. The looks aren't exact.
+priv fn has_part(line: str, what: str) -> bool {
+    for tenths in 20u64..100 { if line.contains(" ${tenths / 10}.${tenths % 10} s $what") { return true } }
+    false
+}
+
+test "a slow block is named with what it waited for" {
+    let how: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(WELL)
+    defer std.sync.Shared.release_atomic(move how)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move said)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, evm.NoCurves, NoBlobs } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+        let options = Options { network: move network, secret: [7; 32], extra: [] }
+        provide { FailingFs(how) } {
+            let (node, front, states) = Node.open("/chain", options, first)?.share()
+            let board = std.sync.Shared.new(rpc.Board.new(2))
+            let end = try { provide { NodeChain(node, front, states, board) } { be_slow(how, node, front, states, said)? } }
+            std.sync.Shared.release(move board)
+            std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+            std.sync.Shared.release_mutex(move front)
+            store.let_go_of(move states)
+            assert end.is_ok()
+        }
+    }
+    let texts = std.sync.Shared.with_mutex(said) { mut it => it.clone() }
+    // The block that waits for the disk, and the next one, which has to wait for a node that is busy. No other one is slow.
+    assert texts.len() == 2
+    assert texts[0].starts_with("block ${store.MOST_AHEAD + 1} took ") && has_part(texts[0], "until the disk had those before it")
+    assert texts[1].starts_with("block ${store.MOST_AHEAD + 2} took ") && has_part(texts[1], "until the node was free")
+}
+
+/// So many blocks wait for a sync that the next one has to wait too, for more than two seconds. The one after it waits for the node's lock.
+priv fn be_slow(
+    how: std.sync.Shared<std.sync.Atomic<u64>>, node: std.sync.Shared<std.sync.Mutex<Node>>, front: std.sync.Shared<std.sync.Mutex<Front>>,
+    states: std.sync.Shared<std.sync.Mutex<store.Database>>, said: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) needs { rpc.Chain, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpc.Unavailable } {
+    let done = scope {
+        store.set_syncer(states, true)
+        let keeper = fork { keep_safe(node, states, { _text => () }) }
+        let teller = fork { tell_slow(node, front, { text => std.sync.Shared.with_mutex(said) { mut it => it.push(text.clone()) } }) }
+        std.sys.Clock.sleep(std.time.millis(100))
+        std.sync.Shared.with(how) { it => it.store(HANGS, .Release) }
+        let out = try {
+            let last = rpc.Chain.heads().head.hash
+            for number in 1..store.MOST_AHEAD + 1 { last = next_block(last, number)?.0 }
+            let waker = fork {
+                while store.ahead(states).1 == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+                std.sys.Clock.sleep(std.time.millis(2300))
+                std.sync.Shared.with(how) { it => it.store(WELL, .Release) }
+            }
+            let next = try next_block(last, store.MOST_AHEAD + 1)
+            let _ = std.tasks.Task.join(move waker)
+            let (tip, _, answer) = next?
+            assert answer is .Valid
+            let wish = rpc.Attributes { timestamp: 12 * (store.MOST_AHEAD + 2) + 1, random: uint.U256.ZERO, coinbase: uint.U256.ZERO, withdrawals: .Some([]), beacon_root: .Some(uint.U256.from_u64(5)) }
+            let built = rpc.Chain.build(tip, wish)?
+            let is_held = std.sync.Atomic<bool>.new(false)
+            let holder = fork { std.sync.Shared.with_mutex(node) { mut _n => { is_held.store(true, .Release); std.sys.Clock.sleep(std.time.millis(2300)) } } }
+            while !is_held.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+            let late = try rpc.Chain.import(built.block)
+            let _ = std.tasks.Task.join(move holder)
+            assert late? is .Valid
+        }
+        std.sync.Shared.with(how) { it => it.store(WELL, .Release) }
+        std.sys.Clock.sleep(std.time.millis(500))
+        let _ = std.tasks.Task.cancel(move keeper)
+        let _ = std.tasks.Task.cancel(move teller)
+        move out
+    }
+    match move done { .Ok(_) => {}, .Err(e) => fail e }
+}
