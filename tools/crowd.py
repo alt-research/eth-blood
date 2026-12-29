@@ -82,8 +82,9 @@ def shown(times):
 
 
 def memory(c):
-    """In MB, now"""
-    return int(subprocess.run(["ps", "-o", "rss=", "-p", str(c.process.pid)], capture_output=True, text=True, check=True).stdout) / 1024
+    """In MB, now, with that of the process for the public port"""
+    pids = ",".join(map(str, [c.process.pid] + drive.children(c.process.pid)))
+    return sum(map(int, subprocess.run(["ps", "-o", "rss=", "-p", pids], capture_output=True, text=True).stdout.split())) / 1024
 
 
 class Peak(threading.Thread):

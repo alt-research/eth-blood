@@ -44,6 +44,9 @@ pub struct Board {
     /// The places for work that takes much memory, and how many wait for one
     priv deep: std.sync.Semaphore
     priv waiting: std.sync.Atomic<u64>
+    /// Rings when a block begins or ends, for the one who tells the other process. It rings once until he comes.
+    priv bell: std.sync.Semaphore
+    priv has_rung: std.sync.Atomic<bool>
 }
 
 /// How many proofs of states whose nodes have to be made are at work at once. Each can take 250 MB.
@@ -98,7 +101,7 @@ pub fn Board.new(places: u64) -> Board {
     }
     Board {
         last: move last, rested: move rested, blocks: std.sync.Atomic.new(0u64), held: std.sync.Atomic.new(0u64), answers: move answers, deep: std.sync.Semaphore.new(MOST_DEEP),
-        waiting: std.sync.Atomic.new(0u64),
+        waiting: std.sync.Atomic.new(0u64), bell: std.sync.Semaphore.new(0), has_rung: std.sync.Atomic.new(false),
     }
 }
 
@@ -160,9 +163,27 @@ pub fn Board.close(b: Board, it: Ticket) {
 /// Somebody works on this request now. The one before it on the connection is over.
 pub fn Board.begin(b: Board, it: Ticket) { if it.place < b.rested.len() { b.rested[it.place].store(0, .Release) } }
 
-pub fn Board.begin_block(b: Board) { let _ = b.blocks.fetch_add(1, .AcqRel) }
+pub fn Board.begin_block(b: Board) {
+    let _ = b.blocks.fetch_add(1, .AcqRel)
+    b.ring()
+}
 
-pub fn Board.end_block(b: Board) { let _ = b.blocks.fetch_sub(1, .AcqRel) }
+pub fn Board.end_block(b: Board) {
+    let _ = b.blocks.fetch_sub(1, .AcqRel)
+    b.ring()
+}
+
+pub fn Board.has_block(b: Board) -> bool { b.blocks.load(.Acquire) > 0 }
+
+pub fn Board.ring(b: Board) { if !b.has_rung.swap(true, .AcqRel) { b.bell.release(1) } }
+
+/// Waits until something has changed since the last time, or for this long. Only one may wait here.
+pub fn Board.wait_for_bell(b: Board, ms: u64) -> bool {
+    if !b.bell.acquire_timeout(1, std.time.millis(ms.to_i64())) { return false }
+    // From here on it rings again, and whoever asks for the news now gets the newest.
+    b.has_rung.store(false, .Release)
+    true
+}
 
 /// How long one request rests at most. While the client catches up, one block comes right after the other.
 const MOST_REST: u64 = 2_000_000_000
@@ -233,4 +254,14 @@ test "the bytes of long answers are given back" {
     b.close(two)
     assert b.held_bytes() == 0
     assert b.hold(PATIENT, 2 * MOST_HELD) && b.held_bytes() == 0
+}
+
+test "the bell rings once for all that has changed" {
+    let b = Board.new(1)
+    assert !b.wait_for_bell(1)
+    b.begin_block()
+    b.end_block()
+    assert b.wait_for_bell(1) && !b.has_block() && !b.wait_for_bell(1)
+    b.begin_block()
+    assert b.wait_for_bell(1) && b.has_block() && !b.wait_for_bell(1)
 }

@@ -64,6 +64,8 @@ struct Waiting {
     /// What it costs with all of its account before it, and how many blobs they have
     cost_so_far: uint.U256 = uint.U256.ZERO
     blobs_so_far: u64 = 0
+    /// Whether it has been in the news
+    is_told: bool = false
 }
 
 /// An account with transactions that wait, by their nonces
@@ -95,6 +97,10 @@ pub struct Pool {
     priv slots: u64
     priv blobs: u64
     priv came: u64
+    /// The hashes of the last transactions that a block could have from some time on, as those want to know who wait for new ones. The one with
+    /// the number `n` is at `n % MOST_NEWS`.
+    priv news: Vec<uint.U256>
+    priv next_news: u64
 }
 
 /// How much may wait: this many transactions of up to 32 KB each. A longer one counts as several, so all of them are never more than
@@ -111,6 +117,8 @@ const MOST_BYTES: u64 = 0x2_0000
 const MOST_BLOBS: u64 = 128
 /// How many bytes of transactions the builder of a block gets
 const MOST_PICKED: u64 = 0x100_0000
+/// How many hashes of new transactions stay here. Whoever wants them asks as soon as there are some.
+const MOST_NEWS: u64 = 8192
 /// The same as `MOST_OF_ONE` for blobs
 const MOST_BLOBS_OF_ONE: u64 = 32
 
@@ -124,7 +132,7 @@ pub fn Pool.new(secret: [u8; 32]) -> Pool {
     let key = std.crypto.SipKey.from_bytes(first_half(secret))
     Pool {
         accounts: [], places: std.SecureMap.with_key(key), spots: std.SecureMap.with_key(key), delegates: std.SecureMap.with_key(key),
-        used: [], prices: .None, slots: 0, blobs: 0, came: 0,
+        used: [], prices: .None, slots: 0, blobs: 0, came: 0, news: [], next_news: 0,
     }
 }
 
@@ -235,6 +243,26 @@ fn Waiting.worth(w: Waiting, prices: Prices, ahead: u64, blobs: u64) -> Rank {
 }
 
 priv fn lower(a: Rank, b: Rank) -> Rank { if a.cmp(b) is .Less { a } else { b } }
+
+/// Tells which transactions of an account a block could have by now, as far as their nonces go, since this one came. Each is told once.
+priv fn Pool.tell(mut p: Pool, place: u64, from: u64) {
+    for i in from..p.accounts[place].rows.len() {
+        // The nonces only grow, so one is missing if this isn't the `i`-th.
+        if p.accounts[place].rows[i].nonce - p.accounts[place].has.nonce != i { return }
+        if p.accounts[place].rows[i].is_told { continue }
+        p.accounts[place].rows[i].is_told = true
+        let hash = p.accounts[place].rows[i].hash
+        let at = p.next_news % MOST_NEWS
+        if at < p.news.len() { p.news[at] = hash } else { p.news.push(hash) }
+        p.next_news += 1
+    }
+}
+
+/// The hashes since the one with this number, as far as they are still here
+fn Pool.news_since(p: Pool, from: u64) -> rpc.News {
+    let first = std.num.max(from, p.next_news - std.num.min(p.next_news, MOST_NEWS))
+    rpc.News { hashes: if first < p.next_news { [p.news[i % MOST_NEWS] for i in first..p.next_news] } else { [] }, next: p.next_news }
+}
 
 /// Finds out what an account's transactions are worth from this one on. Those before it have to be right already, so that an account with
 /// thousands doesn't need more time for each new one.
@@ -438,6 +466,7 @@ fn Pool.add(mut p: Pool, move new: Waiting, has: Sender, prices: Prices) fails {
         p.forget(old)
     } else { p.accounts[place].rows.insert(plan.at, move new) ?? {} }
     p.accounts[place].rate(now, plan.at)
+    p.tell(place, plan.at)
 }
 
 /// Takes a transaction off all lists but its account's.
@@ -527,7 +556,10 @@ fn Pool.renew(mut p: Pool, states: std.SecureMap<Key, Sender>, prices: Prices) {
                 }
             }
         }
-        if p.accounts[place].rows.is_empty() { p.drop_account(place) } else { p.accounts[place].rate(prices, 0) }
+        if p.accounts[place].rows.is_empty() { p.drop_account(place) } else {
+            p.accounts[place].rate(prices, 0)
+            p.tell(place, 0)
+        }
     }
     while blobs_in(p.used) > MOST_BLOBS { let _ = p.used.remove(0) ?? break }
 }

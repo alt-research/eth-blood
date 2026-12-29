@@ -3,8 +3,8 @@ namespace live
 
 /// The changes in the world, for the root of its state. An account that was emptied begins without slots, whatever the state has. One that
 /// somebody has changed on purpose is in the state from then on, even if there is nothing in it, as Geth has it.
-priv fn Ground.all_changes(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.BTreeMap<uint.U256, bool>) -> state.Changes
-    needs { std.sys.Fs } fails { store.Broken } {
+priv fn Ground.all_changes(mut g: Ground, v: Seen, named: std.BTreeMap<uint.U256, bool>) -> state.Changes
+    needs { Views } fails { store.Broken } {
     let all = state.changes_of(g.world, g.codes)
     let changed: std.BTreeMap<uint.U256, state.AccountChange> = std.BTreeMap.new()
     for it in std.mem.take(mut all.accounts) { changed.insert(it.key, it.clone()) }
@@ -20,7 +20,7 @@ priv fn Ground.all_changes(mut g: Ground, states: std.sync.Shared<std.sync.Mutex
         if !is_gone { for (slot, value) in g.world.filled_slots(at) { slots.push(state.SlotChange { key: state.slot_key(slot), before: uint.U256.ZERO, after: value }) } }
         let record = state.Record { nonce: it.nonce, balance: it.balance, root: evm.NO_SLOTS, code: g.codes[it.code].hash }
         // Its old record has no slots here, so that nobody looks for them.
-        let before = store.account_in(states, v, address)?
+        let before = Views.account(v.id, address)?
         if before is .Some(old) && (is_whole || is_gone) {
             let bare = old
             bare.root = evm.NO_SLOTS
@@ -36,12 +36,12 @@ priv fn Ground.all_changes(mut g: Ground, states: std.sync.Shared<std.sync.Mutex
     all
 }
 
-priv fn Ground.root(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.BTreeMap<uint.U256, bool>) -> uint.U256
-    needs { std.sys.Fs } fails { store.Broken, store.NoState } {
-    let all = g.all_changes(states, v, named)?
+priv fn Ground.root(mut g: Ground, v: Seen, named: std.BTreeMap<uint.U256, bool>) -> uint.U256
+    needs { Views } fails { store.Broken, store.NoState } {
+    let all = g.all_changes(v, named)?
     let accounts = mpt.Trie.new(v.block.root)
     let nodes: Vec<state.NodeChanges> = []
-    try { all.apply(mut accounts, mut nodes) { owner, missing => store.node_in(states, v, owner, missing.place)? }? } catch {
+    try { all.apply(mut accounts, mut nodes) { owner, missing => Views.node(v.id, owner, missing.place)? }? } catch {
         mpt.BadNode { } => fail store.Broken { what: .Node }
         state.Unfit { } => fail store.Broken { what: .Account }
         it => fail it
@@ -124,14 +124,14 @@ priv fn touched_by(t: evm.Trace) -> Vec<uint.U256> {
     out
 }
 
-fn simulate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis, at: uint.U256, plan: rpc.Plan) -> Vec<rpc.TriedBlock>
-    needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
+fn simulate_at(b: Basis, at: uint.U256, plan: rpc.Plan) -> Vec<rpc.TriedBlock>
+    needs { Views, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
     try {
-        store.state_at(states, at) { v =>
-            let g = ground_at(states, v, b)?
+        with_view(at) { v =>
+            let g = ground_at(v, b)?
             // The accounts that somebody has changed, and whether all of their slots are then 0 but for those that the world has
             let named: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
-            let parent = rpc.read_header(store.header_of(states, at)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
+            let parent = rpc.read_header(Views.header(at)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
             let parent_hash = at
             // The hashes of the blocks before, the last one's first
             let hashes = g.env.block_hashes.clone()
@@ -144,7 +144,7 @@ fn simulate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis
                 }
                 let h = header_for(b, it.change, parent, parent_hash, plan.is_strict)?
                 let _ = fork_at(b, h.timestamp)?
-                let tried = g.try_block(states, v, mut named, b, it, mut h, hashes, plan, mut left)?
+                let tried = g.try_block(v, mut named, b, it, mut h, hashes, plan, mut left)?
                 parent = move h
                 parent_hash = evm.keccak(rpc.header_bytes(tried.block) ?? fail store.Broken { what: .Block })
                 out.push(move tried)
@@ -164,12 +164,12 @@ priv struct Left { used: u64, work: u64 }
 
 /// `left` is what the calls of this request may still use.
 priv fn Ground.try_block(
-    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, mut named: std.BTreeMap<uint.U256, bool>, b: Basis, it: rpc.Planned, mut h: rpc.Header,
+    mut g: Ground, v: Seen, mut named: std.BTreeMap<uint.U256, bool>, b: Basis, it: rpc.Planned, mut h: rpc.Header,
     hashes: Vec<uint.U256>, plan: rpc.Plan, mut left: Left,
-) -> rpc.TriedBlock needs { std.sys.Fs, evm.Curves } fails { store.Broken, store.NoState, rpc.Unavailable, rpc.Refused } {
+) -> rpc.TriedBlock needs { Views, evm.Curves } fails { store.Broken, store.NoState, rpc.Unavailable, rpc.Refused } {
     // Precompiled contracts move for one block.
     g.moved = std.BTreeMap.new()
-    g.change(states, v, mut named, rpc.Over { accounts: it.accounts.clone(), block: rpc.BlockChange { } })?
+    g.change(v, mut named, rpc.Over { accounts: it.accounts.clone(), block: rpc.BlockChange { } })?
     g.env = rpc.env_of(b.network, h, hashes.clone())
     if it.change.blob_base_fee is .Some(price) { g.env.blob_base_fee = price }
     let schedule = b.network.schedule_at(h.timestamp) ?? evm.OSAKA
@@ -180,13 +180,13 @@ priv fn Ground.try_block(
     let withdrawals: Vec<Vec<u8>> = []
     try {
         let run = chain.Run.begin(mut g.machine, mut g.codes, mut g.world, rules, h.for_evm(uint.U256.ZERO)) { mut w, mut codes, want =>
-            give_ground(states, v, named, mut w, mut codes, want)?
+            give_ground(v, named, mut w, mut codes, want)?
         }?
         // What the block has counted so far, for everything but new state, and for that
         let (spent, spent_on_state): (u64, u64) = (0, 0)
         for c in it.calls {
             let nonce_now = {
-                let sender = g.world.get(mut g.codes, c.from) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? }?
+                let sender = g.world.get(mut g.codes, c.from) { mut w, mut codes, want => give_ground(v, named, mut w, mut codes, want)? }?
                 g.world.accounts[sender].nonce
             }
             let nonce = c.nonce ?? nonce_now
@@ -220,7 +220,7 @@ priv fn Ground.try_block(
             // Since Amsterdam, each transfer leaves a log by itself.
             let shows_transfers = plan.shows_transfers && g.env.fork == .Osaka
             let look = if shows_transfers || has_empty { Option<evm.Look>.Some(evm.Look { calls: true, most: MOST_TRANSFERS, turns: rpc.MOST_TURNS - g.watched }) } else { Option<evm.Look>.None }
-            let (outcome, trace) = g.message(states, v, named, c, gas, how, look)?
+            let (outcome, trace) = g.message(v, named, c, gas, how, look)?
             g.world.settle()
             let logs = g.world.take_logs()
             run.next(mut g.world, g.codes)
@@ -246,7 +246,7 @@ priv fn Ground.try_block(
         }
         let paid: Vec<evm.Withdrawal> = if it.change.withdrawals is .Some(list) { list.clone() } else { [] }
         for one in paid { withdrawals.push(rpc.encode_withdrawal(one)) }
-        let out = run.end(mut g.machine, mut g.codes, mut g.world, paid) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? }?
+        let out = run.end(mut g.machine, mut g.codes, mut g.world, paid) { mut w, mut codes, want => give_ground(v, named, mut w, mut codes, want)? }?
         h.gas_used = out.gas_used
         h.blob_gas_used = .Some(out.blob_gas_used)
         h.receipts_root = evm.ordered_root(out.receipts)
@@ -262,6 +262,6 @@ priv fn Ground.try_block(
     }
     h.transactions_root = evm.ordered_root(transactions)
     h.withdrawals_root = .Some(evm.ordered_root(withdrawals))
-    h.state_root = g.root(states, v, named)?
+    h.state_root = g.root(v, named)?
     rpc.TriedBlock { block: rpc.as_block(h.encode(), transactions, .Some(move withdrawals)), senders: move senders, calls: move calls }
 }

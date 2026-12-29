@@ -1,0 +1,88 @@
+namespace rpc
+
+/// Blocks of three branches: the last digit is the number, and the one before it the branch. The branches 1 and 2 leave the first after block 3.
+priv fn at(n: u64) -> Place { Place { hash: uint.U256.from_u64(n), number: n % 10 } }
+
+priv fn parent_at(it: Place) -> Option<Place> {
+    let n = it.hash.limbs[0]
+    if n % 10 == 0 { .None } else if n == 14 || n == 24 { .Some(at(3)) } else { .Some(at(n - 1)) }
+}
+
+priv fn steps(from: u64, to: u64) -> str {
+    let all = way(at(from), at(to)) { it => parent_at(it) } ?? return "none"
+    let out: Vec<str> = []
+    for it in all {
+        match it {
+            .Added { block, .. } => out.push("+${block.limbs[0]}")
+            .Removed { block, .. } => out.push("-${block.limbs[0]}")
+            .Waits { .. } => out.push("?")
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "the way between two heads" {
+    assert steps(3, 3) == "" && steps(3, 5) == "+4 +5" && steps(5, 3) == "-4 -5"
+    assert steps(5, 14) == "-4 -5 +14" && steps(14, 5) == "-14 +4 +5" && steps(16, 24) == "-14 -15 -16 +24"
+    // Two chains that have nothing in common, and one that is too long
+    assert steps(3, 33) == "none"
+    let far = way(Place { hash: uint.U256.ZERO, number: 0 }, Place { hash: uint.U256.from_u64(MOST_WAY + 1), number: MOST_WAY + 1 }) { it =>
+        .Some(Place { hash: uint.U256.from_u64(it.number - 1), number: it.number - 1 })
+    }
+    assert far is .None
+}
+
+priv fn event(n: u64) -> Event { .Waits { transaction: uint.U256.from_u64(n) } }
+
+test "the last events are there, each with its number" {
+    let f = Feed.new(at(0), 0)
+    assert f.since(0, 9) == .Some([]) && f.since(1, 9) == .None
+    for i in 0..5 { f.add(event(i)) }
+    assert f.since(0, 2) == .Some([event(0), event(1)]) && f.since(3, 9) == .Some([event(3), event(4)]) && f.since(5, 9) == .Some([])
+    f.skip()
+    // Whoever had read all of them has lost something too.
+    assert f.next() == 6 && f.since(5, 9) == .None && f.since(6, 9) == .Some([])
+    for i in 6..MOST_EVENTS + 10 { f.add(event(i)) }
+    assert f.next() == MOST_EVENTS + 10 && f.since(9, 1) == .None
+    assert f.since(10, 1) == .Some([event(10)]) && f.since(MOST_EVENTS - 1, 3) == .Some([event(MOST_EVENTS - 1), event(MOST_EVENTS), event(MOST_EVENTS + 1)])
+}
+
+priv fn wants(many: u64) -> Want {
+    .Logs { query: LogQuery { filter: Filter { addresses: [uint.U256.from_u64(i) for i in 0..many], topics: [] }, hash: .None, from: .Latest, to: .Latest } }
+}
+
+priv fn range_of(it: Option<Taken>) -> (u64, u64) { if it is .Some(all) { (all.from, all.to) } else { (99, 99) } }
+
+test "filters go when nobody asks for them or others need the room" {
+    let f = Filters { all: [], made: 0, secret: [9; 32] }
+    let first = f.add(.Blocks, 0, 0)
+    let second = f.add(.Blocks, 3, 1)
+    assert first != second && !first.is_zero()
+    assert range_of(f.take(first, 7, 2)) == (0, 7) && range_of(f.take(first, 8, 2)) == (7, 8)
+    // The second has waited longest.
+    for i in 0..MOST_FILTERS - 1 { let _ = f.add(.Blocks, 0, 3 + i) }
+    assert f.all.len() == MOST_FILTERS && f.place(second) is .None && f.place(first) is .Some(_)
+    // One with many addresses, and then another one
+    let big = f.add(wants(MOST_WANTED - 1), 0, 5000)
+    assert f.all.len() == MOST_FILTERS && f.place(big) is .Some(_)
+    let next = f.add(wants(2), 0, 5001)
+    assert f.place(big) is .None && f.all.len() == 1
+    assert f.take(next, 0, 5000 + MOST_IDLE_NS) is .Some(_)
+    assert f.take(next, 0, 5000 + 2 * MOST_IDLE_NS) is .None && f.all.is_empty()
+}
+
+priv fn query(from: Which, to: Which) -> LogQuery { LogQuery { filter: Filter { addresses: [], topics: [] }, hash: .None, from, to } }
+
+priv fn is_fine(from: Which, to: Which) -> bool { (try query(from, to).check_future()) is .Ok(_) }
+
+test "which ranges are about blocks that are still to come" {
+    assert is_fine(.Latest, .Latest) && is_fine(.Earliest, .Latest) && is_fine(.Number { number: 5 }, .Latest) && is_fine(.Number { number: 5 }, .Number { number: 5 })
+    assert !is_fine(.Latest, .Number { number: 5 }) && !is_fine(.Number { number: 6 }, .Number { number: 5 }) && !is_fine(.Pending, .Latest)
+    assert !is_fine(.Latest, .Pending) && !is_fine(.Safe, .Latest) && !is_fine(.Latest, .Finalized)
+    let zero = uint.U256.ZERO
+    let some = query(.Number { number: 5 }, .Number { number: 7 })
+    assert !some.is_about(zero, 4) && some.is_about(zero, 5) && some.is_about(zero, 7) && !some.is_about(zero, 8)
+    assert query(.Latest, .Latest).is_about(zero, 0)
+    let one = LogQuery { filter: Filter { addresses: [], topics: [] }, hash: .Some(uint.U256.from_u64(3)), from: .Latest, to: .Latest }
+    assert one.is_about(uint.U256.from_u64(3), 9) && !one.is_about(zero, 9)
+}

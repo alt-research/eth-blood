@@ -1,0 +1,172 @@
+/// The connections between the two processes. On each, one question goes one way and its answer the other, and then the next one.
+namespace apart
+
+/// The other process has ended, or it speaks nonsense.
+@derive(Copy, Eq, Show)
+pub struct Lost { }
+
+/// A message longer than this is a fault. The longest are the receipts of a block.
+const MOST_BYTES: u64 = 0x8000_0000
+
+/// What may come with one call of the system
+const AT_ONCE: u64 = 0x4_0000
+
+/// How many connections there are at most. The client has a task for each.
+const LINES: u64 = 32
+
+struct Line {
+    fd: std.os.Fd
+    /// What has come: the last message, and maybe the start of the next ones, since notices don't wait for an answer
+    into: std.bytes.Bytes
+    /// How long that message is, with its length before it
+    whole: u64
+}
+
+fn Line.new(move fd: std.os.Fd) -> Line { Line { fd: move fd, into: std.bytes.Bytes.new(), whole: 0 } }
+
+fn Line.close(move l: Line) needs { std.sys.Net } { std.sys.Net.close_quiet(move l.fd) }
+
+/// A message begins with room for its length and with what it is.
+fn begin(what: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(8)
+    out.push(what)
+    out
+}
+
+/// Sends a message that `begin` began.
+fn Line.send(l: Line, mut message: Vec<u8>) needs { std.sys.Net } fails { Lost } {
+    message.put_u64_le(0, message.len() - 8)
+    std.sys.Net.send(l.fd, message) ?? fail Lost { }
+}
+
+/// Waits for a message. It is `Line.message` until the next one.
+fn Line.receive(mut l: Line) needs { std.sys.Net } fails { Lost } {
+    if l.into.len() > l.whole {
+        let rest = std.slice.to_vec(l.into.view_of()[l.whole..])
+        l.into.clear()
+        l.into.push_bytes(rest)
+    } else { l.into.clear() }
+    l.whole = 0
+    loop {
+        if l.whole == 0 && l.into.len() >= 8 {
+            let len = std.bytes.load_u64_le(l.into.view_of(), 0)
+            if len == 0 || len > MOST_BYTES { fail Lost { } }
+            l.whole = 8 + len
+        }
+        if l.whole > 0 && l.into.len() >= l.whole { return }
+        let got = std.sys.Net.recv_upto(l.fd, mut l.into, std.num.max(AT_ONCE, l.whole - std.num.min(l.whole, l.into.len()))) ?? fail Lost { }
+        if got == 0 { fail Lost { } }
+    }
+}
+
+/// What the last message was, and what it said
+fn Line.message(l: Line) -> (u8, [u8]) from { l } {
+    let all = l.into.view_of()
+    (all[8], all[9..l.whole])
+}
+
+/// Gives back what a very long message took. No other one may have begun, as after an answer.
+fn Line.trim(mut l: Line) {
+    if l.into.len() > 4 * AT_ONCE {
+        l.into = std.bytes.Bytes.new()
+        l.whole = 0
+    }
+}
+
+// The questions
+const HEADS: u8 = 1
+const PROGRESS: u8 = 2
+const PEERS: u8 = 3
+const NODES: u8 = 4
+const CONNECT: u8 = 5
+const KNOWN: u8 = 6
+const BLOCK: u8 = 7
+const HEADER: u8 = 8
+const HASH_AT: u8 = 9
+const OLDEST: u8 = 10
+const KEPT: u8 = 11
+const RECEIPTS: u8 = 12
+const ACCESSES: u8 = 13
+const SIGNER: u8 = 14
+const FIND: u8 = 15
+const ACCOUNT: u8 = 16
+const SLOT: u8 = 17
+const CODE: u8 = 18
+const PROVE: u8 = 19
+const SEND: u8 = 20
+const WAITING: u8 = 21
+const WHOLE: u8 = 22
+const WAITS: u8 = 23
+const NEXT_NONCE: u8 = 24
+const NETWORK: u8 = 25
+const NEWS: u8 = 26
+const SIGNERS: u8 = 27
+// Those about a state that somebody reads
+const VIEW_HEADER: u8 = 40
+const VIEW_BLOCK: u8 = 41
+const VIEW_OPEN: u8 = 42
+const VIEW_CLOSE: u8 = 43
+const VIEW_ACCOUNT: u8 = 44
+const VIEW_SLOT: u8 = 45
+const VIEW_CODE: u8 = 46
+const VIEW_HASHES: u8 = 47
+const VIEW_NODE: u8 = 48
+/// Nobody waits for the proof anymore that this request wanted.
+const OVER: u8 = 60
+/// The port is open.
+const READY: u8 = 61
+/// From here on, only notices come on this connection.
+const FOLLOW: u8 = 62
+
+// The kinds of answers
+const FINE: u8 = 0
+const UNAVAILABLE: u8 = 1
+const REFUSED: u8 = 2
+const BROKEN: u8 = 3
+const NO_STATE: u8 = 4
+
+/// What the client tells the other process without a question, as soon as it changes
+@derive(Copy, Eq, Show)
+pub struct Notice {
+    /// Whether a block is at work, so that long requests rest
+    pub is_busy: bool
+    pub head: rpc.Place
+    /// The number of the next transaction in the news of the pool
+    pub news: u64
+}
+
+impl Goes for Notice {
+    fn put(x: Notice, mut out: Vec<u8>) { x.is_busy.put(mut out); x.head.put(mut out); x.news.put(mut out) }
+    fn take(b: [u8], mut at: u64) -> Notice fails { Garbled } { Notice { is_busy: Goes.take(b, mut at)?, head: Goes.take(b, mut at)?, news: Goes.take(b, mut at)? } }
+}
+
+test "messages that come at once or in pieces are read one after the other" {
+    provide { std.sys.Net.Live, std.os.Libc } {
+        let (one, two) = std.os.unix_pair()?
+        let from = Line.new(move one)
+        defer from.close()
+        let to = Line.new(move two)
+        defer to.close()
+        for i in 0..5 {
+            let m = begin(FINE)
+            m.append_move(Vec.zeroed_u8(i * 500))
+            from.send(mut m)?
+        }
+        for i in 0..5 {
+            to.receive()?
+            assert to.message().0 == FINE && to.message().1.len() == i * 500
+        }
+        // A piece, and then the rest
+        let m = begin(BROKEN)
+        m.append_move([1, 2, 3])
+        m.put_u64_le(0, 4)
+        std.sys.Net.send(from.fd, m[..5])?
+        std.sys.Net.send(from.fd, m[5..])?
+        to.receive()?
+        assert to.message().0 == BROKEN && to.message().1 == [1, 2, 3]
+        // Lengths that nobody sends
+        let wrong: Vec<u8> = Vec.zeroed_u8(8)
+        std.sys.Net.send(from.fd, wrong)?
+        assert (try to.receive()) is .Err(_)
+    }
+}

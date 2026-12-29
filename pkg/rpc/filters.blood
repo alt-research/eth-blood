@@ -1,0 +1,203 @@
+/// `eth_newFilter` and what belongs to it: somebody says what he wants to know, and asks now and then for what is new.
+namespace rpc
+
+/// Who keeps the events and the filters
+pub shareable service Feeds {
+    /// The number of the next event
+    fn next() -> u64
+    /// The events from this one on, but no more than so many, or nothing if some of them are gone
+    fn since(from: u64, most: u64) -> Option<Vec<Event>>
+    /// Makes a filter that begins with the next event. Gives its name.
+    fn add(want: Want) -> uint.U256 fails { jsonrpc.RpcError }
+    /// What a filter wants, and the numbers of the first event that it hasn't read and of the next one. From now on it has read them all, so
+    /// that nobody else who asks for the same gets them too.
+    fn take(id: uint.U256) -> Option<Taken>
+    /// What it wants, without reading anything
+    fn want(id: uint.U256) -> Option<Want>
+    /// It has read those before this one only.
+    fn give_back(id: uint.U256, from: u64)
+    fn remove(id: uint.U256) -> bool
+}
+
+pub struct Taken { pub want: Want, pub from: u64, pub to: u64 }
+
+/// How many filters there may be. When another one comes, the one goes that nobody has asked for the longest time.
+const MOST_FILTERS: u64 = 1024
+/// How many addresses, topics and hashes all filters together may have. Each takes 32 bytes.
+const MOST_WANTED: u64 = 100_000
+/// How long nobody has to ask for a filter until it goes. Geth has the same.
+const MOST_IDLE_NS: u64 = 300_000_000_000
+
+struct Watch { id: uint.U256, want: Want, next: u64, asked: u64 }
+
+struct Filters { all: Vec<Watch>, made: u64, secret: [u8; 32] }
+
+fn Filters.drop_old(mut f: Filters, now: u64) { f.all.retain { it => now - it.asked < MOST_IDLE_NS } }
+
+fn Filters.wanted(f: Filters) -> u64 {
+    let sum: u64 = 0
+    for it in f.all { sum += it.want.size() }
+    sum
+}
+
+fn Filters.add(mut f: Filters, want: Want, next: u64, now: u64) -> uint.U256 {
+    f.drop_old(now)
+    while !f.all.is_empty() && (f.all.len() >= MOST_FILTERS || f.wanted() + want.size() > MOST_WANTED) {
+        let oldest: u64 = 0
+        for i in 0..f.all.len() { if f.all[i].asked < f.all[oldest].asked { oldest = i } }
+        let _ = try f.all.swap_remove(oldest)
+    }
+    // Nobody can guess the names of others: whoever knows one can take its news, or end it.
+    f.made += 1
+    let bytes = std.slice.to_vec(f.secret)
+    push_u64(mut bytes, f.made)
+    let hash = evm.keccak(bytes)
+    let id = uint.U256 { limbs: [hash.limbs[0], hash.limbs[1], 0, 0] }
+    f.all.push(Watch { id, want: want.clone(), next, asked: now })
+    id
+}
+
+fn Filters.place(f: Filters, id: uint.U256) -> Option<u64> {
+    for i in 0..f.all.len() { if f.all[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Filters.take(mut f: Filters, id: uint.U256, to: u64, now: u64) -> Option<Taken> {
+    f.drop_old(now)
+    let i = f.place(id) ?? return .None
+    let from = f.all[i].next
+    f.all[i].asked = now
+    f.all[i].next = to
+    .Some(Taken { want: f.all[i].want.clone(), from, to })
+}
+
+priv fn drop_filters(move all: std.sync.Shared<std.sync.Mutex<Filters>>) { std.sync.Shared.release_mutex(move all) }
+
+priv fn new_filters(secret: [u8; 32]) -> std.sync.Shared<std.sync.Mutex<Filters>> { std.sync.Shared.new_mutex(Filters { all: [], made: 0, secret }) }
+
+/// Filters over the events of a feed that somebody else fills with `catch_up`. Nobody should know the secret.
+pub layer Watched(feed: std.sync.Shared<std.sync.Mutex<Feed>>, secret: [u8; 32]): Feeds needs { std.sys.Clock } {
+    let kept: std.sync.Shared<std.sync.Mutex<Filters>> = new_filters(secret)
+    defer drop_filters(move kept)
+
+    fn next() -> u64 { std.sync.Shared.with_mutex(feed) { mut f => f.next() } }
+    fn since(from: u64, most: u64) -> Option<Vec<Event>> { std.sync.Shared.with_mutex(feed) { mut f => f.since(from, most) } }
+    fn add(want: Want) -> uint.U256 fails { jsonrpc.RpcError } {
+        let next = std.sync.Shared.with_mutex(feed) { mut f => f.next() }
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(kept) { mut f => f.add(want, next, now) }
+    }
+    fn take(id: uint.U256) -> Option<Taken> {
+        let next = std.sync.Shared.with_mutex(feed) { mut f => f.next() }
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(kept) { mut f => f.take(id, next, now) }
+    }
+    fn want(id: uint.U256) -> Option<Want> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(kept) { mut f =>
+            f.drop_old(now)
+            match f.place(id) {
+                .Some(i) => { f.all[i].asked = now; .Some(f.all[i].want.clone()) }
+                .None => .None
+            }
+        }
+    }
+    fn give_back(id: uint.U256, from: u64) {
+        std.sync.Shared.with_mutex(kept) { mut f => if f.place(id) is .Some(i) { f.all[i].next = from } }
+    }
+    fn remove(id: uint.U256) -> bool {
+        std.sync.Shared.with_mutex(kept) { mut f =>
+            let i = f.place(id)
+            if i is .Some(at) { let _ = try f.all.swap_remove(at) }
+            i is .Some(_)
+        }
+    }
+}
+
+/// For a port without filters
+pub layer Unwatched: Feeds {
+    fn next() -> u64 { 0 }
+    fn since(_from: u64, _most: u64) -> Option<Vec<Event>> { .None }
+    fn add(_want: Want) -> uint.U256 fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.new(-32601, "there are no filters at this port") }
+    fn take(_id: uint.U256) -> Option<Taken> { .None }
+    fn want(_id: uint.U256) -> Option<Want> { .None }
+    fn give_back(_id: uint.U256, _from: u64) {}
+    fn remove(_id: uint.U256) -> bool { false }
+}
+
+priv fn no_filter() -> jsonrpc.RpcError { plain("filter not found") }
+
+/// Everything new for a filter, in a list. If that is a lot, the rest comes the next time.
+priv fn show_changes(mut w: std.json.Writer, id: uint.U256) needs { Chain, Caller, Feeds } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    let taken = Feeds.take(id) ?? fail no_filter()
+    let at = taken.from
+    let start = w.len()
+    let ends: Vec<u64> = []
+    try {
+        w.begin_array()
+        while at < taken.to && w.len() - start < MOST_NEWS {
+            Caller.check()?
+            let events = Feeds.since(at, std.num.min(taken.to - at, 64)) ?? {
+                // Some are gone, and a list with a gap would look like a whole one.
+                let _ = Feeds.remove(id)
+                fail no_filter()
+            }
+            for it in events {
+                show_news(mut w, mut ends, taken.want, it)?
+                at += 1
+                if w.len() - start >= MOST_NEWS { break }
+            }
+            ends.clear()
+            Caller.holds(w.len())?
+        }
+        w.end_array()
+    } catch {
+        // Nobody gets this answer, so all of it is still to be read.
+        jsonrpc.RpcError { code, message, data } => {
+            Feeds.give_back(id, taken.from)
+            fail jsonrpc.RpcError { code, message: message.clone(), data: data.clone() }
+        }
+        it => {
+            // This would fail each time.
+            let _ = Feeds.remove(id)
+            fail it
+        }
+    }
+    if at < taken.to { Feeds.give_back(id, at) }
+}
+
+/// Answers the methods for filters, or says that this is none.
+fn answer_filters(mut w: std.json.Writer, method: str, p: Params) -> bool needs { Chain, Caller, Feeds } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    match method {
+        "eth_newFilter" => {
+            p.check(1, 1)?
+            let query = read_query(p.need(0)?)?
+            if query.hash is .None { query.check_future()? }
+            w.str(quantity(Feeds.add(.Logs { query: move query })?))
+        }
+        "eth_newBlockFilter" => {
+            p.check(0, 0)?
+            w.str(quantity(Feeds.add(.Blocks)?))
+        }
+        "eth_newPendingTransactionFilter" => {
+            p.check(0, 1)?
+            let is_whole = if p.get(0) is .Some(it) { read_flag(it, "the first argument")? } else { false }
+            w.str(quantity(Feeds.add(.Transactions { is_whole })?))
+        }
+        "eth_getFilterChanges" => {
+            p.check(1, 1)?
+            show_changes(mut w, read_amount(p.need(0)?, "filter")?)?
+        }
+        "eth_getFilterLogs" => {
+            p.check(1, 1)?
+            let want = Feeds.want(read_amount(p.need(0)?, "filter")?) ?? fail no_filter()
+            if want is .Logs { query } { show_logs(mut w, query)? } else { fail no_filter() }
+        }
+        "eth_uninstallFilter" => {
+            p.check(1, 1)?
+            w.bool(Feeds.remove(read_amount(p.need(0)?, "filter")?))
+        }
+        _ => return false
+    }
+    true
+}

@@ -1,0 +1,81 @@
+/// The process that answers at the public port. A fault that a request hits there ends that process and not the client: see docs/RPC.md.
+namespace ethblood
+
+/// The first argument of that process. Only the client itself starts it, with what `public_program` says.
+const APART: str = "--apart"
+
+/// The socket on which the client waits for that process
+priv fn door_of(folder: str) -> str needs { std.sys.Process } {
+    let path = "$folder/public.sock"
+    // The name of a socket can only have so many bytes, and a folder any number.
+    if path.len() < 100 { path } else { "/tmp/ethblood-${std.sys.Process.pid()}.sock" }
+}
+
+priv fn public_program(s: Settings, path: str) -> apart.Program needs { std.sys.Process } fails { std.sys.IoError } {
+    // What runs now, also if somebody has put another file in its place
+    let own = if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path()? }
+    apart.Program { path: move own, args: [APART, path.clone(), "${s.address}", "${s.port}", "${s.has_faults}"] }
+}
+
+/// How often and how long to try for the port, which the process before may still have
+const TRIES: u64 = 40
+const BETWEEN_MS: u64 = 50
+
+priv fn listen_at(address: u32, number: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { NoStart } {
+    for i in 1..=TRIES {
+        match (try http.listen_on(address, number)) {
+            .Ok(fd) => return move fd
+            .Err(why) => if i == TRIES { fail NoStart { why: "port $number can't be used: ${why.kind}" } }
+        }
+        std.sys.Clock.sleep(std.time.millis(BETWEEN_MS.to_i64()))
+    }
+    fail NoStart { why: "port $number can't be used" }
+}
+
+/// Answers at the public port until the client is gone.
+fn answer_apart(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, evm.Curves } fails { NoStart } {
+    if args.len() != 5 { fail NoStart { why: USAGE } }
+    let lines = apart.Lines.new(args[1]) ?? fail NoStart { why: "there is no client at ${args[1]}" }
+    defer apart.Lines.close(move lines)
+    let network = apart.network_of(lines) ?? fail NoStart { why: "there is no client at ${args[1]}" }
+    // If memory gets short, the system ends this process and not the client.
+    let _ = try std.sys.Fs.write("/proc/self/oom_score_adj", std.bytes.of_str("500"))
+    let random = std.sys.Random.bytes(32) ?? fail NoStart { why: "no random numbers" }
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..32 { secret[i] = random[i] }
+    let other_random = std.sys.Random.bytes(16) ?? fail NoStart { why: "no random numbers" }
+    let map_secret: [u8; 16] = [0; 16]
+    for i in 0..16 { map_secret[i] = other_random[i] }
+    let port = rpc_server.Port.public(number_of("the port", args[3], 65535)?.to_u16())
+    port.address = number_of("the address", args[2], 0xffff_ffff)?.to_u32()
+    port.limits.has_faults = args[4] == "true"
+    let board = std.sync.Shared.new(rpc.Board.new(rpc_server.MOST_CONNECTIONS))
+    defer std.sync.Shared.release(move board)
+    // The client has a board too, and its own port has the first places there.
+    port.first = rpc_server.MOST_CONNECTIONS - port.connections
+    let latest = apart.Latest.new()
+    defer apart.Latest.close(move latest)
+    provide { apart.Far(lines, network, board, map_secret), apart.FarViews(lines, map_secret), rpc.Desk.Live } {
+        let feed = std.sync.Shared.new_mutex(rpc.Feed.new(rpc.Chain.heads().head, rpc.Chain.news(std.u64.MAX).next))
+        defer std.sync.Shared.release_mutex(move feed)
+        provide { live.NodeRunner(live.Basis { network: network.clone(), secret }, board), rpc.Watched(feed, secret) } {
+            try {
+                let _ = all { apart.follow(lines, board, latest)?, apart.keep_feed(latest, feed), answer_public(lines, port, board)? }
+            } catch {
+                apart.Lost { } => {}
+                NoStart { why } => fail NoStart { why }
+                _ => fail NoStart { why: "the public port can't be served" }
+            }
+        }
+    }
+}
+
+priv fn answer_public(lines: std.sync.Shared<apart.Lines>, port: rpc_server.Port, board: std.sync.Shared<rpc.Board>)
+    needs { rpc.Chain, rpc.Runner, rpc.Desk, rpc.Feeds, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks }
+    fails { NoStart, std.sys.IoError, http.RouteConflict } {
+    let listener = listen_at(port.address, port.number)?
+    defer std.sys.Net.close_quiet(move listener)
+    apart.tell_ready(lines)
+    rpc_server.serve_on(listener, port, board)?
+}

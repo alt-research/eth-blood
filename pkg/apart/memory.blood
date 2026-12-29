@@ -1,0 +1,145 @@
+/// What this process has read of states and codes. The state after a block never changes, so nothing has to be asked twice: a request with a
+/// hundred tried blocks reads the same places of the trie for each of them, and most requests are about the newest block.
+namespace apart
+
+/// How many bytes are kept for one state, for all of them, and in one `Lasting`, and what each answer takes beside its own bytes, about
+const MOST_KEPT: u64 = 0x200_0000
+const MOST_OF_STATES: u64 = 0x400_0000
+const MOST_LASTING: u64 = 0x200_0000
+const BESIDE: u64 = 120
+
+/// The state after the block with this hash
+priv struct Read { block: uint.U256, users: u64, last: u64, bytes: u64, said: std.SecureMap<Vec<u8>, Vec<u8>> }
+
+struct Memory {
+    /// There are only a few at a time.
+    all: Vec<Read>
+    /// Which open state is which of them
+    names: std.BTreeMap<u64, uint.U256>
+    /// How often a state was opened
+    now: u64
+    key: std.crypto.SipKey
+}
+
+fn Memory.new(secret: [u8; 16]) -> Memory {
+    let key = std.crypto.SipKey.from_bytes(secret)
+    Memory { all: [], names: std.BTreeMap.new(), now: 0, key }
+}
+
+fn new_memory(secret: [u8; 16]) -> std.sync.Shared<std.sync.Mutex<Memory>> { std.sync.Shared.new_mutex(Memory.new(secret)) }
+
+priv fn Memory.place(m: Memory, block: uint.U256) -> Option<u64> {
+    for i in 0..m.all.len() { if m.all[i].block == block { return .Some(i) } }
+    .None
+}
+
+priv fn Memory.place_of(m: Memory, id: u64) -> Option<u64> { if m.names.get_cloned(id) is .Some(block) { m.place(block) } else { .None } }
+
+fn Memory.open(mut m: Memory, id: u64, block: uint.U256) {
+    m.now += 1
+    m.names.insert(id, block)
+    if m.place(block) is .Some(i) {
+        m.all[i].users += 1
+        m.all[i].last = m.now
+    } else {
+        m.all.push(Read { block, users: 1, last: m.now, bytes: 0, said: std.SecureMap.with_key(m.key) })
+    }
+}
+
+/// Nobody reads this one now. What was read stays, for the next one who does, unless all together is too much.
+fn Memory.close(mut m: Memory, id: u64) {
+    if m.place_of(id) is .Some(i) { m.all[i].users -= 1 }
+    m.names.remove(id)
+    loop {
+        let (sum, oldest): (u64, Option<u64>) = (0, .None)
+        for i in 0..m.all.len() {
+            sum += m.all[i].bytes
+            if m.all[i].users == 0 && (oldest is .None || m.all[i].last < m.all[oldest ?? 0].last) { oldest = .Some(i) }
+        }
+        let .Some(i) = oldest else { return }
+        // Also one that has nothing takes a place in the list.
+        if sum <= MOST_OF_STATES && m.all.len() <= 16 { return }
+        let _ = try m.all.swap_remove(i)
+    }
+}
+
+fn Memory.get(m: Memory, id: u64, question: Vec<u8>) -> Option<Vec<u8>> {
+    if m.place_of(id) is .Some(i) { m.all[i].said.get_cloned(question) } else { .None }
+}
+
+/// Keeps an answer, unless there is no more room.
+fn Memory.put(mut m: Memory, id: u64, move question: Vec<u8>, answer: Vec<u8>) {
+    let more = question.len() + answer.len() + BESIDE
+    let .Some(i) = m.place_of(id) else { return }
+    // Two may have asked at once.
+    if m.all[i].bytes + more > MOST_KEPT || m.all[i].said.get_cloned(question) is .Some(_) { return }
+    m.all[i].bytes += more
+    m.all[i].said.insert(move question, answer.clone())
+}
+
+/// Answers about something that a hash names, such as a code or a block. They stay right for ever.
+struct Lasting { said: std.SecureMap<Vec<u8>, Vec<u8>>, bytes: u64, key: std.crypto.SipKey }
+
+fn Lasting.new(secret: [u8; 16]) -> Lasting {
+    let key = std.crypto.SipKey.from_bytes(secret)
+    Lasting { said: std.SecureMap.with_key(key), bytes: 0, key }
+}
+
+fn new_lasting(secret: [u8; 16]) -> std.sync.Shared<std.sync.Mutex<Lasting>> { std.sync.Shared.new_mutex(Lasting.new(secret)) }
+
+fn Lasting.get(l: Lasting, question: Vec<u8>) -> Option<Vec<u8>> { l.said.get_cloned(question) }
+
+/// Keeps an answer, unless it is very long. If there are too many, all others go.
+fn Lasting.put(mut l: Lasting, move question: Vec<u8>, answer: Vec<u8>) {
+    let more = question.len() + answer.len() + BESIDE
+    if more > MOST_LASTING / 4 || l.said.get_cloned(question) is .Some(_) { return }
+    if l.bytes + more > MOST_LASTING {
+        l.said = std.SecureMap.with_key(l.key)
+        l.bytes = 0
+    }
+    l.bytes += more
+    l.said.insert(move question, answer.clone())
+}
+
+priv fn block_at(n: u64) -> uint.U256 { uint.U256.from_u64(n) }
+
+test "answers belong to one block, and only so many are kept" {
+    let m = Memory.new([7; 16])
+    m.open(1, block_at(1))
+    m.open(2, block_at(2))
+    m.put(1, [5], [6, 7])
+    assert m.get(1, [5]) == .Some([6, 7]) && m.get(2, [5]) == .None && m.get(1, [6]) == .None && m.get(3, [5]) == .None
+    m.put(3, [5], [6])
+    assert m.get(3, [5]) == .None
+    m.put(1, [8], Vec.zeroed_u8(MOST_KEPT))
+    assert m.get(1, [8]) == .None
+    m.put(2, [5], [])
+    m.close(1)
+    assert m.get(1, [5]) == .None && m.get(2, [5]) == .Some([])
+    // The next one who reads the first block finds it.
+    m.open(3, block_at(1))
+    assert m.get(3, [5]) == .Some([6, 7])
+    // Two states with much go once a third one has much too, the one first that was opened longest ago. The one with a reader stays.
+    m.close(2)
+    for i in 4..7 {
+        m.open(i, block_at(i))
+        m.put(i, [1], Vec.zeroed_u8(MOST_KEPT - 1000))
+        m.close(i)
+    }
+    m.open(7, block_at(4))
+    m.open(8, block_at(6))
+    assert m.get(7, [1]) == .None && m.get(8, [1]) is .Some(_) && m.get(3, [5]) == .Some([6, 7])
+    for i in 100..200 { m.open(i, block_at(i)); m.close(i) }
+    assert m.all.len() <= 16 && m.get(3, [5]) == .Some([6, 7])
+}
+
+test "of lasting answers only so many are kept" {
+    let l = Lasting.new([7; 16])
+    let part = MOST_LASTING / 4 - 1000
+    for i in 0..5 { l.put([i.to_u8()], Vec.zeroed_u8(part)) }
+    assert l.get([0]) == .None && l.get([4]) is .Some(_) && l.bytes < MOST_LASTING / 4
+    l.put([4], Vec.zeroed_u8(part))
+    assert l.bytes < MOST_LASTING / 4
+    l.put([5], Vec.zeroed_u8(MOST_LASTING / 4))
+    assert l.get([5]) == .None && l.get([4]) is .Some(_)
+}

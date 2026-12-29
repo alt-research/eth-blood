@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes]
+    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes] [faults] [filters]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1. For the part amsterdam it is
@@ -1009,7 +1009,231 @@ def signers(client):
         other.kill()
 
 
-PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes)}
+def children(pid):
+    """The processes that this one has started"""
+    out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout
+    return [int(x) for x in out.split()]
+
+
+def faults(client):
+    """Requests hit faults on purpose. That may only end the process of the public port."""
+    check("nobody can ask for a fault without the setting", client.public.full("test_fault", "0x0")["error"]["code"] == -32601)
+    client.kill()
+    client.more = ["--test-faults", "on"]
+    client.start()
+    heard = []
+    threading.Thread(target=lambda: heard.extend(client.process.stderr), daemon=True).start()
+    parent, at = client.first()
+
+    # A connection that has broken is of no use anymore, so each request gets a new one.
+    public = lambda: Port(client.public.number)
+
+    def answers(method, *params):
+        """Asks until the port is open again. Gives the answer, and for how long it was closed."""
+        begun = time.time()
+        while True:
+            try:
+                return public()(method, *params), time.time() - begun
+            except (OSError, http.client.HTTPException):
+                assert time.time() < begun + 20, "the public port stays closed"
+                time.sleep(0.002)
+
+    def ends(kind):
+        try:
+            return "the answer is %s" % public().full("test_fault", kind)
+        except (OSError, http.client.HTTPException):
+            return ""
+
+    open_files = "/proc/%d/fd" % client.process.pid
+    count_files = lambda: len(os.listdir(open_files)) if os.path.isdir(open_files) else 0
+    for what, kind in (("an index that is too high", "0x0"), ("a call without an end", "0x1")):
+        before = children(client.process.pid)
+        seen = ends(kind)
+        head = client.engine("eth_getBlockByNumber", "latest", False)["hash"]
+        check("%s gets no answer, and the engine port goes on" % what, not seen and head == parent and client.process.poll() is None, seen or head)
+        block, took = answers("eth_getBlockByNumber", "latest", False)
+        check("the public port is open again after that, with another process", block["hash"] == parent and children(client.process.pid) != before, before)
+        print("        it was closed for %d ms" % (took * 1000))
+    # Ten in a row while blocks come, and somebody else asks all the time
+    files, stop, asked, slowest, waits = count_files(), threading.Event(), [0, 0], 0, []
+
+    def ask():
+        while not stop.is_set():
+            try:
+                public()("eth_call", {"to": "0x" + "11" * 20, "data": "0x"}, "latest")
+                asked[0] += 1
+            except (OSError, http.client.HTTPException):
+                asked[1] += 1
+                time.sleep(0.002)
+
+    others = [threading.Thread(target=ask) for _ in range(4)]
+    for it in others:
+        it.start()
+    until = time.time() + 6
+    while time.time() < until:
+        ends("0x0")
+        for _ in range(3):
+            at += 12
+            begun = time.time()
+            parent = client.make(parent, at)["executionPayload"]["blockHash"]
+            waits.append(time.time() - begun)
+        answers("eth_blockNumber")
+    stop.set()
+    for it in others:
+        it.join()
+    check("every block is valid while such requests come again and again", client.process.poll() is None and len(waits) > 20, len(waits))
+    print("        %d blocks, the slowest took %d ms. %d answers to others, %d without one" % (len(waits), max(waits) * 1000, *asked))
+    check("the public port shows the last of them", answers("eth_getBlockByNumber", "latest", False)[0]["hash"] == parent)
+    check("the client has no more open files than before", count_files() <= files + 4, (files, count_files()))
+    for child in children(client.process.pid):
+        os.kill(child, signal.SIGKILL)
+    check("it comes back after SIGKILL", answers("eth_getBlockByNumber", "latest", False)[0]["hash"] == parent)
+    check("the client has told of each end", sum("public port has ended" in x for x in heard) >= 5, heard[-3:])
+    left = children(client.process.pid)
+    client.kill()
+    until = time.time() + 5
+    while time.time() < until and any(os.path.isdir("/proc/%d" % x) and "Z" not in open("/proc/%d/stat" % x).read().split()[2] for x in left):
+        time.sleep(0.01)
+    try:
+        socket.create_connection(("127.0.0.1", client.public.number), timeout=1).close()
+        closed = False
+    except OSError:
+        closed = True
+    check("without the client, its other process ends too", closed)
+    client.start()
+    check("after that the chain is whole", client.public("eth_getBlockByNumber", "latest", False)["hash"] == parent)
+    check("the door between the two processes leaves no file", not [x for x in os.listdir(client.folder + "/data") if "sock" in x], os.listdir(client.folder + "/data"))
+    # What isn't held: the engine port is in the client itself.
+    try:
+        client.engine.full("test_fault", "0x0")
+    except (OSError, http.client.HTTPException):
+        pass
+    check("a fault at the engine port ends the client", client.process.wait(timeout=5) == 101)
+    client.start()
+    check("and also after that the chain is whole", client.public("eth_getBlockByNumber", "latest", False)["hash"] == parent)
+
+
+# A contract that logs what it is called with: the first word as a topic, all of it as data
+TELLER = bytes.fromhex("36600060003760003536" + "6000a100")
+CREATE_TELLER = bytes([0x60, len(TELLER), 0x60, 12, 0x60, 0, 0x39, 0x60, len(TELLER), 0x60, 0, 0xF3]) + TELLER
+
+
+def told_by(client, path, block_logs):
+    """What filters should say of a way: -hash for a block that goes and +hash for one that comes"""
+    out = []
+    for step in path:
+        out += [dict(it, removed=step[0] == "-") for it in block_logs[step[1:]]]
+    return out
+
+
+def filters(client):
+    ask = client.public
+    first, at = client.first()
+    no_filter = lambda method, id: ask.full(method, id).get("error", {}).get("message") == "filter not found"
+    ask("eth_sendRawTransaction", transaction(0, b"", data=CREATE_TELLER, gas=300_000))
+    one = client.make(first, at + 12)["executionPayload"]
+    teller = ask("eth_getTransactionReceipt", ask("eth_getBlockByNumber", "0x1", False)["transactions"][0])["contractAddress"]
+    word = lambda n: "0x%064x" % n
+    call = lambda nonce, topic: transaction(nonce, bytes.fromhex(teller[2:]), data=bytes.fromhex(word(topic)[2:]))
+    changes = lambda id: ask("eth_getFilterChanges", id)
+
+    def settled(id, count=1):
+        """What is new for a filter. The process of the public port hears of a new head a moment after the consensus client's call has ended."""
+        out, until = [], time.time() + 5
+        while len(out) < count and time.time() < until:
+            out += changes(id)
+            time.sleep(0.002)
+        return out + changes(id)
+
+    blocks_, waiting, whole = ask("eth_newBlockFilter"), ask("eth_newPendingTransactionFilter"), ask("eth_newPendingTransactionFilter", True)
+    all_logs, sevens = ask("eth_newFilter", {}), ask("eth_newFilter", {"address": teller, "topics": [[word(7), word(8)]]})
+    late, elsewhere = ask("eth_newFilter", {"fromBlock": "0x3"}), ask("eth_newFilter", {"address": "0x" + "11" * 20})
+    check("nothing is new at first", all(changes(id) == [] for id in (blocks_, waiting, whole, all_logs, sevens)))
+    check("no two filters have the same name", len({blocks_, waiting, whole, all_logs, sevens, late, elsewhere}) == 7)
+    hashes = [ask("eth_sendRawTransaction", call(1, 7)), ask("eth_sendRawTransaction", call(3, 9))]
+    check("a transaction is new once its account has all before it", settled(waiting) == hashes[:1] and changes(waiting) == [])
+    hashes.insert(1, ask("eth_sendRawTransaction", call(2, 8)))
+    seen = settled(waiting, 2)
+    check("and then all behind it are", seen == hashes[1:], (seen, hashes))
+    seen = settled(whole, 3)
+    check("whole transactions", [it["hash"] for it in seen] == hashes and seen[0]["input"] == word(7) and seen[0]["blockHash"] is None, seen)
+    two = client.make(one["blockHash"], at + 24)["executionPayload"]
+    check("a new block", settled(blocks_) == [two["blockHash"]] and changes(blocks_) == [])
+    of = {two["blockHash"]: ask("eth_getLogs", {"blockHash": two["blockHash"]})}
+    seen = settled(all_logs, 3)
+    check("its logs", seen == of[two["blockHash"]] and [it["topics"][0] for it in seen] == [word(7), word(8), word(9)], seen)
+    check("those with certain topics", settled(sevens, 2) == seen[:2])
+    check("those from block 3 on, and those of another address", changes(late) == [] and changes(elsewhere) == [])
+    # Another branch of two blocks from block 1, where the same transactions are in the first of them, and a new one is in the second
+    other = client.build(one["blockHash"], at + 25)["executionPayload"]
+    client.choose(other["blockHash"])
+    of[other["blockHash"]] = ask("eth_getLogs", {"blockHash": other["blockHash"]})
+    seen = settled(all_logs, 6)
+    wanted = told_by(client, ["-" + two["blockHash"], "+" + other["blockHash"]], of)
+    check("a branch goes and another one comes", seen == wanted and len(seen) == 6, (seen, wanted))
+    ask("eth_sendRawTransaction", call(4, 7))
+    third = client.make(other["blockHash"], at + 36)["executionPayload"]
+    of[third["blockHash"]] = ask("eth_getLogs", {"blockHash": third["blockHash"]})
+    check("block 3 on the new branch", settled(late) == of[third["blockHash"]] and settled(all_logs) == of[third["blockHash"]])
+    client.choose(two["blockHash"])
+    seen = settled(all_logs, 7)
+    check("back again, over two blocks", seen == told_by(client, ["-" + other["blockHash"], "-" + third["blockHash"], "+" + two["blockHash"]], of), seen)
+    seen = settled(blocks_, 4)
+    check("the blocks that came on all ways", seen == [other["blockHash"], third["blockHash"], two["blockHash"]], seen)
+    check("a transaction isn't told again after its block goes", ask("eth_getTransactionByHash", hashes[0])["blockHash"] == two["blockHash"])
+    client.choose(one["blockHash"])
+    seen = settled(all_logs, 3)
+    check("the head goes back", seen == told_by(client, ["-" + two["blockHash"]], of), seen)
+    client.choose(third["blockHash"])
+    # What a filter is about, from the past
+    check("all logs of a filter from block 3 on", ask("eth_getFilterLogs", late) == of[third["blockHash"]])
+    check("and of one without numbers, which is about the newest block", ask("eth_getFilterLogs", all_logs) == of[third["blockHash"]])
+    check("a block filter has no logs", no_filter("eth_getFilterLogs", blocks_))
+    check("a filter goes once", ask("eth_uninstallFilter", late) is True and ask("eth_uninstallFilter", late) is False and no_filter("eth_getFilterChanges", late))
+    check("one that was never there", no_filter("eth_getFilterChanges", "0x1") and no_filter("eth_getFilterLogs", "0x1"))
+    for bad in ({"fromBlock": "0x5", "toBlock": "0x4"}, {"fromBlock": "latest", "toBlock": "0x4"}, {"fromBlock": "pending"}, {"address": "0x1"}, {"topics": [[]] * 5}, 5):
+        check("a wrong filter: %s" % bad, ask.full("eth_newFilter", bad)["error"]["code"] == -32602)
+    # Two who ask for the same filter at once: each piece of news goes to one of them.
+    mine, got, parent = ask("eth_newBlockFilter"), [], third["blockHash"]
+    stop = threading.Event()
+
+    def poll():
+        own = Port(client.public.number)
+        while not stop.is_set():
+            got.extend(own("eth_getFilterChanges", mine))
+
+    pollers, made = [threading.Thread(target=poll) for _ in range(8)], []
+    for it in pollers:
+        it.start()
+    for i in range(30):
+        parent = client.make(parent, at + 48 + 12 * i)["executionPayload"]["blockHash"]
+        made.append(parent)
+    time.sleep(0.3)
+    stop.set()
+    for it in pollers:
+        it.join()
+    check("eight who ask for one filter get each block once", sorted(got) == sorted(made), (len(got), len(made)))
+    # A crowd of filters
+    ask("eth_getFilterChanges", blocks_)
+    time.sleep(0.01)
+    many = [ask("eth_newBlockFilter") for _ in range(1023)]
+    check("1,024 filters have room, and then the one goes that waits longest", not no_filter("eth_getFilterChanges", blocks_) and no_filter("eth_getFilterChanges", sevens))
+    big = {"address": ["0x%040x" % i for i in range(1000)], "topics": [[word(i) for i in range(1000)]] * 4}
+    begun = time.time()
+    names = [ask("eth_newFilter", big) for _ in range(40)]
+    alive = [not no_filter("eth_getFilterChanges", it) for it in names]
+    check("of large filters only so many", alive == [False] * 20 + [True] * 20 and time.time() - begun < 10, (sum(alive), time.time() - begun))
+    begun = time.time()
+    parent = client.make(parent, at + 10_000)["executionPayload"]["blockHash"]
+    check("a block doesn't wait for them", time.time() - begun < 1, time.time() - begun)
+    check("the engine port has no filters", client.engine.full("eth_newBlockFilter")["error"]["code"] == -32601)
+    survivor = ask("eth_newBlockFilter")
+    client.kill()
+    client.start()
+    check("after a restart no filter is there", client.public.full("eth_getFilterChanges", survivor)["error"]["message"] == "filter not found")
+
+
+PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes, faults, filters)}
 
 
 def main():

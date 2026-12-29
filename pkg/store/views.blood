@@ -43,12 +43,25 @@ fn read_any(states: std.sync.Shared<std.sync.Mutex<Database>>, key: [u8]) -> Opt
 /// that the store came to, or if it is at most 128 blocks before one of those.
 pub fn state_at<T: ?Discard>(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256, run: |View| -> T fails E) -> T
     needs { std.sys.Fs } fails { E, Broken, NoState } {
+    let v = open_view(states, hash)?
+    defer close_view(states, v.id)
+    run(v)?
+}
+
+/// The same for one who can't say it all in one function. The state stays there until `close_view`, even if nobody reads it anymore.
+pub fn open_view(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> View needs { std.sys.Fs } fails { Broken, NoState } {
     let block = head_in(header_of(states, hash)? ?? fail NoState { }, hash)?
     let id = pin(states, hash) ?? pin_later(states, block)?
-    defer unpin(states, id)
+    errdefer unpin(states, id)
     let older = changes_after(states, id, block)?
-    run(View { id, block, older: move older })?
+    View { id, block, older: move older }
 }
+
+/// `id` is `View.pinned`.
+pub fn close_view(states: std.sync.Shared<std.sync.Mutex<Database>>, id: u64) needs { std.sys.Fs } { unpin(states, id) }
+
+/// The number of the snapshot that a view reads. Several views can have the same one, and each has to close it once.
+pub fn View.pinned(v: View) -> u64 { v.id }
 
 priv fn head_in(header: [u8], hash: uint.U256) -> Head fails { Broken } {
     try {
@@ -119,6 +132,11 @@ pub fn code_of(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U25
     code_bytes(read_any(states, code_key(hash))? ?? fail Broken { what: .Code })?
 }
 
+/// What the database has for a code: the code and where one may jump to in it. `ready_from` reads that.
+pub fn code_as_kept(states: std.sync.Shared<std.sync.Mutex<Database>>, hash: uint.U256) -> Vec<u8> needs { std.sys.Fs } fails { Broken } {
+    read_any(states, code_key(hash))? ?? fail Broken { what: .Code }
+}
+
 /// Gives a world what it wants to have from this state.
 pub fn give_from(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, mut w: evm.World, mut codes: Vec<evm.Code>, want: evm.Want)
     needs { std.sys.Fs } fails { Broken } {
@@ -128,7 +146,7 @@ pub fn give_from(states: std.sync.Shared<std.sync.Mutex<Database>>, v: View, mut
             w.give_account(mut codes, address, record)
         }
         .Slot { address, key } => w.give_slot(address, key, slot_in(states, v, address, key)?)
-        .Code { address, hash } => w.give_code(mut codes, address, ready_from(hash, read_any(states, code_key(hash))? ?? fail Broken { what: .Code })?)
+        .Code { address, hash } => w.give_code(mut codes, address, ready_from(hash, code_as_kept(states, hash)?)?)
     }
 }
 

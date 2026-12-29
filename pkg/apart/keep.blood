@@ -1,0 +1,129 @@
+/// Keeps the other process alive: whenever it ends, it is started again. It ends by itself if this one does.
+namespace apart
+
+/// What to start: this same program with other arguments
+pub struct Program { pub path: str, pub args: Vec<str> }
+
+/// How long the first start may take, until the port is open
+const FIRST_MS: u64 = 15_000
+/// How long to wait before the next start, if the last process has lived for a short time only
+const FIRST_PAUSE_MS: u64 = 10
+const LONGEST_PAUSE_MS: u64 = 1_000
+/// Whoever has lived for so long starts again at once.
+const LONG_LIFE_MS: u64 = 30_000
+
+/// The process with the public port could not start at all.
+pub struct NoPort { pub why: str }
+
+priv fn start(p: Program) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(std.sys.Command {
+        program: p.path.clone(), args: p.args.clone(), cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+    // A group of its own: whoever ends the client at a terminal ends this one by that.
+    }, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+/// The pause after a process that has lived for this long
+fn pause_after(last_ms: u64, lived_ms: u64) -> u64 {
+    if lived_ms >= LONG_LIFE_MS { FIRST_PAUSE_MS } else { std.num.min(std.num.max(last_ms * 2, FIRST_PAUSE_MS), LONGEST_PAUSE_MS) }
+}
+
+/// Lets the process in until all of its connections are here. Then the door closes, and its name goes: nobody else needs it, and a file of
+/// that kind in the client's folder would only be in the way of those who copy it. Says how the process has ended if it has.
+priv fn let_in(mut child: std.sys.IoChild, path: str, came: std.sync.Channel<std.os.Fd>, door: std.os.Fd, guest: std.sync.Shared<std.sync.Mutex<Guest>>) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, door.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let begun = std.sys.Clock.now()
+    while !std.tasks.scope_cancelled() && !is_ready(guest) {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))? > 0 {
+            let fd = std.os.unix_accept(door) ?? fail std.sys.io(.Denied, path)
+            match came.try_send(move fd) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+            }
+        }
+        match (try child.wait_within(0)) {
+            .Ok(.Some(how)) => return .Some("$how")
+            .Ok(.None) => {}
+            .Err(why) => return .Some("$why")
+        }
+        if (std.sys.Clock.now() - begun) / 1_000_000 > FIRST_MS { return .Some("not ready in time") }
+    }
+    .None
+}
+
+/// One life of the process. Says how it has ended, and whether its port was open, or nothing if the tasks around this were cancelled.
+priv fn live_once(p: Program, path: str, came: std.sync.Channel<std.os.Fd>, guest: std.sync.Shared<std.sync.Mutex<Guest>>) -> Option<(str, bool)>
+    needs { live.Views, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let ended: Option<str> = .None
+    let child = {
+        let door = open_door(path)?
+        defer std.sys.Net.close_quiet(move door)
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let child = start(p)?
+        errdefer child.abort()
+        ended = let_in(mut child, path, came, door, guest)?
+        child
+    }
+    while ended is .None && !std.tasks.scope_cancelled() {
+        match (try child.wait_within(100_000_000)) {
+            .Ok(.Some(how)) => ended = .Some("$how")
+            .Ok(.None) => {}
+            .Err(why) => ended = .Some("$why")
+        }
+    }
+    let was_ready = is_ready(guest)
+    child.abort()
+    end_round(guest)
+    if ended is .Some(how) { .Some((how.clone(), was_ready)) } else { .None }
+}
+
+/// Starts the process, and again whenever it has ended, until the tasks around this are cancelled. Says so each time. This fails only
+/// if the first one ends before its port is open.
+priv fn keep(p: Program, path: str, came: std.sync.Channel<std.os.Fd>, guest: std.sync.Shared<std.sync.Mutex<Guest>>)
+    needs { live.Views, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { NoPort } {
+    defer std.sync.Channel.close(came)
+    let (is_first, pause): (bool, u64) = (true, 0)
+    while !std.tasks.scope_cancelled() {
+        let begun = std.sys.Clock.now()
+        match (try live_once(p, path, came, guest)) {
+            .Ok(.None) => return
+            .Ok(.Some((how, was_ready))) => {
+                if is_first && !was_ready { fail NoPort { why: "the public port can't be opened" } }
+                std.sys.Stdio.eprintln("ethblood: the process that answers at the public port has ended ($how). Its callers have lost their connections and filters. It starts again. The chain and the engine port go on")
+            }
+            // For example, there is no room for another process or file now.
+            .Err(why) => {
+                if is_first { fail NoPort { why: "the process for the public port can't be started: $why" } }
+                std.sys.Stdio.eprintln("ethblood: the process for the public port can't be started: $why")
+            }
+        }
+        is_first = false
+        pause = pause_after(pause, (std.sys.Clock.now() - begun) / 1_000_000)
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+    }
+}
+
+/// Has the public port answered by the process `p`, which meets this one at the socket `path`, until the tasks around this are cancelled.
+/// The tickets of that process have their places on the board as those of this one would.
+pub fn serve(p: Program, path: str, board: std.sync.Shared<rpc.Board>)
+    needs { rpc.Chain, live.Views, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { NoPort } {
+    let guest = Guest.new()
+    defer std.sync.Shared.release_mutex(move guest)
+    let came: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(LINES)
+    let failed = try {
+        let _ = all { keep(p, path, came, guest)?, answer_many(LINES, came, guest, board) }
+        Option<str>.None
+    } catch { NoPort { why } => .Some(why.clone()) }
+    std.sync.Channel.close_drain(move came) { move fd => std.sys.Net.close_quiet(move fd) }
+    if failed is .Some(why) { fail NoPort { why: why.clone() } }
+}
+
+test "whoever ends soon again and again waits longer" {
+    let (pause, all): (u64, Vec<u64>) = (0, [])
+    for _ in 0..9 { pause = pause_after(pause, 10); all.push(pause) }
+    assert all == [10, 20, 40, 80, 160, 320, 640, 1000, 1000]
+    assert pause_after(pause, LONG_LIFE_MS) == FIRST_PAUSE_MS
+}

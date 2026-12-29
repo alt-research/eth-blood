@@ -1,0 +1,192 @@
+/// The client's side: it answers what the other process asks. Whatever comes from there is read with care all the same, and nothing that
+/// process does can hold up a block: it has only the reads that the public port always had.
+namespace apart
+
+/// What the client keeps for the other process
+struct Guest {
+    /// How often that process has begun. What an older one has left open goes.
+    priv round: u64
+    /// The states that it reads now
+    priv open: Vec<u64>
+    priv is_ready: bool
+}
+
+fn Guest.new() -> std.sync.Shared<std.sync.Mutex<Guest>> { std.sync.Shared.new_mutex(Guest { round: 1, open: [], is_ready: false }) }
+
+/// Whether the port is open
+fn is_ready(guest: std.sync.Shared<std.sync.Mutex<Guest>>) -> bool { std.sync.Shared.with_mutex(guest) { mut g => g.is_ready } }
+
+/// The process has ended. Closes what it had open.
+fn end_round(guest: std.sync.Shared<std.sync.Mutex<Guest>>) needs { live.Views } {
+    let left = std.sync.Shared.with_mutex(guest) { mut g =>
+        g.round += 1
+        g.is_ready = false
+        std.mem.take(mut g.open)
+    }
+    for id in left { live.Views.close(id) }
+}
+
+/// How many states it may have open at once. Each request has one at most.
+const MOST_OPEN: u64 = 256
+
+/// Opens a state for the process of this round.
+priv fn open_for(guest: std.sync.Shared<std.sync.Mutex<Guest>>, round: u64, hash: uint.U256) -> live.Seen needs { live.Views } fails { store.Broken, store.NoState } {
+    if std.sync.Shared.with_mutex(guest, { mut g => g.open.len() >= MOST_OPEN }) { fail store.NoState { } }
+    let v = live.Views.open(hash)?
+    let is_in_time = std.sync.Shared.with_mutex(guest) { mut g =>
+        if g.round == round { g.open.push(v.id) }
+        g.round == round
+    }
+    if !is_in_time {
+        live.Views.close(v.id)
+        fail store.NoState { }
+    }
+    v
+}
+
+priv fn close_for(guest: std.sync.Shared<std.sync.Mutex<Guest>>, id: u64) needs { live.Views } {
+    let was_open = std.sync.Shared.with_mutex(guest) { mut g =>
+        let before = g.open.len()
+        g.open = [it for it in g.open if it != id]
+        g.open.len() < before
+    }
+    if was_open { live.Views.close(id) }
+}
+
+/// Makes the door for the other process: a socket that only this user can use.
+fn open_door(path: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(path)
+    std.os.unix_listen_with_mode(path, 64, 0o600) ?? fail std.sys.io(.Denied, path)
+}
+
+/// Answers on one connection after the other.
+priv fn answer_some(came: std.sync.Channel<std.os.Fd>, guest: std.sync.Shared<std.sync.Mutex<Guest>>, board: std.sync.Shared<rpc.Board>)
+    needs { rpc.Chain, live.Views, std.sys.Net } {
+    loop {
+        let fd = came.recv() ?? return
+        let line = Line.new(move fd)
+        // It has ended, or this client does.
+        let _ = try answer_line(mut line, guest, board)
+        line.close()
+    }
+}
+
+/// So many of these at once
+fn answer_many(many: u64, came: std.sync.Channel<std.os.Fd>, guest: std.sync.Shared<std.sync.Mutex<Guest>>, board: std.sync.Shared<rpc.Board>)
+    needs { rpc.Chain, live.Views, std.sys.Net, std.tasks.Tasks } {
+    let _ = std.tasks.for_n_bounded(many, many) { i => { answer_some(came, guest, board); i } }
+}
+
+priv fn answer_line(mut line: Line, guest: std.sync.Shared<std.sync.Mutex<Guest>>, board: std.sync.Shared<rpc.Board>)
+    needs { rpc.Chain, live.Views, std.sys.Net } fails { Lost } {
+    let round = std.sync.Shared.with_mutex(guest) { mut g => g.round }
+    loop {
+        line.receive()?
+        let (what, bytes) = line.message()
+        if what == FOLLOW { return tell_news(line, board)? }
+        let out = answer(what, bytes, guest, round, board) ?? fail Lost { }
+        line.send(mut out)?
+        line.trim()
+    }
+}
+
+/// Tells the other process whenever a block begins or ends, or a transaction has come.
+priv fn tell_news(line: Line, board: std.sync.Shared<rpc.Board>) needs { rpc.Chain, std.sys.Net } fails { Lost } {
+    let last: Option<Notice> = .None
+    let is_news = true
+    while !std.tasks.scope_cancelled() {
+        let now = Notice { is_busy: std.sync.Shared.with(board, { b => b.has_block() }), head: rpc.Chain.heads().head, news: rpc.Chain.news(std.u64.MAX).next }
+        // Also if nothing has changed, so that the other process sees now and then whether something of its own is wrong
+        if last != .Some(now) || !is_news {
+            let m = begin(FINE)
+            now.put(mut m)
+            line.send(mut m)?
+            last = .Some(now)
+        }
+        is_news = std.sync.Shared.with(board) { b => b.wait_for_bell(500) }
+    }
+}
+
+priv fn fine<T: Goes>(x: T) -> Vec<u8> { as_answer(FINE, x) }
+
+priv fn as_answer<T: Goes>(kind: u8, x: T) -> Vec<u8> {
+    let out = begin(kind)
+    x.put(mut out)
+    out
+}
+
+priv fn as_raw(move it: Option<Vec<u8>>) -> Option<Raw> { if move it is .Some(bytes) { .Some(Raw { bytes: move bytes }) } else { .None } }
+
+/// A ticket of that process. Its numbers begin anew with each round, and the board only knows numbers that grow.
+priv fn take_ticket(b: [u8], mut at: u64, round: u64) -> rpc.Ticket fails { Garbled } {
+    let place: u64 = Goes.take(b, mut at)?
+    let number: u64 = Goes.take(b, mut at)?
+    rpc.Ticket { place, number: number & 0xf_ffff_ffff | round << 36, long_from: Goes.take(b, mut at)? }
+}
+
+/// The answer to a question, or a failure if it is none
+fn answer(what: u8, b: [u8], guest: std.sync.Shared<std.sync.Mutex<Guest>>, round: u64, board: std.sync.Shared<rpc.Board>) -> Vec<u8>
+    needs { rpc.Chain, live.Views } fails { Garbled } {
+    let at: u64 = 0
+    try {
+        let out = match what {
+            NETWORK => fine(rpc.Chain.network())
+            HEADS => fine(rpc.Chain.heads())
+            PROGRESS => fine(rpc.Chain.progress())
+            PEERS => fine(rpc.Chain.peers())
+            NODES => fine(rpc.Chain.nodes())
+            CONNECT => { rpc.Chain.connect(Goes.take(b, mut at)?)?; begin(FINE) }
+            KNOWN => fine(rpc.Chain.known(Goes.take(b, mut at)?)?)
+            BLOCK => fine(as_raw(rpc.Chain.block(Goes.take(b, mut at)?)?))
+            HEADER => fine(as_raw(rpc.Chain.header(Goes.take(b, mut at)?)?))
+            HASH_AT => fine(rpc.Chain.hash_at(Goes.take(b, mut at)?)?)
+            OLDEST => fine(rpc.Chain.oldest())
+            KEPT => fine(rpc.Chain.kept())
+            RECEIPTS => {
+                let found: Option<Raws> = if rpc.Chain.receipts(Goes.take(b, mut at)?)? is .Some(all) { .Some(Raws { all: move all }) } else { .None }
+                fine(found)
+            }
+            ACCESSES => fine(as_raw(rpc.Chain.accesses(Goes.take(b, mut at)?)?))
+            SIGNER => fine(rpc.Chain.signer(take_bytes(b, mut at)?))
+            SIGNERS => { let these: Raws = Goes.take(b, mut at)?; fine(rpc.Chain.signers(these.all)) }
+            FIND => fine(rpc.Chain.find(Goes.take(b, mut at)?)?)
+            ACCOUNT => fine(rpc.Chain.account(Goes.take(b, mut at)?, Goes.take(b, mut at)?)?)
+            SLOT => fine(rpc.Chain.slot(Goes.take(b, mut at)?, Goes.take(b, mut at)?, Goes.take(b, mut at)?)?)
+            CODE => fine(Raw { bytes: rpc.Chain.code(Goes.take(b, mut at)?, Goes.take(b, mut at)?)? })
+            PROVE => fine(rpc.Chain.prove(Goes.take(b, mut at)?, Goes.take(b, mut at)?, Goes.take(b, mut at)?, take_ticket(b, mut at, round)?)?)
+            SEND => fine(rpc.Chain.send(take_bytes(b, mut at)?)?)
+            WAITING => fine(as_raw(rpc.Chain.waiting(Goes.take(b, mut at)?)))
+            WHOLE => fine(as_raw(rpc.Chain.whole(Goes.take(b, mut at)?)))
+            NEWS => fine(rpc.Chain.news(Goes.take(b, mut at)?))
+            WAITS => fine(rpc.Chain.waits())
+            NEXT_NONCE => fine(rpc.Chain.next_nonce(Goes.take(b, mut at)?))
+            VIEW_HEADER => fine(as_raw(live.Views.header(Goes.take(b, mut at)?)?))
+            VIEW_BLOCK => fine(as_raw(live.Views.block(Goes.take(b, mut at)?)?))
+            VIEW_OPEN => fine(open_for(guest, round, Goes.take(b, mut at)?)?)
+            VIEW_CLOSE => { close_for(guest, Goes.take(b, mut at)?); begin(FINE) }
+            VIEW_ACCOUNT => fine(live.Views.account(Goes.take(b, mut at)?, Goes.take(b, mut at)?)?)
+            VIEW_SLOT => fine(live.Views.slot(Goes.take(b, mut at)?, Goes.take(b, mut at)?, Goes.take(b, mut at)?)?)
+            VIEW_CODE => fine(Raw { bytes: live.Views.code(Goes.take(b, mut at)?)? })
+            VIEW_HASHES => fine(live.Views.hashes(Goes.take(b, mut at)?, Goes.take(b, mut at)?)?)
+            VIEW_NODE => fine(Raw { bytes: live.Views.node(Goes.take(b, mut at)?, Goes.take(b, mut at)?, Goes.take(b, mut at)?)? })
+            OVER => {
+                let it = take_ticket(b, mut at, round)?
+                std.sync.Shared.with(board) { all => all.add(it) }
+                begin(FINE)
+            }
+            READY => {
+                std.sync.Shared.with_mutex(guest) { mut g => if g.round == round { g.is_ready = true } }
+                begin(FINE)
+            }
+            _ => fail Garbled { }
+        }
+        if at != b.len() { fail Garbled { } }
+        out
+    } catch {
+        rpc.Unavailable { why } => as_answer(UNAVAILABLE, why)
+        rpc.Refused { why, is_wrong, code, gas, is_early } => as_answer(REFUSED, rpc.Refused { why: why.clone(), is_wrong, code, gas, is_early })
+        store.Broken { what } => as_answer(BROKEN, store.Broken { what })
+        store.NoState { } => begin(NO_STATE)
+        it => fail it
+    }
+}

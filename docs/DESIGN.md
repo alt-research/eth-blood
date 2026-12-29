@@ -16,7 +16,7 @@
 | `pkg/state` | Accounts and slots as the tries hold them, and what a block changes in them | none |
 | `pkg/store` | State and blocks on disk | files |
 | `pkg/chain` | Which blocks are valid; puts them onto the store and moves the head | files |
-| `pkg/rpc`, `pkg/live`, `pkg/blob_proofs`, `pkg/rpc_server` | Engine API and JSON-RPC on top of `pkg/chain` ([RPC.md](RPC.md)) | files, network, clock, native code |
+| `pkg/rpc`, `pkg/live`, `pkg/blob_proofs`, `pkg/rpc_server`, `pkg/apart` | Engine API and JSON-RPC on top of `pkg/chain`, with the public port in a process of its own ([RPC.md](RPC.md#what-a-fault-in-one-request-ends)) | files, network, clock, processes, native code |
 
 ## The interface
 

@@ -2,7 +2,7 @@
 namespace live
 
 /// What stays the same for all blocks. `secret` is for the keys of maps.
-struct Basis { network: rpc.Network, secret: [u8; 32] }
+pub struct Basis { pub network: rpc.Network, pub secret: [u8; 32] }
 
 /// A state on which messages run, with what was read of it
 struct Ground {
@@ -22,9 +22,9 @@ struct Ground {
     watched: u64 = 0
 }
 
-fn ground_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, b: Basis) -> Ground
-    needs { std.sys.Fs } fails { store.Broken, rpc.Unavailable } {
-    let h = rpc.read_header(store.header_of(states, v.block.hash)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
+fn ground_at(v: Seen, b: Basis) -> Ground
+    needs { Views } fails { store.Broken, rpc.Unavailable } {
+    let h = rpc.read_header(Views.header(v.block.hash)? ?? fail no_state()) ?? fail store.Broken { what: .Header }
     let _ = fork_at(b, h.timestamp)?
     let key: [u8; 16] = [0; 16]
     for i in 0..16 { key[i] = b.secret[i] }
@@ -32,7 +32,7 @@ fn ground_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.V
     world.let_stop()
     Ground {
         machine: evm.Machine.new(), world: move world, codes: [evm.Code.empty()],
-        env: rpc.env_of(b.network, h, store.hashes_before(states, v, 256)?), hash: v.block.hash, moved: std.BTreeMap.new(),
+        env: rpc.env_of(b.network, h, Views.hashes(v.id, 256)?), hash: v.block.hash, moved: std.BTreeMap.new(),
         gone: std.BTreeMap.new(),
     }
 }
@@ -46,16 +46,16 @@ fn fork_at(b: Basis, timestamp: u64) -> evm.Fork fails { rpc.Unavailable } {
 /// Gives a world what it wants, from the state. `named` are the accounts that somebody has changed, and whether all of their slots are then
 /// 0, but for those that the world has.
 fn give_ground(
-    states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.BTreeMap<uint.U256, bool>, mut w: evm.World,
+    v: Seen, named: std.BTreeMap<uint.U256, bool>, mut w: evm.World,
     mut codes: Vec<evm.Code>, want: evm.Want,
-) needs { std.sys.Fs } fails { store.Broken } {
+) needs { Views } fails { store.Broken } {
     if want is .Slot { address, key } && named.get_cloned(address) == .Some(true) {
         let at = w.find(address)
         if at != evm.NOT_HERE { w.give_slot(address, key, uint.U256.ZERO) }
         return
     }
     if want is .Account { address } && named.get_cloned(address) == .Some(true) {
-        let record: Option<evm.Record> = if store.account_in(states, v, address)? is .Some(it) { .Some(it.for_evm()) } else { .None }
+        let record: Option<evm.Record> = if Views.account(v.id, address)? is .Some(it) { .Some(it.for_evm()) } else { .None }
         if record is .Some(it) {
             let bare = it
             bare.root = evm.NO_SLOTS
@@ -64,12 +64,12 @@ fn give_ground(
         w.give_account(mut codes, address, record)
         return
     }
-    store.give_from(states, v, mut w, mut codes, want)?
+    give(v, mut w, mut codes, want)?
 }
 
 /// Changes the state as if a transaction just before had done it.
-fn Ground.change(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, mut named: std.BTreeMap<uint.U256, bool>, over: rpc.Over)
-    needs { std.sys.Fs } fails { store.Broken, rpc.Refused } {
+fn Ground.change(mut g: Ground, v: Seen, mut named: std.BTreeMap<uint.U256, bool>, over: rpc.Over)
+    needs { Views } fails { store.Broken, rpc.Refused } {
     let targets: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
     let these: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
     for it in over.accounts { these.insert(it.address, true) }
@@ -90,7 +90,7 @@ fn Ground.change(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Dat
         let is_whole = it.is_whole || named.get_cloned(it.address) == .Some(true)
         named.insert(it.address, is_whole)
         try {
-            let at = g.world.get_with_code(mut g.codes, it.address) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? }?
+            let at = g.world.get_with_code(mut g.codes, it.address) { mut w, mut codes, want => give_ground(v, named, mut w, mut codes, want)? }?
             if it.nonce is .Some(nonce) { g.world.set_nonce(at, nonce) }
             if it.balance is .Some(balance) { g.world.set_balance(at, balance) }
             if it.code is .Some(code) {
@@ -104,7 +104,7 @@ fn Ground.change(mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Dat
                 }
             }
             for (key, value) in it.slots {
-                let slot = slot_in(mut g.world, mut g.codes, at, key) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? }?
+                let slot = slot_in(mut g.world, mut g.codes, at, key) { mut w, mut codes, want => give_ground(v, named, mut w, mut codes, want)? }?
                 g.world.set_slot(slot, value)
             }
         } catch {
@@ -136,9 +136,9 @@ fn check_missing(m: evm.Machine) fails { rpc.Unavailable } {
 /// Runs a message with this much gas. What it did is in the world until somebody keeps or undoes it. Somebody watches it only if there
 /// is a wish for that, or if precompiled contracts have moved, which only the one who watches knows.
 fn Ground.message(
-    mut g: Ground, states: std.sync.Shared<std.sync.Mutex<store.Database>>, v: store.View, named: std.BTreeMap<uint.U256, bool>, c: rpc.Call, gas: u64, how: rpc.Manner,
+    mut g: Ground, v: Seen, named: std.BTreeMap<uint.U256, bool>, c: rpc.Call, gas: u64, how: rpc.Manner,
     look: Option<evm.Look>,
-) -> (rpc.Outcome, Option<evm.Trace>) needs { std.sys.Fs, evm.Curves } fails { store.Broken, rpc.Refused, rpc.Unavailable } {
+) -> (rpc.Outcome, Option<evm.Trace>) needs { Views, evm.Curves } fails { store.Broken, rpc.Refused, rpc.Unavailable } {
     g.machine.missing = 0
     g.machine.trace = .None
     if look is .Some(_) || !g.moved.is_empty() {
@@ -149,7 +149,7 @@ fn Ground.message(
     let own = g.env.clone()
     let out = try {
         rpc.run_call(mut g.machine, mut g.codes, mut own, mut g.world, c, gas, how) { mut w, mut codes, want =>
-            give_ground(states, v, named, mut w, mut codes, want)?
+            give_ground(v, named, mut w, mut codes, want)?
         }?
     } catch {
         evm.NotGiven { .. } => fail store.Broken { what: .Account }
@@ -229,27 +229,27 @@ fn touched_in(
 }
 
 fn run_at(
-    states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis, at: rpc.Point, c: rpc.Call, over: rpc.Over, wish: rpc.Wish,
-) -> rpc.Ran needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
+    b: Basis, at: rpc.Point, c: rpc.Call, over: rpc.Over, wish: rpc.Wish,
+) -> rpc.Ran needs { Views, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
     try {
         // The state before a transaction comes from the one before its block.
-        let block: Option<Old> = if at.before is .Some(_) { .Some(old_block(states, b, at.block)?) } else { .None }
+        let block: Option<Old> = if at.before is .Some(_) { .Some(old_block(b, at.block)?) } else { .None }
         let base = if block is .Some(it) { it.block.header.parent_hash } else { at.block }
-        store.state_at(states, base) { v =>
-            let g = ground_at(states, v, b)?
+        with_view(base) { v =>
+            let g = ground_at(v, b)?
             let named: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
-            if block is .Some(it) { let _ = g.run_old(states, v, b, it, at.before ?? 0, .None, rpc.Wish { })? }
+            if block is .Some(it) { let _ = g.run_old(v, b, it, at.before ?? 0, .None, rpc.Wish { })? }
             over.block.apply(mut g.env, g.hash)
             g.env.fork = fork_at(b, g.env.timestamp)?
-            g.change(states, v, mut named, over)?
+            g.change(v, mut named, over)?
             rpc.check_form(c, b.network.chain_id)?
             let most = rpc.most_call_gas(g.env.fork)
             let gas = std.num.min(c.gas ?? most, most)
             let nonce = {
-                let sender = g.world.get(mut g.codes, c.from) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? } ?? fail store.Broken { what: .Account }
+                let sender = g.world.get(mut g.codes, c.from) { mut w, mut codes, want => give_ground(v, named, mut w, mut codes, want)? } ?? fail store.Broken { what: .Account }
                 g.world.accounts[sender].nonce
             }
-            let (outcome, trace) = g.message(states, v, named, c, gas, rpc.Manner { work: if wish.is_limited { rpc.TRANSACTION_GAS } else { rpc.CALL_GAS } }, wish.look)?
+            let (outcome, trace) = g.message(v, named, c, gas, rpc.Manner { work: if wish.is_limited { rpc.TRANSACTION_GAS } else { rpc.CALL_GAS } }, wish.look)?
             let touched: Vec<rpc.Touch> = []
             if wish.sides && trace is .Some(t) && !t.is_too_long {
                 g.world.settle()
@@ -257,7 +257,7 @@ fn run_at(
                 // With a price of the old kind the message counts as an old transaction, which authorizes nobody.
                 if c.gas_price is .None && c.authorizations is .Some(list) { for it in list { if it.signer is .Some(signer) { first.push(signer) } } }
                 touched = touched_in(mut g.world, mut g.codes, t, first, c.to) { mut w, mut codes, want =>
-                    give_ground(states, v, named, mut w, mut codes, want)?
+                    give_ground(v, named, mut w, mut codes, want)?
                 } ?? fail store.Broken { what: .Account }
             }
             rpc.Ran { outcome: move outcome, trace: move trace, touched: move touched, gas, logs_before: g.logs_before }
@@ -269,26 +269,26 @@ fn run_at(
     }
 }
 
-fn estimate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis, at: uint.U256, c: rpc.Call, over: rpc.Over) -> rpc.Estimate
-    needs { std.sys.Fs, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
+fn estimate_at(b: Basis, at: uint.U256, c: rpc.Call, over: rpc.Over) -> rpc.Estimate
+    needs { Views, evm.Curves } fails { rpc.Unavailable, rpc.Refused } {
     try {
-        store.state_at(states, at) { v =>
-            let g = ground_at(states, v, b)?
+        with_view(at) { v =>
+            let g = ground_at(v, b)?
             let named: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
             over.block.apply(mut g.env, g.hash)
             g.env.fork = fork_at(b, g.env.timestamp)?
-            g.change(states, v, mut named, over)?
+            g.change(v, mut named, over)?
             rpc.check_form(c, b.network.chain_id)?
-            let balance = if store.account_in(states, v, c.from)? is .Some(it) { it.balance } else { uint.U256.ZERO }
+            let balance = if Views.account(v.id, c.from)? is .Some(it) { it.balance } else { uint.U256.ZERO }
             for it in over.accounts { if it.address == c.from && it.balance is .Some(own) { balance = own } }
             let env = g.env.clone()
             let has_code = c.to is .Some(to) && {
-                let called = g.world.get(mut g.codes, to) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? } ?? fail store.Broken { what: .Account }
+                let called = g.world.get(mut g.codes, to) { mut w, mut codes, want => give_ground(v, named, mut w, mut codes, want)? } ?? fail store.Broken { what: .Account }
                 g.world.accounts[called].code != 0
             }
             rpc.estimate_gas(env, c, balance, has_code) { gas =>
                 try {
-                    let (out, _) = g.message(states, v, named, c, gas, rpc.Manner { work: rpc.TRANSACTION_GAS }, .None)?
+                    let (out, _) = g.message(v, named, c, gas, rpc.Manner { work: rpc.TRANSACTION_GAS }, .None)?
                     g.forget()
                     .Ok(move out)
                 } catch {

@@ -19,7 +19,8 @@
 /// ends.
 ///
 /// `--test-tables` is for tests that stop the client again and again: the database keeps only so many bytes in memory before it
-/// writes them out, and the two trusted setups, which take seconds, are loaded only once something needs them.
+/// writes them out, and the two trusted setups, which take seconds, are loaded only once something needs them. `--test-faults on` is for
+/// tests too: `test_fault` then hits a fault of this program on purpose, at each port.
 namespace ethblood
 
 struct Settings {
@@ -54,12 +55,14 @@ struct Settings {
     /// Which blocks stay here with their transactions and receipts
     history: live.History = .Least
     test_history: Option<live.TestHistory> = .None
+    /// Whether requests may hit a fault on purpose
+    has_faults: bool = false
 }
 
 /// The client can't start.
 struct NoStart { why: str }
 
-const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|snap/1|snap/2|blocks] [--history BLOCKS|all] [--examine on] [--test-tables BYTES] [--test-history BLOCKS,SLACK,IN_FILE]"
+const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|snap/1|snap/2|blocks] [--history BLOCKS|all] [--examine on] [--test-tables BYTES] [--test-history BLOCKS,SLACK,IN_FILE] [--test-faults on]"
 
 priv fn number_of(name: str, text: str, most: u64) -> u64 fails { NoStart } {
     let n = std.num.parse_u64(text) ?? fail NoStart { why: "$name isn't a number: $text" }
@@ -157,6 +160,7 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
             "--test-tables" => s.test_tables = number_of(name, value, 0x1000_0000)?
             "--history" => s.history = if value == "all" { .All } else { .Blocks(number_of(name, value, std.u64.MAX)?) }
             "--test-history" => s.test_history = .Some(test_history_of(name, value)?)
+            "--test-faults" => s.has_faults = switch_of(name, value)?
             _ => fail NoStart { why: "unknown setting $name\n$USAGE" }
         }
         i += 2
@@ -183,17 +187,25 @@ priv fn load_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fai
 /// How many tasks work for other nodes
 const WORKERS: u64 = 3
 
-/// Answers requests at both ports. What the consensus client says there reaches other nodes through the office.
+/// Answers requests at both ports: the consensus client's here, and everybody else's in a process of its own (public.blood). What the
+/// consensus client says here reaches other nodes through the office.
 priv fn answer(s: Settings, key: [u8; 32], office: peers.Office, board: std.sync.Shared<rpc.Board>)
-    needs { rpc.Chain, rpc.Runner, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, std.tasks.Cancelled } {
-    provide { peers.Among(office), rpc.Desk.Live } {
+    needs { rpc.Chain, rpc.Runner, live.Views, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, std.tasks.Cancelled, peers.NoStart } {
+    let path = door_of(s.folder)
+    let program = public_program(s, path)?
+    provide { peers.Among(office), rpc.Desk.Live, rpc.Unwatched } {
         let engine = rpc_server.Port.engine(s.engine_port, key)
-        let public_port = rpc_server.Port.public(s.port)
         engine.address = s.address
-        public_port.address = s.address
-        public_port.first = engine.connections
-        let _ = all { rpc_server.serve(engine, board)?, rpc_server.serve(public_port, board)? }
+        engine.limits.has_faults = s.has_faults
+        let _ = all { rpc_server.serve(engine, board)?, serve_public(program, path, board)? }
     }
+}
+
+priv fn serve_public(program: apart.Program, path: str, board: std.sync.Shared<rpc.Board>)
+    needs { rpc.Chain, live.Views, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { peers.NoStart } {
+    try { apart.serve(program, path, board)? } catch { apart.NoPort { why } => fail peers.NoStart { why } }
 }
 
 /// Gets the state from other nodes if there is none. When this returns, or if it does nothing, blocks are fetched and run.
@@ -234,11 +246,16 @@ priv fn fill(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.syn
     provide { OwnAttic(shared, states, shelves) } { office.dig(past.MOST_HELD) }
 }
 
+priv fn fetch(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, office: peers.Office)
+    needs { rpc.Chain, live.BlobCheck, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { peers.NoStart } {
+    let _ = all { office.follow(), fill(shared, states, office)? }
+}
+
 /// Runs everything until something fails. Says what.
 priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, is_early: bool, board: std.sync.Shared<rpc.Board>)
     needs {
         rpc.Chain, rpc.Runner, peers.States, net.Callers, net.Seeker, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
-        std.tasks.Tasks, live.BlobCheck,
+        std.tasks.Tasks, live.BlobCheck, live.Views, std.sys.Process, std.os.Libc,
     } fails { NoStart } {
     let (has, oldest) = std.sync.Shared.with_mutex(shared) { mut n => (n.has_state(), n.oldest()) }
     if has == .Parts && s.sync == "blocks" { fail NoStart { why: "${s.folder} has parts of a state from other nodes, which only --sync snap can go on with" } }
@@ -260,7 +277,7 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<
     let box = std.sync.Shared.new_mutex<Option<net.Host>>(.Some(move host))
     defer std.sync.Shared.release_mutex(move box)
     let failed = try {
-        let _ = all { answer(s, key, office, board)?, office.run(plan, box, WORKERS)?, office.follow(), fill(shared, states, office)? }
+        let _ = all { answer(s, key, office, board)?, office.run(plan, box, WORKERS)?, fetch(shared, states, office)? }
         ""
     } catch {
         std.sys.IoError { path, kind } => "a port can't be used: $path $kind"
@@ -317,7 +334,7 @@ priv fn ask_for_files(folder: str) needs { std.sys.Fs, std.sys.Stdio, open_files
 priv fn start(args: Vec<str>)
     needs {
         std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck,
-        net.Callers, net.Seeker, keys.Curve, open_files.Limits, disk_room.Disks, read_ahead.Asks,
+        net.Callers, net.Seeker, keys.Curve, open_files.Limits, disk_room.Disks, read_ahead.Asks, std.sys.Process, std.os.Libc,
     } fails { NoStart } {
     let s = read_settings(args)?
     ask_for_files(s.folder)?
@@ -333,7 +350,7 @@ priv fn start(args: Vec<str>)
 priv fn go(s: Settings)
     needs {
         std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck,
-        net.Callers, net.Seeker, keys.Curve, disk_room.Disks,
+        net.Callers, net.Seeker, keys.Curve, disk_room.Disks, std.sys.Process, std.os.Libc,
     } fails { NoStart } {
     let key = load_key(s.secret)?
     let random = std.sys.Random.bytes(48) ?? fail NoStart { why: "no random numbers" }
@@ -384,7 +401,7 @@ priv fn go(s: Settings)
     // Those at work tell each other here which requests nobody needs anymore, and whether a block is at work.
     let board = std.sync.Shared.new(rpc.Board.new(rpc_server.MOST_CONNECTIONS))
     defer std.sync.Shared.release(move board)
-    let failed = provide { live.NodeChain(shared, front, states, board), live.NodeRunner(front, states, board), OwnStates(shared) } {
+    let failed = provide { live.NodeChain(shared, front, states, board), live.OwnViews(states), live.NodeRunner(live.basis_of(front), board), OwnStates(shared) } {
         try {
             import_files(s.blocks)?
             let _ = all {
@@ -403,7 +420,9 @@ priv fn go(s: Settings)
 
 pub fn main() -> u8 {
     // Before anything starts a thread
-    let keeps_less = provide { heap.Settings } { heap.keep_less() }
+    let args = provide { std.sys.Host } { std.os.args() }
+    let is_apart = !args.is_empty() && args[0] == APART
+    let keeps_less = provide { heap.Settings } { heap.keep_less(is_apart) }
     let ends = provide { ending.Signals } { ending.end_when_asked() }
     let search = seek.Seek.new()
     provide {
@@ -413,7 +432,7 @@ pub fn main() -> u8 {
         defer seek.Seek.close(move search)
         if !keeps_less { std.sys.Stdio.eprintln("ethblood: the C library doesn't let its heaps be limited, so more memory may stay in use") }
         if !ends { std.sys.Stdio.eprintln("ethblood: the system doesn't let this program handle SIGTERM, so only SIGKILL ends it") }
-        try { start(std.os.args())?; 0 } catch {
+        try { if is_apart { answer_apart(args)? } else { start(args)? }; 0 } catch {
             NoStart { why } => {
                 std.sys.Stdio.eprintln("ethblood: $why")
                 1

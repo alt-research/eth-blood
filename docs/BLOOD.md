@@ -133,3 +133,12 @@ Version 0.0.25. Each of these is something that the compiler has said.
 - **A function can't be the default value of a parameter.** The EVM has `read_transaction` and `read_transaction_by`, and the first calls the second with its own function.
 - **A private method of a private struct can't be called from another file of the package**, not even by a test ("no method"), though a private function can. `look_at` in `pkg/seek` is a function for that reason.
 - **The end of a range can't be an `if` with bare numbers.** `for _ in 0..if c { 2 } else { 1 } { .. }` is refused with "the literal has no type from its slot". `0..if c { 2u64 } else { 1 }` is fine.
+- **Nothing in a program holds a trap.** An index that is too high, an overflow, a full stack or a failed `assert` ends the process with exit code 101, also in a task of `all { }`, in a `WorkerPool`, or in a function that C calls. Only a library build has a border, for the program around it. So what a stranger can reach has to be right, or in a process of its own (`pkg/apart`).
+
+  ```
+  fn bad(n: u64) -> u64 { let v: Vec<u64> = [1]; v[n] }
+  pub fn main() -> u8 { provide { std.tasks.PoolTasks } { let _ = all { bad(7), 1u64 } }; 0 }     // exit 101
+  ```
+- **`std.sys.Unix` isn't shareable**, so a layer of a shareable service can't need it. `std.os.unix_connect` and `unix_listen_with_mode` need only `std.os.Libc`.
+- **`all { }` with a closure that is handed on, or with many branches that fail in different ways**, passes `blood check`, and `blood build --release` refuses it: "BIR ownership rule UseUninit". Two of the branches in a function of their own help.
+- **`std.tasks.for_n_bounded` with a loop over linear values in its closure** passes `blood check`, and `blood build` refuses it: "unsupported link: bad_callback". The loop in a function of its own is fine, as `answer_some` in `pkg/apart/near.blood`.

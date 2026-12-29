@@ -17,6 +17,7 @@ A block whose parent isn't here gets `SYNCING`. Once `forkchoiceUpdated` names i
 | `pkg/live` | `rpc.Chain` and `rpc.Runner` on `pkg/chain` and `pkg/store`: the head, an index of transactions, calls, traces, simulated blocks, proofs, the pool | files |
 | `pkg/blob_proofs` | Checks the proofs of blobs for the pool, with c-kzg-4844 | files, native code |
 | `pkg/rpc_server` | The two ports: tokens, limits, HTTP | network, clock |
+| `pkg/apart` | The public port in a process of its own: what goes between the two, and how that process is started again | a socket between them, processes |
 | `apps/ethblood` | The program | all of these |
 | `apps/enginetest` | Official tests and examples through `pkg/rpc` and `pkg/live` | files, native code |
 
@@ -50,7 +51,7 @@ The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 - Calls, estimates, access lists, simulated blocks and traces follow the rules of the block that they name, see [Messages in Amsterdam](#messages-in-amsterdam).
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
-Not there: filters and subscriptions, `txpool_inspect`, `testing_*`, WebSocket.
+Not there: subscriptions, `txpool_inspect`, `testing_*`, WebSocket.
 
 `eth_config` (EIP-7910) is there so that operators can compare clients before a fork. Its answer comes from what the client runs with: the addresses are the constants that blocks are run with, a test compares the list of precompiled contracts with the EVM's, and the name of a fork is computed from the first block. It showed a mistake at once: the client took the deposits of any network from the main network's deposit contract, whatever `depositContractAddress` said. On a network with another one, it would have called the first block with a deposit invalid. The address comes from the genesis file now. If the file names none, it is the main network's.
 
@@ -136,6 +137,20 @@ After a sync that began with a state ([NET.md](NET.md)), the client has no bodie
 
 A block to be built is only noted at `forkchoiceUpdated`, and built at the first `getPayload`, so it has all transactions that came until then. A second `getPayload` gives the same block. The last 16 orders are kept.
 
+## Filters
+
+`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs` and `eth_uninstallFilter`.
+
+- **One list of news for all filters** (`rpc.Feed`): blocks that came to the chain of the head, blocks that left it, and transactions that a block could have by now, the last 65,536 of them. Each filter only has the number of the next one that it hasn't told. So a filter costs a few hundred bytes, however long nobody asks for it, and a new block costs nothing for each filter.
+- **Another branch**: the logs of the blocks that go come first, with `"removed": true`, and then those of the new ones, oldest block first both times. A block filter only tells the new blocks, since it has no way to say that one is gone. A head that goes back gives only removed logs.
+- **Pending transactions** are told once, as soon as all before them of the same account are there. After a branch has changed they aren't told again. With `true` as parameter come whole transactions instead of hashes.
+- `eth_getFilterLogs` is for log filters only, as in Geth. Others get "filter not found".
+- Names are random numbers, so nobody can guess the filter of somebody else.
+- **They end** 5 minutes after the last question, when 1,024 newer questions are about other filters, or when the process of the public port ends, also with the client. A filter that has missed more than 65,536 pieces of news ends as well, since a list with a gap would look like a whole one. The same goes for one that sees a jump of more than 8,192 blocks. All log filters together may name 100,000 addresses and topics; the ones that nobody has asked for the longest go first then.
+- An answer has at most about 16 MiB. The rest comes with the next question.
+- Two questions for one filter at the same time never get the same news. If a question ends before its answer is whole, since its caller is gone or its time is over, its news come with the next one.
+- News come from the head as the consensus client chooses it. The public process hears of it after the answer to `forkchoiceUpdated`, so a filter may be a few milliseconds behind that answer.
+
 ## Transactions that wait
 
 A transaction with blobs has to come with its blobs, commitments and 128 proofs for each blob (version 1 of EIP-7594). The commitments are compared with the hashes in the transaction, and the proofs are checked before it gets into the pool. A block that is built takes the blobs along in `blobsBundle`. Used blobs stay for a while, for `getBlobs` and in case their block doesn't count in the end.
@@ -170,6 +185,7 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 | Blocks for `eth_getLogs`, and bytes of the answer if it is for more than one block | 20,000 and 32 MiB |
 | Blocks in `eth_feeHistory`, and of bodies in one answer | 1,024 |
 | Hashes in `engine_getBlobs` | 128 |
+| Filters, and how long one stays that nobody asks for | 1,024, and 5 minutes |
 | Transactions that wait | 4,096 places of 32 KiB |
 | Those of one account | 64, and more while nobody else needs the room |
 | Bytes of a transaction without its blobs | 128 KiB |
@@ -192,6 +208,27 @@ The gate looks at the head of a request before its body is read. It wants the pa
 | Time, sockets, files, locks | `std.sys`, `std.sync` | nothing |
 
 `"params": null` is refused with -32600, since JSON-RPC 2.0 allows only a list or an object there. Some clients take it as an empty list.
+
+## What a fault in one request ends
+
+Blood ends the whole program when an index is too high, a number runs over, a stack is full or an assertion fails. No task can catch that, and Blood has no border inside a program that would (tried with 0.0.25: a task of `all { }`, a pool of tasks, and a function that C calls all end it with exit code 101). Only the operating system has such a border. So **the public port runs in a process of its own** (`pkg/apart`): the same program, which starts itself with `--apart`. It reads requests, runs calls, traces and simulations, and writes the answers. The database, the chain, the pool, the engine port and all other nodes stay in the client.
+
+They talk over a Unix socket in the data folder that only this user can open. It is there only while that process starts: its 32 connections are made at once, and then the socket is closed and its file removed. If the process ends, whatever the reason, the client says so on stderr and starts it again after 10 ms, and after twice as long each time if that happens again soon, 1 s at most. If the client ends, that process ends too.
+
+| A fault in | What it ends |
+|---|---|
+| A request to the public port: reading it, a call, an estimate, a trace, a simulation, the answer | The process of the public port. All its callers lose their connections, and their filters. It was open again after 13 to 23 ms |
+| Reading a transaction that somebody sends to the public port | The same, since that process looks at it first |
+| A request of the consensus client, or a block | The client |
+| What other nodes send | The client |
+| What the client does for the public port: reads of the database, proofs, the last checks of a sent transaction | The client |
+| Native code for curves and hashes | The process where it runs |
+
+So whoever finds such a fault can take the public port away from others again and again, but not the client, its head or its database. While faults came without a pause, 30 blocks went through the engine port, the slowest in 6 to 10 ms.
+
+`--test-faults on` adds a method `test_fault` that makes such a fault on purpose: an index that is too high (`"0x0"`), or a function that calls itself without an end (`"0x1"`). `tools/drive.py ./ethblood faults` uses it. Without that option the method isn't there.
+
+What this costs: each read of the database is a question to the other process, about 20 to 50 us. So that process keeps what it has read of the last states (32 MiB for each, 64 MiB in all) and of codes (32 MiB). A state never changes, so nothing there can be old. Senders of transactions are asked for 128 at a time.
 
 ## Who waits for whom
 
@@ -309,7 +346,7 @@ tools/beside-geth.py ./ethblood --seed 1 --blocks 40 --questions 300  # with Doc
 - The packages' own tests have round trips of headers, blocks and hex over random values, wrong requests of each kind, and 6,000 random requests over all methods, which may fail only with the codes that the specifications have.
 - `enginetest` sends the official tests through the handlers as JSON, with the database on files in memory. After each test it compares the accounts and slots with the expected state, by `eth_getProof`, and checks the proofs against the state root. `--all` says why a test was skipped.
 - `--examples` compares each answer with the one in execution-apis. The example chain begins before Osaka, and this client can't run those blocks. So Ethereum's specification in Python runs them first (`example_states.py`), and the client gets the changed accounts of each block, whose roots it checks.
-- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, asks for old blocks and states, reads while a block with 50 million gas is built and imported, and kills the client with SIGKILL.
+- `tools/drive.py` starts the real program and talks to its ports. It builds blocks, changes branches, sends blobs, sends things that differ only in who has signed them (`signers`), plays a hostile caller, changes right requests at random, asks for old blocks and states, reads while a block with 50 million gas is built and imported, makes faults on purpose (`faults`), looks at what filters say over branches (`filters`), and kills the client with SIGKILL.
 
 `tools/network.py` and `tools/traffic.py` are for a network with real consensus clients, see below. [STATUS.md](STATUS.md) has the results.
 

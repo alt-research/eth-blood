@@ -1,0 +1,175 @@
+/// What happens to the chain and to the pool, one after the other, for those who wait for news. A filter is somebody who asks for it now and
+/// then, and a subscription (pkg/rpc_socket) is somebody who is told. Each of them knows only how far it has read.
+namespace rpc
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// A block has become part of the chain.
+    Added { block: uint.U256, number: u64 }
+    /// It isn't part of it anymore.
+    Removed { block: uint.U256, number: u64 }
+    /// A block could have this transaction from now on.
+    Waits { transaction: uint.U256 }
+}
+
+/// How many events stay here. Whoever hasn't read for longer than that has lost some, and hears so.
+const MOST_EVENTS: u64 = 0x1_0000
+
+/// How many blocks the way from one head to the next may have. If the state has come from other nodes, or after a long sleep, it can have
+/// millions, and nobody who waits for news wants those.
+const MOST_WAY: u64 = 8192
+
+pub struct Feed {
+    /// The event with the number `n` is at `n % MOST_EVENTS`.
+    priv events: Vec<Event>
+    priv first: u64
+    priv next: u64
+    /// The head after the last event
+    priv head: Place
+    /// How many transactions of the pool have been told
+    priv news: u64
+}
+
+/// `news` is what `Chain.news` says now.
+pub fn Feed.new(head: Place, news: u64) -> Feed { Feed { events: [], first: 0, next: 0, head, news } }
+
+/// The number of the next event
+pub fn Feed.next(f: Feed) -> u64 { f.next }
+
+fn Feed.add(mut f: Feed, it: Event) {
+    let at = f.next % MOST_EVENTS
+    if at < f.events.len() { f.events[at] = it } else { f.events.push(it) }
+    f.next += 1
+    if f.next - f.first > MOST_EVENTS { f.first = f.next - MOST_EVENTS }
+}
+
+/// From here on it is as if nothing had happened before, so everybody who has read less has lost something.
+fn Feed.skip(mut f: Feed) {
+    f.next += 1
+    f.first = f.next
+    // The places have to go on where the numbers do.
+    while f.events.len() < std.num.min(f.next, MOST_EVENTS) { f.events.push(.Waits { transaction: uint.U256.ZERO }) }
+}
+
+/// The events from this one on, but no more than so many, or nothing if some of them are gone
+pub fn Feed.since(f: Feed, from: u64, most: u64) -> Option<Vec<Event>> {
+    if from < f.first || from > f.next { return .None }
+    .Some([f.events[(from + i) % MOST_EVENTS] for i in 0..std.num.min(f.next - from, most)])
+}
+
+/// The way from one head to another: the blocks that go, with the lowest first, and those that come. Nothing if it is too long, or if a
+/// block on it isn't here.
+priv fn way(from: Place, to: Place, parent: |Place| -> Option<Place>) -> Option<Vec<Event>> {
+    let (old, new) = (from, to)
+    let (gone, come): (Vec<Event>, Vec<Event>) = ([], [])
+    while old.hash != new.hash {
+        if gone.len() + come.len() >= MOST_WAY { return .None }
+        let goes_back = old.number >= new.number
+        if new.number >= old.number {
+            come.push(.Added { block: new.hash, number: new.number })
+            new = parent(new) ?? return .None
+        }
+        if goes_back {
+            gone.push(.Removed { block: old.hash, number: old.number })
+            old = parent(old) ?? return .None
+        }
+    }
+    let all: Vec<Event> = []
+    for i in 0..gone.len() { all.push(gone[gone.len() - 1 - i]) }
+    for i in 0..come.len() { all.push(come[come.len() - 1 - i]) }
+    .Some(all)
+}
+
+priv fn parent_of(it: Place) -> Option<Place> needs { Chain } {
+    if it.number == 0 { return .None }
+    let bytes = Chain.header(it.hash) ?? .None
+    if bytes is .Some(header) { .Some(Place { hash: (read_header(header) ?? return .None).parent_hash, number: it.number - 1 }) } else { .None }
+}
+
+/// Notes that this is the head now, and what has come into the pool. Only one may do that at a time.
+pub fn catch_up(feed: std.sync.Shared<std.sync.Mutex<Feed>>, head: Place) needs { Chain } {
+    let (last, news) = std.sync.Shared.with_mutex(feed) { mut f => (f.head, f.news) }
+    // Nobody waits for the lock while this reads.
+    let steps = way(last, head) { it => parent_of(it) }
+    let waiting = Chain.news(news)
+    std.sync.Shared.with_mutex(feed) { mut f =>
+        // A transaction comes before the block that has it.
+        for it in waiting.hashes { f.add(.Waits { transaction: it }) }
+        if steps is .Some(all) { for it in all { f.add(it) } } else { f.skip() }
+        f.head = head
+        f.news = waiting.next
+    }
+}
+
+/// What somebody waits for
+pub enum Want {
+    /// The hashes of new blocks
+    Blocks
+    /// Their headers
+    Headers
+    /// Transactions of the pool as a whole, or only their hashes
+    Transactions { is_whole: bool }
+    Logs { query: LogQuery }
+    /// The receipts of these transactions, or of all if there are none, in one list for each block
+    Receipts { of: Vec<uint.U256> }
+}
+
+/// How many hashes, addresses and topics it has. They may take much memory, and each costs time for each log.
+pub fn Want.size(w: Want) -> u64 {
+    match w {
+        .Logs { query } => {
+            let sum = query.filter.addresses.len()
+            for it in query.filter.topics { sum += it.len() }
+            sum
+        }
+        .Receipts { of } => of.len()
+        _ => 0
+    }
+}
+
+/// How long the text of all news is at most that comes at once, about. One event is always told as a whole.
+pub const MOST_NEWS: u64 = 0x100_0000
+
+/// Writes what an event says to somebody who wants this: nothing, one thing or several, with commas between them. `ends` gets the length of the
+/// text after each.
+pub fn show_news(mut w: std.json.Writer, mut ends: Vec<u64>, want: Want, event: Event) needs { Chain, Caller } fails { jsonrpc.RpcError, Unavailable, evm.NotRlp } {
+    match want {
+        .Blocks => if event is .Added { block, .. } {
+            w.str(word(block))
+            ends.push(w.len())
+        }
+        .Headers => if event is .Added { block, .. } {
+            show_header_alone(mut w, Setting { hash: block, header: header_of(block)? })
+            ends.push(w.len())
+        }
+        .Transactions { is_whole } => if event is .Waits { transaction } {
+            if !is_whole {
+                w.str(word(transaction))
+                ends.push(w.len())
+            } else if Chain.waiting(transaction) is .Some(bytes) {
+                Caller.check()?
+                show_transaction(mut w, read_sent(bytes)?, sender_here(bytes)?, .None, 0)
+                ends.push(w.len())
+            }
+        }
+        .Logs { query } => {
+            let (block, number, is_removed) = match event {
+                .Added { block, number } => (block, number, false)
+                .Removed { block, number } => (block, number, true)
+                _ => return
+            }
+            if query.is_about(block, number) { show_logs_of(mut w, mut ends, block, query.filter, std.u64.MAX, is_removed)? }
+        }
+        .Receipts { of } => if event is .Added { block, .. } {
+            let own = std.json.Writer.new()
+            own.begin_array()
+            show_receipts(mut own, block, .None, of)?
+            own.end_array()
+            // A list with nothing in it is no news.
+            if own.len() > 2 {
+                w.raw((move own).finish()) ?? fail Unavailable { why: "the receipts can't be written" }
+                ends.push(w.len())
+            }
+        }
+    }
+}

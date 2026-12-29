@@ -60,6 +60,9 @@ A frame can't nest: every message has a fixed form, and `pkg/wire` reads it with
 | Body | 5 MiB | 128 MiB | `pkg/rpc/dispatch.blood` | Geth 5 and 128 MiB, eth-rattle 4 and 256 MB |
 | Body in chunks, with their frames | 10 MiB | 256 MiB | `pkg/rpc_server/server.blood` | - |
 | Values in the JSON | 250,000 | 1,000,000 | `pkg/rpc/dispatch.blood` | eth-rattle 200,000 at the public port |
+| Connections between the client and the process of the public port | 32 | - | `pkg/apart/line.blood` | - |
+| States that this process may have open, and what it keeps of what it has read | 256. 32 MiB for each state, 64 MiB for all, and 32 MiB each for codes and for blocks | - | `pkg/apart/near.blood`, `memory.blood` | - |
+| Time until that process is started again after a fault | 10 ms, twice as long each time, at most 1 s | - | `pkg/apart/keep.blood` | - |
 | Depth of the JSON | 16 | 16 | `pkg/rpc/params.blood` | - |
 | Requests in a batch | 100 | 100 | `pkg/rpc/dispatch.blood` | Geth 1,000 |
 | Answers of a batch | 128 MiB | 256 MiB | `pkg/rpc/dispatch.blood` | Geth 25 MB, eth-rattle 128 MiB |
@@ -83,6 +86,9 @@ The token has to be HS256, and its signature is compared in constant time. The p
 | Entries of access lists in a call, and accounts and slots that a request changes, in all blocks together | 10,000, 10,000 | `pkg/rpc/call.blood`, `over.blood` | - |
 | `eth_getLogs`: blocks, bytes if it is for more than one block, topics, values of each | 20,000, 32 MiB, 4, 1,000 | `pkg/rpc/logs.blood` | Geth 1,000 values. Reth 100,000 blocks and 20,000 logs. eth-rattle 10,000 logs |
 | `eth_feeHistory`: blocks, percentiles | 1,024, 100 | `pkg/rpc/fees.blood` | Geth the same |
+| Filters, addresses and topics of all of them, time until one ends that nobody asks for | 1,024, 100,000, 5 minutes. Then the one goes that nobody has asked for the longest | `pkg/rpc/filters.blood` | Geth 5 minutes. eth-rattle 1,024 filters |
+| News that are kept for all filters, and the way from one head to the next | 65,536, 8,192 blocks. A filter that needs more ends | `pkg/rpc/feed.blood` | eth-rattle 65,536 |
+| Bytes of one answer with news | about 16 MiB, and the rest the next time | `pkg/rpc/feed.blood` | - |
 | Slots of a proof | 1,024 | `pkg/rpc/eth.blood` | - |
 | `eth_simulateV1`: blocks, calls in one, calls in all, bytes of transfers | 256, 5,000, 10,000, 64 MiB | `pkg/rpc/simulate.blood`, `pkg/live/simulate.blood` | 256 blocks |
 | A trace: bytes in memory, bytes of the answer | 64 MiB, 128 MiB | `pkg/rpc/traces.blood` | - |
