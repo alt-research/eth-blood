@@ -99,9 +99,9 @@ class Digger:
         if self.statuses[-1] != ("VALID", "VALID"):
             return
         self.whole = self.whole or time.time()
-        before = self.is_done()
         self.earliest()
-        if not before and self.is_done():
+        # The end can also come to it, since fewer old blocks are wanted with each new one.
+        if not self.done_after and self.is_done():
             self.done_after, self.dug = len(self.seen), time.time()
         is_done = self.is_done()
         self.waits[is_done].append(took)
