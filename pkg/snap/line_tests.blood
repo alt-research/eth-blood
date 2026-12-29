@@ -1,0 +1,237 @@
+/// The state over a slow line
+namespace snap
+
+/// A question that waits at a node, and when its answer will be here in full, once that has begun to come
+priv struct Waiting { order: Order, body: Vec<u8>, due: u64 }
+
+/// What came over the line: how many answers and bytes, and after which time all was there
+@derive(Show)
+priv struct Load { answers: u64, bytes: u64, time: u64, most_asked: u64 }
+
+/// What a question asks for first, to see whether it is asked more than once
+priv fn name_of(q: net.Question) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match q {
+        .Accounts { from, .. } => { out.push(1); wire.push_string(mut out, from) },
+        .Slots { accounts, from, .. } => { out.push(2); wire.push_string(mut out, accounts[0]); wire.push_string(mut out, from) },
+        .Codes { hashes, .. } => { out.push(3); wire.push_string(mut out, hashes[0]) },
+        _ => {},
+    }
+    out
+}
+
+/// Fetches a state from three nodes. The answers of each come one after the other, `rate` bytes in a millisecond.
+priv fn over_a_line(w: World, rate: u64) -> Load fails { Trouble, mpt.Missing, wire.Bad } {
+    let (root, ideal) = w.ideal()?
+    let chain = empty_chain()
+    chain.states.push(ideal.as_state(root))
+    let theirs = std.sync.Shared.new_mutex<net.Memory>(move chain)
+    defer std.sync.Shared.release_mutex(move theirs)
+    let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { Stock.Shelf(shelf.share()) } {
+        let s = Sync.open([7; 48])?
+        s.aim(Target { number: 100, hash: uint.U256.from_u64(100), root })
+        for conn in 0..3 { s.join(conn) }
+        let lines: Vec<Vec<Waiting>> = [[], [], []]
+        let names: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new()
+        let load = Load { answers: 0, bytes: 0, time: 0, most_asked: 0 }
+        let now: u64 = 1000
+        while s.phase() != .Over {
+            assert now < 100_000_000
+            let has_more = true
+            while has_more {
+                try {
+                    has_more = s.work(now)?
+                    while move s.next_job() is .Some(job) { s.take_done(Job.run(move job), now)?; has_more = true }
+                } catch { Wrong { why } => fail Trouble { why }, it => fail it }
+            }
+            for order in move s.ask(now) {
+                if s.phase() == .Fill {
+                    let name = name_of(order.question)
+                    let count = (names.get_cloned(name) ?? 0) + 1
+                    names.insert(move name, count)
+                    load.most_asked = std.num.max(load.most_asked, count)
+                }
+                lines[order.conn].push(Waiting { order: move order, body: [], due: 0 })
+            }
+            for conn in 0..3u64 {
+                while !lines[conn].is_empty() {
+                    if lines[conn][0].due == 0 {
+                        let answer = provide { net.Chain.Memory(theirs.share()) } { net.answer_from_memory(lines[conn][0].order.question)? }
+                        lines[conn][0].due = now + answer.body.len() / rate + 1
+                        lines[conn][0].body = answer.body.clone()
+                    }
+                    if lines[conn][0].due > now { break }
+                    let it = lines[conn].remove(0) ?? break
+                    load.answers += 1
+                    load.bytes += it.body.len()
+                    s.take(it.order.id, net.read_from_memory(it.order.question, it.body)?, now)?
+                }
+            }
+            now += 50
+        }
+        assert shelf.with_mutex { s => s.fits(ideal) }
+        load.time = now - 1000
+        load
+    }
+}
+
+priv fn some_world(seed: u64) -> World {
+    let w = World.new(seed, 1000)
+    for i in 4..20 {
+        let code: Vec<u8> = []
+        while code.len() < 60_000 { code.push((next(mut w.seed) & 0xff).to_u8()) }
+        w.codes[i] = move code
+    }
+    w
+}
+
+test "over a slow line nothing comes again and again" {
+    for seed in 3..6 {
+        let w = some_world(seed)
+        let quick = over_a_line(w, 100_000)?
+        // 39 KB in a second. Every answer takes longer than LATE there, and most codes are longer than what is asked for.
+        let slow = over_a_line(w, 13)?
+        assert quick.most_asked == 1 && slow.most_asked <= 2
+        // Smaller answers need more proofs, and the first questions go to two nodes before anybody knows how slow the line is.
+        assert slow.bytes < quick.bytes * 11 / 10
+        assert slow.time < slow.bytes / 39 * 5 / 4
+    }
+}
+
+/// How many codes these questions ask for
+priv fn codes_in(orders: Vec<Order>) -> u64 {
+    let sum: u64 = 0
+    for it in orders { if it.question is .Codes { hashes, .. } { sum += hashes.len() } }
+    sum
+}
+
+/// A sync that lacks nothing but so many codes
+priv fn lacks_codes(count: u64) -> Sync needs { Stock } fails { Trouble, Wrong } {
+    let s = Sync.open([7; 48])?
+    s.aim(Target { number: 100, hash: uint.U256.from_u64(100), root: uint.U256.from_u64(7) })
+    while s.phase() != .Fill { let _ = s.work(1000)? }
+    s.fill.units[0].is_asked = true
+    for i in 1..count + 1 {
+        s.fill.codes.insert(uint.U256.from_u64(i), false)
+        s.fill.codes_left.push(uint.U256.from_u64(i))
+    }
+    s
+}
+
+/// Two nodes have the same question for ten codes. A `true` stands for an answer with the first one of them, and a `false` for none at all.
+/// Says how many codes are asked for after each of the two.
+priv fn after_both(first: bool, second: bool) -> (u64, u64) fails { Trouble, Wrong, mpt.Missing } {
+    let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { Stock.Shelf(shelf.share()) } {
+        let s = lacks_codes(10)?
+        s.join(1)
+        let a = s.ask(1000)
+        assert a.len() == 1 && codes_in(a) == 10
+        s.join(2)
+        assert s.ask(1000 + LATE - 1).is_empty()
+        let b = s.ask(1000 + LATE)
+        assert b.len() == 1 && codes_in(b) == 10 && b[0].conn == 2
+        s.join(3)
+        s.join(4)
+        // Nobody gets a copy of the copy, or a second one.
+        assert s.ask(100_000).is_empty()
+        let counts: Vec<u64> = []
+        for (order, has_one) in [(a[0].id, first), (b[0].id, second)] {
+            let codes: Vec<Option<Vec<u8>>> = Vec.filled(10, Option<Vec<u8>>.None)
+            codes[0] = .Some([1, 2, 3])
+            if has_one { s.take(order, net.Reply.Codes(move codes), 100_000)? } else { s.fail_question(order) }
+            counts.push(codes_in(s.ask(100_000)))
+        }
+        (counts[0], counts[1])
+    }
+}
+
+test "of two nodes with the same question, the first answer says what is still missing" {
+    assert after_both(true, true)? == (9, 0)
+    assert after_both(true, false)? == (9, 0)
+    // As long as the other one may answer, nothing is missing.
+    assert after_both(false, true)? == (0, 9)
+    assert after_both(false, false)? == (0, 10)
+}
+
+priv fn is_front(f: Fill, it: Option<(Part, net.Question)>) -> bool { if it is .Some((part, _)) { f.is_in_front(part) } else { false } }
+
+test "what has come is asked for from nobody else, however late an answer is" {
+    let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { Stock.Shelf(shelf.share()) } {
+        let f = Fill.new(START)
+        let accounts = f.next(uint.U256.ONE, 1000, 0)
+        assert is_front(f, accounts)
+        let leaves: Vec<wire.Leaf> = []
+        for i in 1..3 {
+            let r = state.Record { nonce: 1, balance: uint.U256.ONE, root: uint.U256.from_u64(i), code: state.NO_CODE }
+            leaves.push(wire.Leaf { key: uint.U256.from_u64(i).to_be_bytes(), value: r.encode() })
+        }
+        f.take_accounts(1, uint.U256.ZERO, move leaves, false)?
+        assert !is_front(f, accounts)
+        let slots = f.next(uint.U256.ONE, 1000, 0)
+        assert slots is .Some((.Slots { people, .. }, _)) && people == [0, 1]
+        assert is_front(f, slots)
+        let slot = wire.Leaf { key: uint.U256.ONE.shl(200).to_be_bytes(), value: [1] }
+        f.take_slots(1, [0, 1], [[copy_leaf(slot)]], false, true)
+        // The second account's are still missing.
+        assert is_front(f, slots)
+        f.take_slots(1, [0, 1], [[], [copy_leaf(slot)]], true, true)
+        assert !is_front(f, slots)
+        let piece = f.next(uint.U256.ONE, 1000, 0)
+        assert piece is .Some((.Piece { .. }, _)) && is_front(f, piece)
+        if piece is .Some((.Piece { unit, person, from }, _)) { f.take_piece(unit, person, from, [], false) }
+        assert !is_front(f, piece)
+        for i in 1..3 {
+            f.codes.insert(uint.U256.from_u64(i), false)
+            f.codes_left.push(uint.U256.from_u64(i))
+        }
+        let codes = f.next(uint.U256.ONE, 1000, 0)
+        assert codes is .Some((.Codes(hashes), _)) && hashes.len() == 2 && is_front(f, codes)
+        f.take_codes([uint.U256.ONE, uint.U256.from_u64(2)], [.Some([1]), .None], false)?
+        assert is_front(f, codes)
+        f.take_codes([uint.U256.from_u64(2)], [.Some([2])], false)?
+        assert !is_front(f, codes)
+    }
+}
+
+priv fn copy_leaf(it: wire.Leaf) -> wire.Leaf { wire.Leaf { key: it.key, value: it.value.clone() } }
+
+test "how long an answer usually takes" {
+    let c = Crew.new()
+    for conn in 1..4 { c.join(conn) }
+    assert c.usual_time(1, 0x1_0000, 1) == 0 && c.usual_time(9, 0x1_0000, 1) == 0
+    c.praise(1, 0x1_0000, 640, 1, false)
+    c.praise(2, 0x1_0000, 6400, 1, false)
+    assert c.usual_time(1, 0x1_0000, 1) == 640 && c.usual_time(1, 0x1_0000, 3) == 1920
+    // Nobody knows the third one yet, and it may be like the second.
+    assert c.usual_time(3, 0x1_0000, 1) == 6400
+}
+
+/// One long code from a node on a line of so many bytes in a millisecond, that gets asked for 8 KiB at once: when somebody else is asked for it
+priv fn asks_again_after(rate: u64) -> u64 fails { Trouble, Wrong, mpt.Missing } {
+    let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { Stock.Shelf(shelf.share()) } {
+        let s = lacks_codes(1)?
+        s.join(1)
+        s.crew.praise(1, 0x8000, 0x8000 / rate, 1, false)
+        s.crew.hands[0].size = LEAST_SIZE
+        assert codes_in(s.ask(1000)) == 1
+        s.join(2)
+        for time in 0..100_000 { if !s.ask(1000 + time).is_empty() { return time } }
+        0
+    }
+}
+
+test "a long code isn't late just because it is long" {
+    // On a quick line, at 30 KB in a second, and at 8
+    let quick = asks_again_after(1000)?
+    let slow = asks_again_after(30)?
+    assert quick == LATE && slow > 3 * 0x1_0000 / 31 && slow < 3 * 0x1_0000 / 29
+    assert asks_again_after(8)? == LATEST
+}

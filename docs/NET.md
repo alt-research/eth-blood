@@ -117,7 +117,7 @@ The consensus client names a head with `forkchoiceUpdated`, and it isn't here. T
 - On the way, the head goes along every 32 blocks. After a crash, the client goes on from there.
 - When the wanted block is here, the last `forkchoiceUpdated` is weighed again, by the same rules as one that comes just then. The next one gets `VALID`.
 - If a block on the way is invalid, the head that was named is `INVALID`, with the last valid block. If this client can't check one, the answer stays `SYNCING`.
-- A node that gives an invalid block has to go, and so does one that says three times that it lacks blocks before one that it gave. One that doesn't answer for 4 seconds is passed over, and asked again only if there is no other. Each node is asked for 4 bodies at first. After an answer within 2 seconds it is twice as many the next time, up to 64, and after one that took more than 4 seconds half as many. A walk that gets nothing whole for 5 seconds makes way for a newer head, but not while an answer is coming in.
+- A node that gives an invalid block has to go, and so does one that says three times that it lacks blocks before one that it gave. One that doesn't answer for 4 seconds is passed over, and asked again only if there is no other. Each node is asked for 64 headers and 4 bodies at first. After an answer within 2 seconds it is twice as many the next time, up to 512 and 64, but only if it was asked for that many: a quick answer to a short question says nothing about a long one. After one that took more than 4 seconds it is half as many. No question is for more headers than are missing. That is clear from the numbers of the wanted block and of this node's own head, as in Reth. If nobody knows, as on another branch, the first question is for 8 and each next one for as many as have come. A walk that gets nothing whole for 5 seconds makes way for a newer head, but not while an answer is coming in.
 - If no node has the block for a minute, it is given up and wanted again 2 seconds later, for as long as the consensus client wants it.
 
 Transactions are taken only while no block is missing, since before that nobody can say whether they are of use.
@@ -159,7 +159,11 @@ Where a run begins, some nodes have leaves in the run before. They go into the b
 
 **When the head moves on**, others forget old states after 128 blocks. When the pivot is 112 blocks behind the head, or isn't in the chain anymore, a newer one takes its place. Answers for the old one don't count from then on, but ranges that are whole already stay.
 
-**Whom it asks.** The node that will probably be done first, by how fast it was so far, with at most 4 questions for each and 32 in all. The first answer may have 64 KiB. Who answers within 2 seconds gets asked for twice as much, up to 512 KiB, and who needs more than 5 for half as much, down to 8 KiB. Nobody gets a second question if both answers together would take more than 5 seconds. That holds for codes and nodes of tries as well. Who gives only crumbs counts as slow. One that has nothing for this state rests for 5 seconds, or until the pivot moves. One that lies has to go at once: a wrong proof, a gap, a value too many, or a range that ends too early. So does one that lets the time run out three times in a row without any answer.
+**Whom it asks.** The node that will probably be done first, by how fast it was so far, with at most 4 questions for each and 32 in all. The first answer may have 64 KiB. Who answers within 2 seconds gets asked for twice as much, up to 512 KiB, and who needs more than 5 for half as much, down to 8 KiB. The time that an answer waited behind others doesn't count for that. A small answer that comes soon lets the size grow only if one of twice the size would still come within 5 seconds at that speed. Nobody gets a second question if both answers together would take more than 5 seconds. An answer of less than 32 KiB says little about the speed, unless it took a second or longer. That holds for codes and nodes of tries as well. Who gives only crumbs counts as slow.
+
+**Twice.** If there is nothing new to ask, and everything waits for a question that is late, one other node gets it too. Late is three times what such an answer usually takes from that node, but at least 2 seconds and at most 15. There is one copy, none of what has come meanwhile, and none of a copy. What the first of the two answers leaves out is asked for anew. The second one is welcome, but what it leaves out isn't missing.
+
+ One that has nothing for this state rests for 5 seconds, or until the pivot moves. One that lies has to go at once: a wrong proof, a gap, a value too many, or a range that ends too early. So does one that lets the time run out three times in a row without any answer.
 
 There is one exception. A list of slots without a proof says that it is whole. Geth 1.17.12 sometimes gives such a list with slots missing. From its code, that happens when a block comes in while it reads. For the same reason it sometimes gives no account at all, though its own proof says that there are some. So this client drops that list and all after it, uses the lists before it, each of which has the right root, and asks again. Ten of them in a row end the connection, or more than a fifth of all: if every second list is wrong, that is after 12 of them. An answer that is asked for has about 512 KiB, and one of a hostile node at most 10 MiB, so that costs 120 MiB and their hashing at the very most.
 
@@ -417,6 +421,30 @@ In memory, 100 empty blocks and then 150 of about 20 KB each come from three nod
 |---|---|---|
 | 80 KB/s, a block every 6 s | 108 s after the state | 108 s after the state |
 | 25 KB/s, a block every 12 s | Not finished after 25 minutes, and 18 connections to eth-rattle ended as silent | 480 s after the state, and none ended |
+
+**The way to the head, and questions that came back.** In a network with 40 KB/s, a node had its state after 9 and a half minutes and then needed 6 more to the head, though only 80 blocks of 1 KB were missing. A second run with a trace showed three faults, two of them in the fetch of the state. In that run the way to the head took only 25 seconds, so for the 6 minutes this is a conclusion from the trace and from the tests in memory:
+
+- The question for headers was always for 512, about 170 KB there, however few were missing. The client keeps the last 64 payloads of its consensus client, and each new one pushes the oldest out. So the hole between the state and those payloads moved on by a block every 6 seconds, and each time 512 headers were asked for again. While they came, no body did.
+- A question that was late by 2 seconds went to a second node, and that copy to a third one, also if the answer had come meanwhile. Over a full line every answer is late by that measure. In the trace, 5.4 MB came in 135 seconds and 1.1 MB of it was new. The agent that runs the network has found this one.
+- A node that was fast once stayed fast for the client, since small answers didn't count. So it got four questions of 8 KiB at once, of which about 40 percent are proofs.
+
+In memory, over one line from three nodes:
+
+| | Line | Before | Now |
+|---|---|---|---|
+| To the head: 16 blocks are missing before the 64 payloads, a new head every 6 s | 20 KB/s | 102 s | 0.4 s |
+| The same without the payloads, so 80 blocks | 20 KB/s | 36 s | 1.3 s |
+| The same with up to 24 transactions in each | 20 KB/s | Not in 10 minutes | 10 s |
+| A state of 2.0 MB with 16 codes of 60 KB | 39 KB/s | 95 s and 3.5 MB, one question 5 times | 65 s and 2.1 MB, none more than twice |
+
+And in the network, one run each, from empty folders. The chain grew from run to run, and with it the state a little. Other work ran on the machine:
+
+| 40 KB/s, a block every 6 s | State whole after | Nodes healed | From there to the head |
+|---|---|---|---|
+| Before | 574 s | 20,937 | 354 s |
+| Before, with the trace | 427 s | 8,110 | 27 s |
+| Now | 227 s | 0 | Less than 5 s, with 94 blocks |
+
 ### Beside eth-rattle and Geth
 
 `tools/net_beside_others.py` starts `apps/peer` and up to three other clients on 127.0.0.1, with the private chain that go-ethereum has for its own tests: 600 blocks with the rules from Shanghai to Amsterdam. Its beginning says how to use it. The first client has the chain, and is eth-rattle 0.3.0 or Geth 1.17.12. `--eth N` lets our node offer versions of `eth` only up to N. On 29 December 2026:

@@ -12,7 +12,9 @@ namespace snap
 /// Accounts whose slots one question asks for, and codes
 const SMALL_AT_ONCE: u64 = 512
 const CODES_AT_ONCE: u64 = 64
-const LEAST_CODES: u64 = 8
+const LEAST_CODES: u64 = 4
+/// About how long a code is
+const CODE_SIZE: u64 = 0x1800
 /// How many bytes one range should have, a bit less than the largest answer
 const PART_SIZE: u64 = 0x6_0000
 /// How many bytes may wait, and in how many ranges of accounts
@@ -164,8 +166,9 @@ fn Fill.next(mut f: Fill, root: uint.U256, size: u64, coming: u64) -> Option<(Pa
 priv fn Fill.ask_for_codes(mut f: Fill, size: u64) -> (Part, net.Question) {
     let hashes: Vec<uint.U256> = []
     let bytes: Vec<[u8; 32]> = []
-    // Most codes are longer than that. The other node stops when the size is reached, and what it left out is asked for again.
-    let most = std.num.clamp(size / 1024, LEAST_CODES, CODES_AT_ONCE)
+    // The other node stops when the size is reached, and what it left out is asked for again. If this asked one node for too many, the others
+    // would have nothing to do until then. Geth reckons with a code size like that, too.
+    let most = std.num.clamp(size / CODE_SIZE, LEAST_CODES, CODES_AT_ONCE)
     while hashes.len() < most {
         let .Some(hash) = f.codes_left.try_pop() else { break }
         if f.codes.get_cloned(hash) != .Some(false) { continue }
@@ -270,10 +273,18 @@ priv fn Unit.sort_small(mut u: Unit) {
     }
 }
 
-/// Whether everything waits for this
+/// Whether everything waits for this. What has come from somebody else meanwhile isn't missing any more.
 fn Fill.is_in_front(f: Fill, part: Part) -> bool {
     if f.units.is_empty() { return false }
-    match part { .Accounts { unit, .. } | .Slots { unit, .. } | .Piece { unit, .. } => unit == f.units[0].id, .Codes(_) => true }
+    let u: view Unit = f.units[0]
+    match part {
+        .Accounts { unit, from } => unit == u.id && !u.is_known && u.next == from
+        .Slots { unit, people } => unit == u.id && people.any({ k => !u.people[k.to_u64()].has_slots && !u.people[k.to_u64()].is_large })
+        .Piece { unit, person, from } => {
+            unit == u.id && u.people[person.to_u64()].large.pieces.any({ it => !it.is_done && it.is_asked && it.next == from })
+        }
+        .Codes(hashes) => hashes.any({ it => f.codes.contains(it) })
+    }
 }
 
 /// The accounts from the first one that was asked for up to the last one here
@@ -334,8 +345,8 @@ priv fn Fill.go_on_with(mut f: Fill, mark: Mark) {
     f.units[0].larges.push(0)
 }
 
-/// The slots of the first of these accounts. Of the last one there may be more.
-fn Fill.take_slots(mut f: Fill, unit: u64, people: Vec<u32>, move given: Vec<Vec<wire.Leaf>>, has_more: bool) {
+/// The slots of the first of these accounts. Of the last one there may be more. The others are asked for anew, if this is what `gives_back` them.
+fn Fill.take_slots(mut f: Fill, unit: u64, people: Vec<u32>, move given: Vec<Vec<wire.Leaf>>, has_more: bool, gives_back: bool) {
     let i = f.find(unit) ?? return
     let count = given.len()
     let k: u64 = 0
@@ -362,7 +373,7 @@ fn Fill.take_slots(mut f: Fill, unit: u64, people: Vec<u32>, move given: Vec<Vec
         f.units[i].larges.push(at.to_u32())
         f.units[i].larges.sort()
     }
-    for j in k..people.len() { f.units[i].want_again(people[j]) }
+    if gives_back { for j in k..people.len() { f.units[i].want_again(people[j]) } }
     f.units[i].sort_small()
 }
 
@@ -405,8 +416,8 @@ fn Large.take(mut l: Large, from: uint.U256, move leaves: Vec<wire.Leaf>, has_mo
     (count, size)
 }
 
-/// Codes, each with its hash. Those that are missing have to come from somebody else.
-fn Fill.take_codes(mut f: Fill, hashes: Vec<uint.U256>, codes: Vec<Option<Vec<u8>>>) needs { Stock } fails { Trouble } {
+/// Codes, each with its hash. Those that are missing have to come from somebody else, if this is what `gives_back` them.
+fn Fill.take_codes(mut f: Fill, hashes: Vec<uint.U256>, codes: Vec<Option<Vec<u8>>>, gives_back: bool) needs { Stock } fails { Trouble } {
     let changes: Vec<Change> = []
     for k in 0..hashes.len() {
         if !f.codes.contains(hashes[k]) { continue }
@@ -414,7 +425,7 @@ fn Fill.take_codes(mut f: Fill, hashes: Vec<uint.U256>, codes: Vec<Option<Vec<u8
             f.code_count += 1
             changes.push(.Code { hash: hashes[k], bytes: bytes.clone() })
             let _ = f.codes.remove(hashes[k])
-        } else if f.codes.get_cloned(hashes[k]) == .Some(true) {
+        } else if gives_back && f.codes.get_cloned(hashes[k]) == .Some(true) {
             f.codes.insert(hashes[k], false)
             f.codes_left.push(hashes[k])
         }

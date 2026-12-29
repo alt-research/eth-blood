@@ -15,6 +15,8 @@ const QUICK: u64 = 2000
 const LONG: u64 = 5000
 /// An answer with fewer bytes doesn't show how fast a node is.
 const LEAST_SHOWN: u64 = 0x8000
+/// But if it took this long, that wasn't only the way there and back.
+const WAY: u64 = 1000
 /// What a node costs that has given nothing, at first and at most: microseconds for 1024 bytes
 const FAIL_COST: u64 = 2000
 const MOST_COST: u64 = 1_000_000
@@ -70,6 +72,15 @@ fn Crew.choose(mut c: Crew, now: u64) -> Option<(u64, u64, u64)> {
     .Some((c.hands[i].conn, c.hands[i].size, c.hands[i].asked))
 }
 
+/// About how many milliseconds an answer of so many bytes takes, with those that come before it. A node that hasn't shown that yet may be as
+/// slow as the slowest other one. 0 if nobody has.
+fn Crew.usual_time(c: Crew, conn: u64, size: u64, ahead: u64) -> u64 {
+    let .Some(i) = c.find(conn) else { return 0 }
+    let cost = c.hands[i].cost
+    if cost == 0 { for it in c.hands { cost = std.num.max(cost, it.cost) } }
+    ahead * (size / 1024) * cost / 1000
+}
+
 /// A question isn't under way any more.
 fn Crew.free(mut c: Crew, conn: u64) {
     c.asked -= 1
@@ -88,11 +99,14 @@ priv fn Crew.least_size(c: Crew) -> u64 { std.num.min(c.first_size, LEAST_SIZE) 
 priv fn Hand.note(mut h: Hand, size: u64, time: u64, ahead: u64, is_cut: bool) {
     // Whoever gives only crumbs would hold everything up, however quick it is.
     if is_cut && size < h.size / 4 { return h.slow_down() }
-    if size >= LEAST_SHOWN || h.cost == 0 {
-        let cost = std.num.min(MOST_COST - 1, time * 1000 / (ahead * (std.num.max(size, LEAST_SHOWN) / 1024)) + 1)
-        h.cost = if h.cost == 0 { cost } else { (3 * h.cost + cost) / 4 }
-    }
-    if time < QUICK { h.size *= 2 } else if time > LONG { h.size /= 2 }
+    // Each question waits for those before it. That says how many there should be, and not how long their answers should be.
+    let own = time / ahead
+    // On a slow line all answers are small, and a node that was fast once would always seem to be. So a small one that takes long counts, too.
+    let shown = std.num.max(size, if own < WAY { LEAST_SHOWN } else { LEAST_SIZE / 2 })
+    let cost = std.num.min(MOST_COST - 1, own * 1000 / (shown / 1024) + 1)
+    if size >= LEAST_SHOWN || h.cost == 0 || cost > h.cost { h.cost = if h.cost == 0 { cost } else { (3 * h.cost + cost) / 4 } }
+    // A small answer that comes soon doesn't mean that a large one would. So the next one may be larger if it wouldn't take long at this speed.
+    if own < QUICK && own * 2 * h.size <= LONG * size { h.size *= 2 } else if own > LONG { h.size /= 2 }
 }
 
 priv fn Hand.slow_down(mut h: Hand) {
@@ -192,4 +206,63 @@ test "on a slow line nobody is asked for more than comes in a few seconds" {
         }
     }
     assert c.hands.all({ it => it.size == MOST_SIZE })
+}
+
+/// A node whose answers come one after the other, so many bytes in a millisecond, each with 5000 bytes that prove it. Says how large the last
+/// question was, how many waited at most in the second half, and which part of the bytes was of use then, in percent.
+priv fn on_a_line(mut c: Crew, rate: u64, count: u64) -> (u64, u64, u64) {
+    let (now, free, last, most, useful, all): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
+    let waiting: Vec<(u64, u64, u64, u64)> = []
+    for k in 0..count {
+        while c.choose(now) is .Some((_, size, ahead)) {
+            free = std.num.max(free, now) + (size + 5000) / rate
+            waiting.push((now, free, size, ahead))
+            last = size
+        }
+        if 2 * k >= count { most = std.num.max(most, waiting.len()) }
+        let (since, done, size, ahead) = waiting.remove(0) ?? (now, now, 0, 1)
+        now = done
+        if 2 * k >= count {
+            useful += size
+            all += size + 5000
+        }
+        c.free(1)
+        c.praise(1, size, now - since, ahead, true)
+    }
+    (last, most, useful * 100 / all)
+}
+
+test "a node that was fast and is slow now isn't asked for many small answers at once" {
+    let c = Crew.new()
+    c.join(1)
+    let (size1, _, _) = on_a_line(mut c, 5000, 40)
+    assert size1 == MOST_SIZE
+    // 13 KB in a second, and so what waits there should come in about five of them.
+    let (size2, most2, part2) = on_a_line(mut c, 13, 60)
+    assert size2 >= LEAST_SHOWN && most2 <= 2 && part2 >= 80
+    // 3 KB in a second: all answers are small now, but they show how slow it is.
+    let slower = Crew.new()
+    slower.join(1)
+    let _ = on_a_line(mut slower, 5000, 40)
+    let (size3, most3, _) = on_a_line(mut slower, 3, 60)
+    assert size3 < LEAST_SHOWN && most3 == 1
+    // The time behind three others isn't its own.
+    let busy = Crew.new()
+    busy.join(1)
+    busy.praise(1, FIRST_SIZE, 6000, 4, true)
+    assert busy.hands[0].size == 2 * FIRST_SIZE && busy.hands[0].cost == 1500 * 1000 / 64 + 1
+    // The same if all that it showed before was one small answer
+    let small = Crew.new()
+    small.join(1)
+    small.praise(1, 1000, 10, 1, false)
+    small.hands[0].size = LEAST_SIZE
+    for _ in 0..8 { small.praise(1, LEAST_SIZE, 2800, 1, true) }
+    assert small.choose(0) is .Some(_) && small.choose(0) is .None
+    // A few codes that come soon don't change that.
+    let before = c.hands[0].size
+    for _ in 0..5 { c.praise(1, 500, 40, 1, false) }
+    assert c.hands[0].size == before
+    // Many answers of a few hundred bytes with a way of 200 milliseconds: the nodes of tries are like that, and there may be more in each.
+    for _ in 0..8 { let size = c.hands[0].size; c.praise(1, size / 4, 200, 1, false) }
+    assert c.hands[0].size == MOST_SIZE
 }

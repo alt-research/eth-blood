@@ -22,8 +22,10 @@ priv struct Step { facts: Facts, header: Vec<u8>, body: Vec<u8>, asked: u64, giv
 
 priv struct Walk {
     target: Option<[u8; 32]>
+    /// Its number, if whoever wants it knows that
+    number: Option<u64>
     /// What to fetch after that
-    next: Option<[u8; 32]>
+    next: Option<([u8; 32], Option<u64>)>
     /// From the wanted block back, and in the order of the chain once it is reached
     steps: Vec<Step>
     is_linked: bool
@@ -46,15 +48,16 @@ priv struct Walk {
 
 fn Walk.new(now: u64) -> Walk {
     Walk {
-        target: .None, next: .None, steps: [], is_linked: false, at: 0, asked: 0, is_adding: false,
+        target: .None, number: .None, next: .None, steps: [], is_linked: false, at: 0, asked: 0, is_adding: false,
         is_looking: false, held: 0, lacking: [], givers: [], moved: now,
     }
 }
 
-/// Fetches a block and all before it that are missing, after what is being fetched now. News say what came of it.
-pub fn Node.want_block(mut n: Node, hash: [u8; 32]) {
+/// Fetches a block and all before it that are missing, after what is being fetched now. News say what came of it. With its number the first
+/// question can be just long enough.
+pub fn Node.want_block(mut n: Node, hash: [u8; 32], number: Option<u64>) {
     if n.walk.target == .Some(hash) { return }
-    n.walk.next = .Some(hash)
+    n.walk.next = .Some((hash, number))
     n.go_on()
 }
 
@@ -136,9 +139,10 @@ fn Node.go_on(mut n: Node) {
     }
     if n.walk.target == .None {
         if n.walk.is_adding { return }
-        let .Some(hash) = n.walk.next else { return }
+        let .Some((hash, number)) = n.walk.next else { return }
         n.walk = Walk.new(n.now)
         n.walk.target = .Some(hash)
+        n.walk.number = number
         n.walk.is_looking = true
         n.jobs.push(Job { conn: 0, work: Work.Look(hash) })
     }
@@ -154,9 +158,19 @@ fn Node.go_on(mut n: Node) {
     let count = n.walk.steps.len()
     let from = if count == 0 { target } else { n.walk.steps[count - 1].facts.parent }
     let .Some(i) = n.find_helper() else { return }
-    let limit = if n.peers[i].bodies < FIRST_BODIES { FEW_HEADERS } else { HEADERS_AT_ONCE }
+    let limit = std.num.min(n.lacks_headers(), n.peers[i].headers)
     let question = Question.Headers(wire.GetHeaders { id: 0, start: wire.Start.Hash(from), limit, skip: 0, is_reverse: true })
     if n.ask_peer(i, move question, .Walk).is_some() { n.walk.asked = n.peers[i].conn }
+}
+
+/// How many headers are missing, as far as one can tell. All that come beyond this node's own head are for nothing, and over a slow line they
+/// hold up everything else. Reth counts like that, too.
+priv fn Node.lacks_headers(n: Node) -> u64 {
+    let count = n.walk.steps.len()
+    let next: Option<u64> = if count == 0 { n.walk.number } else { .Some(std.num.max(n.walk.steps[count - 1].facts.number, 1) - 1) }
+    if next is .Some(it) && it > n.head { return it - n.head }
+    // Nobody knows, or this is another branch of the chain, which begins somewhere before the head.
+    std.num.max(count, FEW_HEADERS)
 }
 
 priv fn Node.ask_bodies(mut n: Node) {

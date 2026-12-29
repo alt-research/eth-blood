@@ -13,8 +13,12 @@ pub struct Order { pub conn: u64, pub id: u64, pub question: net.Question }
 
 priv enum Asked { Fill(Part), Heal(Vec<Want>) }
 
-/// A question that is under way. `again` is the same question for a second node, if it may go there as well.
-priv struct Ticket { id: u64, conn: u64, asked: Asked, round: u64, since: u64, ahead: u64, size: u64, again: Option<net.Question> }
+/// A question that is under way. `again` is the same question for a second node, if it may go there as well. Once that has happened, `twin` is
+/// the other one of the two. Whatever the first answer leaves out is asked for anew, and then the second one `is_spent`: what it brings is
+/// welcome, but what it leaves out isn't missing.
+priv struct Ticket {
+    id: u64, conn: u64, asked: Asked, round: u64, since: u64, ahead: u64, size: u64, again: Option<net.Question>, twin: u64, is_spent: bool,
+}
 
 /// How far the sync is, for people
 @derive(Copy, Eq, Show)
@@ -56,6 +60,11 @@ priv const NODES_AT_ONCE: u64 = 384
 priv const MOST_RUNS: u64 = 2
 /// If everything waits for one answer and it hasn't come after so many milliseconds, somebody else is asked as well.
 priv const LATE: u64 = 2000
+/// The same as a multiple of the usual time, and at most
+priv const LATE_TIMES: u64 = 3
+priv const LATEST: u64 = 15_000
+/// The bytes of a long code
+priv const LONG_CODE: u64 = 0x1_0000
 
 /// Goes on where the stock's note says, or begins. `secret` is 48 random bytes.
 pub fn Sync.open(secret: [u8; 48]) -> Sync needs { Stock } fails { Trouble } {
@@ -215,14 +224,20 @@ priv fn Sync.coming(s: Sync) -> u64 {
     sum
 }
 
-/// A question that everything waits for, though it is late, once more
+/// A question that everything waits for, though it is late, once more. Late is what takes much longer than usual from that node: over a slow
+/// line every answer takes some seconds, and a second one would only hold up the others.
 priv fn Sync.ask_again(mut s: Sync, conn: u64, now: u64) -> Option<(Asked, net.Question)> {
     for i in 0..s.tickets.len() {
         let t: view Ticket = s.tickets[i]
-        if t.conn == conn || t.since + LATE > now || t.round != s.round { continue }
+        if t.conn == conn || t.round != s.round || t.again is .None { continue }
+        // One code comes in any case, however long it is.
+        let size = if t.asked is .Fill(.Codes(_)) { std.num.max(t.size, LONG_CODE) } else { t.size }
+        if t.since + std.num.clamp(LATE_TIMES * s.crew.usual_time(t.conn, size, t.ahead), LATE, LATEST) > now { continue }
         if t.again is .Some(question) && t.asked is .Fill(part) && s.fill.is_in_front(part) {
             let out = (Asked.Fill(part.clone()), question.clone())
             s.tickets[i].again = .None
+            // The next question gets this number.
+            s.tickets[i].twin = s.last_id + 1
             return .Some(move out)
         }
     }
@@ -236,11 +251,13 @@ pub fn Sync.ask(mut s: Sync, now: u64) -> Vec<Order> {
     if s.phase != .Fill && s.phase != .Heal { return out }
     while s.crew.choose(now) is .Some((conn, size, ahead)) {
         let found: Option<(Asked, net.Question)> = .None
+        let twin: u64 = 0
         if s.phase == .Fill {
             if move s.fill.next(target.root, size, s.coming()) is .Some((part, question)) {
                 found = .Some((Asked.Fill(move part), move question))
             } else {
                 found = s.ask_again(conn, now)
+                if found is .Some(_) { twin = s.tickets[s.tickets.find_index({ it => it.twin == s.last_id + 1 }) ?? 0].id }
             }
         } else {
             // Most nodes have more than half of that.
@@ -255,8 +272,9 @@ pub fn Sync.ask(mut s: Sync, now: u64) -> Vec<Order> {
             break
         }
         s.last_id += 1
-        let again: Option<net.Question> = if s.phase == .Fill { .Some(question.clone()) } else { .None }
-        s.tickets.push(Ticket { id: s.last_id, conn, asked: move asked, round: s.round, since: now, ahead, size, again: move again })
+        // There is one copy, and no copy of a copy.
+        let again: Option<net.Question> = if s.phase == .Fill && twin == 0 { .Some(question.clone()) } else { .None }
+        s.tickets.push(Ticket { id: s.last_id, conn, asked: move asked, round: s.round, since: now, ahead, size, again: move again, twin, is_spent: false })
         out.push(Order { conn, id: s.last_id, question: move question })
     }
     out
@@ -278,6 +296,8 @@ pub fn Sync.fail_question(mut s: Sync, id: u64) {
 
 priv fn Sync.give_back(mut s: Sync, move t: Ticket) {
     let is_old = t.round != s.round
+    // It was asked for anew already, or somebody else may still answer.
+    if t.is_spent || t.twin != 0 && s.tickets.any({ it => it.id == t.twin }) { return }
     let Ticket { asked, .. } = move t
     match move asked {
         .Fill(part) => if !is_old || part is .Codes(_) { s.fill.give_back(move part) }
@@ -334,14 +354,17 @@ pub fn Sync.take(mut s: Sync, id: u64, move reply: net.Reply, now: u64) needs { 
     }
     s.crew.praise(conn, size, time, ahead, is_cut)
     s.moved = now
+    if t.twin != 0 && s.tickets.find_index({ it => it.id == t.twin }) is .Some(i) { s.tickets[i].is_spent = true }
+    // With another state, all that was missing is asked for anew.
+    let gives_back = !t.is_spent && !is_old
     let Ticket { asked, .. } = move t
     match (move asked, move reply) {
-        (.Fill(.Codes(hashes)), .Codes(codes)) => s.fill.take_codes(hashes, codes)?
+        (.Fill(.Codes(hashes)), .Codes(codes)) => s.fill.take_codes(hashes, codes, gives_back)?
         (.Fill(.Accounts { unit, from }), .Accounts { leaves, has_more, .. }) => {
             if !is_old { s.fill.take_accounts(unit, from, move leaves, has_more)? }
         }
         (.Fill(.Slots { unit, people }), .Slots { accounts: given, has_more, .. }) => {
-            if !is_old { s.fill.take_slots(unit, people, move given, has_more) }
+            if !is_old { s.fill.take_slots(unit, people, move given, has_more, gives_back) }
         }
         (.Fill(.Piece { unit, person, from }), .Slots { accounts: given, has_more, .. }) => {
             if is_old { return }

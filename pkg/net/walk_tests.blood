@@ -18,7 +18,7 @@ priv fn outcome_of(seed: u64, fate: Option<(u64, Added)>, target: Option<[u8; 32
     let p = new_pair(seed)?
     p.pass(a, b, 2)
     let _ = heard(mut p.b)
-    provide { Chain.Memory(b.share()) } { p.b.want_block(last) }
+    provide { Chain.Memory(b.share()) } { p.b.want_block(last, .None) }
     p.pass(a, b, 1500)
     let out: Option<News> = .None
     let news = heard(mut p.b)
@@ -93,7 +93,7 @@ test "a node that has a block says that it has none before it" {
         defer std.sync.Shared.release_mutex(move b)
         let p = new_pair(78)?
         p.pass(a, b, 2)
-        p.b.want_block(last)
+        p.b.want_block(last, .None)
         p.pass(a, b, 1500)
         let is_dropped = false
         for it in heard(mut p.b) {
@@ -133,7 +133,7 @@ test "of several nodes, one lies and one goes away" {
             go(mut own, mine, 5)
         }
         assert own.node.ready().len() == 3
-        provide { Chain.Memory(mine.share()) } { own.node.want_block(last) }
+        provide { Chain.Memory(mine.share()) } { own.node.want_block(last, .None) }
         let is_gone = false
         while height(mine) < 900 && rounds < 20_000 {
             rounds += 1
@@ -182,7 +182,7 @@ test "a node that doesn't answer, beside one that does" {
             go(mut own, mine, 5)
         }
         assert own.node.ready().len() == 2
-        provide { Chain.Memory(mine.share()) } { own.node.want_block(last) }
+        provide { Chain.Memory(mine.share()) } { own.node.want_block(last, .None) }
         let begun = own.node.now
         while height(mine) < 600 && rounds < 20_000 {
             rounds += 1
@@ -207,9 +207,11 @@ test "how many blocks a node is asked for at once follows how long its answers t
         defer std.sync.Shared.release_mutex(move mine)
         provide { Chain.Memory(mine.share()) } {
             let (n, p) = ready_node(2)?
-            n.want_block(chain.blocks[200].facts.hash)
+            n.peers[0].headers = HEADERS_AT_ONCE
+            n.want_block(chain.blocks[200].facts.hash, .Some(200))
             p.swap(mut n)?
             let g = wire.GetHeaders.decode(p.got[p.got.len() - 1].1)?
+            assert g.limit == 200
             let headers: Vec<Vec<u8>> = []
             for i in 0..200 { headers.push(chain.blocks[200 - i].header.clone()) }
             p.link.send(16 + wire.HEADERS, wire.Answer { id: g.id, is_cut: false, items: move headers }.encode(false))?
@@ -234,17 +236,15 @@ test "how many blocks a node is asked for at once follows how long its answers t
     }
 }
 
-/// One node fetches blocks from three others, whose bytes all come over one line. It brings the whole chain in `time` milliseconds, if nothing
-/// comes twice. The wanted block is the 150th at first, and the next one each six seconds. Says after which time the node has all of the 170, and
-/// how many connections have ended until then.
-priv fn over_a_line(time: u64, longest: u64) -> (u64, u64) needs { keys.Curve, std.sys.Random } fails { std.NotFound, wire.Bad } {
-    let chain = some_chain(80, 170, 24)?
-    let (names, total): (Vec<[u8; 32]>, u64) = ([], 0)
-    for it in chain.blocks {
-        names.push(it.facts.hash)
-        total += it.header.len() + it.body.len()
-    }
-    let mine = std.sync.Shared.new_mutex<Memory>(first_part(chain, 0)?)
+/// A slow line: this many bytes come each 50 ms, from three nodes together. A node has the first `start` blocks of a chain that is at `head`
+/// at first and gets one more each 6 seconds. It has the last `held` of them from its consensus client, too. So it wants the one before those.
+struct SlowLine { rate: u64, start: u64, head: u64, last: u64, held: u64 }
+
+/// After how many milliseconds nothing is missing any more, and how many connections have ended by then
+priv fn SlowLine.run(s: SlowLine, move chain: Memory, longest: u64) -> (u64, u64) needs { keys.Curve, std.sys.Random } fails { std.NotFound, wire.Bad } {
+    let names: Vec<[u8; 32]> = []
+    for it in chain.blocks { names.push(it.facts.hash) }
+    let mine = std.sync.Shared.new_mutex<Memory>(first_part(chain, s.start)?)
     defer std.sync.Shared.release_mutex(move mine)
     let theirs = std.sync.Shared.new_mutex<Memory>(move chain)
     defer std.sync.Shared.release_mutex(move theirs)
@@ -257,15 +257,15 @@ priv fn over_a_line(time: u64, longest: u64) -> (u64, u64) needs { keys.Curve, s
     let (room, ended, wanted, turn): (u64, u64, u64, u64) = (0, 0, 0, 0)
     while now < 1000 + longest {
         now += 50
+        let next = std.num.min(s.head + (now - 1000) / 6000, s.last) - s.held
         provide { Chain.Memory(mine.share()) } {
             n.tick(now)
-            let next = std.num.min(150 + (now - 1000) / 6000, 170)
             if n.ready().len() == 3 && next > wanted || now % 1000 == 0 && wanted > 0 {
                 wanted = next
-                n.want_block(names[wanted])
+                n.want_block(names[wanted], if s.held > 0 { .Some(wanted) } else { .None })
             }
         }
-        room = std.num.min(room + total * 50 / time, total)
+        room = std.num.min(room + s.rate, 20 * s.rate)
         for k in 1..4u64 {
             provide { Chain.Memory(theirs.share()) } {
                 others[k - 1].tick(now)
@@ -296,7 +296,7 @@ priv fn over_a_line(time: u64, longest: u64) -> (u64, u64) needs { keys.Curve, s
             others[k - 1].lost(k)
             ended += 1
         }
-        if height(mine) == 170 { return (now - 1000, ended) }
+        if height(mine) >= next { return (now - 1000, ended) }
         // Nobody is called again here.
         if ended == 3 { break }
     }
@@ -305,10 +305,82 @@ priv fn over_a_line(time: u64, longest: u64) -> (u64, u64) needs { keys.Curve, s
 
 test "over a slow line blocks come as well, while the head moves on" {
     provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
-        // The last head comes after two minutes. If the line needs longer than that for everything, half as much more has to be enough.
-        for (time, most) in [(40_000u64, 121_000u64), (80_000, 121_000), (160_000, 240_000), (320_000, 480_000)] {
-            let (took, ended) = over_a_line(time, 500_000)?
+        // How long the line needs for all, if nothing comes twice, and how long the node may take
+        for (time, most) in [(40_000u64, 60_000u64), (80_000, 120_000), (160_000, 240_000), (320_000, 480_000)] {
+            let chain = some_chain(80, 170, 24)?
+            let total: u64 = 0
+            for it in chain.blocks { total += it.header.len() + it.body.len() }
+            let (took, ended) = SlowLine { rate: total * 50 / time, start: 0, head: 150, last: 170, held: 0 }.run(move chain, 500_000)?
             assert ended == 0 && took < most
         }
     }
+}
+
+/// After a sync by the state, 80 blocks are missing, and the chain before them is long. The consensus client has given the last 64, and every
+/// new block pushes the oldest of these out. So the hole that is left moves on.
+test "over a slow line a node with the state gets to the head, however long the chain before it is" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        // 10, 20 and 40 KB in a second. 512 headers would take 15, 7 and 4 seconds there.
+        for (rate, held, most, longest) in [(500u64, 64u64, 1u64, 2000u64), (1000, 64, 1, 1000), (2000, 64, 1, 1000), (1000, 0, 1, 3000), (1000, 0, 24, 15_000)] {
+            let (took, ended) = SlowLine { rate, start: 500, head: 580, last: 700, held }.run(some_chain(80, 700, most)?, 600_000)?
+            assert ended == 0 && took < longest
+        }
+    }
+}
+
+/// How many headers a node asks for each time. Its own head is the block `head`, and up to `from` it has the same chain as the other node, which
+/// takes `time` for each answer.
+priv fn asked_headers(head: u64, from: u64, number: Option<u64>, pace: u64, time: u64) -> Vec<u64> needs { keys.Curve, std.sys.Random } fails { std.NotFound, wire.Bad } {
+    let chain = some_chain(83, 300, 1)?
+    // Another branch with the same blocks up to `from`
+    let own = first_part(chain, from)?
+    let other = some_chain(84, head, 1)?
+    for i in from + 1..head + 1 { own.blocks.push(copy_block(other.blocks[i])) }
+    let mine = std.sync.Shared.new_mutex<Memory>(move own)
+    defer std.sync.Shared.release_mutex(move mine)
+    let out: Vec<u64> = []
+    provide { Chain.Memory(mine.share()) } {
+        let (n, p) = ready_node(2)?
+        n.peers[0].headers = pace
+        n.want_block(chain.blocks[300].facts.hash, number)
+        let at: u64 = 300
+        while out.len() < 40 {
+            p.wait(mut n, 1000)?
+            let last: Vec<u8> = []
+            for it in p.got { if it.0 == 16 + wire.GET_HEADERS { last = it.1.clone() } }
+            p.got.clear()
+            if last.is_empty() { break }
+            let g = wire.GetHeaders.decode(last)?
+            assert g.start == wire.Start.Hash(chain.blocks[at].facts.hash)
+            out.push(g.limit)
+            let headers: Vec<Vec<u8>> = []
+            for _ in 0..g.limit {
+                headers.push(chain.blocks[at].header.clone())
+                at -= 1
+            }
+            p.wait(mut n, time)?
+            p.link.send(16 + wire.HEADERS, wire.Answer { id: g.id, is_cut: false, items: move headers }.encode(false))?
+            p.swap(mut n)?
+        }
+    }
+    out
+}
+
+test "nobody is asked for headers that are here already" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        assert asked_headers(290, 290, .Some(300), 64, 3000)? == [10]
+        // Slow answers get shorter.
+        assert asked_headers(200, 200, .Some(300), 64, 5000)? == [64, 32, 4]
+        // Without the number it is known after the first answer.
+        assert asked_headers(200, 200, .None, 64, 3000)? == [8, 64, 28]
+        assert asked_headers(200, 200, .Some(300), 16, 3000)? == [16, 16, 16, 16, 16, 16, 4]
+        // Another branch: nobody knows where it begins. So each question is for as many as have come before it.
+        assert asked_headers(290, 200, .Some(300), 64, 3000)? == [10, 10, 20, 40, 64]
+        assert asked_headers(300, 299, .Some(300), 64, 3000)? == [8]
+    }
+}
+
+test "a quick answer to a short question says nothing about a long one" {
+    assert paced(64, 1, 10, 8, 512) == 64 && paced(64, 64, 10, 8, 512) == 128 && paced(512, 512, 10, 8, 512) == 512
+    assert paced(64, 64, 3000, 8, 512) == 64 && paced(64, 1, 4001, 8, 512) == 32 && paced(8, 8, 4001, 8, 512) == 8
 }
