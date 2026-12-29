@@ -599,8 +599,9 @@ def abuse(client):
     ]:
         check(what, got in want, got)
     for what, body in [("five million brackets", b"[" * 5_000_000), ("a million objects", b'{"a":' * 1_000_000)]:
-        begun = time.time()
-        check(what, b"error" in client.public.post(body)[1] and time.time() - begun < 3, time.time() - begun)
+        with Timed() as time_:
+            said = client.public.post(body)[1]
+        check(what, b"error" in said and time_.within(3), str(time_))
     check("100 in a batch", client.public.post(b"[" + b",".join([one] * 100) + b"]")[1].count(b"result") == 100)
     check("101 in a batch", b"-32600" in client.public.post(b"[" + b",".join([one] * 101) + b"]")[1])
 
@@ -614,10 +615,37 @@ def abuse(client):
 
     # JUMPDEST, SLOAD(GAS), and again: 50 million gas of new slots. Then a loop without anything.
     for what, code in [("a call that reads slots without end", "0x5b5a5450600056"), ("a call without end", "0x5b600056")]:
-        begun = time.time()
-        out = client.public.full("eth_call", {"input": code}, "latest")
-        check(what, "error" in out and time.time() - begun < 5, (out, time.time() - begun))
+        with Timed() as time_:
+            out = client.public.full("eth_call", {"input": code}, "latest")
+        check(what, "error" in out and time_.within(5), (out, str(time_)))
     expensive(client)
+
+
+class Timed:
+    """How long something takes, compared with the machine: seconds of a machine on which nobody else works. What other programs take away makes
+    this script as slow as the client, so a fixed piece of work just before and after says how much slower everything is now."""
+
+    USUAL = 0.16  # What that piece takes on the machine for which the limits were chosen
+
+    def __enter__(self):
+        self.pace, self.begun = self.slowness(), time.time()
+        return self
+
+    def __exit__(self, *_):
+        self.took = time.time() - self.begun
+        self.pace = max(self.pace, self.slowness())
+
+    def slowness(self):
+        begun, x = time.time(), 1
+        for i in range(1_000_000):
+            x = (x * 31 + i) & 0xFFFFFFFF
+        return max(1.0, (time.time() - begun) / self.USUAL)
+
+    def within(self, limit):
+        return self.took < limit * self.pace
+
+    def __str__(self):
+        return "%.2f s%s" % (self.took, "" if self.pace < 1.3 else ", with the machine %.1f times slower than usual" % self.pace)
 
 
 def expensive(client):
@@ -629,11 +657,12 @@ def expensive(client):
     for method, more in (("eth_call", []), ("eth_estimateGas", []), ("eth_createAccessList", []), ("debug_traceCall", [{"tracer": "callTracer"}]), ("debug_traceCall", [{}])):
         took, answers = [], []
         for code in (loop, long):
-            begun = time.time()
-            answers.append(client.public.full(method, {"input": code}, "latest", *more))
-            took.append(time.time() - begun)
-        most = 2 if method in ("eth_call", "eth_estimateGas") else 10
-        check("%s %s with 50 million gas in a loop: %.2f and %.2f s" % (method, more[:1] or "", *took), max(took) < most and "error" in json.dumps(answers), str(answers)[:300])
+            with Timed() as time_:
+                answers.append(client.public.full(method, {"input": code}, "latest", *more))
+            took.append(time_)
+        # Only a trace of each step runs one opcode after the other.
+        most = 10 if more == [{}] else 2
+        check("%s %s with 50 million gas in a loop: %s and %s" % (method, more[:1] or "", *took), all(it.within(most) for it in took) and "error" in json.dumps(answers), str(answers)[:300])
     # As many changed accounts as a request may have, in one block or in many, and with calls that name them. One more is refused.
     changed = lambda first, count: {"0x%040x" % (0xC000_0000 + i): {"balance": "0x1", "state": {}} for i in range(first, first + count)}
     calls = [{"from": "0x%040x" % (0xC000_0000 + i), "to": "0x%040x" % (0xD000_0000 + i), "value": "0x1", "gas": "0x5208"} for i in range(2000)]
@@ -642,17 +671,15 @@ def expensive(client):
         ("100 blocks", [{"stateOverrides": changed(i * 100, 100)} for i in range(100)]),
         ("one block, and 2,000 calls", [{"stateOverrides": changed(0, 10_000), "calls": calls}]),
     ):
-        begun = time.time()
-        said = client.public.full("eth_simulateV1", {"blockStateCalls": plan}, "latest")
-        took = time.time() - begun
-        check("eth_simulateV1 with 10,000 changed accounts in %s: %.2f s" % (what, took), took < 5 and "result" in said, str(said)[:300])
+        with Timed() as time_:
+            said = client.public.full("eth_simulateV1", {"blockStateCalls": plan}, "latest")
+        check("eth_simulateV1 with 10,000 changed accounts in %s: %s" % (what, time_), time_.within(5) and "result" in said, str(said)[:300])
     said = client.public.full("eth_simulateV1", {"blockStateCalls": [{"stateOverrides": changed(0, 10_000)}, {"stateOverrides": changed(0, 1)}]}, "latest")
     check("one more is refused", "more than 10000" in json.dumps(said), str(said)[:300])
     one = {"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"input": long}, "latest"]}
-    begun = time.time()
-    out = json.loads(client.public.post(json.dumps([one] * 100))[1])
-    took = time.time() - begun
-    check("100 of them in a batch: %.1f s, %d say that the time is over" % (took, sum("timed out" in it["error"]["message"] for it in out)), len(out) == 100 and took < 22)
+    with Timed() as time_:
+        out = json.loads(client.public.post(json.dumps([one] * 100))[1])
+    check("100 of them in a batch: %s, %d say that the time is over" % (time_, sum("timed out" in it["error"]["message"] for it in out)), len(out) == 100 and time_.within(22))
     # Somebody asks for such batches and leaves. The work for him ends with the call that runs.
     body = json.dumps([one] * 100).encode()
     for _ in range(16):
@@ -662,9 +689,9 @@ def expensive(client):
     begun = time.time()
     client.public("eth_chainId")
     short = time.time() - begun
-    client.public("eth_call", {"input": "0x"}, "latest")
-    took = time.time() - begun
-    check("after 16 who asked for such batches and left: the chain ID in %.3f s, a call in %.2f s" % (short, took), short < 0.2 and took < 5)
+    with Timed() as time_:
+        client.public("eth_call", {"input": "0x"}, "latest")
+    check("after 16 who asked for such batches and left: the chain ID in %.3f s, a call %s later" % (short, time_), short < 0.2 * time_.pace and time_.within(5))
 
 
 def fuzz(client, seconds=10):
