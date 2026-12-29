@@ -3,13 +3,16 @@
 
     tools/curve-inputs.py CONTRACT COUNT SEED [KZG_CASES] > inputs
     contracts answer CONTRACT inputs > answers
+    tools/curve-inputs.py 10 COUNT SEED answers > right-answers
 
 CONTRACT is 6, 7 or 8 (sums, multiples and the pairing on bn254), 10 (KZG point evaluation), 11 to 17 (BLS12-381) or 256
 (signatures on P-256). Each line is an input in hex. The same arguments always give the same lines. `contracts` is
 `apps/contracts`, built. Another implementation has to give the same answers for the same lines, and so has the EVM's own
 plain code for 6, 7 and 256, which answers with `contracts plain`.
 
-KZG_CASES is for contract 10: the folder of the consensus specs' tests for `verify_kzg_proof`, whose inputs are used.
+The inputs for contract 10 are proofs for polynomials up to degree 2, and what is wrong in many ways. How each was made says what the
+right answer is, so `answers` writes that, line by line, and nothing else is needed to check a program. With KZG_CASES, the folder of the
+consensus specs' tests for `verify_kzg_proof`, they are those cases instead, partly damaged.
 
 The points are random multiples of the generators, which are easy to make without any library: sums, equal and opposite
 points, pairings with the product 1, the point at infinity, and now and then a point outside the group. Most signatures are
@@ -18,6 +21,7 @@ number is put in that is too large or close to a limit, two numbers trade places
 """
 import glob
 import hashlib
+import itertools
 import os
 import random
 import re
@@ -27,8 +31,7 @@ if len(sys.argv) < 4:
     sys.exit(__doc__)
 contract, count = int(sys.argv[1]), int(sys.argv[2])
 random.seed(int(sys.argv[3]) * 100 + contract)
-if contract == 10 and len(sys.argv) < 5:
-    sys.exit("contract 10 needs the folder with the cases of verify_kzg_proof")
+cases_at = sys.argv[4] if len(sys.argv) > 4 else None
 
 # All primes leave 3 if divided by 4, so a root is a power. A number of the field Fp2 is a pair: the real part first. The
 # curves are y^2 = x^3 + A*x + B1 and, over Fp2, y^2 = x^3 + B2.
@@ -180,7 +183,7 @@ def second(P):
     return "".join(map(number, order))
 
 
-has_second = 8 <= contract < 256
+has_second = contract == 8 or 10 < contract < 256
 IN_1, IN_2 = multiples(G1, 300 if has_second else 3000), multiples(G2, 150) if has_second else []
 OUT_1, OUT_2 = [on_curve(False) for _ in range(12)], [on_curve(True) for _ in range(12)] if has_second else []
 LIMITS = [0, 1, 2, p - 1, p, p + 1, r - 1, r, r + 1, 2 * r, 2 * p, 3 * p]
@@ -305,6 +308,74 @@ def evaluation(cases):
     return name + case["z"] + case["y"] + case["commitment"] + other["proof"]
 
 
+def short(P):
+    """The 48 bytes of a point as the KZG functions have them: x, and three bits for the form, for infinity and for the larger y"""
+    if P is None:
+        return b"\xc0" + bytes(47)
+    return (P[0][0] | 1 << 383 | (P[1][0] > p // 2) << 381).to_bytes(48, "big")
+
+
+def long(text):
+    """The point behind such bytes"""
+    value = int(text, 16)
+    x = value % 2**381
+    y = root(x**3 + 4)
+    return (x, 0), (y if (y > p // 2) == bool(value >> 381 & 1) else p - y, 0)
+
+
+# The generator times the secret of Ethereum's ceremony, and times its square, from the trusted setup
+S_1 = "ad3eb50121139aa34db1d545093ac9374ab7bca2c0f3bf28e27c8dcd8fc7cb42d25926fc0c97b336e9f0fb35e5a04c81"
+S_2 = "8029c8ce0d2dce761a7f29c2df2290850c85bdfaec2955626d7acc8864aeb01fe16c9e156863dc63b6c22553910e27c1"
+
+
+def proofs():
+    """One right proof, and what is wrong in many ways, each with whether it is right"""
+    a, b, c, z = (random.choice([0, 0, 1, r - 1] + [random.randrange(r)] * 4) for _ in range(4))
+    y = (a + b * z + c * z * z) % r
+    s_1, s_2 = long(S_1), long(S_2)
+    commitment = add(add(multiple(a, G1), multiple(b, s_1)), multiple(c, s_2))
+    proof = add(multiple((b + c * z) % r, G1), multiple(c, s_1))
+
+    def line(z=z, y=y, commitment=short(commitment), proof=short(proof)):
+        return (b"\1" + hashlib.sha256(commitment).digest()[1:]).hex() + "%064x%064x" % (z, y) + commitment.hex() + proof.hex()
+
+    def with_bit(data, bits):
+        i = random.choice(bits)
+        return (int.from_bytes(data, "big") ^ 1 << i).to_bytes(len(data), "big")
+
+    yield line(), True
+    yield line(y=(y + 1) % r), False
+    # The proof for the same value everywhere is the point at infinity, and that holds everywhere.
+    yield line(z=(z + 1) % r), proof is None
+    yield line(proof=short(add(proof, G1))), False
+    yield line(commitment=short(add(commitment, G1))), False
+    yield line(proof=short(negative(proof))), proof is None
+    yield line(commitment=short(negative(commitment)), proof=short(negative(proof))), y == 0
+    if y + r < 2**256:
+        yield line(y=y + r), False
+    if z + r < 2**256:
+        yield line(z=z + r), False
+    # Points outside the group, and one of order 3: a pairing takes no notice of these, so only a check of the group does.
+    three = (0, 0), (2, 0)
+    for more in (random.choice(OUT_1), three, negative(three)):
+        yield line(proof=short(add(proof, more))), False
+        yield line(commitment=short(add(commitment, more))), False
+    # A turned bit gives another point, and another x hardly ever is one in the group. That of the sign turns infinity into nothing.
+    yield line(proof=with_bit(short(proof), range(384))), False
+    yield line(commitment=with_bit(short(commitment), range(384))), False
+    name = line()
+    yield with_bit(bytes.fromhex(name[:64]), range(256)).hex() + name[64:], False
+    for what in ("proof", "commitment"):
+        point = {"proof": proof, "commitment": commitment}[what]
+        if point and point[0][0] + p < 2**381:
+            yield line(**{what: (int.from_bytes(short(point), "big") + p).to_bytes(48, "big")}), False
+        yield line(**{what: b"\xe0" + bytes(47)}), False
+        yield line(**{what: b"\xc0" + bytes(46) + b"\1"}), False
+        yield line(**{what: bytes([short(point)[0] & 0x7F]) + short(point)[1:]}), False
+    yield name[:-2], False
+    yield name + "00", False
+
+
 def damaged(text):
     if not text:
         return random.choice(["", "00", "0" * 64])
@@ -329,7 +400,17 @@ def damaged(text):
     return text + random.choice(["00", "0" * 64, text[:size]])
 
 
-cases = kzg_cases(sys.argv[4]) if contract == 10 else []
+if contract == 10 and cases_at in (None, "answers"):
+    # What the contract gives for a right proof: the size of a blob, and the order of the groups
+    says = "50000 %064x%064x" % (4096, r)
+    done = 0
+    while done < count:
+        for line, is_right in itertools.islice(proofs(), count - done):
+            print(line if cases_at is None else says if is_right else "fails, 0 left")
+            done += 1
+    sys.exit()
+
+cases = kzg_cases(cases_at) if contract == 10 else []
 makers = {
     6: lambda: sum_of_two(IN_1, OUT_1, first), 7: point_and_factor, 256: signature,
     8: pairing, 10: lambda: evaluation(cases), 11: lambda: sum_of_two(IN_1, OUT_1, first),

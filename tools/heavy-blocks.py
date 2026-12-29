@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Blocks of 60 million gas that are as slow as anybody could make them, and how long a client takes for each.
 
-    tools/heavy-blocks.py ETHBLOOD [--beside RATTLE] [--rounds N] [--forks osaka,amsterdam] [KIND...]
+    tools/heavy-blocks.py ETHBLOOD [--beside RATTLE] [--rounds N] [--forks osaka,amsterdam] [--cores 16,4] [KIND...]
 
 The client builds each block itself, on a state made for it, by the rules of Osaka and then by those of Amsterdam. After that a client
 that has never seen it, with an empty folder, gets it over the Engine API, N times (5). The time is that of `engine_newPayload` over
 HTTP, with all that belongs to it: reading the payload, the signers, the run, the roots, the access list and the file. RATTLE is
 eth-rattle's client, which gets the same payloads in turns with ours. Without a KIND all of them run. `--list` names them.
+Each number of cores is a measurement of its own (Linux), and it says how many of them the client kept busy.
 
 The state is small and in memory, so what a disk would add isn't in these times.
 """
 import argparse
 import copy
+import glob
 import hashlib
 import importlib.util
 import json
@@ -86,7 +88,14 @@ named("sizes", "the size of the code at one new address after another", reader('
 named("hashes", "the hash of 32 bytes, again and again", plain("32 0 keccak 0 mstore "))
 named("long_hashes", "the hash of a megabyte", lambda is_new: ({HOME: ":a 0xfffff 0 keccak 0 mstore 300000 gas gt @a jumpi stop"}, calls()))
 named("small_steps", "nothing but numbers", plain("dup1 mul 7 add ", "3 "))
-named("divisions", "EXP, MULMOD and DIV with the largest number", plain("dup1 dup1 exp pop dup1 dup1 dup1 mulmod pop 3 dup2 div pop ", "0 not "))
+named("powers", "EXP with the largest exponent", plain("dup2 dup2 exp pop ", "0 not 3 "))
+# Two that look random, one of 255 bits and one of 256, which is negative for SDIV and SMOD
+NUMBERS = " ".join(str(int.from_bytes(hashlib.sha256(b"number %d" % i).digest(), "big") >> 1 | i << 255) for i in range(2))
+for limbs in 4, 3, 2, 1:
+    divisor = int.from_bytes(hashlib.sha256(b"divisor").digest(), "big") >> 257 - 64 * limbs
+    before = "%d %s " % (divisor, NUMBERS)
+    named("mulmod_%d" % limbs, "MULMOD of random numbers by one of %d words of 64 bits" % limbs, plain("dup3 dup3 dup3 mulmod pop ", before))
+    named("divisions_%d" % limbs, "DIV, MOD, SDIV and SMOD by such a number", plain("".join("dup3 dup2 %s pop " % x for x in ("div", "mod", "sdiv", "smod")), before))
 named("logs", "logs with four topics", plain('gas gas gas gas 0 0 "a4 '))
 named("small_logs", "logs with nothing in them", plain('0 0 "a0 '))
 named("one_slot", "one slot is written again and again", plain("gas 0 sstore ", ""))
@@ -214,6 +223,51 @@ PROOF += "5f26936857bc3a7c2539ea8ec3a952b7873033e038326e87ed3e1276fd140253fa08e9
 DEPOSITS = bytes.fromhex("00000000219ab540356cbb839cbe05303d7705fa")
 
 
+@kind("hashes, and at the end a slot that is read, about which the list of accesses says something wrong")
+def misled(is_new):
+    return {HOME: ":a " + "32 0 keccak 0 mstore " * 20 + AGAIN.replace("stop", "0 sload pop stop")}, calls()
+
+
+def items(raw):
+    """What is in RLP bytes: bytes for a string, a list for a list"""
+
+    def item(at):
+        first = raw[at]
+        if first < 0x80:
+            return raw[at : at + 1], at + 1
+        many = first - (0x80 if first < 0xC0 else 0xC0)
+        start = at + 1
+        if many > 55:
+            start = at + 1 + many - 55
+            many = int.from_bytes(raw[at + 1 : start], "big")
+        end = start + many
+        if first < 0xC0:
+            return raw[start:end], end
+        out = []
+        while start < end:
+            one, start = item(start)
+            out.append(one)
+        return out, end
+
+    return item(0)[0]
+
+
+def lie(client, built):
+    """The same block with another list, in which slot 0 of the contract was 5 before the first transaction, and a header that fits. A client that
+    lets transactions run by the list does all of them for nothing."""
+    payload = dict(built["executionPayload"])
+    accesses = items(bytes.fromhex(payload["blockAccessList"][2:]))
+    entry = next(e for e in accesses if e[0] == HOME)
+    assert entry[1:3] == [[], [b""]], entry[:3]
+    entry[1], entry[2] = [[b"", [[b"", b"\5"]]]], []
+    raw = drive.rlp(accesses)
+    header = client.public("eth_getBlockByHash", payload["blockHash"], False)
+    assert drive.header_hash(header) == payload["blockHash"]
+    payload["blockAccessList"] = drive.hexed(raw)
+    payload["blockHash"] = drive.header_hash(header | {"blockAccessListHash": drive.hexed(drive.keccak(raw))})
+    return built | {"executionPayload": payload, "wrong": True}
+
+
 def genesis(contracts, is_new, path):
     out = json.load(open(drive.NEWER))
     out["gasLimit"] = hex(GAS)
@@ -239,27 +293,74 @@ def memory(process, what):
         return 0
 
 
-def time_of(kind, program, path, is_new, before, built):
-    """How many milliseconds the last block takes, and how many MB more the client has at most meanwhile"""
+def settle(process):
+    """Waits until a program has nothing to do. After its start a client reads the trusted setup for seconds, beside all else."""
+    if not os.path.exists("/proc/%d/stat" % process.pid):
+        return time.sleep(5)
+    last = None
+    for _ in range(100):
+        with open("/proc/%d/stat" % process.pid) as f:
+            now = sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13]))
+        if last is not None and now - last <= 1:
+            return
+        last = now
+        time.sleep(0.3)
+
+
+def spent(process):
+    """The seconds of processor time that all threads of a program have used, which only Linux says"""
+    total = 0
+    for path in glob.glob("/proc/%d/task/*/schedstat" % process.pid):
+        try:
+            with open(path) as f:
+                total += int(f.read().split()[0])
+        except OSError:
+            pass
+    return total / 1e9
+
+
+def processors(count):
+    """So many hardware threads, each of another core as long as there are any"""
+    seen, first, more = set(), [], []
+    for i in sorted(os.sched_getaffinity(0)):
+        with open("/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list" % i) as f:
+            core = f.read()
+        (more if core in seen else first).append(i)
+        seen.add(core)
+    return (first + more)[:count]
+
+
+def time_of(kind, program, path, is_new, before, built, cores):
+    """How many milliseconds the last block takes, how many MB more the client has at most meanwhile, and how many cores it keeps busy"""
     with tempfile.TemporaryDirectory() as folder:
         client = chains.Client(kind, program, path, os.path.join(folder, "data"))
-        assert client.start(), client.said
+        if cores:
+            # The client keeps what this program has at its start.
+            all = os.sched_getaffinity(0)
+            os.sched_setaffinity(0, processors(cores))
+            os.environ["BLOOD_THREADS"] = str(cores)
+        has_started = client.start()
+        if cores:
+            os.sched_setaffinity(0, all)
+        assert has_started, client.said
         try:
-            # In its first seconds a client still reads the setup for these proofs, beside all else.
             client.public("eth_call", {"to": "0x%040x" % 10, "data": "0x" + PROOF}, "latest")
+            settle(client.process)
             for one in before + [built]:
                 method = "engine_newPayloadV5" if is_new else "engine_newPayloadV4"
                 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": [one["executionPayload"], one["hashes"], one["root"], one["executionRequests"]]})
-                had = memory(client.process, "VmRSS")
+                had, used = memory(client.process, "VmRSS"), spent(client.process)
                 start = time.perf_counter()
                 status, answer = client.engine.post(body)
                 took = time.perf_counter() - start
+                used = spent(client.process) - used
                 answer = json.loads(answer)
-                assert status == 200 and answer["result"]["status"] == "VALID", answer
+                assert status == 200 and answer["result"]["status"] == ("INVALID" if "wrong" in one else "VALID"), answer
                 if one is not built:
                     hash = one["executionPayload"]["blockHash"]
                     client.engine("engine_forkchoiceUpdatedV3", {"headBlockHash": hash, "safeBlockHash": drive.ZERO, "finalizedBlockHash": drive.ZERO}, None)
-            return took * 1000, max(0, memory(client.process, "VmHWM") - had)
+                    settle(client.process)
+            return took * 1000, max(0, memory(client.process, "VmHWM") - had), used / took
         finally:
             client.process.kill()
             client.process.wait()
@@ -273,6 +374,7 @@ def main():
     a.add_argument("--before", help="another ethblood, to compare with")
     a.add_argument("--rounds", type=int, default=5)
     a.add_argument("--forks", default="osaka,amsterdam")
+    a.add_argument("--cores", default="0", help="how many a client gets, such as 16,4 for two measurements; all if 0")
     a.add_argument("--list", action="store_true")
     o = a.parse_intermixed_args()
     if o.list:
@@ -280,7 +382,7 @@ def main():
             print("%-20s %s" % (name, what))
         return
     programs = [(n, os.path.abspath(p)) for n, p in (("ethblood", o.program), ("before", o.before), ("rattle", o.beside)) if p]
-    print("%-18s %-9s %6s %11s %10s %10s" % ("", "", "trans.", "gas", "list", "payload") + "".join("  %18s %5s" % (n, "MB") for n, _ in programs))
+    print("%-18s %-9s %6s %11s %10s %10s %5s" % ("", "", "trans.", "gas", "list", "payload", "cores") + "".join("  %18s %5s %4s" % (n, "MB", "busy") for n, _ in programs))
     for name in o.kinds or KINDS:
         for fork in o.forks.split(","):
             is_new = fork == "amsterdam"
@@ -300,25 +402,28 @@ def main():
                     for _ in range(2 if name == "requests" else 1):
                         parent = blocks[-1]["executionPayload"]["blockHash"] if blocks else first
                         blocks.append(maker.make(parent, at + 12 * len(blocks) + 12))
+                    if name == "misled" and is_new:
+                        wrong = lie(maker, blocks[-1])
                 finally:
                     maker.kill()
-                for i, built in enumerate(blocks):
-                    if i < is_new:
-                        continue
+                tries = [(i, blocks[i]) for i in range(int(is_new), len(blocks))]
+                if name == "misled" and is_new:
+                    tries.append((len(blocks) - 1, wrong))
+                for (i, built), cores in ((it, cores) for it in tries for cores in map(int, o.cores.split(","))):
                     took = {n: [] for n, _ in programs}
                     for _ in range(o.rounds):
                         for n, program in programs:
-                            took[n].append(time_of("rattle" if n == "rattle" else "ethblood", program, path, is_new, blocks[:i], built))
+                            took[n].append(time_of("rattle" if n == "rattle" else "ethblood", program, path, is_new, blocks[:i], built, cores))
                     payload = built["executionPayload"]
-                    text = "%-18s %-9s %6d %11d %10d %10d" % (
-                        name + (", then" if i > is_new else ""), fork, len(payload["transactions"]), int(payload["gasUsed"], 16),
-                        len(payload.get("blockAccessList", "0x")) // 2 - 1, len(json.dumps(payload)),
+                    text = "%-18s %-9s %6d %11d %10d %10d %5s" % (
+                        name + (", lie" if "wrong" in built else ", then" if i > is_new else ""), fork, len(payload["transactions"]), int(payload["gasUsed"], 16),
+                        len(payload.get("blockAccessList", "0x")) // 2 - 1, len(json.dumps(payload)), cores or "all",
                     )
                     for all in took.values():
-                        times = [t for t, _ in all]
-                        text += "  %8.1f (%7.1f) %5d" % (statistics.median(times), min(times), max(m for _, m in all))
+                        times = [it[0] for it in all]
+                        text += "  %8.1f (%7.1f) %5d %4.1f" % (statistics.median(times), min(times), max(it[1] for it in all), statistics.median(it[2] for it in all))
                     print(text, flush=True)
-    print("Milliseconds, the middle one of %d and the least, and how much more memory the client had meanwhile" % o.rounds)
+    print("Milliseconds, the middle one of %d and the least, how much more memory the client had meanwhile, and how many cores it kept busy" % o.rounds)
 
 
 if __name__ == "__main__":
