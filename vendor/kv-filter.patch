@@ -1,0 +1,600 @@
+--- a/config.blood
++++ b/config.blood
+@@ -36,6 +36,9 @@
+     pub verify_on_open: VerifyMode = VerifyMode.Fast,
+     pub block_cache_slots: u64 = DEFAULT_CACHE_SLOTS,
+     pub auto_compact: bool = true,
++    /// A secret for the filters of new tables. Each table keeps the one that it was made with, so another one here does no harm. Without it,
++    /// 0, the filters have a hash that everybody knows, and whoever may choose keys can make them useless.
++    pub filter_key: u64 = 0u64,
+ }
+ 
+ pub struct SstFileMeta {
+@@ -207,6 +210,7 @@
+             bits_per_key: opts.bits_per_key,
+             checksum: opts.checksum,
+             compression: CompressionKind.Zstd,
++            filter_key: opts.filter_key,
+         }
+     } else {
+         SstOptions {
+@@ -214,6 +218,7 @@
+             bits_per_key: opts.bits_per_key,
+             checksum: opts.checksum,
+             compression: CompressionKind.None,
++            filter_key: opts.filter_key,
+         }
+     }
+ }
+--- a/filter_tests.blood
++++ b/filter_tests.blood
+@@ -0,0 +1,102 @@
++/// The filters of tables with a key of their own, beside tables without one
++namespace kv
++
++/// A slot that `wyhash` can't tell from others with the same last byte, whatever comes before (see `chosen_key` in front_tests.blood). Keys
++/// with an even number come into the database, so that the others lie between them.
++priv fn ft_key(i: u64) -> Vec<u8> {
++    let key: Vec<u8> = Vec.filled<u8>(65u64, 0u8)
++    key[0u64] = 0x73u8
++    std.bytes.store_u64_le(mut key.items, 33u64, xxh64([(i & 255u64).to_u8(), (i >> 8u64 & 255u64).to_u8(), (i >> 16u64).to_u8()]))
++    std.bytes.store_u64_le(mut key.items, 40u64, 0xe703_7ed1_a0b4_28dbu64)
++    std.bytes.store_u64_le(mut key.items, 48u64, i)
++    key
++}
++
++priv const FT_KEYS: u64 = 3000u64
++
++/// Puts every fourth even number from `part` on into a table of its own.
++priv fn ft_put(mut db: KvDb, part: u64) needs { std.sys.Fs } fails { Error } {
++    let b: WriteBatch = WriteBatch.new()
++    for i: u64 in 0u64..FT_KEYS { if i % 4u64 == part { b.put(ft_key(2u64 * i).view_of(), [part.to_u8(), (i & 255u64).to_u8()]) } }
++    db.write_batch(b)?
++    db.flush()?
++    db.remap_tables()?
++}
++
++/// How many of the first `parts` parts are there with their value, and how many other keys are, in each way of asking
++priv fn ft_read(mut db: KvDb, parts: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
++    let (right, wrong): (u64, u64) = (0u64, 0u64)
++    let f: Front = db.front()? ?? fail Error.Corrupt
++    defer Front.close(move f)
++    let out: std.bytes.Bytes = std.bytes.Bytes.new()
++    for i: u64 in 0u64..FT_KEYS {
++        let want: Vec<u8> = [(i % 4u64).to_u8(), (i & 255u64).to_u8()]
++        let is_right: bool = f.get(ft_key(2u64 * i).view_of(), mut out)? && std.bytes.eq(out.view_of(), want.view_of())
++        let is_there: bool = if db.get(ft_key(2u64 * i).view_of())? is .Some(v) { std.bytes.eq(v.view_of(), want.view_of()) } else { false }
++        if is_right != is_there { fail Error.Corrupt }
++        if is_right && i % 4u64 < parts { right += 1u64 } else if is_right { wrong += 1u64 }
++        if f.get(ft_key(2u64 * i + 1u64).view_of(), mut out)? || db.get(ft_key(2u64 * i + 1u64).view_of())? is .Some(_) { wrong += 1u64 }
++    }
++    (right, wrong)
++}
++
++/// For each table its key, and how many of 1,000 keys that aren't there its filter lets by
++priv fn ft_let_by(db: KvDb) -> Vec<(u64, u64)> fails { Error } {
++    let all: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
++    for t: u64 in 0u64..db.tables.len_linear() {
++        let count: u64 = 0u64
++        for i: u64 in 0u64..1000u64 {
++            let key: Vec<u8> = ft_key(2u64 * i + 1u64)
++            if may_contain(db.tables[t].backing.map.view_of(), db.tables[t].meta, key.view_of(), key_hash(key.view_of()))? { count += 1u64 }
++        }
++        all.push((db.tables[t].meta.filter_key, count))
++    }
++    all
++}
++
++test "tables with different keys, with one from another folder and with none, stand side by side, and only those without one let chosen keys by" {
++    provide { std.sys.MemFs } {
++        let config: Config = Config { memtable_bytes: 0x1000_0000u64, block_size: 256u64, auto_compact: false, verify_on_open: VerifyMode.AtUse }
++        {
++            let db: KvDb = KvDb.open_mapped("/filters", config)?
++            defer db.close_quiet()
++            ft_put(mut db, 0u64)?
++            for part: u64 in 1u64..3u64 { db.hide_places([part.to_u8(); 16]); ft_put(mut db, part)? }
++            assert ft_read(mut db, 3u64)? == (FT_KEYS / 4u64 * 3u64, 0u64)
++        }
++        // Whoever opens the folder has yet another secret, as after the file with it was lost.
++        config.filter_key = 77u64
++        let db: KvDb = KvDb.open_mapped("/filters", config)?
++        defer db.close_quiet()
++        assert ft_read(mut db, 3u64)? == (FT_KEYS / 4u64 * 3u64, 0u64)
++        ft_put(mut db, 3u64)?
++        assert ft_read(mut db, 4u64)? == (FT_KEYS, 0u64)
++        let (keys, open): (Vec<u64>, u64) = (Vec.new<u64>(), 0u64)
++        for (key, count) in ft_let_by(db)? {
++            keys.push(key)
++            if key == 0u64 { assert count == 1000u64; open += 1u64 } else { assert count < 50u64 }
++        }
++        keys.sort()
++        assert keys == [0u64, 77u64, 0x0101_0101_0101_0101u64, 0x0202_0202_0202_0202u64] && open == 1u64
++        // A merge writes all of them anew.
++        db.compact()?
++        db.remap_tables()?
++        for (key, count) in ft_let_by(db)? { assert key == 77u64 && count < 50u64 }
++        assert ft_read(mut db, 4u64)? == (FT_KEYS, 0u64)
++        assert db.check_ends()? > 0u64
++    }
++}
++
++test "a table whose key nobody has read yet says of no key that it isn't there" {
++    let sb: SstBuilder = SstBuilder.new(SstOptions { filter_key: 5u64 })?
++    for i: u64 in 0u64..100u64 { sb.add([1u8, i.to_u8()], 1u64, ValueKind.Put, b"value")? }
++    let bytes: Vec<u8> = SstBuilder.finish_vec(move sb)
++    let meta: TableMeta = sst_parse_footer_slice(bytes.view_of()[bytes.len() - SST_FOOTER_LEN..bytes.len()], bytes.len())?
++    assert meta.has_filter_key && meta.filter_key == 0u64
++    for i: u64 in 0u64..200u64 { assert may_contain(bytes.view_of(), meta, [1u8, i.to_u8()], key_hash([1u8, i.to_u8()]))? }
++    let read: TableMeta = sst_validate_slice(bytes.view_of(), VerifyMode.AtUse)?
++    assert read.filter_key == 5u64
++    let count: u64 = 0u64
++    for i: u64 in 0u64..200u64 { if may_contain(bytes.view_of(), read, [1u8, i.to_u8()], key_hash([1u8, i.to_u8()]))? { count += 1u64 } }
++    assert count >= 100u64 && count < 110u64
++}
+--- a/front.blood
++++ b/front.blood
+@@ -154,8 +154,10 @@
+     priv seq: u64,
+ }
+ 
+-/// Gives the index of the fronts a secret of 16 random bytes. Before that it has one that everybody knows. Fronts that are there stay right.
++/// Gives the index of the fronts, and the filters of the tables that come from now on, a secret of 16 random bytes. Before that the index has
++/// one that everybody knows. Fronts and tables that are there stay right. The filters take the first 8 bytes.
+ pub fn KvDb.hide_places(mut db: KvDb, secret: [u8; 16]) {
++    db.opts.filter_key = std.bytes.load_u64_le(secret, 0u64)
+     db.places_key = std.crypto.SipKey.from_bytes(secret)
+     // The next front makes it anew.
+     drop_fresh(std.mem.replace(mut db.fresh, Option<std.sync.Shared<Fresh>>.None))
+--- a/key_hash.blood
++++ b/key_hash.blood
+@@ -13,4 +13,31 @@
+ @inline(always)
+ priv fn key_hash(key: [u8]) -> u64 {
+     std.hash.wyhash(key, KEY_HASH_SEED)
+-}
+\ No newline at end of file
++}
++/// The hash of a user key for the filter of a table. `plain` is its [[key_hash]], which a table without a key of its own uses.
++///
++/// Anybody can write down keys with the same `key_hash`: a word of 8 bytes that equals a constant of `wyhash` makes it forget all before it.
++/// If one such key is in each table, each table has to be searched for all others, although none of them is there. With a secret nobody can
++/// choose keys like that. The table has the secret with it, so that it answers rightly wherever it comes to lie.
++@inline
++priv fn filter_hash(user_key: [u8], filter_key: u64, plain: u64) -> u64 {
++    if filter_key == 0u64 { return plain }
++    let bytes: [u8; 16] = [0u8; 16]
++    std.bytes.store_u64_le_slice(mut bytes, 0u64, filter_key)
++    std.crypto.SipKey.from_bytes(bytes).hash13(user_key)
++}
++
++/// The hashes of one user key: `key_hash`, and the one for the filters with the key `filter_key`, which most tables have
++@derive(Copy)
++struct KeyHashes { priv plain: u64, priv filter_key: u64, priv keyed: u64 }
++
++@inline
++fn KeyHashes.new(user_key: [u8], filter_key: u64) -> KeyHashes {
++    let plain: u64 = key_hash(user_key)
++    KeyHashes { plain, filter_key, keyed: filter_hash(user_key, filter_key, plain) }
++}
++
++@inline
++fn KeyHashes.for_table(h: KeyHashes, user_key: [u8], meta: TableMeta) -> u64 {
++    if meta.filter_key == h.filter_key { h.keyed } else { filter_hash(user_key, meta.filter_key, h.plain) }
++}
+--- a/look.blood
++++ b/look.blood
+@@ -44,6 +44,8 @@
+     priv keys: std.bytes.Bytes,
+     priv blobs: Vec<std.sync.Shared<LookBlob>>,
+     priv blob_slots: std.Map<u32, u64>,
++    /// The key that the filters of most tables have
++    priv filter_key: u64,
+     /// Buffers for lookups. The next set of files goes on with the same ones.
+     priv spare: std.sync.Shared<Spare>,
+ }
+@@ -195,7 +197,9 @@
+ 
+ /// Whether the filter says that the key may be here
+ @overflow(wrap)
+-priv fn LookTable.may_have(t: LookTable, s: [u8], hash: u64) -> bool fails { Error } {
++priv fn LookTable.may_have(t: LookTable, s: [u8], key: [u8], hashes: KeyHashes) -> bool fails { Error } {
++    if t.meta.has_filter_key && t.meta.filter_key == 0u64 { return true }
++    let hash: u64 = hashes.for_table(key, t.meta)
+     let blocks: u64 = t.meta.filter_blocks.to_u64()
+     if blocks > 0u64 { t.compare(s, t.meta.filter_off + bloom_select_block(hash, blocks) * BLOOM_BLOCK_BYTES, BLOOM_BLOCK_BYTES)? }
+     bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, hash)?
+@@ -295,9 +299,9 @@
+ 
+ /// Where the first block is that may have the key, and whether a block begins with the key. None if the file doesn't have it.
+ @overflow(wrap)
+-priv fn LookTable.find(t: LookTable, s: [u8], e: Ends, key: [u8], hash: u64) -> Option<(u64, bool, u64, u64)> fails { Error } {
++priv fn LookTable.find(t: LookTable, s: [u8], e: Ends, key: [u8], hash: KeyHashes) -> Option<(u64, bool, u64, u64)> fails { Error } {
+     if s.len != t.meta.file_len { fail Error.Corrupt }
+-    if !t.may_have(s, hash)? { return .None }
++    if !t.may_have(s, key, hash)? { return .None }
+     let (p, p_eq) = t.first_block(s, e, key, key_prefix_be(key))?
+     if p == 0u64 && !p_eq { return .None }
+     // The newest versions may be at the end of the block before the first one that begins with this key.
+@@ -339,7 +343,7 @@
+ }
+ 
+ /// A lookup, which takes one read from the file. Only if versions of a key go over the end of a block, it may take more.
+-priv fn LookTable.get(t: LookTable, e: Ends, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
++priv fn LookTable.get(t: LookTable, e: Ends, key: [u8], hash: KeyHashes, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
+     needs { std.sys.Fs } fails { Error } {
+     if t.meta.block_count == 0u32 { return HIT_MISSING }
+     let found: std.Result<Option<(u64, bool, u64, u64)>, Error> = t.with_map(turn) { mut m => try t.find(m.map.view_of(), e, key, hash) }
+@@ -407,7 +411,7 @@
+         version: st.version_id, tables: Vec.new_linear<std.sync.Shared<LookTable>>(), table_slots: std.Map.new<u32, u64>(),
+         rows: Vec.new<FileRow>(), ends: [0u64; 5], keys: std.bytes.Bytes.new(),
+         blobs: Vec.new_linear<std.sync.Shared<LookBlob>>(), blob_slots: std.Map.new<u32, u64>(),
+-        spare,
++        filter_key: 0u64, spare,
+     }
+     for t in move tables {
+         out.table_slots.insert(t.id, out.tables.len_linear())
+@@ -459,6 +463,10 @@
+         }
+         f.ends[l] = f.rows.len()
+     }
++    if f.rows.len() > 0u64 {
++        let last: u64 = f.rows[f.rows.len() - 1u64].slot.to_u64()
++        f.filter_key = std.sync.Shared.with(f.tables[last]) { t => t.meta.filter_key }
++    }
+     for i: u64 in 0u64..st.blobs.len() { if !f.blob_slots.contains(st.blobs[i].id) { return false } }
+     true
+ }
+@@ -478,7 +486,7 @@
+ }
+ 
+ /// Looks into the file of one row, and says as a packed hit what is there.
+-priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
++priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: KeyHashes, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
+     needs { std.sys.Fs } fails { Error } {
+     let hit: std.Result<u64, Error> = std.sync.Shared.with(f.tables[r.slot.to_u64()]) { t =>
+         try t.get(r.ends(), key, hash, seq, turn, mut b, mut out)
+@@ -510,7 +518,7 @@
+ 
+ /// The newest value of a key that isn't newer than `seq`. It comes into `out`. False if there is none.
+ fn Files.get(f: Files, key: [u8], seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+-    let hash: u64 = key_hash(key)
++    let hash: KeyHashes = KeyHashes.new(key, f.filter_key)
+     let key_be: u64 = key_prefix_be(key)
+     // In level 0 each file may have any key, and the last one is the newest.
+     let i: u64 = f.ends[0u64]
+--- a/pages_tests.blood
++++ b/pages_tests.blood
+@@ -15,7 +15,7 @@
+             let out: std.bytes.Bytes = std.bytes.Bytes.new()
+             out.push_bytes(b"before")
+             for i: u64 in 0u64..len { out.push_byte((i * 7u64 & 255u64).to_u8()) }
+-            let (crc, count) = push_sums(mut out, 6u64, from)
++            let (crc, count) = push_sums(mut out, 6u64, from, 0u64)
+             assert count == pt_count(from, from + len) && out.len() == 6u64 + len + 8u64 * count
+             assert crc == xxh64(out.view_range(6u64 + len, out.len()))
+             // The checksum of page i is over the bytes that lie on it, and not over those before the filter.
+@@ -49,8 +49,13 @@
+ }
+ 
+ /// A database with files in level 0 and in level 1, and some rows only in the log. Many versions of one key go over the ends of blocks.
+-priv fn pt_make(dir: str) needs { std.sys.Fs } fails { Error } {
+-    let db: KvDb = KvDb.open_with(dir, PT_CONFIG)?
++priv fn pt_make(dir: str) needs { std.sys.Fs } fails { Error } { pt_make_keyed(dir, 0u64)? }
++
++/// The same with this key for the filters. Whoever opens it needn't know the key.
++priv fn pt_make_keyed(dir: str, filter_key: u64) needs { std.sys.Fs } fails { Error } {
++    let config: Config = PT_CONFIG
++    config.filter_key = filter_key
++    let db: KvDb = KvDb.open_with(dir, config)?
+     let made: std.Result<(), Error> = try {
+         for part: u64 in 0u64..3u64 {
+             for i: u64 in 0u64..PT_KEYS {
+@@ -193,15 +198,31 @@
+     from + xxh64([(turn & 255u64).to_u8(), (turn >> 8u64 & 255u64).to_u8()]) % (to - from)
+ }
+ 
+-test "one changed bit in a filter, an index or the list of checksums is noticed at its first use, and no answer is ever wrong" {
++test "one changed bit in a filter, an index or the list of checksums is noticed at its first use, and no answer is ever wrong" { pt_spoil_all(0u64)? }
++
++test "the same if the filters have a key, and one changed bit of the key, or of the flag that says that there is one, is noticed too" {
++    pt_spoil_all(0x0123_4567_89ab_cdefu64)?
++}
++
++priv fn pt_spoil_all(filter_key: u64) fails { Error, std.sys.IoError } {
+     let turn: u64 = 20_261_229u64
+     let trouble: str = ""
+     provide { std.sys.MemFs } {
+-        pt_make("/pt")?
++        pt_make_keyed("/pt", filter_key)?
+         for path in pt_tables("/pt")? {
+             let bytes: Vec<u8> = std.sys.Fs.read(path)?
+             let len: u64 = bytes.len()
+             let meta: TableMeta = sst_parse_footer_slice(bytes.view_of()[len - SST_FOOTER_LEN..len], len)?
++            assert meta.has_filter_key == (filter_key != 0u64)
++            if filter_key != 0u64 {
++                let end: u64 = len - SST_FOOTER_LEN
++                assert std.bytes.load_u64_le(bytes.view_of(), end - 8u64) == filter_key
++                for bit: u64 in 0u64..64u64 {
++                    if pt_spoil("/pt", path, bytes, end - 8u64 + bit / 8u64, bit % 8u64, "list")? is .Some(what) { trouble = "$trouble\n$path: $what" }
++                    let at: u64 = end + SST_FOOTER_FLAGS_AT + bit / 8u64 % 4u64
++                    if pt_spoil("/pt", path, bytes, at, bit % 8u64, "footer")? is .Some(what) { trouble = "$trouble\n$path: $what" }
++                }
++            }
+             let rows: u64 = meta.index_off + FANOUT_BYTES
+             let fences: u64 = rows + meta.block_count.to_u64() * BLOCK_INDEX_ROW_LEN
+             for (where, from, to) in [
+--- a/sst/builder.blood
++++ b/sst/builder.blood
+@@ -182,11 +182,13 @@
+     let est_blocks: u64 = est_bytes / opts.block_size + 16u64
+     let row_cap: u64 = if est_blocks > 64u64 { est_blocks } else { 64u64 }
+     let bloom_cap: u64 = if est_keys > 1_048_576u64 { 1_048_576u64 } else { est_keys }
++    let bloom: BloomBuilder = bloom_builder_with_capacity(opts.bits_per_key, bloom_cap)
++    bloom.filter_key = opts.filter_key
+     SstBuilder {
+         opts,
+         out: std.bytes.Bytes.with_capacity(out_cap),
+         block: block_builder_new(opts.block_size),
+-        bloom: bloom_builder_with_capacity(opts.bits_per_key, bloom_cap),
++        bloom: move bloom,
+         rows: Vec.with_capacity<BlockIndexRow>(row_cap),
+         fences: std.bytes.Bytes.with_capacity(row_cap * 20u64),
+         fanout: [0u32; 256],
+@@ -341,7 +343,7 @@
+     let block_count: u32 = b.rows.len().to_u32()
+     let tail_need: u64 = if block_count > 0u32 {
+         let index_len: u64 = FANOUT_BYTES + b.rows.len() * BLOCK_INDEX_ROW_LEN + b.fences.len()
+-        index_len + pages_of(filter_off, index_off + index_len) * SUM_BYTES + SST_FOOTER_LEN
++        index_len + (pages_of(filter_off, index_off + index_len) + 1u64) * SUM_BYTES + SST_FOOTER_LEN
+     } else {
+         SST_FOOTER_LEN
+     }
+@@ -363,11 +365,13 @@
+             b.out.push_bytes(b.fences.view_of())
+         }
+     }
+-    let (sums_crc, sums) = push_sums(mut b.out, tail_at, filter_off)
++    let filter_key: u64 = if filter_blocks > 0u32 { b.opts.filter_key } else { 0u64 }
++    let (sums_crc, sums) = push_sums(mut b.out, tail_at, filter_off, filter_key)
+     let flags: u32 = 0u32
+     if b.opts.checksum is ChecksumKind.Blake3 { flags = flags | FLAG_CHECKSUM_BLAKE3 }
+     if b.opts.compression is CompressionKind.Zstd { flags = flags | FLAG_COMP_ZSTD }
+     if b.has_split_key { flags = flags | FLAG_SPLIT_KEY }
++    if filter_key != 0u64 { flags = flags | FLAG_KEYED_FILTER }
+     let f_start: u64 = b.out.len()
+     let meta_crc: u64 = xxh64(b.out.view_range(tail_at, f_start))
+     let footer: SstFooter = SstFooter {
+@@ -384,6 +388,7 @@
+         block_count, filter_blocks, filter_off, index_off, file_len,
+         checksum: b.opts.checksum, compression: b.opts.compression,
+         has_split_key: b.has_split_key, meta_crc, seal: [0u8; 32], sums, sums_crc,
++        has_filter_key: filter_key != 0u64, filter_key,
+     }
+     let min_key: Vec<u8> = Vec<u8> { items: std.bytes.Bytes.into_buf(move b.first_key) }
+     let max_key: Vec<u8> = Vec<u8> { items: std.bytes.Bytes.into_buf(move b.prev_key) }
+--- a/sst/filter.blood
++++ b/sst/filter.blood
+@@ -19,6 +19,7 @@
+ priv struct BloomBuilder {
+     priv hashes: Vec<u64>,
+     priv bits_per_key: u32,
++    priv filter_key: u64 = 0u64,
+ }
+ 
+ priv fn bloom_builder_new(bits_per_key: u32) -> BloomBuilder { bloom_builder_with_capacity(bits_per_key, 0u64) }
+@@ -32,7 +33,7 @@
+ @inline
+ priv fn bloom_builder_add(mut fb: BloomBuilder, user_key: [u8]) {
+     if fb.bits_per_key == 0u32 { return }
+-    fb.hashes.push(key_hash(user_key))
++    fb.hashes.push(if fb.filter_key == 0u64 { key_hash(user_key) } else { filter_hash(user_key, fb.filter_key, 0u64) })
+ }
+ 
+ /// Computes the exact number of 64-byte blocks for `key_count` distinct keys at `bits_per_key`.
+@@ -145,4 +146,11 @@
+             bloom_probe_block(scratch.view_of(), bloom_mix64(h ^ BLOOM_SEED2))
+         }
+     }
++}
++
++/// Whether the filter says that the key may be in this table. `plain` is the key's [[key_hash]].
++@inline
++priv fn may_contain(s: [u8], meta: TableMeta, user_key: [u8], plain: u64) -> bool fails { Error } {
++    if meta.has_filter_key && meta.filter_key == 0u64 { return true }
++    bloom_may_contain_slice_hashed(s, meta.filter_off, meta.filter_blocks, filter_hash(user_key, meta.filter_key, plain))?
+ }
+--- a/sst/pages.blood
++++ b/sst/pages.blood
+@@ -17,8 +17,8 @@
+ }
+ 
+ /// Appends the checksums of the pages that `out` has from `tail_at` on, which is at `filter_off` in the file. Gives the checksum of this
+-/// list, and how many are in it.
+-priv fn push_sums(mut out: std.bytes.Bytes, tail_at: u64, filter_off: u64) -> (u64, u64) requires tail_at <= out.len() {
++/// list, and how many are in it. If the filter has a key, it is the last word of the list, and the list's checksum covers it.
++priv fn push_sums(mut out: std.bytes.Bytes, tail_at: u64, filter_off: u64, filter_key: u64) -> (u64, u64) requires tail_at <= out.len() {
+     let list_at: u64 = out.len()
+     let end: u64 = filter_off + (list_at - tail_at)
+     let count: u64 = pages_of(filter_off, end)
+@@ -29,17 +29,32 @@
+         out.push_u64_le(xxh64(out.view_range(tail_at + (at - filter_off), tail_at + (next - filter_off))))
+         at = next
+     }
++    if filter_key != 0u64 { out.push_u64_le(filter_key) }
+     (xxh64(out.view_range(list_at, out.len())), count)
+ }
+ 
+ /// Where the list of checksums begins, and with it the end of the index. The footer has been parsed, so there is room for it.
+ @inline
+ @overflow(wrap)
+-priv fn sums_at(meta: TableMeta) -> u64 { meta.file_len - SST_FOOTER_LEN - meta.sums * SUM_BYTES }
++priv fn sums_at(meta: TableMeta) -> u64 { meta.file_len - SST_FOOTER_LEN - list_len(meta) }
+ 
++/// How many bytes the list has, with the filter's key if there is one
++@inline
++@overflow(wrap)
++priv fn list_len(meta: TableMeta) -> u64 { (meta.sums + (if meta.has_filter_key { 1u64 } else { 0u64 })) * SUM_BYTES }
++
++/// The filter's key, or 0 if it has none. The list has been compared with its checksum.
++priv fn filter_key_in(list: [u8], meta: TableMeta) -> u64 fails { Error } {
++    if !meta.has_filter_key { return 0u64 }
++    if list.len != list_len(meta) { fail Error.Corrupt }
++    let key: u64 = std.bytes.load_u64_le(list, meta.sums * SUM_BYTES)
++    if key == 0u64 { fail Error.Corrupt }
++    key
++}
++
+ /// Compares the list with its checksum. `list` is all of it.
+ priv fn check_sums(list: [u8], meta: TableMeta) fails { Error } {
+-    if list.len != meta.sums * SUM_BYTES || xxh64(list) != meta.sums_crc { fail Error.Corrupt }
++    if list.len != list_len(meta) || xxh64(list) != meta.sums_crc { fail Error.Corrupt }
+ }
+ 
+ /// Compares page `i` of the filter and the index with its checksum. `s` is the whole file, and its list is right.
+@@ -56,6 +71,8 @@
+ priv fn check_all_pages(s: [u8], meta: TableMeta) fails { Error } {
+     if s.len != meta.file_len { fail Error.Corrupt }
+     let list_at: u64 = sums_at(meta)
+-    check_sums(s[list_at..list_at + meta.sums * SUM_BYTES], meta)?
++    let list: [u8] = s[list_at..list_at + list_len(meta)]
++    check_sums(list, meta)?
++    if filter_key_in(list, meta)? != meta.filter_key { fail Error.Corrupt }
+     for i: u64 in 0u64..meta.sums { check_page(s, meta, i)? }
+ }
+--- a/sst/validate.blood
++++ b/sst/validate.blood
+@@ -551,8 +551,9 @@
+     let m: TableMeta = sst_parse_footer_slice(fbuf.view_of(), file_len)?
+     if verify is VerifyMode.AtUse {
+         let list: std.bytes.Bytes = std.bytes.Bytes.new()
+-        if m.sums > 0u64 { backing_read_exact(b, sums_at(m), m.sums * SUM_BYTES, mut list)? }
++        if m.sums > 0u64 { backing_read_exact(b, sums_at(m), list_len(m), mut list)? }
+         check_sums(list.view_of(), m)?
++        m.filter_key = filter_key_in(list.view_of(), m)?
+         return m
+     }
+     let full: bool = verify is VerifyMode.Full
+@@ -601,6 +602,12 @@
+     if full {
+         seal.update(fbuf.view_range(0u64, SST_FOOTER_SEAL_AT))
+         if !std.crypto.ct_eq(seal.finish(), m.seal) { fail Error.Corrupt }
++    }
++    if m.has_filter_key {
++        let list: std.bytes.Bytes = std.bytes.Bytes.new()
++        backing_read_exact(b, sums_at(m), list_len(m), mut list)?
++        check_sums(list.view_of(), m)?
++        m.filter_key = filter_key_in(list.view_of(), m)?
+     }
+     m
+ }
+--- a/sst.blood
++++ b/sst.blood
+@@ -26,9 +26,13 @@
+     let filter_bytes: u64 = filter_blocks.to_u64() * BLOOM_BLOCK_BYTES
+     if filter_bytes > footer_off_of(file_len) - filter_off { fail Error.Corrupt }
+     let index_off: u64 = filter_off + filter_bytes
+-    // The list of checksums lies at the end, and has one for each page of what comes before it.
+-    if f.sums > (footer_off_of(file_len) - index_off) / SUM_BYTES { fail Error.Corrupt }
+-    let index_end: u64 = footer_off_of(file_len) - f.sums * SUM_BYTES
++    // The list of checksums lies at the end, and has one for each page of what comes before it. The filter's key comes after them.
++    let has_filter_key: bool = (flags & FLAG_KEYED_FILTER) != 0u32
++    if has_filter_key && filter_blocks == 0u32 { fail Error.Corrupt }
++    let key_len: u64 = if has_filter_key { SUM_BYTES } else { 0u64 }
++    if key_len > footer_off_of(file_len) - index_off { fail Error.Corrupt }
++    if f.sums > (footer_off_of(file_len) - index_off - key_len) / SUM_BYTES { fail Error.Corrupt }
++    let index_end: u64 = footer_off_of(file_len) - key_len - f.sums * SUM_BYTES
+     if pages_of(filter_off, index_end) != f.sums { fail Error.Corrupt }
+     if min_seq > max_seq || max_seq > MAX_SEQ { fail Error.Corrupt }
+     if block_count == 0u32 {
+@@ -60,6 +64,7 @@
+         seal,
+         sums: f.sums,
+         sums_crc: f.sums_crc,
++        has_filter_key,
+     }
+ }
+ 
+@@ -94,6 +99,7 @@
+     let meta: TableMeta = sst_parse_footer_slice(s[footer_off..file_len], file_len)?
+     let list: [u8] = s[sums_at(meta)..footer_off]
+     check_sums(list, meta)?
++    meta.filter_key = filter_key_in(list, meta)?
+     if verify is VerifyMode.AtUse { return meta }
+     if xxh64(s[meta.filter_off..footer_off]) != meta.meta_crc { fail Error.Corrupt }
+     sst_verify_index_slice(s[meta.index_off..footer_off], meta)?
+@@ -249,7 +255,8 @@
+ 
+ priv fn locate_first_block_hashed(b: TableBacking, meta: TableMeta, key: [u8], key_hash: u64, target_be: u64, mut scratch: std.bytes.Bytes) -> Option<u32> needs { std.sys.Fs } fails { Error } {
+     if meta.block_count == 0u32 { return Option<u32>.None }
+-    if !bloom_may_contain_hashed(b, meta.filter_off, meta.filter_blocks, key_hash, mut scratch)? {
++    let is_unknown: bool = meta.has_filter_key && meta.filter_key == 0u64
++    if !is_unknown && !bloom_may_contain_hashed(b, meta.filter_off, meta.filter_blocks, filter_hash(key, meta.filter_key, key_hash), mut scratch)? {
+         return Option<u32>.None
+     }
+     let (p, p_eq) = sst_find_block_lower_eq(b, meta, key, target_be, mut scratch)?
+@@ -405,7 +412,7 @@
+         if bc == 0u64 { return LookupHit.Missing }
+         let s: [u8] = b.map.view_of()
+         if s.len != meta.file_len { fail Error.Corrupt }
+-        if !bloom_may_contain_slice_hashed(s, meta.filter_off, meta.filter_blocks, key_hash)? {
++        if !may_contain(s, meta, key, key_hash)? {
+             return LookupHit.Missing
+         }
+         let (p, p_eq) = find_lower_table_slice(s, meta, idx_pfx, idx_table, bc, key, target_be)?
+@@ -433,7 +440,7 @@
+     if bc == 0u64 { return HIT_MISSING }
+     let s: [u8] = t.backing.map.view_of()
+     if s.len != t.meta.file_len { fail Error.Corrupt }
+-    if !bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, key_hash)? {
++    if !may_contain(s, t.meta, key, key_hash)? {
+         return HIT_MISSING
+     }
+     let idx_table: [u64] = t.idx_prefixes.view_of()
+--- a/sst_tests.blood
++++ b/sst_tests.blood
+@@ -1509,7 +1509,10 @@
+     let filter_off: u64 = std.bytes.load_u64_le(v.view_of(), old_start + SST_FOOTER_FILTER_OFF_AT)
+     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.len() + v.len() / 256u64 + 64u64)
+     out.push_bytes(v.view_of()[0u64..old_start])
+-    let (sums_crc, sums) = push_sums(mut out, filter_off, filter_off)
++    // If the filter has a key, that stays the last word of the list.
++    let has_key: bool = std.bytes.load_u32_le(v.view_of(), old_start + SST_FOOTER_FLAGS_AT) & FLAG_KEYED_FILTER != 0u32
++    let filter_key: u64 = if has_key { std.bytes.load_u64_le(v.view_of(), old_start - SUM_BYTES) } else { 0u64 }
++    let (sums_crc, sums) = push_sums(mut out, filter_off, filter_off, filter_key)
+     let f_start: u64 = out.len()
+     out.push_bytes(v.view_of()[old_start..v.len()])
+     v = Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+--- a/types.blood
++++ b/types.blood
+@@ -54,7 +54,10 @@
+ priv const FLAG_COMP_ZSTD: u32 = 2u32
+ pub const kv.internal.FLAG_SPLIT_KEY: u32 = 4u32
+ priv const FLAG_SPLIT_KEY: u32 = kv.internal.FLAG_SPLIT_KEY
+-priv const FLAGS_KNOWN_MASK: u32 = 7u32
++/// The filter has a key of its own, which is the last word of the list of checksums. See [[filter_hash]].
++pub const kv.internal.FLAG_KEYED_FILTER: u32 = 8u32
++priv const FLAG_KEYED_FILTER: u32 = kv.internal.FLAG_KEYED_FILTER
++priv const FLAGS_KNOWN_MASK: u32 = 15u32
+ 
+ @derive(std.Eq, std.Show, Copy)
+ pub enum ChecksumKind { Xxh64, Blake3 }
+@@ -124,6 +127,10 @@
+     /// How many pages the filter and the index lie on, and the checksum of the list of their checksums
+     pub sums: u64 = 0u64,
+     pub sums_crc: u64 = 0u64,
++    /// Whether the filter has a key, and which. A footer alone doesn't say which: then it is 0, and the filter can't say of any key that it
++    /// isn't there.
++    pub has_filter_key: bool = false,
++    pub filter_key: u64 = 0u64,
+ }
+ 
+ /// The 80-byte `SstFooter` body a table's last `SST_FOOTER_LEN` bytes carry ahead of its `f_crc`
+@@ -203,6 +210,8 @@
+     pub bits_per_key: u32 = DEFAULT_BITS_PER_KEY,
+     pub checksum: ChecksumKind = ChecksumKind.Xxh64,
+     pub compression: CompressionKind = CompressionKind.None,
++    /// See [[Config.filter_key]].
++    pub filter_key: u64 = 0u64,
+ }
+ 
+ @derive(std.Eq, std.Show, Copy)

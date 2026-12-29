@@ -1,0 +1,102 @@
+/// The filters of tables with a key of their own, beside tables without one
+namespace kv
+
+/// A slot that `wyhash` can't tell from others with the same last byte, whatever comes before (see `chosen_key` in front_tests.blood). Keys
+/// with an even number come into the database, so that the others lie between them.
+priv fn ft_key(i: u64) -> Vec<u8> {
+    let key: Vec<u8> = Vec.filled<u8>(65u64, 0u8)
+    key[0u64] = 0x73u8
+    std.bytes.store_u64_le(mut key.items, 33u64, xxh64([(i & 255u64).to_u8(), (i >> 8u64 & 255u64).to_u8(), (i >> 16u64).to_u8()]))
+    std.bytes.store_u64_le(mut key.items, 40u64, 0xe703_7ed1_a0b4_28dbu64)
+    std.bytes.store_u64_le(mut key.items, 48u64, i)
+    key
+}
+
+priv const FT_KEYS: u64 = 3000u64
+
+/// Puts every fourth even number from `part` on into a table of its own.
+priv fn ft_put(mut db: KvDb, part: u64) needs { std.sys.Fs } fails { Error } {
+    let b: WriteBatch = WriteBatch.new()
+    for i: u64 in 0u64..FT_KEYS { if i % 4u64 == part { b.put(ft_key(2u64 * i).view_of(), [part.to_u8(), (i & 255u64).to_u8()]) } }
+    db.write_batch(b)?
+    db.flush()?
+    db.remap_tables()?
+}
+
+/// How many of the first `parts` parts are there with their value, and how many other keys are, in each way of asking
+priv fn ft_read(mut db: KvDb, parts: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let (right, wrong): (u64, u64) = (0u64, 0u64)
+    let f: Front = db.front()? ?? fail Error.Corrupt
+    defer Front.close(move f)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i: u64 in 0u64..FT_KEYS {
+        let want: Vec<u8> = [(i % 4u64).to_u8(), (i & 255u64).to_u8()]
+        let is_right: bool = f.get(ft_key(2u64 * i).view_of(), mut out)? && std.bytes.eq(out.view_of(), want.view_of())
+        let is_there: bool = if db.get(ft_key(2u64 * i).view_of())? is .Some(v) { std.bytes.eq(v.view_of(), want.view_of()) } else { false }
+        if is_right != is_there { fail Error.Corrupt }
+        if is_right && i % 4u64 < parts { right += 1u64 } else if is_right { wrong += 1u64 }
+        if f.get(ft_key(2u64 * i + 1u64).view_of(), mut out)? || db.get(ft_key(2u64 * i + 1u64).view_of())? is .Some(_) { wrong += 1u64 }
+    }
+    (right, wrong)
+}
+
+/// For each table its key, and how many of 1,000 keys that aren't there its filter lets by
+priv fn ft_let_by(db: KvDb) -> Vec<(u64, u64)> fails { Error } {
+    let all: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for t: u64 in 0u64..db.tables.len_linear() {
+        let count: u64 = 0u64
+        for i: u64 in 0u64..1000u64 {
+            let key: Vec<u8> = ft_key(2u64 * i + 1u64)
+            if may_contain(db.tables[t].backing.map.view_of(), db.tables[t].meta, key.view_of(), key_hash(key.view_of()))? { count += 1u64 }
+        }
+        all.push((db.tables[t].meta.filter_key, count))
+    }
+    all
+}
+
+test "tables with different keys, with one from another folder and with none, stand side by side, and only those without one let chosen keys by" {
+    provide { std.sys.MemFs } {
+        let config: Config = Config { memtable_bytes: 0x1000_0000u64, block_size: 256u64, auto_compact: false, verify_on_open: VerifyMode.AtUse }
+        {
+            let db: KvDb = KvDb.open_mapped("/filters", config)?
+            defer db.close_quiet()
+            ft_put(mut db, 0u64)?
+            for part: u64 in 1u64..3u64 { db.hide_places([part.to_u8(); 16]); ft_put(mut db, part)? }
+            assert ft_read(mut db, 3u64)? == (FT_KEYS / 4u64 * 3u64, 0u64)
+        }
+        // Whoever opens the folder has yet another secret, as after the file with it was lost.
+        config.filter_key = 77u64
+        let db: KvDb = KvDb.open_mapped("/filters", config)?
+        defer db.close_quiet()
+        assert ft_read(mut db, 3u64)? == (FT_KEYS / 4u64 * 3u64, 0u64)
+        ft_put(mut db, 3u64)?
+        assert ft_read(mut db, 4u64)? == (FT_KEYS, 0u64)
+        let (keys, open): (Vec<u64>, u64) = (Vec.new<u64>(), 0u64)
+        for (key, count) in ft_let_by(db)? {
+            keys.push(key)
+            if key == 0u64 { assert count == 1000u64; open += 1u64 } else { assert count < 50u64 }
+        }
+        keys.sort()
+        assert keys == [0u64, 77u64, 0x0101_0101_0101_0101u64, 0x0202_0202_0202_0202u64] && open == 1u64
+        // A merge writes all of them anew.
+        db.compact()?
+        db.remap_tables()?
+        for (key, count) in ft_let_by(db)? { assert key == 77u64 && count < 50u64 }
+        assert ft_read(mut db, 4u64)? == (FT_KEYS, 0u64)
+        assert db.check_ends()? > 0u64
+    }
+}
+
+test "a table whose key nobody has read yet says of no key that it isn't there" {
+    let sb: SstBuilder = SstBuilder.new(SstOptions { filter_key: 5u64 })?
+    for i: u64 in 0u64..100u64 { sb.add([1u8, i.to_u8()], 1u64, ValueKind.Put, b"value")? }
+    let bytes: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let meta: TableMeta = sst_parse_footer_slice(bytes.view_of()[bytes.len() - SST_FOOTER_LEN..bytes.len()], bytes.len())?
+    assert meta.has_filter_key && meta.filter_key == 0u64
+    for i: u64 in 0u64..200u64 { assert may_contain(bytes.view_of(), meta, [1u8, i.to_u8()], key_hash([1u8, i.to_u8()]))? }
+    let read: TableMeta = sst_validate_slice(bytes.view_of(), VerifyMode.AtUse)?
+    assert read.filter_key == 5u64
+    let count: u64 = 0u64
+    for i: u64 in 0u64..200u64 { if may_contain(bytes.view_of(), read, [1u8, i.to_u8()], key_hash([1u8, i.to_u8()]))? { count += 1u64 } }
+    assert count >= 100u64 && count < 110u64
+}

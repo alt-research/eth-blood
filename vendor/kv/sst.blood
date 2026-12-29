@@ -26,9 +26,13 @@ priv fn sst_parse_footer_slice(s: [u8], file_len: u64) -> TableMeta fails { Erro
     let filter_bytes: u64 = filter_blocks.to_u64() * BLOOM_BLOCK_BYTES
     if filter_bytes > footer_off_of(file_len) - filter_off { fail Error.Corrupt }
     let index_off: u64 = filter_off + filter_bytes
-    // The list of checksums lies at the end, and has one for each page of what comes before it.
-    if f.sums > (footer_off_of(file_len) - index_off) / SUM_BYTES { fail Error.Corrupt }
-    let index_end: u64 = footer_off_of(file_len) - f.sums * SUM_BYTES
+    // The list of checksums lies at the end, and has one for each page of what comes before it. The filter's key comes after them.
+    let has_filter_key: bool = (flags & FLAG_KEYED_FILTER) != 0u32
+    if has_filter_key && filter_blocks == 0u32 { fail Error.Corrupt }
+    let key_len: u64 = if has_filter_key { SUM_BYTES } else { 0u64 }
+    if key_len > footer_off_of(file_len) - index_off { fail Error.Corrupt }
+    if f.sums > (footer_off_of(file_len) - index_off - key_len) / SUM_BYTES { fail Error.Corrupt }
+    let index_end: u64 = footer_off_of(file_len) - key_len - f.sums * SUM_BYTES
     if pages_of(filter_off, index_end) != f.sums { fail Error.Corrupt }
     if min_seq > max_seq || max_seq > MAX_SEQ { fail Error.Corrupt }
     if block_count == 0u32 {
@@ -60,6 +64,7 @@ priv fn sst_parse_footer_slice(s: [u8], file_len: u64) -> TableMeta fails { Erro
         seal,
         sums: f.sums,
         sums_crc: f.sums_crc,
+        has_filter_key,
     }
 }
 
@@ -94,6 +99,7 @@ priv fn sst_validate_slice(s: [u8], verify: VerifyMode) -> TableMeta fails { Err
     let meta: TableMeta = sst_parse_footer_slice(s[footer_off..file_len], file_len)?
     let list: [u8] = s[sums_at(meta)..footer_off]
     check_sums(list, meta)?
+    meta.filter_key = filter_key_in(list, meta)?
     if verify is VerifyMode.AtUse { return meta }
     if xxh64(s[meta.filter_off..footer_off]) != meta.meta_crc { fail Error.Corrupt }
     sst_verify_index_slice(s[meta.index_off..footer_off], meta)?
@@ -249,7 +255,8 @@ priv fn sst_load_block_parts(
 
 priv fn locate_first_block_hashed(b: TableBacking, meta: TableMeta, key: [u8], key_hash: u64, target_be: u64, mut scratch: std.bytes.Bytes) -> Option<u32> needs { std.sys.Fs } fails { Error } {
     if meta.block_count == 0u32 { return Option<u32>.None }
-    if !bloom_may_contain_hashed(b, meta.filter_off, meta.filter_blocks, key_hash, mut scratch)? {
+    let is_unknown: bool = meta.has_filter_key && meta.filter_key == 0u64
+    if !is_unknown && !bloom_may_contain_hashed(b, meta.filter_off, meta.filter_blocks, filter_hash(key, meta.filter_key, key_hash), mut scratch)? {
         return Option<u32>.None
     }
     let (p, p_eq) = sst_find_block_lower_eq(b, meta, key, target_be, mut scratch)?
@@ -405,7 +412,7 @@ priv fn sst_get_into_indexed(
         if bc == 0u64 { return LookupHit.Missing }
         let s: [u8] = b.map.view_of()
         if s.len != meta.file_len { fail Error.Corrupt }
-        if !bloom_may_contain_slice_hashed(s, meta.filter_off, meta.filter_blocks, key_hash)? {
+        if !may_contain(s, meta, key, key_hash)? {
             return LookupHit.Missing
         }
         let (p, p_eq) = find_lower_table_slice(s, meta, idx_pfx, idx_table, bc, key, target_be)?
@@ -433,7 +440,7 @@ priv fn sst_get_mapped_packed(
     if bc == 0u64 { return HIT_MISSING }
     let s: [u8] = t.backing.map.view_of()
     if s.len != t.meta.file_len { fail Error.Corrupt }
-    if !bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, key_hash)? {
+    if !may_contain(s, t.meta, key, key_hash)? {
         return HIT_MISSING
     }
     let idx_table: [u64] = t.idx_prefixes.view_of()

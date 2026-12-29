@@ -44,6 +44,8 @@ struct Files {
     priv keys: std.bytes.Bytes,
     priv blobs: Vec<std.sync.Shared<LookBlob>>,
     priv blob_slots: std.Map<u32, u64>,
+    /// The key that the filters of most tables have
+    priv filter_key: u64,
     /// Buffers for lookups. The next set of files goes on with the same ones.
     priv spare: std.sync.Shared<Spare>,
 }
@@ -195,7 +197,9 @@ priv fn LookTable.compare_page(t: LookTable, s: [u8], i: u64) fails { Error } {
 
 /// Whether the filter says that the key may be here
 @overflow(wrap)
-priv fn LookTable.may_have(t: LookTable, s: [u8], hash: u64) -> bool fails { Error } {
+priv fn LookTable.may_have(t: LookTable, s: [u8], key: [u8], hashes: KeyHashes) -> bool fails { Error } {
+    if t.meta.has_filter_key && t.meta.filter_key == 0u64 { return true }
+    let hash: u64 = hashes.for_table(key, t.meta)
     let blocks: u64 = t.meta.filter_blocks.to_u64()
     if blocks > 0u64 { t.compare(s, t.meta.filter_off + bloom_select_block(hash, blocks) * BLOOM_BLOCK_BYTES, BLOOM_BLOCK_BYTES)? }
     bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, hash)?
@@ -295,9 +299,9 @@ priv fn LookTable.span(t: LookTable, s: [u8], bi: u64) -> (u64, u64) fails { Err
 
 /// Where the first block is that may have the key, and whether a block begins with the key. None if the file doesn't have it.
 @overflow(wrap)
-priv fn LookTable.find(t: LookTable, s: [u8], e: Ends, key: [u8], hash: u64) -> Option<(u64, bool, u64, u64)> fails { Error } {
+priv fn LookTable.find(t: LookTable, s: [u8], e: Ends, key: [u8], hash: KeyHashes) -> Option<(u64, bool, u64, u64)> fails { Error } {
     if s.len != t.meta.file_len { fail Error.Corrupt }
-    if !t.may_have(s, hash)? { return .None }
+    if !t.may_have(s, key, hash)? { return .None }
     let (p, p_eq) = t.first_block(s, e, key, key_prefix_be(key))?
     if p == 0u64 && !p_eq { return .None }
     // The newest versions may be at the end of the block before the first one that begins with this key.
@@ -339,7 +343,7 @@ priv fn LookTable.next(t: LookTable, mut it: TableIter, m: TableBacking) needs {
 }
 
 /// A lookup, which takes one read from the file. Only if versions of a key go over the end of a block, it may take more.
-priv fn LookTable.get(t: LookTable, e: Ends, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
+priv fn LookTable.get(t: LookTable, e: Ends, key: [u8], hash: KeyHashes, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
     needs { std.sys.Fs } fails { Error } {
     if t.meta.block_count == 0u32 { return HIT_MISSING }
     let found: std.Result<Option<(u64, bool, u64, u64)>, Error> = t.with_map(turn) { mut m => try t.find(m.map.view_of(), e, key, hash) }
@@ -407,7 +411,7 @@ fn Files.next(before: Option<std.sync.Shared<Files>>, st: ManifestState, move ta
         version: st.version_id, tables: Vec.new_linear<std.sync.Shared<LookTable>>(), table_slots: std.Map.new<u32, u64>(),
         rows: Vec.new<FileRow>(), ends: [0u64; 5], keys: std.bytes.Bytes.new(),
         blobs: Vec.new_linear<std.sync.Shared<LookBlob>>(), blob_slots: std.Map.new<u32, u64>(),
-        spare,
+        filter_key: 0u64, spare,
     }
     for t in move tables {
         out.table_slots.insert(t.id, out.tables.len_linear())
@@ -459,6 +463,10 @@ priv fn Files.set_rows(mut f: Files, st: ManifestState) -> bool {
         }
         f.ends[l] = f.rows.len()
     }
+    if f.rows.len() > 0u64 {
+        let last: u64 = f.rows[f.rows.len() - 1u64].slot.to_u64()
+        f.filter_key = std.sync.Shared.with(f.tables[last]) { t => t.meta.filter_key }
+    }
     for i: u64 in 0u64..st.blobs.len() { if !f.blob_slots.contains(st.blobs[i].id) { return false } }
     true
 }
@@ -478,7 +486,7 @@ fn Files.ends_before(f: Files, r: FileRow, key: [u8], key_be: u64) -> bool {
 }
 
 /// Looks into the file of one row, and says as a packed hit what is there.
-priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
+priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: KeyHashes, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
     needs { std.sys.Fs } fails { Error } {
     let hit: std.Result<u64, Error> = std.sync.Shared.with(f.tables[r.slot.to_u64()]) { t =>
         try t.get(r.ends(), key, hash, seq, turn, mut b, mut out)
@@ -510,7 +518,7 @@ priv fn Files.read_blob(f: Files, ptr: BlobPtr, key: [u8], mut scratch: std.byte
 
 /// The newest value of a key that isn't newer than `seq`. It comes into `out`. False if there is none.
 fn Files.get(f: Files, key: [u8], seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
-    let hash: u64 = key_hash(key)
+    let hash: KeyHashes = KeyHashes.new(key, f.filter_key)
     let key_be: u64 = key_prefix_be(key)
     // In level 0 each file may have any key, and the last one is the newest.
     let i: u64 = f.ends[0u64]
