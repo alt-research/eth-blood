@@ -267,19 +267,21 @@ class Node:
 
     def checkpoint_with_witness(self):
         """The same with one checkpoint server and a JSON-RPC node of somebody else: a block names the root of the consensus block before it, so
-        one of the blocks around that node's final one has to name the root that the server gives."""
+        one of the blocks around that node's final one, or before it, has to name the root that the server gives."""
         url, other = self.checkpoints[0].rstrip("/"), Stranger(self.witness)
         for turn in range(5):
             try:
                 root = fetch(url + "/eth/v1/beacon/blocks/finalized/root")["data"]["root"].lower().removeprefix("0x")
                 final = one(other, "eth_getBlockByNumber", "finalized", False)
                 at = int(final["number"], 16)
-                for number in [at] + [at + i for i in range(1, 5)] + [at - 1, at - 2]:
-                    time.sleep(1)
-                    it = final if number == at else one(other, "eth_getBlockByNumber", hex(number), False)
-                    if it and it["parentBeaconBlockRoot"].lower() == "0x" + root:
-                        print("the final block is 0x%s, as the server says and as block %d of the other node says" % (root, number))
-                        return url
+                # The server can be some epochs behind the other node, and the blocks before that one's final one are as final.
+                places = [at + i for i in range(5)] + [at - i for i in range(1, 4 * 32 + 1)]
+                for k in range(0, len(places), 5):
+                    time.sleep(2)
+                    for it, _ in put(other, *[("eth_getBlockByNumber", hex(n), False) for n in places[k:k + 5]]):
+                        if it and it["parentBeaconBlockRoot"].lower() == "0x" + root:
+                            print("the final block is 0x%s, as the server says and as block %d of the other node says" % (root, int(it["number"], 16)))
+                            return url
             except (OSError, ValueError, KeyError, TypeError) as why:
                 sys.exit("no answer about the final block (%s), so there is no safe start" % why)
             time.sleep(90 if self.is_public else self.slot)
@@ -403,7 +405,8 @@ def touched(url, blocks, dice):
             places[t["from"]]
             if t.get("to"):
                 places[t["to"]]
-        for got, _ in ask(url, *[("eth_createAccessList", {"from": t["from"], "to": t["to"], "input": t["input"], "value": t["value"]}, "latest")
+        # Without its own limit, a wrong run could take the gas of a whole block, and some seconds.
+        for got, _ in ask(url, *[("eth_createAccessList", {"from": t["from"], "to": t["to"], "input": t["input"], "value": t["value"], "gas": t["gas"]}, "latest")
                                  for t in some if t.get("to") and len(t["input"]) > 2]) if some else []:
             for entry in (got or {}).get("accessList", []):
                 places[entry["address"]].update(entry["storageKeys"][:30])
