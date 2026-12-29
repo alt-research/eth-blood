@@ -120,13 +120,32 @@ Then a block's helpers got a way to read without the lock (`kv.Front`), and a tr
 | Sizes of codes at new addresses | 76.1 | 66.9 | 50.9 | 47.2 |
 | Authorizations | 116.5 | 107.7 | 49.3 | 48.4 |
 
-For all others the two are the same within what the turns of one version differ. So the lock wasn't what limits authorizations: without it they take 8 % less, and the client still keeps only 4.5 cores busy.
+For all others the two are the same within what the turns of one version differ. So the lock wasn't what limits authorizations: without it they take 8 % less, and the client still kept only 4.5 cores busy.
+
+**Since then many tasks find the signers of one transaction** (`pkg/chain/many_signers.blood`). Such a block has a few transactions with up to 2,000 signatures each, and before, one task had to find all of a transaction. Now a transaction of type 4 with 3,000 bytes or more is read twice: first only to see which signatures it has, and then with their signers, 24 of which are the work of one task at a time. Three programs took turns, with nothing else on the server, 7 turns each, the median:
+
+| What the block does, milliseconds | Rules | Cores | Before | Now | eth-rattle |
+|---|---|--:|--:|--:|--:|
+| Authorizations | Osaka | 16 | 48.5 | 22.6 | 38.8 |
+| | | 4 | 47.9 | 41.4 | 41.5 |
+| | Amsterdam | 16 | 105.3 | 69.6 | 55.5 |
+| | | 4 | 175.7 | 147.4 | 132.1 |
+| Transactions with nothing in them | Osaka | 16 | 37.3 | 37.8 | 44.0 |
+| | | 4 | 68.1 | 67.4 | 70.3 |
+| | Amsterdam | 16 | 58.1 | 59.7 | 43.0 |
+| | | 4 | 100.2 | 101.6 | 88.1 |
+| Transfers | Osaka | 16 | 37.9 | 38.1 | 43.8 |
+| | | 4 | 67.9 | 68.1 | 72.8 |
+| | Amsterdam | 16 | 56.9 | 56.7 | 34.9 |
+| | | 4 | 87.1 | 88.4 | 70.7 |
+
+The other two kinds have no such transaction, so nothing changed for them, and their numbers show how much two measurements of the same work differ here. With the rules of Amsterdam eth-rattle is faster in all three.
 
 - **The worst of these takes half a second, a twenty-fourth of a slot.** Before transactions ran side by side by the list, the proofs took 1.6 s, signatures 1.0 s and long hashes 0.9 s. Kinds that mostly read the state got slower by up to 18 % with that, and no kind by more than a quarter and a millisecond.
 - **Four transactions keep four cores busy at most**, however many there are. Blocks with more and smaller transactions use more of them.
 - **With 4 cores the block has three helpers**, and it runs a large first transaction itself (`Signals.leave_first`). Before that it waited for the first of four, and nobody began the last one meanwhile: hashes took 306 ms at the median and now 168, signatures 494 and now 273.
 - **Where a block reads much, its list costs about as much as the reads.** It comes as text, is decoded, and is made again from what the run has done.
-- **Authorizations are the one kind where eth-rattle is much faster with 16 cores.** It keeps 8 of them busy there, and this client 5.
+- **Authorizations were the kind where eth-rattle led by most with 16 cores.** It kept 8 of them busy there, and this client 5. Now it is 9 and 7, and 55 ms against 70 (see above).
 - **A list that is wrong on purpose** makes the block invalid, and that takes longer: hashes with a wrong value for a slot that each transaction reads at its end took 499 ms instead of 169, since each has to run again. Without helpers the block takes about 590 ms. eth-rattle takes 243 ms. For lists that name what the block never reads, on a state of two million accounts with nothing of it in memory, `tools/hostile-lists.py` measured 107 to 193 ms at the median, and 1,054 ms for the worst of all blocks.
 
 ### Very many codes
