@@ -5,7 +5,6 @@ Issues and pull requests are welcome. For a security problem, please read [SECUR
 ## Before you send a change
 
 ```sh
-blood fmt --check
 blood check
 blood test
 ```

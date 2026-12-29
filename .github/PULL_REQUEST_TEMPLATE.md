@@ -8,7 +8,7 @@
 
 There is no CI, so please say what you ran and what it printed.
 
-- [ ] `blood fmt --check`, `blood check` and `blood test`
+- [ ] `blood check` and `blood test`
 - [ ] The official tests (`tools/check.sh`), with how many passed:
 - [ ] The tests of the whole client that this is about (`docs/TESTS.md`):
 - [ ] A test covers the change, and fails without it
