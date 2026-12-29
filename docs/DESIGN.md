@@ -59,6 +59,7 @@ evm-blood is a private repository, and the machines that build this one have no 
 - `evm-messages.patch`: `Machine.run_on`, the part of `Machine.transact` after its checks, so that a call that nobody has signed runs by the same code, with prices and a gas limit of its own. And what a trace shows of creations and of the two kinds of gas in Amsterdam.
 - `evm-deposits.patch`: the deposit contract is a setting of the network, and the addresses of the protocol's contracts are public.
 - `evm-codes.patch`: a code is read 64 bytes at once when it is loaded, to find where jumps may go. Vectors say where a PUSH or a JUMPDEST could be, and then it goes from one PUSH to the next. Before, it went byte by byte. A new code of 131,072 bytes takes 0.01 to 0.3 ms now, by what is in it, and took 0.02 to 0.6 ms. The same look finds out whether the code depends on the balance of its account. And the first code of a contract goes when its creation ends. A block of 60 million gas can start almost 3,000 creations with 131,072 bytes each, and all of these codes stayed until the block had ended.
+- `evm-lend.patch`: a world gives back the codes that it was given, and accounts with the same code ask for it once ([below](#codes-are-lent)).
 
 A stopped run ends with the error `Halted`, and nobody can take it for a result. When it asks whether it has to, stands under "What a hostile block can do".
 
@@ -81,6 +82,17 @@ A block starts with an empty world and gets each account, slot and code from the
 
 The idea that the EVM asks its caller, with codes apart from accounts and found by their hashes, is that of revm's `Database`. Keeping the value from the state beside the one that changes is like Geth's `stateObject`. Unlike there, an error stops the opcode at once: Geth goes on with a zero and looks at the error later. Blood's closures can fail with the caller's own error, so no type for errors is needed in between.
 
+### Codes are lent
+
+The store keeps the codes that were in use lately, ready to run: with their last bytes filled up, and with a list of the places where a jump may go. All blocks and all runs ahead want the same ones. In Rust they would share them by counting references. Blood has no value that is shared in this way, so for a long time each world got a copy. That is little for a usual block. But a block can call 22,500 accounts with a code of 24,576 bytes each for 60 million gas, and copied 550 MB then.
+
+Now a code moves. Whoever needs one takes it out of the store's memory, the world runs it where it is, and gives it back when it ends (`World.give_back`), or when the run ahead ends that asked for it. The rules for this:
+
+- **If a code is out, the next one who asks reads it from the database**, and then there are two of it. The memory keeps both, since the next block will need two as well. Both count for its limit.
+- **A code that never comes back is no fault**, only a loss of time. So a run that ends with an error needs no care. The database has each code, and nothing takes one out there.
+- **Accounts with the same code ask for it once.** The world finds the one that it already has by the hash.
+- **When the memory is half full, it becomes the old half**, and what was the old half before goes. A code that is used again comes over to the new one. The bytes are freed after the lock is open again.
+
 ### Reading ahead by the list of accesses
 
 Since Amsterdam, a payload brings the list of all accounts and slots that its block looks at, with what the block writes there (EIP-7928). While the block runs, up to all helpers read these from the disk, each with the code of its account, and then make the tries of the slots that change (`pkg/chain/listed.blood`). No transaction runs ahead of such a block yet. On a disk of a cloud, where 16 readers get three times as much as one, that halves the time of a block that nothing is in memory for ([TESTS.md](TESTS.md#lists-that-are-made-to-cost-time)).
@@ -93,7 +105,7 @@ Since Amsterdam, a payload brings the list of all accounts and slots that its bl
 - `access_list.decode` refuses more than one account or slot for each 2,000 gas, as the rule of the block itself does.
 - The readers stop when the block is over, whether it was valid or not.
 - They also stop once the block has asked for more than 64 things that the list doesn't name (`Helpers.notice`). A right list names all that the block asks for, except what the client reads for itself, or for an instruction that then can't pay.
-- They copy at most half a byte of codes for each gas of the block's limit, as all runs ahead of an older block together do.
+- They load at most half a byte of codes for each gas of the block's limit, as all runs ahead of an older block together do.
 - One task helps for each 4 KB of the list, so a small block doesn't wake all of them.
 
 ## Transactions that run ahead
@@ -126,7 +138,7 @@ Most transactions change balances that others change too: the miner's, or that o
 
 Each of these tests has two transactions. The second one runs ahead without a guess, with the right guess, and with a guess about a first one that isn't in the block at all or that is replaced by another one. The result has to be the same as with one after the other, and it has to be taken or not taken as it should.
 
-What the state was before the block is read once for all tasks, and kept beside the guesses. For balances that are only added to, a guess is the sum of what all earlier transactions have added. These sums are kept, so that a long list isn't gone through each time. Each task keeps the codes that it has used, since most of a code's price is to copy it.
+What the state was before the block is read once for all tasks, and kept beside the guesses. For balances that are only added to, a guess is the sum of what all earlier transactions have added. These sums are kept, so that a long list isn't gone through each time.
 
 The tasks read through the service `state.Source`, which has one layer for a store (`store.Now`) and one for a witness. A read never says "nothing" unless it is sure of that. If the disk fails, a value can't be read, or a store that isn't whole can't tell, the answer is "unknown", and the run gives nothing. Then the block comes to the same place, asks the store itself, and gets the error. So a fault in the database never looks like an empty account.
 
@@ -182,7 +194,7 @@ A block could be made so that nothing that runs ahead is of any use. The worst o
 - **A run that nobody needs is stopped** (`World.must_stop`). It asks whether the block is over or has left it alone (`Curves.is_stopped`, by the layer `Until`): at least once for each 5,400 gas or so, and besides before each call and creation, before it gets a part of the state, between pieces of 32 KB of a long hash, and while many changes are undone. A precompiled contract can't be stopped, so one that costs more than a million gas doesn't run ahead at all.
 - **The block may lose a quarter of its time so far, and a millisecond** (`Signals.room`). Lost is what it waits for in vain or longer than it would have needed itself, and the time to look at what is of no use. Once that is used up, it doesn't wait anymore. It then takes only what is ready.
 - **All runs ahead together may burn three times the gas** of the block so far and of a full block (`MOST_BURNT`). Beyond that they end, and the block goes on alone. That limit needs no clock.
-- **Runs ahead may load only so many bytes of codes**: one transaction 2 MB (`MOST_CODE`), which is 85 of the longest ones, and all together half a byte for each gas of a full block (`GAS_FOR_CODE`), which is 30 MB for 60 million gas. The block copies each code once for all of its transactions, but each task has to copy it for itself. Of 147 blocks of the main network, half loaded less than 4 MB with 12 helpers, and none more than 15.7 MB. This limit needs no clock either.
+- **Runs ahead may load only so many bytes of codes**: one transaction 2 MB (`MOST_CODE`), which is 85 of the longest ones, and all together half a byte for each gas of a full block (`GAS_FOR_CODE`), which is 30 MB for 60 million gas. Two that need the same code at the same time can't share it, so the second one reads it from the database and checks it again. Of 147 blocks of the main network, half loaded less than 4 MB with 12 helpers, and none more than 15.7 MB. This limit needs no clock either.
 
 The second limit looks at a clock, so it differs from run to run. It can only decide who runs a transaction, never what comes out: whatever is taken has to agree in any case, and whatever isn't is run by the block. `apps/reads` shows it: it runs each block with runs ahead that end at once, that end at some transaction, that end by their gas only, that never end, and with the limits of the client, and the receipts, access marks and roots have to be the same as without any.
 
