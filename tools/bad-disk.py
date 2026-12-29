@@ -18,13 +18,19 @@ Linux tells of a sync that failed only once. Then it takes the bytes for written
 well, but they may be gone when the power goes. So here a byte counts as lost after a failed sync, whatever later ones say, until somebody
 writes it again. What wasn't on the disk reads as zeros after a power cut.
 
+Then COUNT / 7 more cases have a disk that doesn't answer: from some sync on, none ends. The client goes on until too many blocks wait for the
+disk. Nothing may be told as a fault, but SIGTERM has to end the client, and then 2. and 3. are looked at as for the others. In every case
+SIGTERM has to end it within MOST_SECONDS, with one line about that, also if nobody reads what the client says (one case of its own).
+
 It needs Linux, Python 3 and a C compiler as `cc`, but neither root nor a disk of its own: a small library is loaded before the C library
 (LD_PRELOAD) and stands before its calls. All folders are in TMPDIR. 100 cases take about 40 seconds. The same SEED (1) gives the same
 cases. THREADS says how many clients run at once (8), and KEEP=1 keeps the folders of wrong cases. The program ends with 1 if anything was
 wrong.
 """
 import collections
+import http.client
 import importlib.util
+import itertools
 import os
 import random
 import re
@@ -33,6 +39,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +49,9 @@ spec.loader.exec_module(torn)
 
 KINDS = "one sync", "all syncs", "one write", "full disk", "half a write", "the note", "the choice"
 HARMLESS = "half a write", "the note", "the choice"
+STUCK = "a sync that never ends"
+# The client promises one second. The rest is for a machine with much else to do.
+MOST_SECONDS = 2
 # The calls count once the file BAD_ARM is there. Each one is written down after it, and a sync before it as well.
 LIBRARY = r"""
 #define _GNU_SOURCE
@@ -54,7 +64,7 @@ LIBRARY = r"""
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-static _Atomic long syncs, writes, notes, choices;
+static _Atomic long syncs, writes, notes, choices, stuck;
 static _Atomic int is_full;
 static void note(const char *what, int fd, long at, long many) {
     static int log = -1;
@@ -119,6 +129,10 @@ static int is_note(int fd) {
 static int synced(int (*real)(int), int fd) {
     int fails = is_turn(&syncs, "one sync", "one sync", "all syncs");
     note("begin", fd, 0, 0);
+    if (is_turn(&stuck, "", "", "a sync that never ends")) {
+        note("stuck", fd, 0, 0);
+        for (;;) pause();
+    }
     int out = fails ? -1 : real(fd);
     if (fails) errno = EIO;
     note(out ? "failed" : "synced", fd, 0, 0);
@@ -238,6 +252,56 @@ def cut_power(client, log, to):
     return gone, sure
 
 
+def end(client, how, wrong):
+    """Ends the client. SIGTERM has to do that soon, whatever the disk does, and the client says so."""
+    if how == signal.SIGTERM:
+        began = time.time()
+        os.kill(client.process.pid, how)
+        try:
+            answer = client.process.wait(30)
+        except subprocess.TimeoutExpired:
+            wrong.append("SIGTERM doesn't end it in 30 s")
+            client.process.kill()
+            client.process.wait()
+            return
+        took = time.time() - began
+        if took > MOST_SECONDS or answer or client.said().count("SIGTERM") != 1:
+            wrong.append("SIGTERM took %.1f s, with the answer %d and %d lines" % (took, answer, client.said().count("SIGTERM")))
+    else:
+        client.stop(how)
+
+
+def with_full_pipe(program, top):
+    """SIGTERM while nobody reads what the client says, so that the line about its end can't be written. Gives what is wrong."""
+    client = torn.Quiet.__new__(torn.Quiet)
+    client.program, client.folder, client.genesis = "%s/pipe" % top, top + "/piped", torn.GENESIS
+    os.mkdir(client.folder)
+    os.mkfifo(top + "/fifo")
+    reader = os.open(top + "/fifo", os.O_RDONLY | os.O_NONBLOCK)
+    writer = os.open(top + "/fifo", os.O_WRONLY | os.O_NONBLOCK)
+    with open(client.program, "w") as f:
+        f.write('#!/bin/sh\nexec %s "$@" 2> %s/fifo\n' % (program, top))
+    os.chmod(client.program, 0o755)
+    try:
+        client.start()
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(writer, b"x" * size)
+            except BlockingIOError:
+                pass
+        began = time.time()
+        client.process.send_signal(signal.SIGTERM)
+        try:
+            answer, took = client.process.wait(30), time.time() - began
+        except subprocess.TimeoutExpired:
+            return "it doesn't end in 30 s"
+        return "" if took <= MOST_SECONDS and answer == -signal.SIGALRM else "it took %.1f s, with the answer %d" % (took, answer)
+    finally:
+        client.kill()
+        os.close(reader), os.close(writer)
+
+
 def one_case(program, chain, top, number, kind, turn, dice):
     """Gives what became of it, and whether that is right."""
     folder = "%s/case%d" % (top, number)
@@ -255,26 +319,54 @@ def one_case(program, chain, top, number, kind, turn, dice):
     try:
         client.start()
         client.first()
-        for i, (head, built, _, _) in enumerate(chain.blocks):
-            if i == 3:
-                open(arm, "w").close()
-            began = time.time()
-            said = client.news(built)
-            asked.append((began, said))
-            if (said.get("result") or {}).get("status") != "VALID":
-                break
-            began = time.time()
-            said = client.point(head)
-            asked.append((began, said))
-            if "error" in said:
-                break
-            chosen.append((time.time(), i))
-            time.sleep(dice.choice((0, 0.005, 0.03)))
-        failed = next((now for now, what, _, _, _ in calls_in(log) if what in ("failed", "refused", "half")), None)
+        i = 0
+
+        def go():
+            nonlocal i
+            for i, (head, built, _, _) in enumerate(chain.blocks):
+                if i == 3:
+                    open(arm, "w").close()
+                began = time.time()
+                said = client.news(built)
+                asked.append((began, said))
+                if (said.get("result") or {}).get("status") != "VALID":
+                    break
+                began = time.time()
+                said = client.point(head)
+                asked.append((began, said))
+                if "error" in said:
+                    break
+                chosen.append((time.time(), i))
+                time.sleep(dice.choice((0, 0.005, 0.03)))
+
+        if kind == STUCK:
+            def try_it():
+                try:
+                    go()
+                except (OSError, ValueError, http.client.HTTPException):
+                    # The client has ended meanwhile.
+                    pass
+
+            goes = threading.Thread(target=try_it, daemon=True)
+            goes.start()
+            # Until all blocks are there, or one has waited for a while
+            many, since = 0, time.time()
+            while goes.is_alive() and time.time() < since + 0.7:
+                if len(asked) > many:
+                    many, since = len(asked), time.time()
+                time.sleep(0.01)
+            is_waiting = goes.is_alive()
+        else:
+            go()
+        failed = next((now for now, what, _, _, _ in calls_in(log) if what in ("failed", "refused", "half", "stuck")), None)
         if failed is None:
             return "the fault came too late", True
         is_fine = kind in HARMLESS and len(chosen) == len(chain.blocks)
-        if not is_fine:
+        if kind == STUCK:
+            # What was told before the disk stopped to answer holds, and nobody can know yet that it never will.
+            is_fine = True
+            wrong += ["an answer on a disk that is only slow: %s" % str(it)[:150] for _, it in asked if "error" in it]
+        elif not is_fine:
             # The disk is well again, but nobody can know that.
             answers = [client.news(chain.blocks[k][1]) for k in (i, max(i - 1, 0), 0, i + 1) if k < len(chain.blocks)]
             answers += [client.point(chain.blocks[k][0]) for k in (i, max(i - 1, 0))]
@@ -291,7 +383,9 @@ def one_case(program, chain, top, number, kind, turn, dice):
                 time.sleep(0.02)
         if client.said().count("the database has a fault") != (0 if is_fine else 1):
             wrong.append("it doesn't say once why: %s" % client.said().split("\n")[1:])
-        client.stop(dice.choice((signal.SIGKILL, signal.SIGTERM)))
+        end(client, signal.SIGTERM if kind == STUCK else dice.choice((signal.SIGKILL, signal.SIGTERM)), wrong)
+        if kind == STUCK:
+            goes.join()
         last = chosen[-1][1] if chosen else -1
 
         # The power goes before a new start.
@@ -321,7 +415,7 @@ def one_case(program, chain, top, number, kind, turn, dice):
         what, first = chain.judge(program, cut, 6)
         if what != "all right" or first < (at or 0):
             wrong.append("after a power cut after a new start at block %d: %s, from %s, %d bytes gone" % ((at or 0) + 1, what, first, gone_later))
-        kind += ", and all blocks came through" if is_fine else ""
+        kind += (", and a block waited" if is_waiting else "") if kind == STUCK else ", and all blocks came through" if is_fine else ""
         how = "%s: %s" % (kind, "right, and the disk lacked bytes before the new start" if gone else "right")
         return ("%s: WRONG: %s" % (kind, "; ".join(wrong)) if wrong else how), not wrong
     except SystemError as why:
@@ -363,7 +457,11 @@ def main():
                 print(what, flush=True)
 
         jobs = ((one_case, program, chain, top, i, KINDS[i % len(KINDS)], dice.randrange(1, 10 if KINDS[i % len(KINDS)] == "the choice" else 40), random.Random(seed * 1000 + i)) for i in range(count))
-        torn.in_turns(jobs, finish)
+        # 16 blocks may wait for the disk, so the turn has to come early for one to wait longer than that.
+        more = ((one_case, program, chain, top, count + i, STUCK, dice.randrange(1, 25), random.Random(seed * 1000 + count + i)) for i in range(count // 7))
+        said = with_full_pipe(program, top)
+        finish("SIGTERM while nobody reads: " + ("WRONG: " + said if said else "right"), not said)
+        torn.in_turns(itertools.chain(jobs, more), finish)
     finally:
         if bad and os.environ.get("KEEP"):
             print("kept in " + top)

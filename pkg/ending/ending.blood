@@ -1,25 +1,54 @@
-/// SIGTERM ends the program at once, also in a container.
+/// SIGTERM ends the program at once, says so on stderr, and waits for nothing.
 ///
-/// The first process of a container gets no signal that it doesn't handle, but for SIGKILL. So `docker stop` waited ten seconds for a client
-/// that never heard of it, and then killed it. The database is made for a kill at any moment, so there is nothing to do before the end.
+/// The database is made for a kill at any moment, so there is nothing to do before the end, and what a sync has covered stays. A client that
+/// first closed its files would have to wait for the disk, and with a disk that doesn't answer it would never end. So the system's own
+/// handler does all of it: it writes one line and leaves. Whoever should read that line may have stopped to read, and then the line would
+/// have to wait. So the system's clock ends the program after a second if it is still here.
+///
+/// The first process of a container gets no signal that it doesn't handle, but for SIGKILL. With a handler it gets this one too.
 namespace ending
 
 pub shareable extern service Signals {
-    priv fn own_number() -> i32 = "getpid";
     priv fn handle(number: i32, what: std.ffi.CFn<fn(i32)>) -> u64 = "signal";
-    /// The system's own function. As it takes a number, it can be what handles a signal, and gives the signal's number as the program's answer.
-    @c_symbol("_exit")
+    /// The same function of the C library, with 0 for what the system does by itself
+    priv fn reset(number: i32, what: u64) -> u64 = "signal";
+    /// Our own function below
+    @c_symbol("ethblood_ending_leave")
     priv fn leave() -> std.ffi.CFn<fn(i32)>;
+    /// The C library's: it ends the program, with the signal's number as its answer.
+    @c_symbol("_exit")
+    priv fn gone() -> std.ffi.CFn<fn(i32)>;
+}
+
+/// What a handler of signals may call: POSIX names these three among the functions that are safe there.
+priv shareable extern service Last {
+    priv fn alarm(seconds: u32) -> u32 = "alarm";
+    priv fn write(to: i32, bytes: [u8]) -> i64 = "write";
+    priv fn exit(answer: i32) = "_exit";
 }
 
 const TERMINATE: i32 = 15
+const ALARM: i32 = 14
 const FAILED: u64 = 0xffff_ffff_ffff_ffff
 
-priv fn end_at_once() -> bool needs { Signals } { Signals.handle(TERMINATE, Signals.leave()) != FAILED }
+/// How many seconds the end may take, if it isn't there at once
+const MOST_SECONDS: u32 = 1
 
-/// For the first process of a container. Any other ends by itself when it gets the signal. Says whether the system has taken it.
-pub fn end_when_asked() -> bool needs { Signals } { Signals.own_number() != 1 || end_at_once() }
+@c_fn("ethblood_ending_leave", signal_safe: true)
+priv fn say_and_leave(_number: i32) needs { Last } {
+    let _ = Last.alarm(MOST_SECONDS)
+    let _ = Last.write(2, b"ethblood: SIGTERM, so the client ends\n")
+    Last.exit(0)
+}
+
+/// Says whether the system has taken it. `says` is false for a program that another one has started and that ends with it: then only the
+/// other one says something.
+pub fn end_when_asked(says: bool) -> bool needs { Signals } {
+    // The clock has to end the program also if whoever started this one ignores its signal.
+    let has_clock = Signals.reset(ALARM, 0) != FAILED
+    Signals.handle(TERMINATE, if says { Signals.leave() } else { Signals.gone() }) != FAILED && has_clock
+}
 
 test "the system takes it" {
-    provide { Signals } { assert end_when_asked() && end_at_once() && end_at_once() }
+    provide { Signals } { assert end_when_asked(true) && end_when_asked(false) && end_when_asked(true) }
 }
