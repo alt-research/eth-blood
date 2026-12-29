@@ -150,7 +150,7 @@ Milliseconds from `newPayload` to `VALID` for blocks that the client itself has 
 | 550 calls of a token by one sender | 15.1 | 13.9 | 12.9 | 42.4 |
 | 550 calls of a token by as many senders | 30.1 | 20.5 | 21.5 | 26.8 |
 
-One sender alone is no work for helpers, and there they still cost 1 to 2 ms.
+One sender alone is no work for helpers. In this measurement they cost 1 to 2 ms there. In another one, with five rounds, it was 21.4 against 20.6 ms for the transfers and 13.4 against 13.4 for the token, which is less than the rounds of one program differ. Two changes against it (no helper at all for transfers between a few accounts, and one task for the trie of accounts if only a few have changed) made no difference, so they were left out.
 
 Of blocks of the main network, 147 real ones took 36.2 ms on average with 16 cores, and 50.2 before. eth-rattle took 38.5 in the same five rounds. In each round half of the blocks took less than:
 
