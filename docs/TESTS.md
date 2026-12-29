@@ -734,6 +734,33 @@ For blocks whose values are in the system's memory, the list saves time too, sin
 
 **What decides that a wrong list changes nothing** are the official tests, not this tool. All 54,125 tests of blocks for Amsterdam passed four times, three of them with tasks that wait at random places, and all 5,147 through the Engine API.
 
+The slowest block with a list that names slots is always the first one after a start: 1.3 s, and 0.25 to 0.46 s for the others, though none names fewer than 29,898. Nothing of the filters and indexes was read before it. The right blocks here use only a quarter of their gas and name 2,300 to 2,800 things, so they don't show the bound. A right block of 60 million gas that reads as many slots has to wait for the disk just as long.
+
+### Format 6 against the version before it
+
+```
+tools/heavy-blocks.py ETHBLOOD --before OTHER_ETHBLOOD --forks amsterdam --rounds 9 [--cold] KIND..
+```
+
+Blocks of Amsterdam with 60 million gas, each full of one thing, on a server with 32 threads for itself, 29 December 2026: `833f602` against `d257525`, from `newPayload` to the answer. Half of nine rounds took less:
+
+| The block is full of | Everything in memory: format 6, before | Nothing in memory: format 6, before |
+|---|---:|---:|
+| Writes to slots | 63.7, 71.1 ms | 66.1, 73.4 ms |
+| Reads of slots | 43.6, 46.2 ms | 47.0, 48.4 ms |
+| Balances of new addresses | 85.9, 86.9 ms | 93.4, 90.1 ms |
+| Calls of 800 codes of 64 KB | 31.5, 31.4 ms | **171.7, 143.4 ms** |
+| Slots that are read in a frame that fails | 45.3, 45.9 ms | |
+| Contracts whose first code is long and fails | 40.2, 40.8 ms | |
+| Transfers, 2,860 of them | 62.5, 63.3 ms | |
+| Transfers to new accounts | 17.1, 17.5 ms | |
+| Transactions with nothing in them, 4,000 | 64.3, 65.1 ms | |
+| Logs | 77.4, 77.3 ms | |
+| Deposits | 112.7, 113.5 ms | |
+| Requests for the contracts of the protocol | 7.6, 8.8 ms | |
+
+So the state that is written after the answer saves a tenth of a block full of writes. Reading many long codes from the disk takes a fifth longer, in two runs. A code is an eighth longer with the list of its jump targets behind it, which explains most of that but not all.
+
 ### Many long codes
 
 ```
