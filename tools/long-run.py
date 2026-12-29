@@ -48,6 +48,7 @@ class Run:
         with open(folder + "/net.json") as f:
             net = json.load(f)
         self.kinds = [n["el"] + "/" + n["cl"] for n in net["nodes"]]
+        self.builders = {i for i, n in enumerate(net["nodes"], 1) if int(n["validators"])}
         self.count, self.begin, self.slot, self.name = len(self.kinds), net["begin"], net["slot_ms"] / 1000, "ebl-b" if net.get("second") else "ebl"
         self.ports = 30000 if net.get("second") else 20000
         # Teku runs its validators itself.
@@ -71,6 +72,14 @@ class Run:
         if done.returncode:
             self.say("  tools/network.py", what, *more, (done.stdout + done.stderr)[-300:].strip())
         return done.stdout
+
+    def wake(self):
+        """Starts each Lighthouse without validators again, once the first slot is here. One that starts before never begins to look for its
+        execution client (9.0.0, `client/src/builder.rs`). If that is away for a moment after Gloas, the node stays where it is for good."""
+        for i, kind in enumerate(self.kinds, 1):
+            if kind.endswith("/lighthouse") and i not in self.builders:
+                self.net("kill", i, "cl")
+                self.net("go", i, "cl")
 
     # What the nodes say
 

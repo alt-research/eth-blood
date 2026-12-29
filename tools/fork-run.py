@@ -158,6 +158,7 @@ class Run(long_run.Run):
     def go(self):
         a = self.a
         self.until(self.begin + self.slot)
+        self.wake()
         self.wait(self.fork - 3 * self.slot - max(a.anew_before, 5) - time.time())
         plans = [(self.make_first, a.first), (self.cut_off, a.cut), (self.kill_before, a.kill_before), (self.kill_in_first, a.kill_in_first)]
         if a.anew:

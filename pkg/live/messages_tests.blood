@@ -199,3 +199,53 @@ test "the lists of accesses of old blocks" {
         std.r#test.assert_eq_str("lists", said, "900: true, false, true, true\n1000: true, true, true, true\n1012: true, true, true, true\nunknown: true")
     }
 }
+
+/// Builds three blocks one after the other, at the times 900, 1000 and 1012, or says what comes of them.
+priv fn three_blocks(head: uint.U256, mut blocks: Vec<Vec<u8>>) -> str needs { rpc.Chain } fails { rpc.Unavailable, evm.NotRlp } {
+    let said: Vec<str> = []
+    let is_ready = !blocks.is_empty()
+    let parent = head
+    let times = [900u64, 1000, 1012]
+    for i in 0..3 {
+        let is_new = times[i] >= 1000
+        if !is_ready {
+            let built = rpc.Chain.build(parent, rpc.Attributes {
+                timestamp: times[i], random: uint.U256.ZERO, coinbase: uint.U256.from_u64(0xc0), withdrawals: .Some([]),
+                beacon_root: .Some(uint.U256.from_u64(5)), slot: if is_new { .Some(times[i] / 12) } else { .None }, gas_target: if is_new { .Some(60_000_000) } else { .None },
+            })?
+            blocks.push(built.block.clone())
+        }
+        parent = evm.keccak(rpc.header_bytes(blocks[i])?)
+        said.push(match rpc.Chain.import(blocks[i])? {
+            .Valid => "valid"
+            .Invalid { why, .. } => "invalid: $why"
+            .NotChecked(why) => "not checked: $why"
+            .Kept { .. } => "kept"
+        })
+    }
+    std.text.join(said, "\n")
+}
+
+test "no block of a fork that this client doesn't know is valid or invalid" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let blocks: Vec<Vec<u8>> = []
+        for (folder, later, want) in [
+            ("/knows", "", "valid\nvalid\nvalid"),
+            ("/doesn't", ",\"bogotaTime\":1012", "valid\nvalid\nnot checked: its fork isn't one of this client's"),
+        ] {
+            let text = genesis_of_two().replace("\"amsterdamTime\":1000", "\"amsterdamTime\":1000$later")
+            let (network, first) = read_any_genesis(std.bytes.of_str(text), [7; 32])?
+            let (node, front, states) = Node.open(folder, Options { network: move network, secret: [7; 32], extra: [] }, first)?.share()
+            let head = std.sync.Shared.with_mutex(front) { mut f => f.heads().head.hash }
+            let board = std.sync.Shared.new(rpc.Board.new(1))
+            let said = provide { evm.NoCurves, NoBlobs } { provide { NodeChain(node, front, states, board) } {
+                try { three_blocks(head, mut blocks)? } catch { rpc.Unavailable { why } => why.clone(), evm.NotRlp { } => "not RLP" }
+            } }
+            std.sync.Shared.release(move board)
+            std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+            std.sync.Shared.release_mutex(move front)
+            store.let_go_of(move states)
+            std.r#test.assert_eq_str(folder, said, want)
+        }
+    }
+}

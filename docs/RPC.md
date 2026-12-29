@@ -277,6 +277,7 @@ What one call takes at its peak beside what the client has anyway, on a server (
 - The search for transactions that aren't among the last blocks, or nowhere at all, waits for the node.
 - The trusted setup is there 2.6 s after the start. Until then, a block with a point evaluation and a transaction with blobs wait for it. The proofs of six blobs take 0.03 s then.
 - Only networks that begin with Osaka. A genesis file with a later start of Osaka is refused.
+- A fork that the genesis file names and this client doesn't know, such as `bogotaTime`: the client says so at the start, and from that time on a block isn't checked, so `newPayload` answers `SYNCING` and no payload is built. `eth_config` doesn't name such a fork, nor does the identifier that other nodes see.
 - A block on an old parent moves the state back to it, however far that is, at about 4.5 ms for each block on a laptop. 1,200 blocks back and forward again work. -38006 for reorganizations that are too deep isn't used.
 
 ## Tests

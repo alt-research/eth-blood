@@ -66,6 +66,8 @@ priv const OLD_FORKS: [str; 15] = [
     "london", "arrowGlacier", "grayGlacier", "mergeNetsplit",
 ]
 
+priv const KNOWN_FORKS: [str; 10] = ["shanghai", "cancun", "prague", "osaka", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5", "amsterdam"]
+
 /// The rules of a network, from the member `config`
 pub fn read_network(config: std.json.Value) -> rpc.Network fails { BadGenesis } {
     let n = rpc.Network {
@@ -105,6 +107,15 @@ pub fn read_network(config: std.json.Value) -> rpc.Network fails { BadGenesis } 
     }
     n.old_forks.sort()
     n.old_forks.dedup()
+    // Each fork since Shanghai has a member that ends like this. One that this client doesn't know changes rules in a way it can't know either.
+    if config is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let name: view str = keys[i]
+            if !name.ends_with("Time") || KNOWN_FORKS.any({ it => name.eq_ignore_ascii_case("${it}Time") }) { continue }
+            let from = u64_in(config, name, rpc.NEVER)?
+            if from < (if n.unknown is .Some(it) { it.from } else { rpc.NEVER }) { n.unknown = .Some(rpc.Unknown { name: "$name", from }) }
+        }
+    }
     if member_in(config, "depositContractAddress") is .Some(it) {
         n.deposits = rpc.read_exactly(it.as_str_view() ?? "?", 20) ?? fail bad("depositContractAddress isn't an address")
     }
@@ -175,6 +186,7 @@ pub fn read_genesis(text: [u8], secret: [u8; 32]) -> (rpc.Network, First) fails 
     let (network, first) = read_any_genesis(text, secret)?
     let time = (rpc.read_header(first.header) ?? fail bad("the first header isn't one")).timestamp
     if network.fork_at(time) < .Osaka { fail bad("this client can only run networks that begin with Osaka or Amsterdam") }
+    if network.unknown is .Some(it) && it.from <= time { fail bad("the network begins with a fork that this client doesn't know: ${it.name}") }
     if network.schedule_at(time) is .None { fail bad("no blobSchedule for the first block") }
     (move network, move first)
 }
@@ -231,6 +243,25 @@ test "the deposit contract of a genesis file" {
     ] {
         let config = std.json.decode_value_bytes(std.bytes.of_str("{\"chainId\":5,\"osakaTime\":0$member}"), 8)?
         let got = try { rpc.address(read_network(config)?.deposits) } catch { BadGenesis { .. } => "bad" }
+        assert got == want
+    }
+}
+
+test "forks of a genesis file that nobody here knows" {
+    for (member, want) in [
+        ("", "none"), (",\"amsterdamTime\":70,\"bpo5Time\":60", "none"), (",\"bogotaTime\":80", "bogotaTime 80"),
+        (",\"bogotaTime\":80,\"bpo6Time\":\"0x46\",\"binaryTrieTime\":90", "bpo6Time 70"), (",\"bogotaBlock\":3,\"timeout\":4", "none"),
+        (",\"bogotaTime\":\"soon\"", "bad"),
+    ] {
+        let numbers = "{\"target\":1,\"max\":2,\"baseFeeUpdateFraction\":9}"
+        let config = std.json.decode_value_bytes(std.bytes.of_str("{\"chainId\":5,\"osakaTime\":0$member,\"blobSchedule\":{\"bpo5\":$numbers,\"bpo6\":$numbers}}"), 8)?
+        let got = try {
+            let n = read_network(config)?
+            if n.unknown is .Some(it) {
+                assert n.schedule_at(it.from - 1) is .Some(_) && n.schedule_at(it.from) is .None
+                "${it.name} ${it.from}"
+            } else { "none" }
+        } catch { BadGenesis { .. } => "bad" }
         assert got == want
     }
 }
