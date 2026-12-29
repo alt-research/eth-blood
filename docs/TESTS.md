@@ -540,7 +540,16 @@ tools/formats.py OLD NEW
 
 A client of one format makes a folder, and one of the next format gets it, and the other way round: after a kill, after an orderly end, and without a single block. If the second one refuses, also with `--examine on`, it has to say which format the folder has and which one it needs. No file may have changed by then, neither in its bytes nor in its time, and the first client goes on from its head and takes the next block. A newer client may also go on with the folder. Then it has to do so from the same head and take the next block, and the older one has to refuse from then on. All of that held on 29 December 2026: formats 3 and 4, 4 and 5, and 5 and 6 refuse each other, 7 goes on with a folder of format 6, and 6 refuses one of format 7 ([DESIGN.md](DESIGN.md#the-database)).
 
-RENEWED
+A newer client that goes on has more to show, since the first merges write the old files anew. What went from format 6 to format 7:
+
+| Folder | What happened to it | Result |
+|---|---|---|
+| Small ones with tiny tables, so that files are merged all the time | `torn-store.py` with `FIRST=` the older program: 300 kills, 300 power cuts, and 200 of either with branches | 0 wrong |
+| 3 million accounts and 12 million slots, 3.6 GB, and 900 blocks with lists of accesses (`big-chain.py` with `--next`) | 13 kills, the first 3 of them still with the older program. **None of its 47 old files was merged before the end** | All 900 blocks, the whole state, and 200 of 200 accounts with their proofs are right |
+| The same with tables of 1.5 MB (`--more "--test-tables 1500000"`), twice | 35 kills each, 3 of them still with the older program, while the files without a key went from 1,954 to 357, and from 2,062 to 553 | The same: all right |
+| All three afterwards | `bigstate renew` writes the rest anew, in 42, 118 and 97 s | No file without a key is left, and the whole state is right |
+
+**What the runs with small tables also found:** after a kill, a start could take minutes, with format 6 too: 140 and 154 s in the two runs, with the older program. If the table in memory was nearly full, the first write of the start did all merges that were due, and nobody got an answer until then. Now a start leaves them for later. Then the first blocks may meet more files than there should be, and in one run a block waited 41 s for a merge. That needs 40 files that wait for one, a first level of 3.6 GB where these settings want 6 MB, and a kill every few seconds. With the usual settings the starts took 0.3 to 2.1 s.
 
 #### How long a new folder takes
 
