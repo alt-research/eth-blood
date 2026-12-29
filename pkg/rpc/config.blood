@@ -1,0 +1,122 @@
+/// `eth_config` (EIP-7910): what this client takes for the rules of the network, so that an operator can compare it with other clients before
+/// a fork
+namespace rpc
+
+/// The precompiled contracts, in the order of their names, and the fork that brought each
+priv const PRECOMPILED: [(str, u64, Fork); 18] = [
+    ("BLAKE2F", 9, .Paris), ("BLS12_G1ADD", 11, .Prague), ("BLS12_G1MSM", 12, .Prague), ("BLS12_G2ADD", 13, .Prague),
+    ("BLS12_G2MSM", 14, .Prague), ("BLS12_MAP_FP2_TO_G2", 17, .Prague), ("BLS12_MAP_FP_TO_G1", 16, .Prague),
+    ("BLS12_PAIRING_CHECK", 15, .Prague), ("BN254_ADD", 6, .Paris), ("BN254_MUL", 7, .Paris), ("BN254_PAIRING", 8, .Paris),
+    ("ECREC", 1, .Paris), ("ID", 4, .Paris), ("KZG_POINT_EVALUATION", 10, .Cancun), ("MODEXP", 5, .Paris), ("P256VERIFY", 256, .Osaka),
+    ("RIPEMD160", 3, .Paris), ("SHA256", 2, .Paris),
+]
+
+/// The times at which something changes, the earliest first
+priv fn Network.steps(n: Network) -> Vec<u64> {
+    let all: Vec<u64> = [n.shanghai, n.cancun, n.prague, n.osaka, n.amsterdam]
+    for it in n.blobs { all.push(it.from) }
+    all.sort()
+    all.dedup()
+    all.retain { it => it != NEVER }
+    all
+}
+
+/// The checksum of the first block's hash and of all forks up to a time (EIP-6122). Forks at or before the first block don't count.
+priv fn Network.fork_hash(n: Network, first: uint.U256, first_time: u64, time: u64) -> u32 {
+    let sum = std.hash.crc32(first.to_be_bytes())
+    let bytes: [u8; 8] = [0; 8]
+    let points: Vec<u64> = []
+    for it in n.old_forks { if it > 0 { points.push(it) } }
+    for it in n.steps() { if it > first_time && it <= time { points.push(it) } }
+    for it in points {
+        std.bytes.store_u64_be_slice(mut bytes, 0, it)
+        sum = std.hash.crc32_from(sum, bytes)
+    }
+    sum
+}
+
+/// The rules from `time` on
+priv fn show_rules(mut w: std.json.Writer, n: Network, first: uint.U256, first_time: u64, time: u64) {
+    let fork = n.fork_at(time)
+    w.begin_object()
+    // What holds from the first block on has the time 0.
+    w.field_u64("activationTime", if time <= first_time { 0 } else { time })
+    if n.schedule_at(time) is .Some(it) {
+        w.key("blobSchedule")
+        w.begin_object()
+        w.field_u64("baseFeeUpdateFraction", it.fraction)
+        w.field_u64("max", it.most)
+        w.field_u64("target", it.target)
+        w.end_object()
+    } else {
+        w.field_null("blobSchedule")
+    }
+    w.field_str("chainId", number(n.chain_id))
+    let hash: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut hash, 0, n.fork_hash(first, first_time, time))
+    w.field_str("forkId", data(hash))
+    w.key("precompiles")
+    w.begin_object()
+    for it in PRECOMPILED { if it.2 <= fork { w.field_str(it.0, address(uint.U256.from_u64(it.1))) } }
+    w.end_object()
+    w.key("systemContracts")
+    w.begin_object()
+    if fork >= .Cancun { w.field_str("BEACON_ROOTS_ADDRESS", address(evm.BEACON_ROOTS)) }
+    if fork >= .Amsterdam {
+        w.field_str("BUILDER_DEPOSIT_CONTRACT_ADDRESS", address(evm.BUILDER_DEPOSITS))
+        w.field_str("BUILDER_EXIT_CONTRACT_ADDRESS", address(evm.BUILDER_EXITS))
+    }
+    if fork >= .Prague {
+        w.field_str("CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS", address(evm.CONSOLIDATION_QUEUE))
+        w.field_str("DEPOSIT_CONTRACT_ADDRESS", address(n.deposits))
+        w.field_str("HISTORY_STORAGE_ADDRESS", address(evm.HISTORY))
+        w.field_str("WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS", address(evm.WITHDRAWAL_QUEUE))
+    }
+    w.end_object()
+    w.end_object()
+}
+
+/// `first` is the first block, and `now` the time of the head.
+priv fn show_config(mut w: std.json.Writer, n: Network, first: uint.U256, first_time: u64, now: u64) {
+    let (current, next, last): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
+    for time in n.steps() {
+        if time <= now { current = .Some(time) } else {
+            if next is .None { next = .Some(time) }
+            last = .Some(time)
+        }
+    }
+    w.begin_object()
+    for (name, time) in [("current", current), ("next", next), ("last", last)] {
+        w.key(name)
+        if time is .Some(it) { show_rules(mut w, n, first, first_time, it) } else { w.null() }
+    }
+    w.end_object()
+}
+
+fn answer_config(mut w: std.json.Writer) needs { Chain } fails { Unavailable, evm.NotRlp } {
+    let first = Chain.hash_at(0)? ?? fail Unavailable { why: "the first block isn't here" }
+    show_config(mut w, Chain.network(), first, header_of(first)?.timestamp, header_of(Chain.heads().head.hash)?.timestamp)
+}
+
+test "the EVM has just the precompiled contracts that eth_config names" {
+    for i in 0..1024u64 {
+        let is_named = false
+        for it in PRECOMPILED { if it.1 == i { is_named = true } }
+        assert is_named == evm.is_builtin(uint.U256.from_u64(i))
+    }
+    for i in 1..PRECOMPILED.len() { assert PRECOMPILED[i - 1].0 < PRECOMPILED[i].0 }
+}
+
+test "the forks of the main network have their names" {
+    // From EIP-2124, EIP-6122 and the clients' own tests
+    let first = uint.U256.parse_hex("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3") ?? uint.U256.ZERO
+    let n = Network {
+        chain_id: 1, shanghai: 1_681_338_455, cancun: 1_710_338_135, prague: 1_746_612_311, osaka: 1_764_798_551, amsterdam: 1_800_974_423,
+        blobs: [Blobs { from: 1_765_290_071, schedule: evm.BPO1 }, Blobs { from: 1_767_747_671, schedule: evm.BPO2 }],
+        old_forks: [1_150_000, 1_920_000, 2_463_000, 2_675_000, 4_370_000, 7_280_000, 9_069_000, 9_200_000, 12_244_000, 12_965_000, 13_773_000, 15_050_000],
+    }
+    for (time, want) in [
+        (0u64, 0xf0af_d0e3u32), (n.shanghai, 0xdce9_6c2d), (n.cancun, 0x9f3d_2254), (n.prague, 0xc376_cf8b), (n.osaka, 0x5167_e2a6),
+        (1_765_290_071, 0xcba2_a1c0), (1_767_747_671, 0x07c9_462e), (n.amsterdam, 0xb580_19c7),
+    ] { assert n.fork_hash(first, 0, time) == want }
+}

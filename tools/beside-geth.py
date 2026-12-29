@@ -40,6 +40,8 @@ GAS, CALL_GAS = [100_000, 500_000, 2_000_000], [21_000, 30_000, 100_000, 1_000_0
 # gives a call its 200 million for everything. So there each call names its gas, and all calls of a simulation have no more than this together.
 WORK = 50_000_000
 PROGRAM = 0xD00D000000000000000000000000000000000000
+# The deposit contract of the main network, and another one that a network may name instead. Both write logs of deposits.
+DEPOSITS = ["0x00000000219ab540356cbb839cbe05303d7705fa", "0x7f02c3e3c98b133055b8b348b2ac625669ed295d"]
 CREATED = 0xC0DE
 
 
@@ -159,6 +161,15 @@ def first_code(dice, deep=0):
     return store + b"\x61" + size + b"\x80\x61" + (len(store) + 12).to_bytes(2, "big") + b"\x5f\x39\x5f\xf3" + run
 
 
+def teller():
+    """Writes the log of a deposit, whose amount is what it got."""
+    out = b"\x34" + push(328) + b"\x52"
+    for at, x in ((0, 160), (32, 256), (64, 320), (96, 384), (128, 512), (160, 48), (256, 32), (320, 8), (384, 96), (512, 8)):
+        out += push(x) + push(at) + b"\x52"
+    topic = keccak(b"DepositEvent(bytes,bytes,bytes,bytes,bytes)")
+    return out + b"\x7f" + topic + push(576) + b"\x5f\xa1\x00"
+
+
 def genesis(dice, examples, amsterdam):
     out = chains.genesis(dice)
     if amsterdam:
@@ -172,6 +183,9 @@ def genesis(dice, examples, amsterdam):
         with open(examples + "/genesis.json") as f:
             for who, it in json.load(f)["alloc"].items():
                 out["alloc"].setdefault(who.removeprefix("0x"), it)
+    out["config"]["depositContractAddress"] = dice.choice(DEPOSITS)
+    for who in DEPOSITS:
+        out["alloc"][who[2:]] = {"nonce": "0x1", "balance": "0x0", "code": hexed(teller())}
     for i in range(PROGRAMS):
         slots = {"0x%064x" % dice.randrange(12): "0x%064x" % dice.randrange(1, 2**32) for _ in range(4)}
         code = program(dice, dice.randrange(1, 30))
@@ -185,6 +199,8 @@ def transaction(dice, key, nonce, tried):
     to, data = (PROGRAM | dice.randrange(PROGRAMS)).to_bytes(20, "big"), dice.randbytes(dice.choice([0, 4, 32, 100]))
     if dice.random() < 0.15:
         to, data = b"", first_code(dice)
+    elif dice.random() < 0.1:
+        to = bytes.fromhex(dice.choice(DEPOSITS)[2:])
     body = [CHAIN, nonce, 1, 10**11, dice.choice(GAS), to, dice.choice([0, 0, 1, 10**17]), data, []]
     return chains.signed(2, body, key)
 
@@ -208,7 +224,7 @@ class Geth:
         command = ["docker", "run", "-d", "--rm", "--name", name, "--network", name, "--cpus", "4", *me]
         command += ["-p", "127.0.0.1:%d:8551" % engine, "-p", "127.0.0.1:%d:8545" % public, IMAGE, "--datadir", "/data/geth"]
         command += ["--networkid", str(CHAIN), "--nodiscover", "--maxpeers", "0", "--nat", "none", "--syncmode", "full", "--gcmode", "archive"]
-        command += ["--state.scheme", "hash", "--http", "--http.addr", "0.0.0.0", "--http.vhosts", "*", "--http.api", "eth,debug,net,web3"]
+        command += ["--state.scheme", "hash", "--http", "--http.addr", "0.0.0.0", "--http.vhosts", "*", "--http.api", "eth,debug,net,web3,txpool"]
         command += ["--authrpc.addr", "0.0.0.0", "--authrpc.vhosts", "*", "--authrpc.jwtsecret", "/data/jwt.hex", "--rpc.txfeecap", "0", "--rpc.gascap", str(gas_cap)]
         subprocess.run(command, check=True, capture_output=True)
         for _ in range(100):
@@ -226,12 +242,13 @@ class Geth:
         subprocess.run(["docker", "network", "rm", self.name], capture_output=True)
 
 
-def grow(blood, geth, dice, many):
+def grow(blood, geth, q, dice, many):
     """Has ethblood build blocks, and gives them to Geth."""
     nonces, tried = collections.Counter(), collections.Counter()
     head, at = blood.first()
     calls = []
     for _ in range(many):
+        q.ask("rules of the network", "eth_config")
         for _ in range(dice.randrange(1, 12)):
             key = dice.choice(chains.SENDERS)
             raw = transaction(dice, key, nonces[key], tried)
@@ -253,7 +270,31 @@ def grow(blood, geth, dice, many):
         for who in chains.SENDERS:
             nonces[who] = int(blood.public("eth_getTransactionCount", chains.address_of(who), "latest"), 16)
         calls += payload["transactions"]
+        q.deposits += built["executionRequests"][:1] != [] and built["executionRequests"][0].startswith("0x00")
+    q.ask("rules of the network", "eth_config")
     return calls
+
+
+def ask_pools(q, dice):
+    """Sends both the same transactions, some of which others have to come before, and asks what waits."""
+    ask = lambda method, *params: q.ask("transactions that wait", method, *params)
+    ask("txpool_content")
+    for key in chains.SENDERS:
+        who = chains.address_of(key)
+        first = int(q.blood.public("eth_getTransactionCount", who, "latest"), 16)
+        for i in dice.sample(range(6), 4):
+            body = [CHAIN, first + i, dice.randrange(1, 9), 10**11, 100_000, dice.randbytes(20), 1, dice.randbytes(dice.randrange(40)), []]
+            raw = hexed(chains.signed(2, body, key))
+            assert q.blood.public("eth_sendRawTransaction", raw) == q.geth.public("eth_sendRawTransaction", raw)
+        ask("txpool_contentFrom", who)
+    # Geth moves them to those that a block can take a little later.
+    time.sleep(1)
+    for who in [*map(chains.address_of, chains.SENDERS), "0x" + "77" * 20]:
+        ask("txpool_contentFrom", who)
+    for method in ("txpool_status", "txpool_content"):
+        ask(method)
+    ask("txpool_contentFrom")
+    ask("txpool_contentFrom", "0x12")
 
 
 # What is asked
@@ -316,7 +357,7 @@ class Questions:
         self.blood, self.geth, self.shown, self.folder = blood, geth, shown, folder
         self.counts = collections.defaultdict(collections.Counter)
         self.printed = collections.Counter()
-        self.nobody = self.endless = self.much = 0
+        self.nobody = self.endless = self.much = self.deposits = 0
 
     def both(self, method, *params):
         """The answers of both, of what kind they are, and what is different"""
@@ -331,6 +372,9 @@ class Questions:
                 return a, None, "not asked", None
         b = self.geth.public.full(method, *params)
         self.leave_out_nobody(b.get("result"))
+        if method == "txpool_content" and "result" in b:
+            # Geth writes the accounts with capitals here, and nowhere else.
+            b["result"] = {name: {who.lower(): it for who, it in all.items()} for name, all in b["result"].items()}
         if method == "eth_feeHistory" and "result" in b:
             first = int(b["result"]["oldestBlock"], 16)
             b["result"]["reward"] = [
@@ -402,6 +446,7 @@ class Questions:
             c = self.counts[what]
             bad += c["different"]
             print("  %-44s %6d the same, %5d the same error, %4d errors in other words, %4d different" % (what, c["same"], c["same error"], c["other words"], c["different"]))
+        print("  %d blocks have deposits" % self.deposits)
         print("  %d calls in these traces have more than 1 KiB of input" % self.much)
         print("  %d access lists never settle; only the first two of them went to Geth" % self.endless)
         print("  %d entries of Geth for accounts that don't exist were left out" % self.nobody)
@@ -618,12 +663,13 @@ def main():
     geth = None
     try:
         geth = Geth(folder + "/genesis.json", folder + "/geth", a.name, 200_000_000 if a.amsterdam else WORK)
-        sent = grow(blood, geth, dice, a.blocks)
-        print("seed %d: %d blocks with %d transactions" % (a.seed, a.blocks, len(sent)))
         q = Questions(blood, geth, a.shown, folder)
+        sent = grow(blood, geth, q, dice, a.blocks)
+        print("seed %d: %d blocks with %d transactions" % (a.seed, a.blocks, len(sent)))
         if a.examples:
             ask_examples(q, a.examples)
         ask_all(q, dice, a.blocks, a.questions, a.amsterdam)
+        ask_pools(q, dice)
         bad = q.show()
     finally:
         blood.kill()

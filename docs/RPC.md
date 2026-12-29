@@ -35,9 +35,10 @@ Each version takes only the forks that the specification gives it, and answers -
 
 Public port, without a token:
 
-- `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `chainId`, `createAccessList`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionCount`, `getTransactionReceipt`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `simulateV1`, `syncing`
+- `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `chainId`, `config`, `createAccessList`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionCount`, `getTransactionReceipt`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `simulateV1`, `syncing`
 - `net_`: `listening`, `peerCount`, `version`
 - `web3_`: `clientVersion`, `sha3`
+- `txpool_`: `content`, `contentFrom`, `status`
 - `debug_`: `getRawBlock`, `getRawHeader`, `getRawReceipts`, `getRawTransaction`, `traceBlock`, `traceBlockByHash`, `traceBlockByNumber`, `traceCall`, `traceTransaction`
 
 The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
@@ -49,7 +50,11 @@ The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 - Calls, estimates, access lists, simulated blocks and traces follow the rules of the block that they name, see [Messages in Amsterdam](#messages-in-amsterdam).
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
-Not there: `eth_config`, `eth_capabilities`, filters and subscriptions, `txpool_*`, `testing_*`, WebSocket.
+Not there: `eth_capabilities`, filters and subscriptions, `txpool_inspect`, `testing_*`, WebSocket.
+
+`eth_config` (EIP-7910) is there so that operators can compare clients before a fork. Its answer comes from what the client runs with: the addresses are the constants that blocks are run with, a test compares the list of precompiled contracts with the EVM's, and the name of a fork is computed from the first block. It showed a mistake at once: the client took the deposits of any network from the main network's deposit contract, whatever `depositContractAddress` said. On a network with another one, it would have called the first block with a deposit invalid. The address comes from the genesis file now. If the file names none, it is the main network's.
+
+`txpool_content` has an end at 64 MiB, since what waits can be 128 MB, and twice that as text. Then it is an error, and `txpool_contentFrom` still answers for each account.
 
 ## Traces, access lists and simulated blocks
 
