@@ -11,7 +11,7 @@ pub struct Target { pub number: u64, pub hash: uint.U256, pub root: uint.U256 }
 /// A question for the node on this connection. What comes of it goes to `Sync.take` or `Sync.fail_question` with the same number.
 pub struct Order { pub conn: u64, pub id: u64, pub question: net.Question }
 
-priv enum Asked { Fill(Part), Heal(Vec<Want>) }
+priv enum Asked { Fill(Part), Heal(Vec<Want>), Lists(Vec<net.Facts>) }
 
 /// A question that is under way. `again` is the same question for a second node, if it may go there as well. Once that has happened, `twin` is
 /// the other one of the two. Whatever the first answer leaves out is asked for anew, and then the second one `is_spent`: what it brings is
@@ -29,8 +29,10 @@ pub struct Numbers {
     pub accounts: u64
     pub slots: u64
     pub codes: u64
-    /// Nodes and codes that came while healing
+    /// Nodes and codes that came while healing, or the nodes that were made anew
     pub healed: u64
+    /// Blocks whose lists of accesses were put in
+    pub blocks: u64
 }
 
 pub struct Sync {
@@ -46,6 +48,15 @@ pub struct Sync {
     /// Whether a run was given out, and isn't in the stock yet
     priv is_run_out: bool
     priv heal: Heal
+    priv way: Way
+    priv gap: Gap
+    /// What the lists say, on its way into the stock, and how many tasks write it
+    priv is_writing: bool
+    priv slices: Vec<Slice>
+    priv writers: u64
+    /// The changes take too much room, so they are put in now, though the state isn't whole yet.
+    priv is_turning: bool
+    priv most_changes: u64
     priv look: Look
     priv secret: [u8; 48]
     /// How many tasks there are for the jobs of `next_job`. More of them aren't given out at once.
@@ -63,28 +74,39 @@ priv const LATE: u64 = 2000
 /// The same as a multiple of the usual time, and at most
 priv const LATE_TIMES: u64 = 3
 priv const LATEST: u64 = 15_000
+/// How many bytes of changes from lists may wait in memory until the state is whole
+priv const MOST_CHANGES: u64 = 0x1000_0000
 /// The bytes of a long code
 priv const LONG_CODE: u64 = 0x1_0000
 
-/// Goes on where the stock's note says, or begins. `secret` is 48 random bytes.
-pub fn Sync.open(secret: [u8; 48]) -> Sync needs { Stock } fails { Trouble } {
-    let note = Note { phase: .Clear, mark: START }
+/// How the sync in the stock puts the state right, if there is one that isn't over
+pub fn way_begun() -> Option<Way> needs { Stock } fails { Trouble } {
+    let bytes = Stock.note()? ?? return .None
+    let note = (read_note(bytes) ?? return .None) ?? return .None
+    if note.phase == .Clear || note.phase == .Over { .None } else { .Some(note.way) }
+}
+
+/// Goes on where the stock's note says, or begins and does it in this way. `secret` is 48 random bytes.
+pub fn Sync.open(secret: [u8; 48], way: Way = .Nodes) -> Sync needs { Stock } fails { Trouble } {
+    let note = Note { phase: .Clear, mark: START, way }
     if Stock.note()? is .Some(bytes) {
         // A sync that an older version has begun starts anew.
         note = (read_note(bytes) ?? fail Trouble { why: "the note about the sync can't be read" }) ?? note
+        if note.phase == .Clear { note = Note { phase: .Clear, mark: START, way } }
     }
     // Of the runs after the mark, anything may be here.
     if note.phase == .Fill { Stock.clear_from(note.mark)? }
     // What came after the last look isn't known, so there has to be another one.
     let phase: Phase = if note.phase == .Look { .Heal } else { note.phase }
     Sync {
-        phase, target: .None, round: 0, crew: Crew.new(), tickets: [], last_id: 0, fill: Fill.new(note.mark), build: Build.new(note.mark),
-        is_run_out: false, heal: Heal.new(), look: Look.new(uint.U256.ZERO, secret), secret, helpers: 1, moved: 0,
+        phase, target: .None, round: 0, crew: Crew.new(), tickets: [], last_id: 0, fill: Fill.new(note.mark), build: Build.new(note.mark, note),
+        is_run_out: false, heal: Heal.new(), way: note.way, gap: Gap.new(note.first), is_writing: false, slices: [], writers: 0,
+        is_turning: false, most_changes: MOST_CHANGES, look: Look.new(uint.U256.ZERO, secret), secret, helpers: 1, moved: 0,
     }
 }
 
 /// Sees to it that the next sync begins from nothing.
-pub fn start_over() needs { Stock } fails { Trouble } { Stock.write([.Note(encode_note(.Clear, START))])? }
+pub fn start_over() needs { Stock } fails { Trouble } { Stock.write([.Note(encode_note(Note { phase: .Clear, mark: START }))])? }
 
 pub fn Sync.phase(s: Sync) -> Phase { s.phase }
 
@@ -93,22 +115,32 @@ pub fn Sync.target(s: Sync) -> Option<Target> { s.target }
 /// Whether another state can still take the place of the wanted one
 pub fn Sync.can_move(s: Sync) -> bool { s.phase != .Look && s.phase != .Over }
 
+pub fn Sync.way(s: Sync) -> Way { s.way }
+
+/// The last block whose list of accesses is known to be wanted. `Sync.aim` needs those after it. Nothing if no state was wanted so far.
+pub fn Sync.since(s: Sync) -> Option<Point> { s.gap.last }
+
 /// When something has last come of all this
 pub fn Sync.moved(s: Sync) -> u64 { s.moved }
 
 pub fn Sync.numbers(s: Sync) -> Numbers {
     Numbers {
         phase: s.phase, share: match s.phase { .Clear | .Fill => share_before(s.build.mark), .Look => s.look.share(), _ => 1000 },
-        accounts: s.fill.accounts, slots: s.fill.slots, codes: s.fill.code_count, healed: s.heal.given,
+        accounts: s.fill.accounts, slots: s.fill.slots, codes: s.fill.code_count,
+        healed: if s.way == .Lists { s.look.mended } else { s.heal.given }, blocks: s.gap.count,
     }
 }
 
 /// How much of all accounts is before a mark, in 1/1000. Keys are hashes, so they are spread evenly.
 priv fn share_before(mark: Mark) -> u64 { mark.account.shr(224).low_u64() * 1000 >> 32 }
 
-/// Wants the state after this block from now on.
-pub fn Sync.aim(mut s: Sync, target: Target) {
+/// Wants the state after this block from now on. With lists of accesses, `blocks` are all those after `Sync.since` up to this one.
+pub fn Sync.aim(mut s: Sync, target: Target, blocks: Vec<net.Facts> = []) {
     if !s.can_move() || s.target == .Some(target) { return }
+    if s.way == .Lists {
+        s.gap.aim(Point { number: target.number, hash: target.hash }, blocks)
+        s.build.base.first = s.gap.first
+    }
     let is_other = if s.target is .Some(old) { old.root != target.root } else { true }
     s.target = .Some(target)
     if !is_other { return }
@@ -119,15 +151,25 @@ pub fn Sync.aim(mut s: Sync, target: Target) {
 }
 
 /// A node can be asked from now on, or not any more. What it was asked for has to be given back as well.
-pub fn Sync.join(mut s: Sync, conn: u64) { s.crew.join(conn) }
+pub fn Sync.join(mut s: Sync, conn: u64, can: Skill = Skill { eth: 69, snap: 1 }) {
+    s.crew.join(conn)
+    s.gap.join(conn, can)
+}
 
-pub fn Sync.leave(mut s: Sync, conn: u64) { s.crew.leave(conn) }
+pub fn Sync.leave(mut s: Sync, conn: u64) {
+    s.crew.leave(conn)
+    s.gap.leave(conn)
+}
 
 /// Whether there is anybody to ask that may have the state
 pub fn Sync.has_helper(s: Sync, now: u64) -> bool { s.crew.has_any(now) }
 
 /// Does some of the work that needs nobody else, and says whether there is more of it.
 pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble, Wrong } {
+    if s.way == .Lists && !s.is_writing && !s.is_turning && s.gap.diff.size() <= s.most_changes && s.gap.put_in()? {
+        s.moved = now
+        return true
+    }
     match s.phase {
         .Clear => {
             // The first batch with a note makes the state one that nobody else may use.
@@ -136,6 +178,7 @@ pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble,
             s.go_to(.Fill, now)?
         }
         .Fill => {
+            if s.is_turning || s.gap.diff.size() > s.most_changes { return s.turn(now)? }
             if s.build.ready.len() + (if s.is_run_out { 1 } else { 0 }) < MOST_RUNS && s.fill.pour(mut s.build) {
                 s.moved = now
                 return true
@@ -147,8 +190,19 @@ pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble,
         }
         .Heal => {
             let .Some(target) = s.target else { return false }
-            if !s.heal.is_done() { return false }
-            s.look = Look.new(target.root, s.secret)
+            if s.way == .Lists {
+                if s.is_writing {
+                    if !s.slices.is_empty() || s.writers > 0 { return false }
+                    s.is_writing = false
+                    s.gap.close()
+                    s.go_to(.Heal, now)?
+                } else if !s.gap.diff.is_empty() && (s.gap.is_whole() || s.gap.diff.size() > s.most_changes) {
+                    s.write_changes(.None)
+                    return true
+                }
+                if !s.gap.is_whole() { return false }
+            } else if !s.heal.is_done() { return false }
+            s.look = Look.new(target.root, s.secret, s.way == .Lists)
             s.go_to(.Look, now)?
         }
         // Others read, and `take_done` hears of it.
@@ -157,16 +211,48 @@ pub fn Sync.work(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble,
     s.phase != .Over
 }
 
+/// Gives out all changes up to a mark for others to write.
+priv fn Sync.write_changes(mut s: Sync, mark: Option<Mark>) {
+    s.is_writing = true
+    s.slices = s.gap.diff.cut(mark)
+}
+
+/// Puts the changes in while the state is filled, since they take too much room. What is on the disk is from a later state after that, and
+/// everything else is asked for again. Says whether there is more to do at once.
+priv fn Sync.turn(mut s: Sync, now: u64) -> bool needs { Stock } fails { Trouble } {
+    if !s.is_turning {
+        s.is_turning = true
+        s.round += 1
+        s.build.pause()
+    }
+    if !s.build.ready.is_empty() || s.is_run_out { return false }
+    let mark = s.build.mark
+    if !s.is_writing {
+        s.write_changes(.Some(mark))
+        return true
+    }
+    if !s.slices.is_empty() || s.writers > 0 { return false }
+    s.is_writing = false
+    s.is_turning = false
+    s.gap.close()
+    let base = Note { phase: .Fill, mark, way: s.way, first: s.gap.first }
+    Stock.write([.Note(encode_note(base))])?
+    s.build = Build.new(mark, base)
+    s.fill.start_again(mark)
+    s.moved = now
+    true
+}
+
 priv fn Sync.go_to(mut s: Sync, phase: Phase, now: u64) needs { Stock } fails { Trouble } {
-    Stock.write([.Note(encode_note(phase, START))])?
+    Stock.write([.Note(encode_note(Note { phase, mark: START, way: s.way, first: s.gap.first }))])?
     s.phase = phase
     s.moved = now
 }
 
 /// Work that another task can do beside the sync: `run` does it, and what comes of it goes to `Sync.take_done`.
-pub enum Job { Put(Run), Peek(Peek), Read(Glance) }
+pub enum Job { Put(Run), Peek(Peek), Read(Glance), Write(Slice) }
 
-pub enum Done { IsIn, Peeked(Peeked), Seen(Seen), Trouble(str), Wrong(str) }
+pub enum Done { IsIn, Peeked(Peeked), Seen(Seen), IsWritten, Trouble(str), Wrong(str) }
 
 pub fn Job.run(move j: Job) -> Done needs { Stock } {
     try {
@@ -177,13 +263,21 @@ pub fn Job.run(move j: Job) -> Done needs { Stock } {
             }
             .Peek(it) => Done.Peeked(Peek.look(move it)?)
             .Read(it) => Done.Seen(it.read()?)
+            .Write(it) => {
+                it.write()?
+                Done.IsWritten
+            }
         }
     } catch { Trouble { why } => Done.Trouble(why), Wrong { why } => Done.Wrong(why) }
 }
 
 /// The next job, if there is one now. Of the runs for the disk only one is given out at a time, since they have to go there in order.
 pub fn Sync.next_job(mut s: Sync) -> Option<Job> {
-    if s.phase == .Heal && s.heal.out < s.helpers && s.heal.next_peek(s.helpers) is .Some(it) { return .Some(.Peek(move it)) }
+    if s.is_writing && s.writers < s.helpers && s.slices.try_pop() is .Some(it) {
+        s.writers += 1
+        return .Some(.Write(move it))
+    }
+    if s.phase == .Heal && s.way == .Nodes && s.heal.out < s.helpers && s.heal.next_peek(s.helpers) is .Some(it) { return .Some(.Peek(move it)) }
     if s.phase == .Look && s.look.out < s.helpers && s.look.next() is .Some(it) { return .Some(.Read(move it)) }
     if s.is_run_out || s.build.ready.is_empty() { return .None }
     s.is_run_out = true
@@ -195,6 +289,7 @@ pub fn Sync.take_done(mut s: Sync, move it: Done, now: u64) needs { Stock } fail
     match move it {
         .IsIn => s.is_run_out = false
         .Peeked(it) => s.heal.take_peeked(move it)?
+        .IsWritten => s.writers -= 1
         .Seen(seen) => if s.look.take(move seen)? { s.phase = .Over }
         .Trouble(why) => fail Trouble { why }
         .Wrong(why) => fail Wrong { why }
@@ -249,17 +344,22 @@ pub fn Sync.ask(mut s: Sync, now: u64) -> Vec<Order> {
     let out: Vec<Order> = []
     let .Some(target) = s.target else { return out }
     if s.phase != .Fill && s.phase != .Heal { return out }
-    while s.crew.choose(now) is .Some((conn, size, ahead)) {
+    let useless: Vec<u64> = []
+    while s.crew.choose(now, useless) is .Some((conn, size, ahead)) {
         let found: Option<(Asked, net.Question)> = .None
         let twin: u64 = 0
-        if s.phase == .Fill {
+        if s.way == .Lists && s.gap.next(conn, size, now) is .Some((blocks, question)) {
+            found = .Some((Asked.Lists(move blocks), move question))
+        } else if s.is_turning {
+            // Nothing that comes now would be of use.
+        } else if s.phase == .Fill {
             if move s.fill.next(target.root, size, s.coming()) is .Some((part, question)) {
                 found = .Some((Asked.Fill(move part), move question))
             } else {
                 found = s.ask_again(conn, now)
                 if found is .Some(_) { twin = s.tickets[s.tickets.find_index({ it => it.twin == s.last_id + 1 }) ?? 0].id }
             }
-        } else {
+        } else if s.way == .Nodes {
             // Most nodes have more than half of that.
             let wants = s.heal.next(std.num.clamp(size / 256, 1, NODES_AT_ONCE))
             if !wants.is_empty() {
@@ -269,11 +369,14 @@ pub fn Sync.ask(mut s: Sync, now: u64) -> Vec<Order> {
         }
         let .Some((asked, question)) = move found else {
             s.crew.free(conn)
-            break
+            // Somebody else may have the lists that are still missing.
+            if !s.gap.has_open() { break }
+            useless.push(conn)
+            continue
         }
         s.last_id += 1
         // There is one copy, and no copy of a copy.
-        let again: Option<net.Question> = if s.phase == .Fill && twin == 0 { .Some(question.clone()) } else { .None }
+        let again: Option<net.Question> = if asked is .Fill(_) && twin == 0 { .Some(question.clone()) } else { .None }
         s.tickets.push(Ticket { id: s.last_id, conn, asked: move asked, round: s.round, since: now, ahead, size, again: move again, twin, is_spent: false })
         out.push(Order { conn, id: s.last_id, question: move question })
     }
@@ -303,6 +406,7 @@ priv fn Sync.give_back(mut s: Sync, move t: Ticket) {
         .Fill(part) => if !is_old || part is .Codes(_) { s.fill.give_back(move part) }
         // With another state, the healing has begun again, and knows nothing of this any more.
         .Heal(wants) => if !is_old { for it in wants { s.heal.give_back(it) } }
+        .Lists(blocks) => s.gap.give_back(blocks)
     }
 }
 
@@ -345,7 +449,15 @@ pub fn Sync.take(mut s: Sync, id: u64, move reply: net.Reply, now: u64) needs { 
             let (count, sum) = size_of_parts(nodes)
             (sum, count < nodes.len() / 4, count > 0)
         },
+        .OldAccesses(lists) => {
+            let (count, sum) = size_of_parts(lists)
+            (sum, false, count > 0)
+        },
         _ => (0, false, false),
+    }
+    if !has_any && t.asked is .Lists(blocks) {
+        // That says nothing about the state.
+        return s.gap.lack(conn, blocks, now)
     }
     if !has_any {
         // Somebody whose answer was torn can have the state all the same.
@@ -359,6 +471,7 @@ pub fn Sync.take(mut s: Sync, id: u64, move reply: net.Reply, now: u64) needs { 
     let gives_back = !t.is_spent && !is_old
     let Ticket { asked, .. } = move t
     match (move asked, move reply) {
+        (.Lists(blocks), .OldAccesses(lists)) => s.gap.take(conn, blocks, move lists, now)
         (.Fill(.Codes(hashes)), .Codes(codes)) => s.fill.take_codes(hashes, codes, gives_back)?
         (.Fill(.Accounts { unit, from }), .Accounts { leaves, has_more, .. }) => {
             if !is_old { s.fill.take_accounts(unit, from, move leaves, has_more)? }

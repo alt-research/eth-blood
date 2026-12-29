@@ -14,7 +14,8 @@ code of its own. With `amsterdam` as one more word for `genesis`, it comes to th
 is how often the program is killed on its way, and with commas between several numbers so many programs sync at the same time.
 
 With SCALE=N in the environment, the state is N times smaller, for `make` and all that comes after it. With LINE=N the clients reach the
-others over one line that brings only N KB in a second, all together.
+others over one line that brings only N KB in a second, all together. SYNC=snap/1 or SYNC=snap/2 chooses how ethblood puts the state right:
+node by node, or with the lists of accesses of the blocks. Without it, it does the second on a chain with Amsterdam.
 
 After the sync the client has to say VALID to the newest blocks, which it can only if it runs them on the right state. Then it is stopped,
 and `ethblood --examine on` reads all of the state again and makes the tries anew.
@@ -26,6 +27,7 @@ import http.client
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +43,7 @@ SCALE = int(os.environ.get("SCALE") or 1)
 ACCOUNTS, WITHDRAWN = 1_000_000 // SCALE, 10_000
 LARGE, SLOTS, SMALL = 3, 150_000 // SCALE, 20_000 // SCALE
 GAS = 1_000_000_000
+SYNC = os.environ.get("SYNC") or "snap"
 # Prague's blocks: for the accounts, for the contracts with many slots, for the small ones, and a few more
 EARLY = ACCOUNTS // WITHDRAWN + LARGE * 4 + 6 + 10
 LATE = 120
@@ -341,6 +344,10 @@ def run(folder, program, source, kills, pace, client=None):
             check("%s: whole after %s seconds and %d blocks" % (what, took, it.blocks), it.done is not None, (it.statuses[-5:], tail(it.node)))
             check("%s: never said that a block is invalid" % what, all_are(it.statuses, ("SYNCING", "ACCEPTED", "VALID")), it.statuses)
             if it.done:
+                log = open(it.node.folder + "/log.txt").read()
+                lists = [int(it) for it in re.findall(r"the changes of (\d+) blocks put in", log)]
+                if SYNC == "snap/2" and blocks > 150:
+                    check("%s: the changes of %d blocks put in" % (what, max(lists, default=0)), sum(lists) > 0, tail(it.node))
                 compare(it, geth)
                 it.node.process.terminate()
                 it.node.process.wait()
@@ -364,7 +371,7 @@ class Learner:
     def __init__(self, program, folder, kills, names, finalized):
         os.mkdir(folder)
         self.finalized, self.named = finalized, []
-        self.node = Node(program, folder, "--peers", ",".join(names), "--sync", "snap")
+        self.node = Node(program, folder, "--peers", ",".join(names), "--sync", SYNC)
         self.kills, self.killed, self.statuses, self.done, self.blocks = kills, 0, [], None, 0
         self.dice = random.Random(folder)
         self.next_kill = self.later()
@@ -416,7 +423,7 @@ def compare(it, geth):
     if it.finalized:
         # Only its header is here, but that is enough to accept it.
         answer = node.public.full("eth_getBlockByNumber", "finalized", False)
-        check("it knows of the finalized block far back, and doesn't have it", it.finalized in str(answer.get("error")), answer)
+        check("it knows of the finalized block far back, and doesn't have it", answer.get("error", {}).get("code") == 4444, answer)
     else:
         finalized = node.public("eth_getBlockByNumber", "finalized", False)
         right = finalized["hash"] == geth.public("eth_getBlockByNumber", finalized["number"], False)["hash"]

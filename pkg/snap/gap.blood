@@ -1,0 +1,161 @@
+/// The blocks between the oldest state that something here is from and the wanted one. Their lists of accesses are fetched as soon as the
+/// blocks are known, from whoever has them, and are put together in the order of the blocks.
+namespace snap
+
+/// A block, and so the state after it
+@derive(Copy, Eq, Show)
+pub struct Point { pub number: u64, pub hash: uint.U256 }
+
+/// The versions of the protocols that a node speaks. Lists of accesses came with `snap/2` and with `eth/71`.
+@derive(Copy, Eq, Show)
+pub struct Skill { pub eth: u64, pub snap: u64 }
+
+/// A block whose list isn't put in yet
+priv struct Step { facts: net.Facts, is_asked: bool, list: Option<Vec<u8>> }
+
+/// The node on this connection lacks the lists up to this block. It isn't asked for them again before that time.
+@derive(Copy)
+priv struct Lack { conn: u64, number: u64, until: u64 }
+
+struct Gap {
+    /// Whatever is here is from the state after this block or after a later one.
+    first: Option<Point>
+    /// The last block whose changes are in `diff`, or the first one of all
+    at: Option<Point>
+    /// The last block whose list is wanted
+    last: Option<Point>
+    /// Without gaps, and up to the last one
+    steps: Vec<Step>
+    /// How many bytes of lists wait for those before them
+    waiting: u64
+    diff: Diff
+    /// How many lists have been put in
+    count: u64
+    lacks: Vec<Lack>
+    skills: Vec<(u64, Skill)>
+}
+
+/// The hash of an empty list of accesses. Nobody has to be asked for one.
+priv const NO_ACCESSES: [u8; 32] = std.crypto.keccak256([0xc0])
+/// How many lists one question asks for, and about how much gas makes a byte of them
+priv const LISTS_AT_ONCE: u64 = 64
+priv const GAS_FOR_BYTE: u64 = 400
+/// How many bytes of lists may wait for one before them
+priv const MOST_LISTS: u64 = 0x200_0000
+/// How long a node isn't asked again for lists that it lacks, in milliseconds
+priv const LACK_TIME: u64 = 60_000
+
+fn Gap.new(first: Option<Point>) -> Gap {
+    Gap { first, at: first, last: first, steps: [], waiting: 0, diff: Diff.new(), count: 0, lacks: [], skills: [] }
+}
+
+fn Gap.join(mut g: Gap, conn: u64, can: Skill) {
+    g.leave(conn)
+    g.skills.push((conn, can))
+}
+
+fn Gap.leave(mut g: Gap, conn: u64) {
+    g.skills.retain { it => it.0 != conn }
+    g.lacks.retain { it => it.conn != conn }
+}
+
+/// Another state is wanted. `blocks` are those after the last one up to that.
+fn Gap.aim(mut g: Gap, to: Point, blocks: Vec<net.Facts>) {
+    if g.first is .None {
+        g.first = .Some(to)
+        g.at = g.first
+    }
+    g.last = .Some(to)
+    for facts in blocks {
+        let list: Option<Vec<u8>> = if facts.accesses == .Some(NO_ACCESSES) { .Some([0xc0]) } else { .None }
+        g.steps.push(Step { facts, is_asked: false, list: move list })
+    }
+}
+
+/// Whether the changes of all blocks up to the last one are put together
+fn Gap.is_whole(g: Gap) -> bool { g.steps.is_empty() }
+
+/// Whether some lists are missing that nobody is asked for
+fn Gap.has_open(g: Gap) -> bool { g.steps.any({ it => !it.is_asked && it.list is .None }) }
+
+/// Blocks whose lists this node can be asked for, for an answer of about so many bytes, and the question
+fn Gap.next(mut g: Gap, conn: u64, size: u64, now: u64) -> Option<(Vec<net.Facts>, net.Question)> {
+    if g.steps.is_empty() { return .None }
+    let k = g.skills.find_index({ it => it.0 == conn }) ?? return .None
+    let can = g.skills[k].1
+    if can.snap < 2 && can.eth < 71 { return .None }
+    let lacks: u64 = 0
+    for it in g.lacks { if it.conn == conn && it.until > now { lacks = it.number } }
+    let blocks: Vec<net.Facts> = []
+    let sum: u64 = 0
+    for i in 0..g.steps.len() {
+        if blocks.len() == LISTS_AT_ONCE || sum >= size || i > 0 && g.waiting + sum >= MOST_LISTS { break }
+        if g.steps[i].is_asked || g.steps[i].list is .Some(_) || g.steps[i].facts.number <= lacks { continue }
+        let facts = g.steps[i].facts
+        sum += facts.gas / GAS_FOR_BYTE + 200
+        blocks.push(facts)
+        g.steps[i].is_asked = true
+    }
+    if blocks.is_empty() { return .None }
+    let question: net.Question = if can.snap >= 2 { .Lists { blocks: blocks.clone(), size } } else { .OldAccesses(blocks.clone()) }
+    .Some((move blocks, move question))
+}
+
+priv fn Gap.find(g: Gap, facts: net.Facts) -> Option<u64> {
+    if g.steps.is_empty() || facts.number < g.steps[0].facts.number { return .None }
+    let i = facts.number - g.steps[0].facts.number
+    if i < g.steps.len() && g.steps[i].facts.hash == facts.hash { .Some(i) } else { .None }
+}
+
+/// Nobody has answered for these blocks.
+fn Gap.give_back(mut g: Gap, blocks: Vec<net.Facts>) { for it in blocks { if g.find(it) is .Some(i) { g.steps[i].is_asked = false } } }
+
+/// The node has none of these lists.
+fn Gap.lack(mut g: Gap, conn: u64, blocks: Vec<net.Facts>, now: u64) {
+    g.give_back(blocks)
+    if !blocks.is_empty() { g.note_lack(conn, blocks[blocks.len() - 1].number, now) }
+}
+
+priv fn Gap.note_lack(mut g: Gap, conn: u64, number: u64, now: u64) {
+    g.lacks.retain { it => it.conn != conn }
+    g.lacks.push(Lack { conn, number, until: now + LACK_TIME })
+}
+
+/// Takes the lists of these blocks, which `net` has checked against the headers. Those at the end can be left out.
+fn Gap.take(mut g: Gap, conn: u64, blocks: Vec<net.Facts>, move lists: Vec<Option<Vec<u8>>>, now: u64) {
+    g.give_back(blocks)
+    let k: u64 = 0
+    let lacks: Option<u64> = .None
+    for it in move lists {
+        if k == blocks.len() { break }
+        let facts = blocks[k]
+        k += 1
+        let .Some(bytes) = move it else {
+            lacks = .Some(facts.number)
+            continue
+        }
+        let i = g.find(facts) ?? continue
+        if g.steps[i].list is .Some(_) { continue }
+        g.waiting += bytes.len()
+        g.steps[i].list = .Some(move bytes)
+    }
+    if lacks is .Some(number) { g.note_lack(conn, number, now) }
+}
+
+/// Puts in the next list, if it is here.
+fn Gap.put_in(mut g: Gap) -> bool needs { Stock } fails { Trouble } {
+    if g.steps.is_empty() || g.steps[0].list is .None { return false }
+    let step = g.steps.remove(0) ?? return false
+    let list = step.list ?? return false
+    if step.facts.accesses != .Some(NO_ACCESSES) { g.waiting -= list.len() }
+    g.diff.add(list)?
+    g.at = .Some(Point { number: step.facts.number, hash: word(step.facts.hash, 0) })
+    g.count += 1
+    true
+}
+
+/// All changes that were put together are in the stock.
+fn Gap.close(mut g: Gap) {
+    g.first = g.at
+    g.diff = Diff.new()
+}

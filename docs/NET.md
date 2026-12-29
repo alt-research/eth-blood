@@ -45,7 +45,7 @@ provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, secp256k1.Native, curv
 - **RLPx** with the handshake of EIP-8, and with version 5 of the basic protocol, so with Snappy. An older handshake without EIP-8 is refused.
 - **`eth/69` to `eth/72`**, the highest that both know. Status, headers, bodies, receipts (from 70 on also in parts), announced and asked transactions with their blobs, and the range of blocks. From 69 on, blocks aren't announced any more. `eth/71` has the lists of accesses of Amsterdam's blocks (EIP-7928, EIP-8159), both ways, and an empty string for one that isn't here. With `eth/72`, [blobs go around in cells](#blobs-in-cells-eth72).
 - **`snap/1`**, all four questions, both ways. Each answer is checked against the root of the state with its proofs.
-- **`snap/2`** (EIP-8189), which has the lists of accesses of blocks in the place of the nodes of tries. Each list is checked against the hash in its block's header. Two nodes speak only the newest version that both have. So a client that still needs a state offers only the first version, since it heals the state node by node.
+- **`snap/2`** (EIP-8189), which has the lists of accesses of blocks in the place of the nodes of tries. Each list is checked against the hash in its block's header. Two nodes speak only the newest version that both have. So a client that needs the nodes of tries for its own state offers only the first version.
 - **Discovery v4** with node records (EIP-778, EIP-868). The records have the fork identifier (EIP-2124), so that nobody calls a node of another chain.
 - **Discovery v5.1**, at the same port and with the same record.
 
@@ -143,7 +143,7 @@ The changes of each block are on the disk, so the client could go back 127 block
 
 ### A state from others
 
-`pkg/snap` gets the state after one block by `snap/1`, so that a client can begin in the middle of a chain. This client knows no fork before Osaka, so it is the only way into an older network.
+`pkg/snap` gets the state after one block by `snap/1` or `snap/2`, so that a client can begin in the middle of a chain. This client knows no fork before Osaka, so it is the only way into an older network.
 
 **Whom it believes.** Only the consensus client. The head that it names is a hash. The headers from there down are linked by their hashes, and the block 64 before the head, the pivot, has the root of the wanted state. Each range is proved by that root, each code by its hash, each node of a trie by the one above it. Then the client fetches the blocks after the pivot and runs them, and says `VALID` only to what it has run. Until then it says `SYNCING`.
 
@@ -151,10 +151,10 @@ The changes of each block are on the disk, so the client could go back 127 block
 
 1. *Clear.* What an earlier attempt or the first block left behind goes away.
 2. *Fill.* The accounts come in many ranges side by side, and with them their slots and codes. An account whose slots don't fit one answer gets ranges of its own. What has come waits until everything before it is here, at most 128 MiB in 512 ranges. Then it passes in one strict order: all slots of an account, the account, the slots of the next one. On the way the nodes of all tries are made from the leaves. When a table has 64 MiB, the run is full, and another task writes it to the disk as whole files, sorted, up to one for each of the four tables. The database only has to take them in: no log, no merging.
-3. *Heal.* While the client was filling, the chain went on, and the parts come from different states. So it walks down from the root of the newest one, asks for each node that is another than its own, and puts that and what belongs to it right. Other tasks look at what is on the disk, many places at the same time. The old node says what has to go, so only a few ranges have to be read.
+3. *Heal.* While the client was filling, the chain went on, and the parts come from different states. With `snap/2`, [the lists of accesses](#with-lists-of-accesses-snap2) say what has changed. With `snap/1`, the client walks down from the root of the newest one, asks for each node that is another than its own, and puts that and what belongs to it right. Other tasks look at what is on the disk, many places at the same time. The old node says what has to go, so only a few ranges have to be read.
 4. *Look.* It reads all of the state once more, makes all tries anew from the leaves, and compares every node, every root and every code. The state counts only after that, and one batch makes the pivot the head. The keys are cut into 256 parts by their first byte, and all but one of the machine's threads read one part each.
 
-**The rule at all times**: if a node of a trie is in the database, all below its place is there and fits it. A node goes away before anything below it changes, and comes only when all below it is right. So healing can stop at every node that it has, and a kill between any two batches does no harm. One mark, an account and a slot, says how far the fill has come. It is written after the files of a run, and a new start clears everything behind the mark and goes on from there. So a kill costs at most what waited in memory and two runs.
+**The rule at all times**, with `snap/1`: if a node of a trie is in the database, all below its place is there and fits it. A node goes away before anything below it changes, and comes only when all below it is right. So healing can stop at every node that it has, and a kill between any two batches does no harm. One mark, an account and a slot, says how far the fill has come. It is written after the files of a run, and a new start clears everything behind the mark and goes on from there. So a kill costs at most what waited in memory and two runs.
 
 Where a run begins, some nodes have leaves in the run before. They go into the batch with the mark and not into the files, since their keys lie among those of the older files. A node above the mark at a new start isn't written at all, as nobody knows the hashes of what came before. Healing fetches these few.
 
@@ -172,7 +172,21 @@ There is one exception. A list of slots without a proof says that it is whole. G
 
 **Afterwards** the pivot is the oldest block here. Of the 256 blocks before it the headers are here, which the opcode `BLOCKHASH` needs, and more if the finalized block is older than those. Everything else before the pivot comes [after that](#blocks-from-before-that-state). Nobody can go back behind the pivot, and a choice of an older block as head changes nothing, as the Engine API allows.
 
-**`snap/2`** (EIP-8189), which comes with Amsterdam, gives the access lists of blocks instead of nodes of tries. Then healing would change: these lists bring the leaves to one state, and the nodes on the changed ways are made again from what is below them. The other phases stay.
+#### With lists of accesses: `snap/2`
+
+From Amsterdam on, each block has a list of everything that it reads and changes (EIP-7928), and `snap/2` (EIP-8189) gives these lists instead of nodes of tries. They are small, they come in one step instead of level by level, and nobody has to look for what is different. *Clear* and *fill* stay as they are.
+
+**The changes.** A list says what each value is after its block, not by how much it changed. So the client takes all blocks after the first state that anything here is from, up to the wanted one, and keeps the last value of each account and slot. That is right for every leaf, whichever of these states it came from: what a block has changed gets its last value, and what no block has changed was the same in all of them. It would be wrong if an account could lose all of its slots at once, since no list would name them. That can't happen any more since EIP-6780. Codes are in the lists too.
+
+**The order.** The lists are fetched as soon as their blocks are known, before anything else, 64 at once at most, from whoever has them: by `snap/2`, or by `eth/71` from a node that speaks only `snap/1`. Each is checked against the hash in the header. They are put together in the order of their blocks, and at most 32 MB of them wait for one that is missing. A node that lacks one isn't asked for that block and older ones for a minute. An empty list isn't asked for at all, since its hash says enough.
+
+**Healing.** When the fill is over and all changes are together, they go into the leaves, 256 parts side by side. The nodes above don't fit then, and neither do the roots of the slots in the accounts. *Look* reads everything and makes all tries anew in any case. So here it also writes what is another, missing or too much, and the root of the slots into each account. It only has to put the nodes of a trie, which are ready from below, into the order of the table. The root of all has to be the wanted one, or else the state is wrong and doesn't count.
+
+**Too many changes.** If they take more than 256 MiB in memory while the fill goes on, the client stops filling, puts them in as far as the mark, and goes on from there with a newer first state. So memory has a bound, however long it takes.
+
+**After a stop**, the note with the mark also has the number and the hash of the first block. The client gets the headers from the new head down to that one, and then all lists since. If that block isn't in the chain any more, or if it is more than 16,384 blocks back (2.3 days), no list can help, and the sync begins again.
+
+**When.** The first wanted state has to be one after which all blocks have lists. So a new sync uses lists if Amsterdam began more than 1,152 seconds ago, and nodes of tries before that. A sync that is under way goes on as it began. `--sync snap/1` and `--sync snap/2` choose one of them. A client with `snap/2` also offers `snap/1`, since ranges and codes are the same in both. If nobody has the lists, neither by `snap/2` nor by `eth/71`, it waits and says that nobody gives anything.
 
 #### How fast a large state comes
 
@@ -313,8 +327,7 @@ The node says of an answer only what it has checked, and the types of `Reply` ha
 
 ## What the client still needs
 
-1. **`snap/2`** (EIP-8189), which heals a state with lists of accesses instead of nodes of tries. Geth has both versions by now.
-2. **Parts of blobs** in the pool, so that `eth/72` saves what it is made for.
+**Parts of blobs** in the pool, so that `eth/72` saves what it is made for.
 
 ## Tests
 
@@ -358,9 +371,20 @@ Afterwards the client has to call the newest ten blocks valid, give the same ans
 
 These are clients that ran beside each other on a machine with other work, so the times only show the order of magnitude. A kill is a SIGKILL at a random moment, up to 22 seconds after the last start, and a new start at once. All 18 came to the right state, and none ever called a block invalid. The whole state was then read again in 92 to 134 seconds each, and in the last five runs in 26 to 30.
 
+With [lists of accesses](#with-lists-of-accesses-snap2), on the same chain after it has come to Amsterdam (`genesis amsterdam`), with a new block every 0.3 to 0.5 seconds:
+
+| State from | Way | Kills | Whole after | Blocks meanwhile | Lists put in, nodes made anew |
+|---|---|---|---|---|---|
+| Geth | `snap/2` | 0 | 40 s | 80 | 49, 11,449 |
+| Geth | `snap/1` | 0 | 50 s | 98 | None, 12,354 nodes healed |
+| eth-rattle | `snap/2` | 0, 0 | 72, 77 s | 145, 154 | 98 each, 8,765 and 11,804 |
+| Both | `snap/2` | 3, 6 | 41, 54 s | 95, 133 | None after the last kill, and 49, 10,363 |
+
+All six had the right state. The first two ran while about 20 of the machine's 32 threads were busy, and the others while about 150 tasks wanted one, so their times can't be compared.
+
 When the fill was new, this found the lists of slots that Geth cuts short: with Geth as the only node, three of three runs stood still. In two of them it is known that this client had taken such a list for a lie. Nobody looked for the reason in the first.
 
-In memory, `pkg/snap` has the same with small states and hostile nodes: ranges that end too early, have a gap or a forged value, are for another root, or are empty although there is something, wrong codes and nodes, and nodes that are slow, silent, give crumbs or go away. Kills come at random moments in all phases. For the last look, single faults of ten kinds are put into a finished state, and it finds each. Deliberate faults in the code itself show whether the tests see them.
+In memory, `pkg/snap` has the same with small states and hostile nodes, for both ways: ranges that end too early, have a gap or a forged value, are for another root, or are empty although there is something, wrong codes and nodes, and nodes that are slow, silent, give crumbs or go away. Kills come at random moments in all phases. For the last look, single faults of ten kinds are put into a finished state, and it finds each. The one that also mends gets up to 200 wrong, missing and extra nodes and wrong roots, and all are right afterwards. Deliberate faults in the code itself show whether the tests see them.
 
 ### The blocks from before that state
 
@@ -474,7 +498,7 @@ What came of it:
 
 ### go-ethereum's own tests
 
-`tools/devp2p.sh` runs go-ethereum's test program for devp2p against a client, in containers without a network, on a chain of 600 blocks that begins with Osaka. This client ran them on 29 December 2026, and eth-rattle 0.3.0 and Geth 1.17.12 a day before. Those of discovery ran while the client spoke v4 and v5 at one port.
+`tools/devp2p.sh` runs go-ethereum's test program for devp2p against a client, in containers without a network, on a chain of 600 blocks that begins with Osaka. This client ran them on 29 December 2026, and eth-rattle 0.3.0 and Geth 1.17.12 a day before. Those of discovery ran while the client spoke v4 and v5 at one port. Those of `eth`, `snap/1` and `snap/2` ran once more with this client and Geth on a chain that begins with Amsterdam, with the same results. Only there do the blocks have lists of accesses, which `snap/2` and one test of `eth` ask for.
 
 | Tests | This client | eth-rattle 0.3.0 | Geth 1.17.12 |
 |---|---|---|---|
@@ -482,6 +506,7 @@ What came of it:
 | Discovery v5 (10) | 10 passed | Not possible | 10 passed |
 | `eth` (26) | 25 passed, 1 failed, and that one passes alone | 23 passed, 3 skipped | 26 passed |
 | `snap/1` (5) | 3 passed, 2 not possible | 3 passed, 2 not possible | 3 passed, 2 not possible |
+| `snap/2` (3) | 3 passed | Not run | 3 passed |
 
 The one of `eth` is `BlobTxWithInvalidCells`. It wants a node to end the connection with whoever gives wrong cells. Alone it passes. After `GetCells`, the pool has a transaction of the same account with the same number and the same fees, so this client refuses the new one before it looks at its blobs, since that is the most work of all checks. So it has nothing against the node. Geth checks the cells first.
 
@@ -512,4 +537,4 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 
 The [specifications of devp2p](https://github.com/ethereum/devp2p), the EIPs named above, go-ethereum, and eth-rattle's own network code. No code was copied, except for the binding of libsecp256k1 and discovery v5, which are from our consensus client.
 
-For the sync by snapshots: go-ethereum has the pivot 64 blocks behind the head, many ranges side by side, pieces for large contracts, nodes that are made from the leaves as they pass (its stack tries), healing from the root down, and questions that fit how fast a node answers. Reth collects rows and gives them to its database sorted. Nethermind showed how to keep several nodes busy, what to do with those that have nothing, and that old blocks can wait until the state is here. One strict order for all that comes, with one mark, that a node is there only if all below it is right, and the last look at everything are from this client's own design.
+For the sync by snapshots: go-ethereum has the pivot 64 blocks behind the head, many ranges side by side, pieces for large contracts, nodes that are made from the leaves as they pass (its stack tries), healing from the root down, and questions that fit how fast a node answers. Reth collects rows and gives them to its database sorted. Nethermind showed how to keep several nodes busy, what to do with those that have nothing, and that old blocks can wait until the state is here. For `snap/2`, go-ethereum also puts lists into the leaves only and makes the tries in the end. Putting the lists together first, so that the order in which ranges come doesn't matter, is from here. One strict order for all that comes, with one mark, that a node is there only if all below it is right, and the last look at everything are from this client's own design.

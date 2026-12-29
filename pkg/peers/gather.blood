@@ -19,6 +19,9 @@ priv const WAIT_TIME: i64 = 20
 priv const STILL_TIME: u64 = 60_000
 /// If nobody has a header or a block, it is asked for again after this time.
 priv const ASK_AGAIN: u64 = 1000
+/// How long after the start of Amsterdam, in seconds, a new sync uses lists of accesses. By then the first state that all of them lead on from
+/// is as far back as it has to be, also if some blocks are missing.
+priv const LISTS_AFTER: u64 = snap.BEHIND * 18
 /// The numbers of the questions that aren't about the state. Those of the others are small.
 priv const HEADERS_ID: u64 = std.u64.MAX
 priv const BODY_ID: u64 = std.u64.MAX - 1
@@ -30,7 +33,7 @@ priv const OLDER_AT_ONCE: u64 = 512
 priv const MOST_MISSES: u64 = 10
 
 /// The way down from the head that the consensus client named, and whoever can be asked for it
-priv struct Road {
+struct Road {
     trail: snap.Trail
     others: Vec<u64>
     turn: u64
@@ -40,7 +43,7 @@ priv struct Road {
     finalized: [u8; 32]
 }
 
-priv struct Gather {
+struct Gather {
     s: snap.Sync
     road: Road
     next_body: Option<u64>
@@ -51,6 +54,15 @@ priv struct Gather {
     said: u64
 }
 
+fn Gather.new(move s: snap.Sync, now: u64) -> Gather {
+    let trail = snap.Trail.new()
+    if s.since() is .Some(it) { trail.reach(it.number) }
+    Gather {
+        s: move s, road: Road { trail: move trail, others: [], turn: 0, next: .Some(0), finalized: [0; 32] },
+        next_body: .Some(0), ancestors: [], block: .None, older: Older { }, said: now,
+    }
+}
+
 /// Headers before those of `ancestors` down to the finalized block, the last one first
 struct Older {
     headers: Vec<Vec<u8>> = []
@@ -59,6 +71,9 @@ struct Older {
     next: Option<u64> = .Some(0)
     misses: u64 = 0
 }
+
+/// How a sync that begins at this time puts a state right: with lists of accesses if all of its blocks have them
+pub fn way_at(n: rpc.Network, time: u64) -> snap.Way { if n.amsterdam != rpc.NEVER && time >= n.amsterdam.saturating_add(LISTS_AFTER) { .Lists } else { .Nodes } }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
@@ -77,7 +92,7 @@ priv fn Office.begin_mail(o: Office) {
     o.at_desk { d =>
         d.mail = Mail.new()
         d.mail.is_on = true
-        for it in d.connections { d.mail.letters.push(.Came { conn: it.0, has_states: it.1 }) }
+        for it in d.connections { d.mail.letters.push(.Came { conn: it.0, can: it.1 }) }
     }
 }
 
@@ -152,18 +167,22 @@ pub fn Office.gather(o: Office)
 {
     try {
         let osaka = rpc.Chain.network().osaka
+        let way = o.at_desk { d => d.way }
         // A state that turns out wrong at the end is a fault of this client or of its disk. It gets one more chance.
-        for _ in 0..2 {
-            let g = Gather {
-                s: snap.Sync.open(secret_bytes()?)?, road: Road { trail: snap.Trail.new(), others: [], turn: 0, next: .Some(0), finalized: [0; 32] },
-                next_body: .Some(0), ancestors: [], block: .None, older: Older { }, said: now_ms(),
-            }
-            std.sys.Stdio.eprintln("fetching the state from other nodes: ${says(g.s.numbers())}")
+        let count: u64 = 0
+        while count < 2 {
+            let g = Gather.new(snap.Sync.open(secret_bytes()?, way)?, now_ms())
+            std.sys.Stdio.eprintln("fetching the state from other nodes: ${says(g.s)}")
             o.begin_mail()
             match o.gather_and_write(mut g, osaka) {
                 .Fine => return
                 .Wrong(why) => {
                     std.sys.Stdio.eprintln("the fetched state is wrong, so all of it goes: $why")
+                    snap.start_over()?
+                    count += 1
+                }
+                .Useless(why) => {
+                    std.sys.Stdio.eprintln("the fetched state can't be brought up to date, so all of it goes: $why")
                     snap.start_over()?
                 }
                 .Failed(why) => fail NoStart { why }
@@ -176,7 +195,10 @@ pub fn Office.gather(o: Office)
     }
 }
 
-priv enum End { Fine, Wrong(str), Failed(str) }
+priv enum End { Fine, Wrong(str), Useless(str), Failed(str) }
+
+/// There is no way from the state that parts of are here to a newer one.
+struct NoWay { why: str }
 
 /// The same with other tasks that write what is ready to the disk, and in the end read all of it once more
 priv fn Office.gather_and_write(o: Office, mut g: Gather, osaka: u64) -> End
@@ -197,7 +219,7 @@ priv fn Office.gather_and_write(o: Office, mut g: Gather, osaka: u64) -> End
         end = try {
             o.gather_with(mut g, osaka, jobs, done)?
             End.Fine
-        } catch { snap.Wrong { why } => End.Wrong(why), snap.Trouble { why } => End.Failed(why), rpc.Unavailable { why } => End.Failed(why) }
+        } catch { snap.Wrong { why } => End.Wrong(why), NoWay { why } => End.Useless(why), snap.Trouble { why } => End.Failed(why), rpc.Unavailable { why } => End.Failed(why) }
         jobs.close()
         for one in move helpers { std.tasks.Task.join_ok(move one) }
     }
@@ -207,14 +229,14 @@ priv fn Office.gather_and_write(o: Office, mut g: Gather, osaka: u64) -> End
 }
 
 priv fn Office.gather_with(o: Office, mut g: Gather, osaka: u64, jobs: std.sync.Channel<snap.Job>, done: std.sync.Channel<snap.Done>)
-    needs { snap.Stock, Ground, std.sys.Clock, std.sys.Stdio } fails { rpc.Unavailable, snap.Trouble, snap.Wrong }
+    needs { snap.Stock, Ground, std.sys.Clock, std.sys.Stdio } fails { rpc.Unavailable, snap.Trouble, snap.Wrong, NoWay }
 {
     while !std.tasks.scope_cancelled() {
         let now = now_ms()
         let letters = o.read_mail(mut g.road)
         let is_idle = letters.is_empty()
         for it in move letters { g.read(move it, now)? }
-        g.choose_target(osaka)
+        g.choose_target(osaka)?
         let orders = g.s.ask(now)
         g.road.ask(mut orders, now)
         g.ask_for_block(mut orders, now)
@@ -230,7 +252,7 @@ priv fn Office.gather_with(o: Office, mut g: Gather, osaka: u64, jobs: std.sync.
             for it in g.ancestors { headers.push(it.clone()) }
             Ground.finish(rpc.Place { hash: target.hash, number: target.number }, target.root, headers, block)?
             o.settle_down(block)
-            std.sys.Stdio.eprintln("the state after block ${target.number} is whole: ${says(g.s.numbers())}")
+            std.sys.Stdio.eprintln("the state after block ${target.number} is whole: ${says(g.s)}")
             return
         }
         if is_idle && !has_more { o.wait_for_mail() }
@@ -274,9 +296,9 @@ priv fn Road.ask(mut r: Road, mut orders: Vec<snap.Order>, now: u64) {
 
 priv fn Gather.read(mut g: Gather, move it: Letter, now: u64) needs { snap.Stock } fails { snap.Trouble } {
     match move it {
-        .Came { conn, has_states } => {
+        .Came { conn, can } => {
             g.road.others.push(conn)
-            if has_states { g.s.join(conn) }
+            if can.snap > 0 { g.s.join(conn, can) }
         }
         .Left(conn) => {
             g.road.others.retain { it => it != conn }
@@ -304,19 +326,27 @@ priv fn Gather.read_body(mut g: Gather, move reply: Option<net.Reply>, now: u64)
 }
 
 /// Wants the state after another block, if there is none yet or if others won't have it for much longer.
-priv fn Gather.choose_target(mut g: Gather, osaka: u64) {
+fn Gather.choose_target(mut g: Gather, osaka: u64) fails { NoWay } {
     if !g.road.trail.is_whole() || !g.s.can_move() { return }
     if g.s.target() is .Some(old) && g.road.trail.is_good(old) { return }
     let .Some(new) = g.road.trail.pivot() else { return }
     // This client can't run the blocks of older forks, not even the first one after the state.
     if (g.road.trail.time_after(new) ?? 0) < osaka { return }
+    let steps: Vec<net.Facts> = []
+    if g.s.way() == .Lists {
+        if !g.road.trail.has_list_after(new) { return }
+        if g.s.since() is .Some(old) {
+            steps = g.road.trail.steps(old, new) ?? fail NoWay { why: "block ${old.number} isn't on the chain any more, or it is too old" }
+        }
+        g.road.trail.reach(new.number)
+    }
     let .Some(headers) = g.road.trail.ancestors(new) else { return }
     g.road.trail.forget(new.number)
     g.ancestors = move headers
     g.block = .None
     g.older.headers = []
     g.older.hashes = std.BTreeMap.new()
-    g.s.aim(new)
+    g.s.aim(new, steps)
 }
 
 /// Adds the question for the block whose state is wanted.
@@ -373,10 +403,11 @@ priv fn Gather.ask_for_older(mut g: Gather, mut orders: Vec<snap.Order>, now: u6
     }
 }
 
-priv fn says(n: snap.Numbers) -> str {
+priv fn says(s: snap.Sync) -> str {
+    let n = s.numbers()
+    let mended = if s.way() == .Lists { "the changes of ${n.blocks} blocks put in, ${n.healed} nodes made anew" } else { "${n.healed} nodes put right" }
     match n.phase {
-        .Clear => "clearing the old one", .Heal => "${n.healed} nodes put right",
-        .Look => "read ${n.share / 10}.${n.share % 10}% of it once more", .Over => "${n.healed} nodes put right",
+        .Clear => "clearing the old one", .Heal => mended, .Look => "read ${n.share / 10}.${n.share % 10}% of it once more", .Over => mended,
         .Fill => "${n.share / 10}.${n.share % 10}% of the accounts, ${n.accounts} accounts, ${n.slots} slots and ${n.codes} codes this time",
     }
 }
@@ -388,5 +419,5 @@ priv fn Gather.say(mut g: Gather, now: u64) needs { std.sys.Stdio } {
         std.sys.Stdio.eprintln("nobody has given a part of the state for a while, ${g.road.others.len()} connected")
         return
     }
-    if g.s.target() is .Some(it) { std.sys.Stdio.eprintln("fetching the state after block ${it.number}: ${says(g.s.numbers())}") }
+    if g.s.target() is .Some(it) { std.sys.Stdio.eprintln("fetching the state after block ${it.number}: ${says(g.s)}") }
 }

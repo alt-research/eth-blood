@@ -63,7 +63,7 @@ priv fn scouts(length: u64, osaka: u64) -> Option<bool> needs { std.sys.Clock, s
         defer std.sync.Shared.release_mutex(move answer)
         office.at_desk { d =>
             d.mail.is_on = true
-            d.connections = [(1, true), (2, false)]
+            d.connections = [(1, snap.Skill { eth: 69, snap: 1 }), (2, snap.Skill { eth: 69, snap: 0 })]
         }
         provide { Telling(tale) } {
             assert choose(office, goal)? == "syncing"
@@ -86,6 +86,13 @@ priv fn scouts(length: u64, osaka: u64) -> Option<bool> needs { std.sys.Clock, s
     out
 }
 
+test "a sync uses lists of accesses once all blocks that matter have them" {
+    let n = rpc.Network { chain_id: 7, shanghai: 0, cancun: 0, prague: 0, osaka: 0, amsterdam: 5000, blobs: [] }
+    assert way_at(n, 0) == .Nodes && way_at(n, 5000 + LISTS_AFTER - 1) == .Nodes && way_at(n, 5000 + LISTS_AFTER) == .Lists
+    n.amsterdam = rpc.NEVER
+    assert way_at(n, rpc.NEVER) == .Nodes
+}
+
 test "a client asks for a state if the chain is long, or if it can't run the first blocks" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         assert scouts(20, 0)? == .Some(false) && scouts(128, 0)? == .Some(false)
@@ -94,5 +101,81 @@ test "a client asks for a state if the chain is long, or if it can't run the fir
         assert scouts(163, 1100)? == .Some(true)
         assert scouts(162, 1100)? is .None
         assert scouts(30, 1100)? is .None
+    }
+}
+
+/// A header of Amsterdam or, before that, of Osaka
+priv fn header_after(parent: [u8; 32], number: u64, branch: u8, has_list: bool) -> Vec<u8> {
+    let (h, bloom): (Vec<u8>, [u8; 256]) = ([], [0; 256])
+    wire.push_string(mut h, parent)
+    wire.push_string(mut h, [1; 32])
+    wire.push_string(mut h, [1; 20])
+    for _ in 3..6 { wire.push_string(mut h, [branch; 32]) }
+    wire.push_string(mut h, bloom)
+    for n in [0u64, number, 45_000_000, 21_000, 1000 + number] { wire.push_number(mut h, n) }
+    wire.push_string(mut h, [])
+    wire.push_string(mut h, [2; 32])
+    wire.push_string(mut h, [0; 8])
+    wire.push_number(mut h, 7)
+    wire.push_string(mut h, [2; 32])
+    for _ in 17..19 { wire.push_number(mut h, 0) }
+    for _ in 19..21 { wire.push_string(mut h, [2; 32]) }
+    if has_list { wire.push_string(mut h, [3; 32]) }
+    wire.as_list(h)
+}
+
+/// Lets the trail go from the last of these headers down.
+priv fn walk(mut t: snap.Trail, chain: Vec<Vec<u8>>) {
+    t.aim(std.crypto.keccak256(chain[chain.len() - 1]))
+    while t.next() is .Some(.Headers(q)) {
+        let .Hash(from) = q.start else { return }
+        let at = chain.find_index({ it => std.crypto.keccak256(it) == from }) ?? return
+        let headers: Vec<Vec<u8>> = []
+        for i in 0..std.num.min(q.limit, at + 1) { headers.push(chain[at - i].clone()) }
+        if !t.take(headers) { return }
+    }
+}
+
+test "a sync with lists wants states only where lists lead on, and gives up what no list leads on from" {
+    let chain: Vec<Vec<u8>> = []
+    let other: Vec<Vec<u8>> = []
+    for number in 0..900u64 {
+        let parent: [u8; 32] = if number == 0 { [0; 32] } else { std.crypto.keccak256(chain[number - 1]) }
+        chain.push(header_after(parent, number, 0, number >= 300))
+        // The other branch parts at block 400.
+        let parent: [u8; 32] = if number == 0 { [0; 32] } else { std.crypto.keccak256(other[number - 1]) }
+        other.push(header_after(parent, number, if number < 400 { 0 } else { 1 }, number >= 300))
+    }
+    let shelf = std.sync.Shared.new_mutex<snap.Shelf>(snap.Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { snap.Stock.Shelf(shelf.share()) } {
+        let g = Gather.new(snap.Sync.open([7; 48], .Lists)?, 0)
+        // Block 299 is the first one after which all blocks have lists. That has to be 64 blocks ago.
+        walk(mut g.road.trail, chain[..363].to_vec())
+        g.choose_target(0)?
+        assert g.s.target() is .None && g.road.trail.pivot() is .Some(it) && it.number == 298
+        walk(mut g.road.trail, chain[..364].to_vec())
+        g.choose_target(0)?
+        assert g.s.target() is .Some(it) && it.number == 299 && g.s.since() is .Some(from) && from.number == 299
+        // It is wanted for a while, and then a newer one.
+        walk(mut g.road.trail, chain[..400].to_vec())
+        g.choose_target(0)?
+        assert g.s.target() is .Some(it) && it.number == 299
+        // The head is far on after a pause, further than the headers for a new state go.
+        walk(mut g.road.trail, chain[..800].to_vec())
+        g.choose_target(0)?
+        assert g.s.target() is .Some(it) && it.number == 735 && g.s.since() is .Some(from) && from.number == 735
+        // Now the chain is another one from block 400 on.
+        walk(mut g.road.trail, other[..850].to_vec())
+        let answer = try { g.choose_target(0)?; "fine" } catch { NoWay { .. } => "no way" }
+        assert answer == "no way"
+
+        // With nodes of tries, the same is fine.
+        let g = Gather.new(snap.Sync.open([7; 48])?, 0)
+        for blocks in [chain[..363].to_vec(), chain[..600].to_vec(), other[..650].to_vec()] {
+            walk(mut g.road.trail, blocks)
+            g.choose_target(0)?
+            assert g.s.target() is .Some(it) && it.number + snap.BEHIND + 1 == blocks.len()
+        }
     }
 }

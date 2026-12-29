@@ -11,6 +11,10 @@ pub const MOST_BEHIND: u64 = 112
 pub const ANCESTORS: u64 = 256
 /// More than these aren't asked for at the start.
 priv const DEEP: u64 = BEHIND + ANCESTORS + 1
+/// If something here is older than this, it is better to begin again. That is more than two days of mainnet.
+priv const DEEPEST: u64 = 16_384
+/// How many headers one question asks for
+priv const HEADERS_AT_ONCE: u64 = 512
 
 priv struct Rung { facts: net.Facts, header: Vec<u8> }
 
@@ -24,9 +28,22 @@ pub struct Trail {
     /// Where the last question began: at a head that was named, even if there is a newer one by now, or at the parent of a header here. On a
     /// slow line the answer may take longer than it takes until the next head is named, and then it must not be in vain.
     priv from: [u8; 32]
+    /// The headers from this block on are needed, too, if it isn't too far back.
+    priv oldest: Option<u64>
 }
 
-pub fn Trail.new() -> Trail { Trail { goal: .None, known: std.BTreeMap.new(), fresh: [], from: [0; 32] } }
+pub fn Trail.new() -> Trail { Trail { goal: .None, known: std.BTreeMap.new(), fresh: [], from: [0; 32], oldest: .None } }
+
+/// Something here is from the state after this block, so all headers from there on are needed.
+pub fn Trail.reach(mut t: Trail, number: u64) { t.oldest = .Some(number) }
+
+/// How many headers are needed, from the head down
+fn Trail.depth(t: Trail) -> u64 {
+    let oldest = t.oldest ?? return DEEP
+    if t.fresh.is_empty() { return DEEP }
+    let head = t.fresh[0].facts.number
+    std.num.clamp(head - std.num.min(head, oldest) + 1, DEEP, DEEPEST)
+}
 
 /// The consensus client has named another head.
 pub fn Trail.aim(mut t: Trail, head: [u8; 32]) { t.goal = .Some(head) }
@@ -47,7 +64,7 @@ pub fn Trail.next(mut t: Trail) -> Option<net.Question> {
     let count = t.fresh.len()
     let from = if count > 0 { t.fresh[count - 1].facts.parent } else { t.goal ?? return .None }
     t.from = from
-    let limit = DEEP - std.num.min(count, DEEP - 1)
+    let limit = std.num.min(HEADERS_AT_ONCE, t.depth() - std.num.min(count, t.depth() - 1))
     // Usually only one or two are new.
     if !t.known.is_empty() { limit = std.num.min(limit, 8 + count) }
     .Some(.Headers(wire.GetHeaders { id: 0, start: .Hash(from), limit, skip: 0, is_reverse: true }))
@@ -70,7 +87,7 @@ pub fn Trail.take(mut t: Trail, headers: Vec<Vec<u8>>) -> bool {
         }
         t.fresh.push(Rung { facts, header: header.clone() })
         is_useful = true
-        if facts.number == 0 || t.fresh.len() >= DEEP {
+        if facts.number == 0 || t.fresh.len() >= t.depth() {
             // Nothing that was known is part of this chain, or it is too far back to matter.
             t.known = std.BTreeMap.new()
             t.join(0)
@@ -123,6 +140,25 @@ pub fn Trail.is_good(t: Trail, it: Target) -> bool {
     let .Some(head) = t.head() else { return false }
     let .Some(mark) = t.known.get_cloned(it.number) else { return false }
     mark.facts.hash == it.hash.to_be_bytes() && head.number - it.number <= MOST_BEHIND
+}
+
+/// The blocks after this one up to the wanted one. Nothing if they aren't all here, if one of them has no list of accesses, or if the chain
+/// has changed since.
+pub fn Trail.steps(t: Trail, from: Point, to: Target) -> Option<Vec<net.Facts>> {
+    let own = t.known.get_cloned(from.number) ?? return .None
+    if own.facts.hash != from.hash.to_be_bytes() || to.number < from.number { return .None }
+    let out: Vec<net.Facts> = []
+    for number in from.number + 1..to.number + 1 {
+        let facts = (t.known.get_cloned(number) ?? return .None).facts
+        if facts.accesses is .None { return .None }
+        out.push(facts)
+    }
+    .Some(move out)
+}
+
+/// Whether the block after this one has a list of accesses, and so all later ones
+pub fn Trail.has_list_after(t: Trail, it: Target) -> bool {
+    if t.known.get_cloned(it.number + 1) is .Some(mark) { mark.facts.accesses is .Some(_) } else { false }
 }
 
 /// The time of the block after this one. Rules of older forks than the client knows can't be needed from there on.

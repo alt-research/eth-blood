@@ -1,0 +1,128 @@
+/// Makes the nodes in the stock what the leaves say, whatever is there now.
+///
+/// The nodes of a trie come from a builder, each after all those below it. In the table they are in the order of their keys. So some of
+/// them are taken together, put into that order, and then both are read side by side. The nodes above come much later than their place in
+/// the table. What is there without having come yet has to wait for that, and what never comes goes in the end.
+namespace snap
+
+priv struct MadeNode { key: Vec<u8>, bytes: Vec<u8> }
+
+struct Mender {
+    priv table: store.Table
+    /// The rows of the table in this part
+    priv rows: Reader
+    priv made: Vec<MadeNode>
+    priv size: u64
+    /// When there are so many bytes, they are put into order and compared.
+    priv batch: u64
+    /// Rows that were passed, and the hashes of the nodes there
+    priv passed: std.BTreeMap<Vec<u8>, uint.U256>
+    draft: Draft
+    /// How many nodes were wrong, missing, or too many
+    count: u64
+}
+
+/// A node in the stock that may belong to the top of the trie of accounts, and its hash
+struct TopNode { place: mpt.Place, hash: uint.U256 }
+
+/// How many bytes of nodes are put into order at once
+const MADE_AT_ONCE: u64 = 0x10_0000
+
+fn Mender.new(table: store.Table, first: u8, batch: u64) -> Mender {
+    Mender { table, rows: Reader.new(table, first), made: [], size: 0, batch, passed: std.BTreeMap.new(), draft: Draft.new(), count: 0 }
+}
+
+/// Takes all nodes that a builder has finished.
+fn Mender.take_made(mut m: Mender, owner: Option<uint.U256>, mut b: mpt.Builder) needs { Stock } fails { Trouble } {
+    for it in std.mem.take(mut b.done) {
+        let key: Vec<u8> = []
+        if owner is .Some(account) { key.push_bytes(account.to_be_bytes()) }
+        it.place.push_to(mut key)
+        m.size += key.len() + it.bytes.len()
+        m.made.push(MadeNode { key: move key, bytes: it.bytes.clone() })
+    }
+    if m.size >= m.batch { m.settle()? }
+}
+
+/// The change that puts a node there, or takes it out
+priv fn change_at(table: store.Table, key: [u8], bytes: Option<Vec<u8>>) -> Change fails { Trouble } {
+    let is_slot = table == .SlotNodes
+    if is_slot && key.len < 33 { fail Trouble { why: "a node has a key that can't be" } }
+    let owner: Option<uint.U256> = if is_slot { .Some(word(key, 0)) } else { .None }
+    let place = mpt.Place.read(if is_slot { key[32..] } else { key }) ?? fail Trouble { why: "a node has a key that can't be" }
+    if bytes is .Some(it) { .Node { owner, place, bytes: it.clone() } } else { .NoNode { owner, place } }
+}
+
+priv fn Mender.settle(mut m: Mender) needs { Stock } fails { Trouble } {
+    let made = std.mem.take(mut m.made)
+    made.sort_unstable_by { a, b => std.bytes.cmp(a.key, b.key) }
+    m.size = 0
+    for it in made {
+        let is_right = false
+        let is_there = false
+        while !is_there && m.rows.has_row()? {
+            let order = std.bytes.cmp(m.rows.some.rows.key(m.rows.at), it.key)
+            if order == .Greater { break }
+            if order == .Equal {
+                is_there = true
+                is_right = std.slice.eq(m.rows.some.rows.value(m.rows.at), it.bytes)
+                m.rows.at += 1
+            } else { m.pass_row() }
+        }
+        if !is_there && m.passed.remove(it.key) is .Some(hash) { is_right = hash == evm.keccak(it.bytes) }
+        if is_right { continue }
+        m.count += 1
+        m.draft.add(change_at(m.table, it.key, .Some(it.bytes.clone()))?)
+    }
+    m.draft.write_if_long()?
+}
+
+priv fn Mender.pass_row(mut m: Mender) {
+    let key = std.slice.to_vec(m.rows.some.rows.key(m.rows.at))
+    m.passed.insert(move key, evm.keccak(m.rows.some.rows.value(m.rows.at)))
+    m.rows.at += 1
+}
+
+/// No more nodes come for this part. What nobody has made goes, but for what may belong to the top of the trie of accounts: the nodes on the
+/// way to `last`, which is a key of this part, and the two highest rows of them.
+fn Mender.finish(mut m: Mender, last: Option<uint.U256>) -> Vec<TopNode> needs { Stock } fails { Trouble } {
+    m.settle()?
+    while m.rows.has_row()? { m.pass_row() }
+    let out: Vec<TopNode> = []
+    for (key, hash) in m.passed.entries_cloned() {
+        if m.table == .Nodes {
+            let place = mpt.Place.read(key) ?? fail Trouble { why: "a node has a key that can't be" }
+            let is_above = if last is .Some(it) { place.covers(mpt.Place { key: it, depth: mpt.KEY_LEN }) } else { false }
+            if place.depth < 2 || is_above {
+                out.push(TopNode { place, hash })
+                continue
+            }
+        }
+        m.count += 1
+        m.draft.add(change_at(m.table, key, .None)?)
+        m.draft.write_if_long()?
+    }
+    m.passed = std.BTreeMap.new()
+    m.draft.write()?
+    out
+}
+
+/// The same for the top of the trie of accounts, whose nodes were found while its parts were read. Gives how many weren't right.
+fn mend_top(move found: Vec<TopNode>, made: Vec<mpt.Written>) -> u64 needs { Stock } fails { Trouble } {
+    let draft = Draft.new()
+    let count: u64 = 0
+    for it in made {
+        if found.find_index({ one => one.place == it.place }) is .Some(i) {
+            let own = found.remove(i) ?? break
+            if own.hash == evm.keccak(it.bytes) { continue }
+        }
+        count += 1
+        draft.add(.Node { owner: .None, place: it.place, bytes: it.bytes.clone() })
+    }
+    for it in found {
+        count += 1
+        draft.add(.NoNode { owner: .None, place: it.place })
+    }
+    draft.write()?
+    count
+}

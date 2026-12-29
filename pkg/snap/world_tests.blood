@@ -25,11 +25,30 @@ priv fn some_key(mut seed: u64) -> uint.U256 {
 
 priv struct Citizen { nonce: u64, code: Option<u64>, slots: std.BTreeMap<uint.U256, Vec<u8>> }
 
-struct World { people: std.BTreeMap<uint.U256, Citizen>, codes: Vec<Vec<u8>>, seed: u64 }
+/// If it is named, each key is the hash of an address or of a slot's number, which are there under that key. Only then there can be lists of
+/// accesses.
+struct World {
+    people: std.BTreeMap<uint.U256, Citizen>, codes: Vec<Vec<u8>>, seed: u64, is_named: bool = false,
+    names: std.BTreeMap<uint.U256, uint.U256> = std.BTreeMap.new(),
+}
+
+/// The key of an account or of a slot
+priv fn World.new_key(mut w: World, is_slot: bool) -> uint.U256 {
+    if !w.is_named { return some_key(mut w.seed) }
+    w.name_key(is_slot)
+}
+
+priv fn World.name_key(mut w: World, is_slot: bool) -> uint.U256 {
+    let name = random_word(mut w.seed)
+    if !is_slot { name = name.shr(96) }
+    let key = evm.keccak(if is_slot { std.slice.to_vec(name.to_be_bytes()) } else { std.slice.to_vec(name.to_be_bytes()[12..]) })
+    w.names.insert(key, name)
+    key
+}
 
 priv fn World.some_slot(mut w: World, mut to: Citizen) {
     let value = state.encode_value(uint.U256.from_u64(1 + next(mut w.seed) % if next(mut w.seed) % 2 == 0 { 100 } else { 0xffff_ffff }))
-    to.slots.insert(some_key(mut w.seed), move value)
+    to.slots.insert(w.new_key(true), move value)
 }
 
 priv fn World.add_person(mut w: World) {
@@ -38,7 +57,8 @@ priv fn World.add_person(mut w: World) {
     let count: u64 = if kind < 60 { 0 } else if kind < 98 { 1 + next(mut w.seed) % 20 } else { 200 + next(mut w.seed) % 1500 }
     for _ in 0..count { w.some_slot(mut it) }
     if next(mut w.seed) % 4 == 0 { it.code = .Some(next(mut w.seed) % w.codes.len()) }
-    w.people.insert(some_key(mut w.seed), move it)
+    if w.is_named { it.nonce += 1 }
+    w.people.insert(w.new_key(false), move it)
 }
 
 /// The node of a trie that has only this leaf
@@ -50,16 +70,16 @@ priv fn only_leaf(key: uint.U256, value: [u8]) -> Vec<u8> {
     evm.as_list(out)
 }
 
-fn World.new(seed: u64, count: u64) -> World {
-    let w = World { people: std.BTreeMap.new(), codes: [], seed }
+fn World.new(seed: u64, count: u64, is_named: bool = false) -> World {
+    let w = World { people: std.BTreeMap.new(), codes: [], seed, is_named }
     // Two codes that are nodes of a trie as well: the shortest leaf, and all the storage of the two accounts that have them. So one hash
     // is asked for as a code and as a node.
-    let (slot, value) = (random_word(mut w.seed), state.encode_value(uint.U256.from_u64(7)))
+    let (slot, value) = (if is_named { w.name_key(true) } else { random_word(mut w.seed) }, state.encode_value(uint.U256.from_u64(7)))
     w.codes = [[0xc2, 0x20, 0x01], only_leaf(slot, value)]
     for i in 0..2 {
         let it = Citizen { nonce: 1, code: .Some(i), slots: std.BTreeMap.new() }
         it.slots.insert(slot, value.clone())
-        w.people.insert(random_word(mut w.seed), move it)
+        w.people.insert(if is_named { w.name_key(false) } else { random_word(mut w.seed) }, move it)
     }
     for i in 2..20 {
         let code: Vec<u8> = [0x5b, i.to_u8()]
@@ -85,7 +105,8 @@ fn World.change(mut w: World, count: u64) {
         if what == 0 { w.add_person(); continue }
         let .Some(key) = w.any_key() else { return }
         let .Some(it) = w.people.remove(key) else { return }
-        if what == 1 { continue }
+        // Nobody with slots or a code can go since Cancun.
+        if what == 1 && (!w.is_named || it.slots.is_empty() && it.code is .None) { continue }
         if what < 6 { it.nonce += 1 }
         if what == 6 { it.code = .Some(next(mut w.seed) % w.codes.len()) }
         if what > 6 {
@@ -101,6 +122,55 @@ fn World.change(mut w: World, count: u64) {
     }
 }
 
+priv fn balance_of(key: uint.U256) -> uint.U256 { uint.U256.from_u64(key.low_u64() % 1000) }
+
+priv fn World.code_of(w: World, it: Citizen) -> Vec<u8> { if it.code is .Some(i) { w.codes[i].clone() } else { [] } }
+
+priv fn value_of(it: Citizen, slot: uint.U256) -> uint.U256 {
+    let bytes = it.slots.get_cloned(slot) ?? return uint.U256.ZERO
+    let at: u64 = 0
+    try { evm.read_number(bytes, evm.read_item(bytes, mut at, bytes.len())?)? } catch { evm.NotRlp { .. } => uint.U256.ZERO }
+}
+
+/// The list of accesses of a block that made this world out of an earlier one. It has more in it than the changes: values that didn't stay,
+/// slots that were only read, and accounts that nobody changed.
+fn World.list_since(mut w: World, before: std.BTreeMap<uint.U256, Citizen>) -> Vec<u8> {
+    if !w.is_named { return [] }
+    let (list, nobody) = (evm.access_list.AccessList { accounts: [] }, Citizen { nonce: 0, code: .None, slots: std.BTreeMap.new() })
+    let keys: std.BTreeMap<uint.U256, bool> = std.BTreeMap.new()
+    for key in before.keys_cloned() { keys.insert(key, true) }
+    for key in w.people.keys_cloned() { keys.insert(key, true) }
+    for key in keys.keys_cloned() {
+        let (was, is) = (before.get_cloned(key) ?? nobody.clone(), w.people.get_cloned(key) ?? nobody.clone())
+        let it = evm.access_list.Account { address: w.names.get_cloned(key) ?? return [], written: [], read: [], balances: [], nonces: [], codes: [] }
+        if was.nonce != is.nonce {
+            if next(mut w.seed) % 2 == 0 { it.nonces.push(evm.access_list.Nonce { at: 1, nonce: is.nonce + 7 }) }
+            it.nonces.push(evm.access_list.Nonce { at: 3, nonce: is.nonce })
+        }
+        let (first, last) = (if before.contains(key) { balance_of(key) } else { uint.U256.ZERO }, if w.people.contains(key) { balance_of(key) } else { uint.U256.ZERO })
+        if first != last { it.balances = [evm.access_list.Value { at: 0, value: uint.U256.from_u64(5) }, evm.access_list.Value { at: 2, value: last }] }
+        if was.code != is.code { it.codes = [evm.access_list.Code { at: 9, code: w.code_of(is) }] }
+        let slots: std.BTreeMap<uint.U256, uint.U256> = std.BTreeMap.new()
+        for slot in was.slots.keys_cloned() { slots.insert(w.names.get_cloned(slot) ?? return [], slot) }
+        for slot in is.slots.keys_cloned() { slots.insert(w.names.get_cloned(slot) ?? return [], slot) }
+        for (name, slot) in slots.entries_cloned() {
+            let value = value_of(is, slot)
+            if value == value_of(was, slot) {
+                if next(mut w.seed) % 9 == 0 { it.read.push(name) }
+                continue
+            }
+            let changes: Vec<evm.access_list.Value> = []
+            if next(mut w.seed) % 2 == 0 { changes.push(evm.access_list.Value { at: 4, value: uint.U256.from_u64(next(mut w.seed) % 3) }) }
+            changes.push(evm.access_list.Value { at: 5, value })
+            it.written.push(evm.access_list.Slot { key: name, changes: move changes })
+        }
+        let is_changed = !(it.nonces.is_empty() && it.balances.is_empty() && it.codes.is_empty() && it.written.is_empty())
+        if is_changed || next(mut w.seed) % 20 == 0 { list.accounts.push(move it) }
+    }
+    list.accounts.sort_by { a, b => if a.address.lt(b.address) { .Less } else { .Greater } }
+    list.encode()
+}
+
 /// What the stock has to have in the end. The tries are made by `mpt.Trie`, which the sync doesn't use for that.
 fn World.ideal(w: World) -> (uint.U256, Shelf) fails { mpt.Missing } {
     let out = Shelf.new()
@@ -111,7 +181,7 @@ fn World.ideal(w: World) -> (uint.U256, Shelf) fails { mpt.Missing } {
             out.make(.Leaf { owner: .Some(key), key: slot, value: value.clone() })
             t.set(slot, value.clone())?
         }
-        let r = state.Record { nonce: it.nonce, balance: uint.U256.from_u64(key.low_u64() % 1000), root: t.seal(), code: state.NO_CODE }
+        let r = state.Record { nonce: it.nonce, balance: balance_of(key), root: t.seal(), code: state.NO_CODE }
         out.keep_nodes(.Some(key), t.take_written())
         if it.code is .Some(i) {
             r.code = evm.keccak(w.codes[i])

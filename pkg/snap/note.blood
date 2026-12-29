@@ -16,21 +16,35 @@ pub enum Phase {
 
 const PHASES: [Phase; 5] = [.Clear, .Fill, .Heal, .Look, .Over]
 
-/// While the state is filled, everything before the mark is here.
+/// How a state is put right whose parts come from several blocks
 @derive(Copy, Eq, Show)
-struct Note { phase: Phase, mark: Mark }
+pub enum Way {
+    /// Node by node, from the root down, as `snap/1` allows it
+    Nodes,
+    /// With the lists of accesses of the blocks between them (EIP-8189). All of these have to be of Amsterdam.
+    Lists,
+}
 
-/// Version 1 had shares that were filled side by side.
-priv const NOTE_VERSION: u64 = 2
+/// While the state is filled, everything before the mark is here. With lists, nothing of it is older than the state after the block `first`.
+@derive(Copy, Eq, Show)
+struct Note { phase: Phase, mark: Mark, way: Way = .Nodes, first: Option<Point> = .None }
 
-fn encode_note(own: Phase, mark: Mark) -> Vec<u8> {
+/// Version 1 had shares that were filled side by side, and version 2 knew no lists.
+priv const NOTE_VERSION: u64 = 3
+
+fn encode_note(n: Note) -> Vec<u8> {
     let fields: Vec<u8> = []
     evm.push_number(mut fields, uint.U256.from_u64(NOTE_VERSION))
     let phase: u64 = 0
-    for i in 0..PHASES.len() { if PHASES[i] == own { phase = i } }
+    for i in 0..PHASES.len() { if PHASES[i] == n.phase { phase = i } }
     evm.push_number(mut fields, uint.U256.from_u64(phase))
-    evm.push_word(mut fields, mark.account)
-    evm.push_word(mut fields, mark.slot)
+    evm.push_word(mut fields, n.mark.account)
+    evm.push_word(mut fields, n.mark.slot)
+    evm.push_number(mut fields, uint.U256.from_u64(if n.way == .Lists { 1 } else { 0 }))
+    if n.first is .Some(it) {
+        evm.push_number(mut fields, uint.U256.from_u64(it.number))
+        evm.push_word(mut fields, it.hash)
+    }
     evm.as_list(fields)
 }
 
@@ -39,18 +53,25 @@ fn read_note(bytes: [u8]) -> Option<Note> fails { evm.NotRlp } {
     let i = evm.read_list(bytes)?
     if i.is_empty() { fail evm.NotRlp { } }
     if evm.read_u64(bytes, i[0])? != NOTE_VERSION { return .None }
-    if i.len() != 4 { fail evm.NotRlp { } }
+    if i.len() != 5 && i.len() != 7 { fail evm.NotRlp { } }
     let phase = evm.read_u64(bytes, i[1])?
     if phase >= PHASES.len() { fail evm.NotRlp { } }
     let mark = Mark { account: evm.read_exactly(bytes, i[2], 32)?, slot: evm.read_exactly(bytes, i[3], 32)? }
-    .Some(Note { phase: PHASES[phase], mark })
+    let way = evm.read_u64(bytes, i[4])?
+    if way > 1 { fail evm.NotRlp { } }
+    let first: Option<Point> = .None
+    if i.len() == 7 { first = .Some(Point { number: evm.read_u64(bytes, i[5])?, hash: evm.read_exactly(bytes, i[6], 32)? }) }
+    .Some(Note { phase: PHASES[phase], mark, way: if way == 1 { .Lists } else { .Nodes }, first })
 }
 
 test "notes survive, and nothing else is one" {
     let mark = Mark { account: uint.U256.from_u64(77), slot: uint.U256.MAX }
-    for phase in PHASES {
-        let bytes = encode_note(phase, mark)
-        assert read_note(bytes)? == .Some(Note { phase, mark })
+    let point = Point { number: 300, hash: uint.U256.from_u64(9) }
+    let first: [(Way, Option<Point>); 3] = [(.Nodes, .None), (.Lists, .None), (.Lists, .Some(point))]
+    for k in 0..PHASES.len() * first.len() {
+        let note = Note { phase: PHASES[k / 3], mark, way: first[k % 3].0, first: first[k % 3].1 }
+        let bytes = encode_note(note)
+        assert read_note(bytes)? == .Some(note)
         for i in 0..bytes.len() { assert try { let _ = read_note(bytes[0..i])?; false } catch { evm.NotRlp { .. } => true } }
     }
     let old: Vec<u8> = []

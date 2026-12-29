@@ -1,0 +1,316 @@
+/// The sync with lists of accesses instead of nodes of tries: the same chains, nodes and kills as in `sync_tests.blood`
+namespace snap
+
+/// Five runs while blocks come: what is stuck, how many nodes were made anew, how many blocks were put in, and how often the changes became too
+/// many to keep
+priv fn runs_with_lists(first: u64, kills: u64) -> (str, u64, u64, u64) fails { Trouble, mpt.Missing } {
+    let (healed, blocks, turns) = (0u64, 0u64, 0u64)
+    for seed in first..first + 5 {
+        let p = plan(seed)
+        p.way = .Lists
+        p.blocks = 30
+        p.kills = kills
+        p.changes = 1 + seed * 3 % 60
+        let tally = play(move p)?
+        if tally.stuck != "" { return (tally.stuck, 0, 0, 0) }
+        healed += tally.healed
+        blocks += tally.blocks
+        turns += tally.turns
+    }
+    ("", healed, blocks, turns)
+}
+
+test "with lists: a state that changes all the time" {
+    let (stuck, healed, blocks, turns) = runs_with_lists(401, 0)?
+    assert stuck == "" && healed > 500 && blocks > 50 && turns > 5
+}
+
+test "with lists: a state that changes all the time, once more" {
+    let (stuck, healed, blocks, turns) = runs_with_lists(406, 0)?
+    assert stuck == "" && healed > 500 && blocks > 50 && turns > 5
+}
+
+test "with lists: a state that changes all the time, and the program is killed" {
+    let (stuck, healed, blocks, turns) = runs_with_lists(501, 12)?
+    assert stuck == "" && healed > 500 && blocks > 50 && turns > 5
+}
+
+test "with lists: the same with kills, once more" {
+    let (stuck, healed, blocks, turns) = runs_with_lists(506, 12)?
+    assert stuck == "" && healed > 500 && blocks > 50 && turns > 5
+}
+
+test "with lists: a state that stands still needs none" {
+    for seed in 1..4 {
+        let p = plan(seed)
+        p.way = .Lists
+        let tally = play(move p)?
+        assert tally.stuck == "" && tally.healed == 0 && tally.blocks == 0
+    }
+}
+
+test "with lists: nodes that are slow, give crumbs, have nothing or vanish" {
+    for seed in 31..43 {
+        let p = plan(seed)
+        p.way = .Lists
+        p.blocks = seed % 3 * 8
+        p.manners = [.Slow, .Stingy, .Empty, .Silent, .Fickle, .Honest]
+        assert play(move p)?.stuck == ""
+    }
+}
+
+test "with lists: nodes that lie, or that are on another chain" {
+    for manner in [Manner.Forger, .OtherRoot, .WrongPart] {
+        let (stuck, lies) = lies_of(manner, .Lists)?
+        assert stuck == "" && lies >= 6
+    }
+}
+
+test "with lists: the same in the client's own database" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (kills, healed) = runs_in_store(.Lists)?
+        assert kills > 20 && healed > 1000
+    }
+}
+
+/// Another node, a missing one, one too many, or an account with another root of its slots
+priv fn Shelf.break_nodes(mut s: Shelf, count: u64, mut seed: u64) {
+    let (nodes, leaves) = (s.nodes.entries_cloned(), s.leaves.entries_cloned())
+    for _ in 0..count {
+        let any = next(mut seed)
+        let (at, bytes) = nodes[any % nodes.len()]
+        match next(mut seed) % 5 {
+            0 => { let _ = s.nodes.remove(at) }
+            1 => s.nodes.insert(at, [0xc0, (any & 0xff).to_u8()])
+            // One below a node that has nothing there, and one far from all
+            2 => s.nodes.insert(Spot { is_slot: at.is_slot, owner: at.owner, key: at.key.bit_or(uint.U256.from_u64(any & 0xffff)), depth: 64 }, bytes.clone())
+            3 => {
+                let place = mpt.Place.new(random_word(mut seed), any % 9)
+                let owner: Option<uint.U256> = if any % 2 == 0 { .None } else { .Some(random_word(mut seed)) }
+                s.nodes.insert(spot(owner, place.key, place.depth), bytes.clone())
+            }
+            _ => {
+                let (at, value) = leaves[any % leaves.len()]
+                if at.is_slot { continue }
+                let r = read_account(value) ?? continue
+                r.root = random_word(mut seed)
+                s.leaves.insert(at, r.encode())
+            }
+        }
+    }
+}
+
+test "the last look makes all nodes anew that don't fit the leaves" {
+    let seed: u64 = 7
+    for round in 0..12u64 {
+        // With no more than a handful of accounts, the top of the trie is a leaf, or a branch far below the root.
+        let (root, ideal) = World.new(300 + round, if round < 6 { round } else { round * 15 }).ideal()?
+        let (why, mended, after) = look_at(ideal.clone(), root, true)
+        assert why == "fine" && mended == 0 && after.fits(ideal)
+        if round == 0 { assert look_at(Shelf.new(), mpt.EMPTY_ROOT, true).0 == "fine" }
+        let bare = ideal.clone()
+        bare.nodes = std.BTreeMap.new()
+        let (why, mended, after) = look_at(move bare, root, true)
+        assert why == "fine" && mended == ideal.nodes.len() && after.fits(ideal)
+        for count in [1u64, 5, 200] {
+            let broken = ideal.clone()
+            broken.break_nodes(count, mut seed)
+            let (why, _, after) = look_at(move broken, root, true)
+            assert "$round $count $why" == "$round $count fine"
+            assert after.fits(ideal)
+            // The other kind of look agrees.
+            assert what_look_says(move after, root) == "fine"
+        }
+        // A wrong leaf can't be mended, nor can a code that is missing or wrong.
+        for kind in 7..9 { assert look_at(spoiled(ideal, kind, mut seed), root, true).0 != "fine" }
+        let wrong = ideal.clone()
+        let leaves = wrong.leaves.entries_cloned()
+        let (at, _) = leaves[next(mut seed) % leaves.len()]
+        let _ = wrong.leaves.remove(at)
+        assert look_at(move wrong, root, true).0 != "fine"
+    }
+}
+
+/// Facts of blocks in a row, as `Gap` needs them, and their lists
+priv fn some_steps(from: u64, count: u64) -> (Vec<net.Facts>, Vec<Vec<u8>>) {
+    let (blocks, lists): (Vec<net.Facts>, Vec<Vec<u8>>) = ([], [])
+    for number in from..from + count {
+        let facts = empty_chain().blocks[0].facts
+        facts.number = number
+        facts.hash = uint.U256.from_u64(number).to_be_bytes()
+        facts.gas = 40_000
+        // Each block sets the balance of the same account to its number. That of every seventh is empty.
+        let account = evm.access_list.Account {
+            address: uint.U256.from_u64(5), written: [], read: [], balances: [evm.access_list.Value { at: 1, value: uint.U256.from_u64(number) }], nonces: [], codes: [],
+        }
+        let list = evm.access_list.AccessList { accounts: if number % 7 == 0 { [] } else { [account] } }.encode()
+        facts.accesses = .Some(std.crypto.keccak256(list))
+        blocks.push(facts)
+        lists.push(move list)
+    }
+    (move blocks, move lists)
+}
+
+priv fn point(number: u64) -> Point { Point { number, hash: uint.U256.from_u64(number) } }
+
+priv fn numbers_in(it: Option<(Vec<net.Facts>, net.Question)>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if it is .Some((blocks, _)) { for facts in blocks { out.push(facts.number) } }
+    out
+}
+
+test "lists are asked for in the order of their blocks, and put in the same way" {
+    let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { Stock.Shelf(shelf.share()) } {
+        let g = Gap.new(.None)
+        g.join(1, Skill { eth: 70, snap: 1 })
+        g.join(2, Skill { eth: 71, snap: 1 })
+        g.join(3, Skill { eth: 69, snap: 2 })
+        g.aim(point(100), [])
+        assert g.first == .Some(point(100)) && g.is_whole() && g.next(3, 9999, 0) is .None
+        let (blocks, lists) = some_steps(101, 10)
+        g.aim(point(110), blocks)
+        assert g.first == .Some(point(100)) && g.last == .Some(point(110)) && !g.is_whole() && g.has_open()
+
+        // Whoever knows no lists isn't asked. The others get the question that they know. An answer has room for some lists only.
+        assert g.next(1, 9999, 0) is .None && g.next(4, 9999, 0) is .None
+        let first = g.next(2, 700, 0)
+        assert first is .Some((_, q)) && q is .OldAccesses(all) && all.len() == 3 && numbers_in(first) == [101, 102, 103]
+        // 105 has an empty list.
+        let second = g.next(3, 1, 0)
+        assert second is .Some((_, q)) && q is .Lists { size, .. } && size == 1 && numbers_in(second) == [104]
+        let third = g.next(3, 9999, 0)
+        assert numbers_in(third) == [106, 107, 108, 109, 110] && !g.has_open() && g.next(2, 9999, 0) is .None
+
+        // The later ones wait. The node has given two of five, and lacks one of these.
+        g.take(3, blocks[5..].to_vec(), [.Some(lists[5].clone()), .None], 1000)
+        assert !g.put_in()? && g.waiting == lists[5].len() && g.has_open()
+        assert numbers_in(g.next(3, 9999, 1000)) == [108, 109, 110] && numbers_in(g.next(2, 9999, 1000)) == [107]
+        g.give_back(blocks[6..7].to_vec())
+        assert g.next(3, 9999, 60_999) is .None && numbers_in(g.next(3, 9999, 61_000)) == [107]
+
+        g.take(2, blocks[0..3].to_vec(), [.Some(lists[0].clone()), .Some(lists[1].clone()), .Some(lists[2].clone())], 2000)
+        g.lack(3, blocks[3..4].to_vec(), 2000)
+        for _ in 0..3 { assert g.put_in()? }
+        assert !g.put_in()? && g.count == 3 && g.steps.len() == 7
+        // What nobody wants any more does no harm.
+        g.take(2, blocks[0..1].to_vec(), [.Some(lists[0].clone())], 2000)
+        g.take(2, blocks[3..4].to_vec(), [.Some(lists[3].clone())], 2000)
+        g.take(2, blocks[6..].to_vec(), [.Some(lists[6].clone()), .Some(lists[7].clone()), .Some(lists[8].clone()), .Some(lists[9].clone())], 2000)
+        while g.put_in()? {}
+        assert g.is_whole() && g.waiting == 0 && g.count == 10
+        // The last one counts.
+        let slices = g.diff.cut(.None)
+        assert slices.len() == 1
+        slices[0].write()?
+        let key = evm.keccak(uint.U256.from_u64(5).to_be_bytes()[12..])
+        let r = read_account(Stock.leaves(.None, key, key, 1)?.leaves[0].1)?
+        assert r == state.Record { nonce: 0, balance: uint.U256.from_u64(110), root: mpt.EMPTY_ROOT, code: state.NO_CODE }
+        g.close()
+        assert g.first == .Some(point(110)) && g.diff.is_empty()
+    }
+}
+
+/// But for the roots of the slots, which come later
+priv fn has_same_leaves(a: Shelf, b: Shelf) -> bool fails { Trouble } {
+    let (own, right) = (a.leaves.entries_cloned(), b.leaves.entries_cloned())
+    if own.len() != right.len() { return false }
+    for i in 0..own.len() {
+        let (at, value) = own[i]
+        if at != right[i].0 { return false }
+        if at.is_slot {
+            if value != right[i].1 { return false }
+            continue
+        }
+        let (r, other) = (read_account(value)?, read_account(right[i].1)?)
+        if r.nonce != other.nonce || r.balance != other.balance || r.code != other.code { return false }
+    }
+    true
+}
+
+test "only what is here already is put right before the state is whole" {
+    let w = World.new(9, 80, true)
+    let (_, before) = w.ideal()?
+    let was = w.people.clone()
+    w.change(200)
+    let list = w.list_since(was)
+    let (_, now) = w.ideal()?
+    let keys = before.leaves.entries_cloned()
+    for part in [0u64, 1, 300, 900] {
+        // In the middle of an account's slots, or between two accounts
+        let it = keys[part * keys.len() / 1000].0
+        let mark = Mark { account: if it.is_slot { it.owner } else { it.key }, slot: if it.is_slot { it.key } else { uint.U256.ZERO } }
+        let own = before.clone()
+        own.clear_from(mark)
+        let ideal = now.clone()
+        ideal.clear_from(mark)
+        let shelf = std.sync.Shared.new_mutex<Shelf>(move own)
+        defer std.sync.Shared.release_mutex(move shelf)
+        provide { Stock.Shelf(shelf.share()) } {
+            let d = Diff.new()
+            d.add(list)?
+            assert !d.is_empty() && d.size() > 1000
+            // In any order, and twice
+            for _ in 0..2 {
+                let slices = d.cut(.Some(mark))
+                while slices.try_pop() is .Some(one) { one.write()? }
+            }
+            assert has_same_leaves(shelf.with_mutex { s => s.clone() }, ideal)?
+        }
+    }
+}
+
+test "lists wait for those before them, but not too many" {
+    let g = Gap.new(.None)
+    g.join(1, Skill { eth: 72, snap: 2 })
+    g.aim(point(100), [])
+    let (blocks, _) = some_steps(101, 30)
+    g.aim(point(130), blocks)
+    assert numbers_in(g.next(1, 1, 0)) == [101]
+    let big: Vec<u8> = Vec.filled(MOST_LISTS, 0u8)
+    g.take(1, blocks[1..2].to_vec(), [.Some(move big)], 0)
+    // Only the first one is of any use now.
+    assert g.next(1, 0x10_0000, 0) is .None
+    g.give_back(blocks[..1].to_vec())
+    assert numbers_in(g.next(1, 0x10_0000, 0)) == [101]
+}
+
+/// The questions that this node is asked now
+priv fn kinds(orders: Vec<Order>) -> (u64, u64) {
+    let lists = orders.count { it => it.question is .Lists { .. } || it.question is .OldAccesses(_) }
+    (lists, orders.len() - lists)
+}
+
+test "a node that has no lists is still asked for the state, and another one for the lists" {
+    let shelf = std.sync.Shared.new_mutex<Shelf>(Shelf.new())
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { Stock.Shelf(shelf.share()) } {
+        let s = Sync.open([7; 48], .Lists)?
+        let target = Target { number: 100, hash: uint.U256.from_u64(100), root: uint.U256.from_u64(7) }
+        s.aim(target)
+        let now: u64 = 1000
+        while s.phase() == .Clear { let _ = s.work(now)? }
+        let (blocks, lists) = some_steps(101, 3)
+        target.number = 103
+        target.hash = uint.U256.from_u64(103)
+        s.aim(target, blocks)
+        s.join(1, Skill { eth: 69, snap: 2 })
+        let _ = s.work(now)?
+        // The lists come first. Whoever has shown nothing gets only one question.
+        let orders = s.ask(now)
+        assert orders[0].question is .Lists { .. } && kinds(orders) == (1, 0)
+        s.take(orders[0].id, .OldAccesses([]), now)?
+        let more = s.ask(now)
+        assert kinds(more).0 == 0 && kinds(more).1 > 0
+        // Whoever comes now gets the question.
+        s.join(2, Skill { eth: 71, snap: 1 })
+        let others = s.ask(now)
+        assert kinds(others).0 == 1
+        let i = others.find_index({ it => it.question is .OldAccesses(_) }).get()?
+        assert others[i].conn == 2
+        s.take(others[i].id, .OldAccesses([.Some(lists[0].clone()), .Some(lists[1].clone()), .Some(lists[2].clone())]), now)?
+        while s.work(now)? {}
+        assert s.numbers().blocks == 3 && kinds(s.ask(now)).0 == 0
+    }
+}

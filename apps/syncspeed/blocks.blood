@@ -10,6 +10,9 @@ const STILL: Pace = Pace { blocks: 0, slots: 0, accounts: 0 }
 /// All states since the start, the newest last, and how many nodes the blocks have changed in all
 struct Moves {
     roots: Vec<uint.U256>
+    /// What a header would say of each block after the start, and its list of accesses
+    blocks: Vec<net.Facts>
+    lists: Vec<Vec<u8>>
     nodes: u64
     /// How many blocks there have to be by now
     wanted: u64
@@ -17,6 +20,8 @@ struct Moves {
     is_over: bool
     why: str
 }
+
+fn Moves.new(root: uint.U256) -> Moves { Moves { roots: [root], blocks: [], lists: [], nodes: 0, wanted: 0, is_slow: false, is_over: false, why: "" } }
 
 /// Slots of one account in a row, as a transaction changes them
 priv const SLOTS_AT_ONCE: u64 = 12
@@ -34,62 +39,92 @@ priv fn Dice.next(mut d: Dice) -> u64 {
 
 priv fn Dice.key(mut d: Dice) -> uint.U256 { uint.U256.from_limbs([d.next(), d.next(), d.next(), d.next()]) }
 
-/// The first row from a random key on
-priv fn any_row(mut s: store.Store, root: uint.U256, owner: Option<uint.U256>, mut d: Dice) -> Option<(uint.U256, Vec<u8>)>
-    needs { std.sys.Fs } fails { kv.Error } {
-    let row = s.row(root, owner, d.key(), uint.U256.MAX, 0)? ?? return .None
-    if row.leaves.is_empty() { .None } else { .Some((row.leaves[0].0, row.leaves[0].1.clone())) }
+/// What is at a key
+priv fn row_at(mut s: store.Store, root: uint.U256, owner: Option<uint.U256>, key: uint.U256) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    let row = s.row(root, owner, key, key, 0)? ?? return .None
+    if row.leaves.is_empty() || row.leaves[0].0 != key { .None } else { .Some(row.leaves[0].1.clone()) }
 }
 
-/// What a block changes: slots of accounts, where those with more slots come as much more often, and accounts anywhere
-priv fn changes(mut s: store.Store, p: Pace, mut d: Dice) -> state.Changes needs { std.sys.Fs } fails { kv.Error, evm.NotRlp } {
-    let out = state.Changes { accounts: [], codes: [] }
+priv fn slot_key(name: uint.U256) -> uint.U256 { evm.keccak(name.to_be_bytes()) }
+
+/// `bigstate` numbers its accounts, and the slots of each, from 0 on. This says about how many there are: some slots are gone since.
+fn count_of(mut s: store.Store, owner: Option<uint.U256>) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    let root = s.head().root
+    let (low, high): (u64, u64) = (0, 1 << 40)
+    while low < high {
+        let middle = low + (high - low) / 2
+        let is_there = false
+        for i in 0..3u64 {
+            let name = uint.U256.from_u64(middle + i)
+            let key = if owner is .None { state.account_key(FIRST.wrapping_add(name)) } else { slot_key(name) }
+            if row_at(mut s, root, owner, key)? is .Some(_) { is_there = true; break }
+        }
+        if is_there { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// What a block changes, and its list of accesses: slots of accounts, where those with more slots come as much more often, and accounts
+/// anywhere among so many
+priv fn changes(mut s: store.Store, p: Pace, mut d: Dice, count: u64) -> (state.Changes, evm.access_list.AccessList)
+    needs { std.sys.Fs } fails { kv.Error, evm.NotRlp } {
+    let (out, list) = (state.Changes { accounts: [], codes: [] }, evm.access_list.AccessList { accounts: [] })
     let root = s.head().root
     let done: std.Map<uint.U256, bool> = std.Map.new()
     let left = p.slots
     while left > 0 {
         let first: u64 = 1 << d.next() % 18
-        let account = state.account_key(FIRST.wrapping_add(uint.U256.from_u64(first - 1 + d.next() % first)))
+        let address = FIRST.wrapping_add(uint.U256.from_u64(first - 1 + d.next() % first))
+        let account = state.account_key(address)
         left -= std.num.min(left, SLOTS_AT_ONCE)
         if done.contains(account) { continue }
         done.insert(account, true)
-        let own = s.row(root, .None, account, account, 0)? ?? continue
-        if own.leaves.is_empty() || own.leaves[0].0 != account { continue }
-        let before = state.read_record(own.leaves[0].1)?
+        let before = state.read_record(row_at(mut s, root, .None, account)? ?? continue)?
         if before.root == mpt.EMPTY_ROOT { continue }
-        let slots: std.BTreeMap<uint.U256, state.SlotChange> = std.BTreeMap.new()
+        let size = std.num.max(count_of(mut s, .Some(account))?, 1)
+        let (slots, names): (std.BTreeMap<uint.U256, state.SlotChange>, std.BTreeMap<uint.U256, uint.U256>) = (std.BTreeMap.new(), std.BTreeMap.new())
         for i in 0..SLOTS_AT_ONCE {
             // A few are new ones, and a few go.
-            if d.next() % 9 == 0 {
-                let key = d.key()
-                slots.insert(key, state.SlotChange { key, before: uint.U256.ZERO, after: uint.U256.from_u64(d.next() | 1) })
-                continue
+            let (name, now) = if d.next() % 9 == 0 { (d.key(), uint.U256.ZERO) } else {
+                let name = uint.U256.from_u64(d.next() % size)
+                (name, state.read_value(row_at(mut s, root, .Some(account), slot_key(name))? ?? continue)?)
             }
-            let Some((key, value)) = any_row(mut s, root, .Some(account), mut d)? else { continue }
-            let after = if d.next() % 16 == 0 { uint.U256.ZERO } else { uint.U256.from_u64(d.next() | 1) }
-            slots.insert(key, state.SlotChange { key, before: state.read_value(value)?, after })
+            let after = if !now.is_zero() && d.next() % 16 == 0 { uint.U256.ZERO } else { uint.U256.from_u64(d.next() | 1) }
+            if now == after { continue }
+            let key = slot_key(name)
+            slots.insert(key, state.SlotChange { key, before: now, after })
+            names.insert(name, after)
         }
         let after = before
         after.nonce += 1
         out.accounts.push(state.AccountChange { key: account, before: .Some(before), after: .Some(after), slots: slots.entries_cloned().map { it => it.1 } })
+        let own = evm.access_list.Account { address, written: [], read: [], balances: [], nonces: [evm.access_list.Nonce { at: 1, nonce: after.nonce }], codes: [] }
+        for (name, value) in names.entries_cloned() { own.written.push(evm.access_list.Slot { key: name, changes: [evm.access_list.Value { at: 1, value }] }) }
+        list.accounts.push(move own)
     }
     for _ in 0..p.accounts {
-        let Some((key, value)) = any_row(mut s, root, .None, mut d)? else { continue }
+        let address = FIRST.wrapping_add(uint.U256.from_u64(d.next() % count))
+        let key = state.account_key(address)
         if done.contains(key) { continue }
         done.insert(key, true)
-        let before = state.read_record(value)?
+        let before = state.read_record(row_at(mut s, root, .None, key)? ?? continue)?
         let after = before
         after.balance = after.balance.wrapping_add(uint.U256.ONE)
         after.nonce += 1
         out.accounts.push(state.AccountChange { key, before: .Some(before), after: .Some(after), slots: [] })
+        list.accounts.push(evm.access_list.Account {
+            address, written: [], read: [], balances: [evm.access_list.Value { at: 1, value: after.balance }], nonces: [evm.access_list.Nonce { at: 1, nonce: after.nonce }],
+            codes: [],
+        })
     }
-    out
+    list.accounts.sort_by { a, b => if a.address.lt(b.address) { .Less } else { .Greater } }
+    (move out, move list)
 }
 
-/// One more block. Says how many nodes it has changed.
-priv fn go_on(mut s: store.Store, p: Pace, mut d: Dice, number: u64) -> u64
+/// One more block. Says how many nodes it has changed, and gives its list of accesses.
+priv fn go_on(mut s: store.Store, p: Pace, mut d: Dice, number: u64, accounts: u64) -> (u64, Vec<u8>)
     needs { std.sys.Fs } fails { kv.Error, evm.NotRlp, store.Broken, store.OtherRoot, state.Unfit, mpt.BadNode, Wrong } {
-    let c = changes(mut s, p, mut d)?
+    let (c, list) = changes(mut s, p, mut d, accounts)?
     let trie = mpt.Trie.new(s.head().root)
     let nodes: Vec<state.NodeChanges> = []
     let root = c.apply(mut trie, mut nodes) { owner, m => s.node(owner, m.place)? ?? fail Wrong { why: "a node of the source is missing" } }?
@@ -97,7 +132,16 @@ priv fn go_on(mut s: store.Store, p: Pace, mut d: Dice, number: u64) -> u64
     s.remember(STATES)
     let count: u64 = 0
     for it in nodes { count += it.nodes.len() }
-    count
+    (count, list.encode())
+}
+
+/// Block 0 has the state from the start, and each has its number and one as its hash.
+priv fn facts_of(number: u64, list: [u8]) -> net.Facts {
+    let none: [u8; 32] = [0; 32]
+    net.Facts {
+        hash: uint.U256.from_u64(number + 1).to_be_bytes(), parent: uint.U256.from_u64(number).to_be_bytes(), number, gas: 60_000_000, time: number, state: none,
+        ommers: none, transactions: none, receipts: none, withdrawals: .None, accesses: .Some(std.crypto.keccak256(list)),
+    }
 }
 
 /// Nodes keep the states after so many blocks.
@@ -108,6 +152,7 @@ const STATES: u64 = 128
 fn make_blocks(s: std.sync.Shared<std.sync.Mutex<store.Store>>, p: Pace, moves: std.sync.Shared<std.sync.Mutex<Moves>>) needs { std.sys.Fs, std.sys.Clock } {
     let d = Dice { state: 5 }
     let last = now()
+    let accounts = if p.blocks == 0 { 0 } else { std.sync.Shared.with_mutex(s) { mut it => count_of(mut it, .None) ?? 0 } }
     while p.blocks > 0 {
         let (is_over, is_due, number) = moves.with_mutex { m => (m.is_over, m.roots.len() <= m.wanted || m.is_slow && now() > last + 12_000_000_000, m.roots.len() + 1) }
         if is_over { return }
@@ -117,9 +162,11 @@ fn make_blocks(s: std.sync.Shared<std.sync.Mutex<store.Store>>, p: Pace, moves: 
         }
         last = now()
         let why = try {
-            let (count, root) = std.sync.Shared.with_mutex(s) { mut it => (go_on(mut it, p, mut d, number)?, it.head().root) }
+            let ((count, list), root) = std.sync.Shared.with_mutex(s) { mut it => (go_on(mut it, p, mut d, number, accounts)?, it.head().root) }
             moves.with_mutex { mut m =>
                 m.nodes += count
+                m.blocks.push(facts_of(m.roots.len(), list))
+                m.lists.push(move list)
                 m.roots.push(root)
             }
             ""

@@ -1,0 +1,106 @@
+/// What blocks have changed in the state, from their lists of accesses (EIP-7928), and how that gets into the stock.
+///
+/// A list says what each value is after its block. So with the lists of all blocks after some state, it doesn't matter from which of the
+/// states since then a leaf in the stock is: whatever was written last is right in the end, and what nobody has written was the same in all
+/// of them. That is only so because no account can lose all of its slots at once any more (EIP-6780). The lists would say nothing of them.
+///
+/// Only leaves are put right here. The roots of the slots in the accounts, and all nodes, are made from them in the last look.
+namespace snap
+
+/// What an account has after the blocks, as far as they have changed it
+@derive(Copy, Eq, Show)
+struct Changed { nonce: Option<u64>, balance: Option<uint.U256>, code: Option<uint.U256> }
+
+@derive(Copy, Eq, Ord)
+struct SlotAt { owner: uint.U256, key: uint.U256 }
+
+struct Diff { people: std.BTreeMap<uint.U256, Changed>, slots: std.BTreeMap<SlotAt, uint.U256> }
+
+/// Some of what has changed, for another task to write
+pub enum Slice { People(Vec<(uint.U256, Changed)>), Slots(Vec<(SlotAt, uint.U256)>) }
+
+/// About how many bytes an account or a slot takes in such a map
+priv const ITEM_SIZE: u64 = 160
+
+fn Diff.new() -> Diff { Diff { people: std.BTreeMap.new(), slots: std.BTreeMap.new() } }
+
+fn Diff.is_empty(d: Diff) -> bool { d.people.is_empty() && d.slots.is_empty() }
+
+fn Diff.size(d: Diff) -> u64 { (d.people.len() + d.slots.len()) * ITEM_SIZE }
+
+/// The key of an account, or of a slot
+priv fn key_of(bytes: [u8]) -> uint.U256 { evm.keccak(bytes) }
+
+/// Adds what the next block has changed. The list has the hash that the block's header names. Codes go to the stock at once.
+fn Diff.add(mut d: Diff, list: [u8]) needs { Stock } fails { Trouble } {
+    let all = try { access_list.decode(list, std.u32.MAX.to_u64() - 1, std.u64.MAX)? } catch {
+        why => fail Trouble { why: "a block's list of accesses can't be read: $why" }
+    }
+    let codes = Draft.new()
+    for it in all.accounts {
+        let owner = key_of(it.address.to_be_bytes()[12..])
+        for slot in it.written {
+            if slot.changes.is_empty() { continue }
+            d.slots.insert(SlotAt { owner, key: key_of(slot.key.to_be_bytes()) }, slot.changes[slot.changes.len() - 1].value)
+        }
+        if it.nonces.is_empty() && it.balances.is_empty() && it.codes.is_empty() { continue }
+        let c = d.people.get_cloned(owner) ?? Changed { nonce: .None, balance: .None, code: .None }
+        if !it.nonces.is_empty() { c.nonce = .Some(it.nonces[it.nonces.len() - 1].nonce) }
+        if !it.balances.is_empty() { c.balance = .Some(it.balances[it.balances.len() - 1].value) }
+        if !it.codes.is_empty() {
+            let code: [u8] = it.codes[it.codes.len() - 1].code
+            let hash = evm.keccak(code)
+            c.code = .Some(hash)
+            if code.len() > 0 { codes.add(.Code { hash, bytes: std.slice.to_vec(code) }) }
+        }
+        d.people.insert(owner, c)
+    }
+    codes.write()?
+}
+
+/// All of it in slices, without what comes at or after a mark, since that isn't here yet. The first byte of an account's key says to which
+/// slice it belongs, so no two slices have anything in common.
+fn Diff.cut(d: Diff, mark: Option<Mark>) -> Vec<Slice> {
+    let out: Vec<Slice> = []
+    for i in 0..256u64 {
+        let from = uint.U256.from_u64(i).shl(248)
+        let to = from.bit_or(uint.U256.MAX.shr(8))
+        let people = d.people.range_cloned(.Included(from), .Included(to))
+        let slots = d.slots.range_cloned(.Included(SlotAt { owner: from, key: uint.U256.ZERO }), .Included(SlotAt { owner: to, key: uint.U256.MAX }))
+        if mark is .Some(m) {
+            people.retain { it => it.0.lt(m.account) }
+            slots.retain { it => it.0.owner.lt(m.account) || it.0.owner == m.account && it.0.key.lt(m.slot) }
+        }
+        if !people.is_empty() { out.push(.People(move people)) }
+        if !slots.is_empty() { out.push(.Slots(move slots)) }
+    }
+    out
+}
+
+/// Writes its leaves. It doesn't matter if some or all of that has been done before.
+pub fn Slice.write(s: Slice) needs { Stock } fails { Trouble } {
+    let draft = Draft.new()
+    match s {
+        .People(all) => for (key, c) in all {
+            let row = Stock.leaves(.None, key, key, 1)?
+            let r = state.Record { nonce: 0, balance: uint.U256.ZERO, root: mpt.EMPTY_ROOT, code: state.NO_CODE }
+            if !row.leaves.is_empty() { r = read_account(row.leaves[0].1)? }
+            r.nonce = c.nonce ?? r.nonce
+            r.balance = c.balance ?? r.balance
+            r.code = c.code ?? r.code
+            // An account with nothing in it isn't there (EIP-161).
+            if r.nonce == 0 && r.balance.is_zero() && r.code == state.NO_CODE {
+                draft.add(.NoLeaf { owner: .None, key })
+            } else {
+                draft.add(.Leaf { owner: .None, key, value: r.encode() })
+            }
+            draft.write_if_long()?
+        }
+        .Slots(all) => for (at, value) in all {
+            let owner: Option<uint.U256> = .Some(at.owner)
+            draft.add(if value.is_zero() { .NoLeaf { owner, key: at.key } } else { .Leaf { owner, key: at.key, value: state.encode_value(value) } })
+            draft.write_if_long()?
+        }
+    }
+    draft.write()?
+}

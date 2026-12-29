@@ -2,12 +2,13 @@
 # go-ethereum's own tests of devp2p, against ethblood, eth-rattle or Geth. Everything runs in containers, and the clients and the tests in
 # ones without a network.
 #
-#   tools/devp2p.sh FOLDER chain HIVE               builds hivechain from hive's sources, and a chain of 600 blocks that begins with Osaka
+#   tools/devp2p.sh FOLDER chain HIVE [FORK]        builds hivechain from hive's sources, and a chain of 600 blocks that begins with Osaka,
+#                                                   or with another fork, such as amsterdam
 #   tools/devp2p.sh FOLDER ethblood PROGRAM TEST [PATTERN]
 #   tools/devp2p.sh FOLDER eth-rattle PROGRAM TEST [PATTERN]
 #   tools/devp2p.sh FOLDER geth IMAGE TEST [PATTERN]
 #
-# TEST is discv4, discv5, eth or snap. The test program comes from hive's image for its simulator devp2p, or from the image in DEVP2P_IMAGE.
+# TEST is discv4, discv5, eth, snap or snap2. The test program comes from hive's image for its simulator devp2p, or from the image in DEVP2P_IMAGE.
 #
 # The test program calls a test passed that it skips, because the client doesn't speak a version of a protocol, and only its log says so.
 # This prints such a test as SKIPPED, and counts it apart. It ends with 1 if a test fails.
@@ -15,7 +16,7 @@
 # Two tests of snap compare with fixed values of go-ethereum's own chain, which begins with older forks. They fail with every client on this
 # one. What counts there is that the answers are the same as Geth's.
 set -euo pipefail
-[ $# -ge 3 ] || { sed -n '2,18p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,19p' "$0"; exit 2; }
 work=$(mkdir -p "$1" && cd "$1" && pwd); kind=$2; from=$3
 me="$(id -u):$(id -g)"; base=ubuntu:24.04; tests=${DEVP2P_IMAGE:-hive/simulators/devp2p:latest}
 
@@ -26,7 +27,7 @@ if [ "$kind" = chain ]; then
         go build -o /work/bin/hivechain ./cmd/hivechain
     rm -rf "$work/go"
     docker run --rm --network none -u "$me" -v "$work:/work" $base /work/bin/hivechain generate --pos --fork-interval 0 --tx-interval 1 \
-        --length 600 --lastfork osaka --outdir /work/chain --outputs accounts,genesis,chain,headstate,txinfo,headblock,headfcu,newpayload,forkenv
+        --length 600 --lastfork "${4:-osaka}" --outdir /work/chain --outputs accounts,genesis,chain,headstate,txinfo,headblock,headfcu,newpayload,forkenv
     exit
 fi
 
@@ -51,7 +52,7 @@ geth)
     once --gcmode archive --syncmode full import /work/chain/chain.rlp
     start "$from" --datadir "$run/data" --gcmode archive --syncmode full --nat extip:127.0.0.1 --port 30303 --bootnodes "" \
         "$([ $finds = off ] && echo --nodiscover || echo --discovery.v5)" --authrpc.jwtsecret "$run/jwt" ;;
-*) sed -n '2,18p' "$0"; exit 2 ;;
+*) sed -n '2,19p' "$0"; exit 2 ;;
 esac
 node=
 for _ in $(seq 120); do

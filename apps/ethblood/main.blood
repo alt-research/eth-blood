@@ -1,6 +1,6 @@
 /// `ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N]
 /// [--import FILE,FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,NODE,..]
-/// [--bootnodes NODE,NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|blocks]
+/// [--bootnodes NODE,NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|snap/1|snap/2|blocks]
 /// [--examine on]
 /// [--test-tables BYTES]`
 ///
@@ -8,7 +8,8 @@
 ///
 /// `--sync` says how a new folder gets to the head: with `snap` it takes the state from other nodes, and with `blocks` it runs all blocks
 /// from the first one on. That works only in networks that begin with Osaka or later, so it is what happens there without this setting,
-/// and `snap` is what happens in others.
+/// and `snap` is what happens in others. A state that changes while it is fetched is put right with the lists of accesses of its blocks
+/// (`snap/2`) if Amsterdam began long enough ago, and node by node (`snap/1`) otherwise. `snap/1` and `snap/2` choose one of them.
 ///
 /// The six before that are for other nodes. Without them, the client listens for those at 127.0.0.1, at any free port, and calls
 /// nobody. With `--admin on`, everybody who reaches the port for requests can let it call more nodes. `--address` is where
@@ -58,7 +59,7 @@ struct Settings {
 /// The client can't start.
 struct NoStart { why: str }
 
-const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|blocks] [--history BLOCKS|all] [--examine on] [--test-tables BYTES] [--test-history BLOCKS,SLACK,IN_FILE]"
+const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|snap/1|snap/2|blocks] [--history BLOCKS|all] [--examine on] [--test-tables BYTES] [--test-history BLOCKS,SLACK,IN_FILE]"
 
 priv fn number_of(name: str, text: str, most: u64) -> u64 fails { NoStart } {
     let n = std.num.parse_u64(text) ?? fail NoStart { why: "$name isn't a number: $text" }
@@ -146,7 +147,7 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
             }
             "--admin" => s.is_open = switch_of(name, value)?
             "--sync" => {
-                if value != "snap" && value != "blocks" { fail NoStart { why: "$name has to be snap or blocks" } }
+                if value != "snap" && value != "snap/1" && value != "snap/2" && value != "blocks" { fail NoStart { why: "$name has to be snap, snap/1, snap/2 or blocks" } }
                 s.sync = "$value"
             }
             "--examine" => s.is_examining = switch_of(name, value)?
@@ -202,6 +203,22 @@ priv fn get_state(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, office: pe
     provide { snap.Stock.Table(filler), OwnGround(shared) } { office.gather()? }
 }
 
+/// How a sync puts the state right. One that is under way goes on as it began.
+priv fn way_of(s: Settings, has: live.Has, shared: std.sync.Shared<std.sync.Mutex<live.Node>>) -> snap.Way
+    needs { rpc.Chain, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { NoStart } {
+    if has == .Parts {
+        let filler = try { live.begin_fill(shared)? } catch { rpc.Unavailable { why } => fail NoStart { why } }
+        defer filler.close_quiet()
+        let begun = try { provide { snap.Stock.Table(filler) } { snap.way_begun()? } } catch { snap.Trouble { why } => fail NoStart { why } }
+        if begun is .Some(way) { return way }
+    }
+    match s.sync {
+        "snap/1" => .Nodes
+        "snap/2" => .Lists
+        _ => peers.way_at(rpc.Chain.network(), (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    }
+}
+
 /// Gets what isn't here from other nodes: the state, and then the blocks from before it, while new blocks come and run.
 priv fn fill(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, office: peers.Office)
     needs { rpc.Chain, live.BlobCheck, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { peers.NoStart } {
@@ -222,7 +239,7 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<
     } fails { NoStart } {
     let (has, oldest) = std.sync.Shared.with_mutex(shared) { mut n => (n.has_state(), n.oldest()) }
     if has == .Parts && s.sync == "blocks" { fail NoStart { why: "${s.folder} has parts of a state from other nodes, which only --sync snap can go on with" } }
-    let wants_state = s.has_others && (s.sync == "snap" || s.sync.is_empty() && is_early)
+    let wants_state = s.has_others && (s.sync.starts_with("snap") || s.sync.is_empty() && is_early)
     if has == .First && !wants_state {
         if is_early { fail NoStart { why: "${s.genesis}: this network begins before Osaka, so this client needs the state from other nodes. It has to know some, and --sync can't be blocks" } }
         has = .All
@@ -231,7 +248,7 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<
         folder: s.folder.clone(), listen: s.listen, outside: s.outside, named: s.peers.clone(), first: s.bootnodes.clone(),
         first_records: s.records.clone(), is_finding: s.is_finding, uses_v4: s.uses_v4, uses_v5: s.uses_v5, is_open: s.is_open,
         // The first block after a sync has no receipts.
-        is_bare: has != .All, oldest: if oldest > 0 { oldest + 1 } else { 0 }, client: rpc.CLIENT,
+        is_bare: has != .All, way: if has == .All { .Nodes } else { way_of(s, has, shared)? }, oldest: if oldest > 0 { oldest + 1 } else { 0 }, client: rpc.CLIENT,
     }
     let office = peers.Office.open(seed) ?? fail NoStart { why: "the chain can't be read" }
     defer peers.Office.close(move office)

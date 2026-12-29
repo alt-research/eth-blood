@@ -35,9 +35,9 @@ priv struct Post { order: Order, due: u64 }
 
 /// What happened: right answers, lies that were found out, and so on
 @derive(Show)
-priv struct Tally { stuck: str, answers: u64, lies: u64, kills: u64, moves: u64, steps: u64, healed: u64, phases: Vec<Phase>, pieces: u64 }
+priv struct Tally { stuck: str, answers: u64, lies: u64, kills: u64, moves: u64, steps: u64, healed: u64, phases: Vec<Phase>, pieces: u64, blocks: u64, turns: u64 }
 
-priv struct Plan { seed: u64, people: u64, manners: Vec<Manner>, blocks: u64, kills: u64, changes: u64 }
+priv struct Plan { seed: u64, people: u64, manners: Vec<Manner>, blocks: u64, kills: u64, changes: u64, way: Way = .Nodes }
 
 /// How such a node changes its answer. What it can't lie about stays as it is.
 priv fn lie(manner: Manner, id: u64, body: Vec<u8>) -> Vec<u8> fails { wire.Bad } {
@@ -111,6 +111,7 @@ priv fn turned(q: net.Question, manner: Manner, other: [u8; 32]) -> net.Question
         .Slots { root, accounts, roots, from, to, size } => {
             .Slots { root, accounts: accounts.clone(), roots: roots.clone(), from, to, size: if manner == .Stingy { 100 } else { size } }
         },
+        .Lists { blocks, size } => .Lists { blocks: blocks.clone(), size: if manner == .Stingy { 100 } else { size } },
         _ => q.clone(),
     }
 }
@@ -128,8 +129,9 @@ priv struct Town {
     jobs: Vec<Job>
 }
 
-priv fn Town.start(mut t: Town, target: Target) needs { Stock } fails { Trouble } {
-    t.s = Sync.open([7; 48])?
+priv fn Town.start(mut t: Town, c: Chain) needs { Stock } fails { Trouble } {
+    t.s = Sync.open([7; 48], t.plan.way)?
+    if t.plan.seed % 4 < 2 { t.s.most_changes = 200 + t.plan.seed % 4 * 2800 }
     // Small answers and pieces, so that even these states need many of them
     if t.plan.seed % 3 != 0 {
         t.s.crew.first_size = 0x200
@@ -141,8 +143,22 @@ priv fn Town.start(mut t: Town, target: Target) needs { Stock } fails { Trouble 
     t.jobs = []
     t.s.helpers = 1 + t.plan.seed % 5
     t.posts = []
-    t.s.aim(target)
-    for conn in 0..t.plan.manners.len() { if !t.away.any({ it => it.0 == conn }) { t.s.join(conn) } }
+    t.aim(c)
+    for conn in 0..t.plan.manners.len() { if !t.away.any({ it => it.0 == conn }) { t.s.join(conn, t.skill(conn)) } }
+}
+
+/// Wants the chain's newest state.
+priv fn Town.aim(mut t: Town, c: Chain) {
+    let blocks: Vec<net.Facts> = []
+    if t.s.since() is .Some(it) { for facts in c.blocks { if facts.number > it.number { blocks.push(facts) } } }
+    t.s.aim(c.target, blocks)
+}
+
+/// Some have the lists by one protocol, some by the other, and some not at all.
+priv fn Town.skill(t: Town, conn: u64) -> Skill {
+    let kind = conn + t.plan.seed
+    if kind % 2 == 0 { return Skill { eth: 69, snap: 2 } }
+    if t.plan.manners[conn] == .Honest || kind % 3 == 0 { Skill { eth: 71, snap: 1 } } else { Skill { eth: 70, snap: 1 } }
 }
 
 /// A connection ends. Without a time to come back, the node stays away.
@@ -215,9 +231,10 @@ priv fn is_honest(manner: Manner) -> bool {
 priv fn is_limited(q: net.Question, most: u64) -> bool {
     let (size, count): (u64, u64) = match q {
         .Accounts { size, .. } => (size, 0), .Slots { size, .. } => (size, 0),
-        .Codes { hashes, size } => (size, hashes.len()), .Nodes { hashes, size, .. } => (size, hashes.len()), _ => return false,
+        .Codes { hashes, size } => (size, hashes.len()), .Nodes { hashes, size, .. } => (size, hashes.len()),
+        .Lists { blocks, size } => (size, blocks.len()), .OldAccesses(blocks) => (0, blocks.len()), _ => return false,
     }
-    size <= most && count <= std.num.max(size / 256, LEAST_CODES)
+    size <= most && count <= if q is .Lists { .. } || q is .OldAccesses(_) { LISTS_AT_ONCE } else { std.num.max(size / 256, LEAST_CODES) }
 }
 
 /// Lets some time go by.
@@ -264,7 +281,7 @@ priv fn Town.step(
         let (conn, back) = t.away[k]
         if back > t.now { k += 1; continue }
         let _ = t.away.remove(k) ?? break
-        t.s.join(conn)
+        t.s.join(conn, t.skill(conn))
     }
     t.now += if has_more { 1 } else { 1 + next(mut t.seed) % 100 }
 }
@@ -274,6 +291,8 @@ priv struct Chain {
     w: World
     ideal: Shelf
     target: Target
+    /// The blocks after the first state
+    blocks: Vec<net.Facts>
     right: std.sync.Shared<std.sync.Mutex<net.Memory>>
     /// Another chain, for those that lie
     wrong: std.sync.Shared<std.sync.Mutex<net.Memory>>
@@ -286,7 +305,7 @@ priv fn Chain.new(move w: World, wrong_root: uint.U256, wrong: Shelf) -> Chain f
     let second = empty_chain()
     second.states.push(wrong.as_state(wrong_root))
     Chain {
-        w: move w, ideal: move ideal, target: Target { number: 100, hash: uint.U256.from_u64(100), root },
+        w: move w, ideal: move ideal, target: Target { number: 100, hash: uint.U256.from_u64(100), root }, blocks: [],
         right: std.sync.Shared.new_mutex<net.Memory>(move first), wrong: std.sync.Shared.new_mutex<net.Memory>(move second),
     }
 }
@@ -299,7 +318,15 @@ priv fn Chain.close(move c: Chain) {
 
 /// One more block. Only the last three states can still be had.
 priv fn Chain.go_on(mut c: Chain, count: u64) fails { mpt.Missing } {
+    let before = c.w.people.clone()
     c.w.change(count)
+    let list = c.w.list_since(before)
+    let facts = empty_chain().blocks[0].facts
+    facts.number = c.target.number + 1
+    facts.hash = uint.U256.from_u64(facts.number).to_be_bytes()
+    facts.accesses = .Some(std.crypto.keccak256(list))
+    c.blocks.push(facts)
+    c.right.with_mutex { m => m.blocks.push(net.MemoryBlock { facts, header: [], body: [], receipts: [], accesses: .Some(list.clone()) }) }
     let (root, ideal) = c.w.ideal()?
     c.ideal = move ideal
     let served = c.ideal.as_state(root)
@@ -321,10 +348,12 @@ priv fn Town.go(mut t: Town, mut c: Chain) -> bool needs { Stock } fails { Troub
         }
         if t.tally.moves < t.plan.blocks && t.s.can_move() && next(mut t.seed) % 12 == 0 {
             t.tally.moves += 1
-            c.go_on(1 + next(mut t.seed) % t.plan.changes)?
-            t.s.aim(c.target)
+            for _ in 0..if t.plan.way == .Lists { 1 + next(mut t.seed) % 3 } else { 1 } { c.go_on(1 + next(mut t.seed) % t.plan.changes)? }
+            t.aim(c)
         }
+        let was_turning = t.s.is_turning
         t.step(c.right, c.wrong)?
+        if t.s.is_turning && !was_turning { t.tally.turns += 1 }
         // The last phases are short, so these need more kills.
         let chance: u64 = if t.s.phase() == .Look { 4 } else { 25 }
         if t.tally.kills < t.plan.kills && next(mut t.seed) % chance == 0 { return false }
@@ -335,7 +364,7 @@ priv fn Town.go(mut t: Town, mut c: Chain) -> bool needs { Stock } fails { Troub
 priv fn Town.new(move plan: Plan, seed: u64, other_root: uint.U256) -> Town needs { Stock } fails { Trouble } {
     Town {
         plan: move plan, seed, now: 1000, s: Sync.open([7; 48])?, posts: [], away: [], other_root: other_root.to_be_bytes(), jobs: [],
-        tally: Tally { stuck: "", answers: 0, lies: 0, kills: 0, moves: 0, steps: 0, healed: 0, phases: [], pieces: 0 },
+        tally: Tally { stuck: "", answers: 0, lies: 0, kills: 0, moves: 0, steps: 0, healed: 0, phases: [], pieces: 0, blocks: 0, turns: 0 },
     }
 }
 
@@ -350,7 +379,7 @@ priv fn Town.end_run(mut t: Town) {
 priv fn play(move plan: Plan) -> Tally fails { Trouble, mpt.Missing } {
     let seed = plan.seed
     let (other_root, other) = World.new(999, 60).ideal()?
-    let c = Chain.new(World.new(next(mut seed), plan.people), other_root, other)?
+    let c = Chain.new(World.new(next(mut seed), plan.people, plan.way == .Lists), other_root, other)?
     defer c.close()
     // Something is left from a time before, in every other test.
     let (_, old) = World.new(77, 20).ideal()?
@@ -359,7 +388,7 @@ priv fn play(move plan: Plan) -> Tally fails { Trouble, mpt.Missing } {
     defer std.sync.Shared.release_mutex(move shelf)
     provide { Stock.Shelf(shelf.share()) } {
         let t = Town.new(move plan, seed, other_root)?
-        t.start(c.target)?
+        t.start(c)?
         // A kill right at the start, while old things are cleared away
         if t.plan.kills > 0 { shelf.with_mutex { s => s.last_batch = .Some(t.plan.seed / 2 % 5) } }
         loop {
@@ -378,11 +407,12 @@ priv fn play(move plan: Plan) -> Tally fails { Trouble, mpt.Missing } {
             let has_more = t.tally.kills < t.plan.kills
             assert shelf.with_mutex { s =>
                 s.last_batch = if has_more { .Some(s.batches + ahead) } else { .None }
-                s.keeps_rule()
+                t.plan.way == .Lists || s.keeps_rule()
             }
-            t.start(c.target)?
+            t.start(c)?
         }
         t.tally.healed += t.s.numbers().healed
+        t.tally.blocks = t.s.numbers().blocks
         assert shelf.with_mutex { s => s.fits(c.ideal) }
         t.tally.clone()
     }
@@ -393,7 +423,7 @@ priv fn play_in_store(move plan: Plan) -> Tally
     needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble, mpt.Missing, kv.Error, store.Broken, store.OtherRoot } {
     let seed = plan.seed
     let (other_root, other) = World.new(999, 60).ideal()?
-    let c = Chain.new(World.new(next(mut seed), plan.people), other_root, other)?
+    let c = Chain.new(World.new(next(mut seed), plan.people, plan.way == .Lists), other_root, other)?
     defer c.close()
     let town: Option<Town> = .None
     let dir = "/state${plan.seed}"
@@ -406,7 +436,7 @@ priv fn play_in_store(move plan: Plan) -> Tally
         defer f.close_quiet()
         let is_over = provide { Stock.Table(f) } {
             let t = if move town is .Some(it) { it } else { Town.new(plan.clone(), seed, other_root)? }
-            t.start(c.target)?
+            t.start(c)?
             let is_over = t.go(mut c)?
             if is_over { assert copy_of_stock()?.fits(c.ideal) } else { t.end_run() }
             town = .Some(move t)
@@ -532,10 +562,11 @@ test "no accounts by mistake: the same ones are asked for again at once, also fr
 }
 
 /// How many lies are found out in some runs, where most nodes are of one kind
-priv fn lies_of(manner: Manner) -> (str, u64) fails { Trouble, mpt.Missing } {
+priv fn lies_of(manner: Manner, way: Way = .Nodes) -> (str, u64) fails { Trouble, mpt.Missing } {
     let lies: u64 = 0
     for seed in 51..57 {
         let p = plan(seed)
+        p.way = way
         p.people = 70
         p.blocks = seed % 2 * 10
         p.manners = [manner, .Honest, manner, .Slow, manner]
@@ -548,20 +579,27 @@ priv fn lies_of(manner: Manner) -> (str, u64) fails { Trouble, mpt.Missing } {
 
 test "the same in the client's own database" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let (kills, healed) = (0u64, 0u64)
-        for seed in 111..121 {
-            let p = plan(seed)
-            p.kills = seed % 2 * 10
-            p.people = 80
-            p.blocks = seed % 3 * 10
-            p.manners = [.Honest, .Fickle, .Honest, .Gap]
-            let tally = try { play_in_store(move p)? } catch { Trouble { why } => { assert why == "fine"; continue }, it => fail it }
-            assert tally.stuck == ""
-            kills += tally.kills
-            healed += tally.healed
-        }
+        let (kills, healed) = runs_in_store(.Nodes)?
         assert kills > 20 && healed > 20
     }
+}
+
+/// How often runs in the database were killed, and how many nodes they healed
+fn runs_in_store(way: Way) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { mpt.Missing, kv.Error, store.Broken, store.OtherRoot } {
+    let (kills, healed) = (0u64, 0u64)
+    for seed in 111..121 {
+        let p = plan(seed)
+        p.way = way
+        p.kills = seed % 2 * 10
+        p.people = 80
+        p.blocks = seed % 3 * 10
+        p.manners = [.Honest, .Fickle, .Honest, .Gap]
+        let tally = try { play_in_store(move p)? } catch { Trouble { why } => { assert why == "fine"; continue }, it => fail it }
+        assert tally.stuck == ""
+        kills += tally.kills
+        healed += tally.healed
+    }
+    (kills, healed)
 }
 
 test "ranges that end too early" {
@@ -629,15 +667,24 @@ test "killed at any moment, once more" {
 }
 
 /// The last look with one thing wrong. Whoever comes after it believes everything that is here.
-priv fn what_look_says(move shelf: Shelf, root: uint.U256) -> str {
+priv fn what_look_says(move shelf: Shelf, root: uint.U256) -> str { look_at(move shelf, root, false).0 }
+
+/// The same, and how many nodes it mended and what is there afterwards
+priv fn look_at(move shelf: Shelf, root: uint.U256, mends: bool) -> (str, u64, Shelf) {
     let shared = std.sync.Shared.new_mutex<Shelf>(move shelf)
     defer std.sync.Shared.release_mutex(move shared)
     provide { Stock.Shelf(shared.share()) } {
-        let look = Look.new(root, [9; 48])
-        try {
-            while look.next() is .Some(it) { if look.take(it.read()?)? { return "fine" } }
-            "not all was read"
+        let look = Look.new(root, [9; 48], mends)
+        let why = try {
+            let why = "not all was read"
+            while look.next() is .Some(it) {
+                // Small batches, so that many nodes are found long after their places in the table
+                it.batch = 300
+                if look.take(it.read()?)? { why = "fine" }
+            }
+            why
         } catch { Trouble { why } => why, Wrong { why } => why }
+        (why, look.mended, shared.with_mutex { s => s.clone() })
     }
 }
 
