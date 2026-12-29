@@ -1174,9 +1174,10 @@ class Player:
         answers = (client or self.client).many([q[0] for q in questions])
         for (call, judge, may_fail), answer in zip(questions, answers):
             if isinstance(answer, Error):
-                if self.is_damaged:
+                is_allowed = may_fail and answer.is_about_an_old_state()
+                if self.is_damaged and not is_allowed:
                     raise Noticed(answer)
-                if not may_fail or not answer.is_about_an_old_state():
+                if not is_allowed:
                     self.wrong("%s got the error %s" % (json.dumps(call)[:300], answer))
                 self.count("questions about states that aren't kept")
             elif found := judge(answer):

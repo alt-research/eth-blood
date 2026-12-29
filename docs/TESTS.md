@@ -211,6 +211,11 @@ These differ between the clients, and the specification allows both. They are co
 
 This found one fault: for an access list that can't be read, the client named the last valid block, where the Engine API wants no hash.
 
+400 more on the same day (seeds 71523 to 71922, with the same number of kills and changes) had 2,621,112 answers of this client and 2,269,971 of eth-rattle, and none was wrong. They found two faults of the tool:
+
+- Both clients refuse an access list in which only the order is wrong, or something is there twice. eth-rattle gives no hash with that, and this client and Geth name the last valid block. The Engine API allows both, since EIP-7928 also defines the order. The tool now allows both too, for these lists only.
+- After a start the tool asked for the state of an old block that isn't kept, and took the right error for damage. That stopped seed 71785 before its changes to the files, which it passes since the tool was corrected.
+
 114,000 more questions were about states that aren't kept, and got the error for that. Any other error counts as wrong. Of about 26,000 calls that both clients got, 718 had different answers, all of the kinds above: 648 times one said SYNCING and the other INVALID, and 70 times this client said SYNCING and eth-rattle VALID.
 
 What became of the 2,000 changed files:
