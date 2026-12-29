@@ -268,3 +268,77 @@ test "a longer list gets more tasks, and none gets any without a list" {
     // The longest one that is worth reading, and one byte more
     assert readers_for(8, Vec.zeroed_u8(WIDE / 20), WIDE, true) == 8 && readers_for(8, Vec.zeroed_u8(WIDE / 20 + 1), WIDE, true) == 0
 }
+
+/// A state in which each account has a code of its own with 10,000 bytes
+priv layer Library(): state.Source {
+    fn look(want: evm.Want) -> state.Found {
+        match want {
+            .Account { address } => .Account { record: .Some(evm.Record { nonce: 1, balance: uint.U256.ZERO, root: evm.NO_SLOTS, code: address }) }
+            .Slot { .. } => .Slot { value: uint.U256.ZERO }
+            .Code { hash, .. } => .Code { is_modest: true, code: evm.Code.of(Vec.filled(10_000, 0u8), hash) }
+        }
+    }
+    fn give_back(move _all: Vec<evm.Code>) { }
+    fn node(_owner: Option<uint.U256>, _what: mpt.Missing) -> Option<Vec<u8>> { .None }
+}
+
+test "the block counts the codes that it asks for, once each" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, evm.NoCurves } {
+        two("/counted") { mut c, mut s, _, next =>
+            // Six transactions call the keeper, whose code has 8 bytes, and the four contracts for requests have the same one of one byte.
+            c.helpers = 0
+            let _ = c.put_ready(mut s, read_by(next.block.clone(), signer)?)?
+            assert c.early.codes == 9
+        }?
+    }
+}
+
+priv fn loaded_by(l: Listed) -> u64 { l.loaded.load(.SeqCst) }
+
+priv fn changes_of(s: Signals) -> u64 { s.changes.load(.SeqCst) }
+
+priv fn is_woken(s: Signals) -> bool { s.bell.acquire_timeout(1, std.time.nanos(1000)) }
+
+priv fn fall_asleep(s: Signals) { let _ = s.idle.fetch_add(1, .SeqCst) }
+
+test "the tasks load codes by the list up to a limit, and beyond it as many as the block itself has asked for" {
+    let c = Chain.new(Network { chain_id: 1, blobs: [Blobs { from: 0, schedule: evm.AMSTERDAM }] }, [5; 32])
+    c.helpers = 2
+    let rules = evm.Chain { chain_id: 1, schedule: evm.AMSTERDAM, hashes: [] }
+    let bytes = encode_header(first_header(1_000_000, 0, 0))
+    bytes.append_copy([0xc0, 0xc0, 0xc0])
+    let block = read_by(evm.as_list(bytes), signer)?.block
+    let list = evm.access_list.AccessList { accounts: [
+        evm.access_list.Account { address: word(1000 + i), written: [], read: [], balances: [], nonces: [], codes: [] } for i in 0..200u64
+    ] }
+    for ends_early in [false, true] {
+        let _ = provide { evm.NoCurves, Library() } {
+            with_helpers(c.team(rules, block, list.encode())) { h =>
+                let listed = h.listed(1)
+                let own: view Listed = listed[0]
+                h.signals.go_by_list()
+                h.read_listed(own, 0)
+                // Half a million bytes are enough, and the one that comes to that is still loaded.
+                assert loaded_by(own) == 510_000 && h.codes.with({ mut all => all.len() }) == 149
+                assert h.codes.with({ mut all => all.pop_front() }) == .Some(evm.Want.Code { address: word(1051), hash: word(1051) })
+                assert !h.read_codes(own)
+                h.signals.has_used(9_999)
+                assert !h.read_codes(own)
+                h.signals.has_used(1)
+                assert h.does_more(listed) && loaded_by(own) == 520_000 && !h.does_more(listed)
+                assert h.codes.with({ mut all => all.pop_front() }) == .Some(evm.Want.Code { address: word(1053), hash: word(1053) })
+                if ends_early { h.signals.was_misled() }
+                // Whoever sleeps hears of it when a megabyte has come together.
+                fall_asleep(h.signals)
+                h.signals.has_used(CODES_AT_ONCE - 10_001)
+                let news = changes_of(h.signals)
+                h.signals.has_used(1)
+                assert changes_of(h.signals) == (if ends_early { news } else { news + 1 }) && is_woken(h.signals) != ends_early
+                assert h.read_codes(own) != ends_early
+                assert loaded_by(own) == (if ends_early { 520_000 } else { 1_550_000 })
+                h.signals.has_used(10_000_000)
+                assert h.read_codes(own) != ends_early && h.codes.with({ mut all => all.len() }) == (if ends_early { 146 } else { 0 }) && !h.read_codes(own)
+            }
+        }
+    }
+}

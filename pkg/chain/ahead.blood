@@ -7,9 +7,9 @@ namespace chain
 
 /// How many transactions of a block were taken as they had run ahead, how many ran again, and how many nobody had run.
 /// `burnt` is the gas of all runs ahead, and `is_off` says whether they ended before the block did. `drafted` is for how many accounts the
-/// trie of slots was ready.
+/// trie of slots was ready, and `codes` for how many bytes of codes the block itself has asked for.
 @derive(Copy, Eq, Show)
-pub struct Early { pub taken: u64 = 0, pub again: u64 = 0, pub late: u64 = 0, pub burnt: u64 = 0, pub is_off: bool = false, pub is_misled: bool = false, pub drafted: u64 = 0, pub steps: Steps = Steps { } }
+pub struct Early { pub taken: u64 = 0, pub again: u64 = 0, pub late: u64 = 0, pub burnt: u64 = 0, pub is_off: bool = false, pub is_misled: bool = false, pub drafted: u64 = 0, pub codes: u64 = 0, pub steps: Steps = Steps { } }
 
 /// How many nanoseconds the block's own task has spent on each step: what comes before the transactions, what it waited for transactions that
 /// run ahead, taking those over, running others itself, the end of the block, comparing (with what has changed), and the store
@@ -173,8 +173,9 @@ struct Signals {
     patience: Patience
     /// The gas of all runs ahead, and that of the block so far
     burnt: std.sync.Atomic<u64>
-    /// How many bytes of codes they have loaded
+    /// How many bytes of codes they have loaded, and how many the block has asked for
     loaded: std.sync.Atomic<u64>
+    used: std.sync.Atomic<u64>
     spent: std.sync.Atomic<u64>
     /// Only the block's own task uses these times, in nanoseconds: when the block began, how much it has lost so far, how
     /// long it has waited for the last transaction, and when it was done with that
@@ -282,7 +283,7 @@ fn Signals.new(many: u64, move lines: Lines, move simple: Vec<u64>, move large: 
         changes: std.sync.Atomic.new(0u64), is_told: std.sync.Atomic.new(false), is_misled: std.sync.Atomic.new(false), idle: std.sync.Atomic.new(0u64), bell: std.sync.Semaphore.new(0),
         wanted: std.sync.Atomic.new(0u64), sound: std.sync.Atomic.new(0u64), is_sound: std.sync.Atomic.new(true),
         ready: std.sync.Semaphore.new(0), is_off: std.sync.Atomic.new(false), patience, start,
-        burnt: std.sync.Atomic.new(0u64), loaded: std.sync.Atomic.new(0u64), spent: std.sync.Atomic.new(0u64),
+        burnt: std.sync.Atomic.new(0u64), loaded: std.sync.Atomic.new(0u64), used: std.sync.Atomic.new(0u64), spent: std.sync.Atomic.new(0u64),
         lost: std.sync.Atomic.new(0u64), waited: std.sync.Atomic.new(0u64), since: std.sync.Atomic.new(start),
         own_time: std.sync.Atomic.new(0u64), own_gas: std.sync.Atomic.new(0u64),
     }
@@ -358,6 +359,20 @@ fn Signals.may_load(s: Signals, mut asked: Asked, limit: u64) -> bool {
     let sum = s.loaded.fetch_add(more, .Relaxed) + more
     asked.code == 0 || asked.code <= MOST_CODE && sum <= limit / GAS_FOR_CODE
 }
+
+/// Counts the bytes of a code that the block runs. The more it runs, the more those that read by the list may load, so this wakes them now and
+/// then.
+fn Signals.has_used(s: Signals, size: u64) {
+    let before = s.used.fetch_add(size, .Relaxed)
+    if before / CODES_AT_ONCE == (before + size) / CODES_AT_ONCE || !s.goes_by_list() { return }
+    let _ = s.changes.fetch_add(1, .SeqCst)
+    s.bell.release(s.idle.load(.SeqCst))
+}
+
+fn Signals.bytes_used(s: Signals) -> u64 { s.used.load(.Relaxed) }
+
+/// So many bytes of codes are worth waking somebody up.
+const CODES_AT_ONCE: u64 = 0x10_0000
 
 /// A transaction that needs more bytes of codes than this doesn't run ahead: 85 of the longest codes. The block has each code once for all
 /// of its transactions, but each task has to load it for itself. If all transactions of a block ask for the sizes of the same 600 long codes,
