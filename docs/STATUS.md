@@ -94,8 +94,10 @@ The fork of 26 January 2027. [AMSTERDAM.md](AMSTERDAM.md) says what changes, how
 | The same payloads and those with choices of the head, through the Engine API (`enginetest`) | 27,180 passed, 0 failed, 0 skipped |
 | The access list (EIP-7928) | Made by each block, and compared with the header. For each valid block of these tests the list that comes with it has the same bytes, and comes back with the same bytes when it is read and written again |
 | Building blocks | Each valid block of the same tests, built again from its transactions, has the same bytes and the same list |
-| Random blocks, against eth-rattle (`FORK=amsterdam tools/random-blocks.py`) | 22,400 blocks: 6,044 valid for both, 16,356 refused by both, 0 different |
-| The real program from Osaka into the fork, back over it and in again, with a kill (`tools/drive.py ETHBLOOD amsterdam`) | 17 checks passed, 0 failed |
+| Random blocks, against eth-rattle ([TESTS.md](TESTS.md#random-blocks-against-another-client)) | 136,020 blocks of the fork, 100,420 that are its first, and 55,965 payloads of both kinds, 14,288 of them with another access list: 0 different |
+| Trees of blocks that go through the fork, with kills and damaged files, and eth-rattle beside it (`tools/random-chains.py --amsterdam`) | 150 trees with 23,430 blocks, 0 wrong answers |
+| 137 faults put into the new rules, one at a time | The official tests notice 121, tests in the packages 14, and 2 change no result |
+| The real program from Osaka into the fork, back over it and in again, with a kill (`tools/drive.py ETHBLOOD amsterdam`) | 18 checks passed, 0 failed |
 | A heavy block of 60 million gas through `newPayload`, new to the client, on a busy server | 2,800 transfers 94 ms at the median, 326 transfers to new accounts 38 ms, 17,000 new addresses asked for their balance 65 ms, as many slots 42 ms, a loop 65 ms. All on one core, but for the signers |
 | Access lists of older blocks | Kept as long as the blocks that were run here, and the consensus client gets them (`engine_getPayloadBodiesByHashV2` and `ByRangeV2`) |
 | Several cores for one block | Missing |

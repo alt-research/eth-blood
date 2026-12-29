@@ -230,7 +230,17 @@ def genesis(contracts, is_new, path):
         json.dump(out, file)
 
 
+def memory(process, what):
+    """`VmRSS` or `VmHWM` of a program in MB, which only Linux says"""
+    try:
+        with open("/proc/%d/status" % process.pid) as f:
+            return next(int(line.split()[1]) >> 10 for line in f if line.startswith(what))
+    except OSError:
+        return 0
+
+
 def time_of(kind, program, path, is_new, before, built):
+    """How many milliseconds the last block takes, and how many MB more the client has at most meanwhile"""
     with tempfile.TemporaryDirectory() as folder:
         client = chains.Client(kind, program, path, os.path.join(folder, "data"))
         assert client.start(), client.said
@@ -240,6 +250,7 @@ def time_of(kind, program, path, is_new, before, built):
             for one in before + [built]:
                 method = "engine_newPayloadV5" if is_new else "engine_newPayloadV4"
                 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": [one["executionPayload"], one["hashes"], one["root"], one["executionRequests"]]})
+                had = memory(client.process, "VmRSS")
                 start = time.perf_counter()
                 status, answer = client.engine.post(body)
                 took = time.perf_counter() - start
@@ -248,7 +259,7 @@ def time_of(kind, program, path, is_new, before, built):
                 if one is not built:
                     hash = one["executionPayload"]["blockHash"]
                     client.engine("engine_forkchoiceUpdatedV3", {"headBlockHash": hash, "safeBlockHash": drive.ZERO, "finalizedBlockHash": drive.ZERO}, None)
-            return took * 1000
+            return took * 1000, max(0, memory(client.process, "VmHWM") - had)
         finally:
             client.process.kill()
             client.process.wait()
@@ -258,7 +269,8 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("program")
     a.add_argument("kinds", nargs="*")
-    a.add_argument("--beside")
+    a.add_argument("--beside", help="eth-rattle's client")
+    a.add_argument("--before", help="another ethblood, to compare with")
     a.add_argument("--rounds", type=int, default=5)
     a.add_argument("--forks", default="osaka,amsterdam")
     a.add_argument("--list", action="store_true")
@@ -267,8 +279,8 @@ def main():
         for name, (what, _) in KINDS.items():
             print("%-20s %s" % (name, what))
         return
-    programs = [("ethblood", os.path.abspath(o.program))] + ([("rattle", os.path.abspath(o.beside))] if o.beside else [])
-    print("%-18s %-9s %6s %11s %10s %10s" % ("", "", "trans.", "gas", "list", "payload") + "".join("  %18s" % n for n, _ in programs))
+    programs = [(n, os.path.abspath(p)) for n, p in (("ethblood", o.program), ("before", o.before), ("rattle", o.beside)) if p]
+    print("%-18s %-9s %6s %11s %10s %10s" % ("", "", "trans.", "gas", "list", "payload") + "".join("  %18s %5s" % (n, "MB") for n, _ in programs))
     for name in o.kinds or KINDS:
         for fork in o.forks.split(","):
             is_new = fork == "amsterdam"
@@ -296,14 +308,17 @@ def main():
                     took = {n: [] for n, _ in programs}
                     for _ in range(o.rounds):
                         for n, program in programs:
-                            took[n].append(time_of(n, program, path, is_new, blocks[:i], built))
+                            took[n].append(time_of("rattle" if n == "rattle" else "ethblood", program, path, is_new, blocks[:i], built))
                     payload = built["executionPayload"]
                     text = "%-18s %-9s %6d %11d %10d %10d" % (
                         name + (", then" if i > is_new else ""), fork, len(payload["transactions"]), int(payload["gasUsed"], 16),
                         len(payload.get("blockAccessList", "0x")) // 2 - 1, len(json.dumps(payload)),
                     )
-                    print(text + "".join("  %8.1f (%7.1f)" % (statistics.median(t), min(t)) for t in took.values()), flush=True)
-    print("Milliseconds, the middle one of %d and the least" % o.rounds)
+                    for all in took.values():
+                        times = [t for t, _ in all]
+                        text += "  %8.1f (%7.1f) %5d" % (statistics.median(times), min(times), max(m for _, m in all))
+                    print(text, flush=True)
+    print("Milliseconds, the middle one of %d and the least, and how much more memory the client had meanwhile" % o.rounds)
 
 
 if __name__ == "__main__":

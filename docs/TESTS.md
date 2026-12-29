@@ -99,8 +99,13 @@ All 147 blocks at hand, from 26,687,119 on, are `passed`. The client reads just 
 | What | Compared | Different |
 |---|---:|---:|
 | Random blocks through the import (`client`), seeds 11 to 13 | 352,880 blocks: 77,543 valid for both, 275,337 refused by both | 0 |
+| Random blocks of Amsterdam through the import, seeds 880001 and 880002 | 136,020 blocks: 36,256 valid for both, 99,764 refused by both | 0 |
+| The first block of Amsterdam, after one of BPO2, through the import, seed 880003 | 100,420 blocks: 22,250 valid for both, 78,170 refused by both | 0 |
+| Both kinds as payloads through the Engine API, many with a wrong access list, seed 880004 | 55,965 payloads: 16,940 valid for both, 38,438 refused by both, and 587 without a verdict | 0 |
 | Changed official tests on the EVM (`evm`), seeds 11 to 13 | 300,000: 294,891 with the same result, 5,109 refused by both | 0 |
 | The same through the import (`client`), seeds 911 to 913 | 60,000: 58,975 with the same result, 1,025 refused by both | 0 |
+
+The payloads without a verdict have a parent that nobody knows (445), or a time before the fork (142). In 14,288 only the list was changed: an entry too many or too few, another order, another part or value, or any change to its bytes. 3,599 of these changes left it as it was, and the other 10,689 were refused by both. The last two rows used a version of eth-rattle's generator that isn't on its main branch: it makes the first block of the fork, and payloads.
 
 An earlier version of the second one found that `ethtest` gave state tests no hashes of older blocks. It also made first states with accounts that have no code, nonce and balance, and there the two clients gave different roots, so it doesn't make them any more. [Below](#accounts-with-nothing-in-them) is which one is right.
 
@@ -149,7 +154,7 @@ tools/random-chains.py run ETHBLOOD RATTLE FIRST_SEED COUNT --beside RATTLE  # n
 tools/random-chains.py run ETHBLOOD RATTLE FIRST_SEED COUNT --amsterdam      # new trees that also go through this fork
 ```
 
-`make` and `run` have [eth-rattle](https://github.com/alt-research/eth-rattle)'s client build the blocks on random parents: 50 to 345 of them, up to number 197, from Osaka over BPO1 to BPO2, with all types of transactions. A seventh to almost a half are invalid: a wrong root, a wrong hash, too much gas, a parent that nobody has, and so on, and children of such blocks. The file also has what is true after each block. With `--amsterdam` the trees go on through that fork, at different times on each branch, with payloads that have access lists and slots, requests of builders, the new opcodes and more than 2^24 gas. Every third or fourth invalid block there has a wrong access list: another order, an account twice, missing or too many, or another number in it.
+`make` and `run` have [eth-rattle](https://github.com/alt-research/eth-rattle)'s client build the blocks on random parents: 50 to 345 of them, up to number 197, from Osaka over BPO1 to BPO2, with all types of transactions. A seventh to almost a half are invalid: a wrong root, a wrong hash, too much gas, a parent that nobody has, and so on, and children of such blocks. The file also has what is true after each block. With `--amsterdam` the trees go on through that fork, at different times on each branch, with payloads that have access lists and slots, requests of builders, the new opcodes and more than 2^24 gas. Every third or fourth invalid block there has a wrong access list: another order, an account twice, missing or too many, or another number in it. Some are no lists at all.
 
 `play` then makes a random plan from the seed:
 
@@ -171,6 +176,7 @@ These differ between the clients, and the specification allows both. They are co
 - A block whose parent is missing: this client says SYNCING and forgets the block. eth-rattle keeps it and runs it once the parent comes, so later it may know a block that this client doesn't.
 - The child of an invalid block: INVALID, or SYNCING if the client doesn't remember the parent. This client remembers the last 256 invalid blocks, and none after a start.
 - A state that isn't kept any more: the error for exactly that is fine, a wrong value or another error isn't.
+- An access list whose parts are right and whose order is wrong: this client names the last valid block, eth-rattle none.
 
 ### Results
 
@@ -189,6 +195,21 @@ These differ between the clients, and the specification allows both. They are co
 | Kills while it starts | 195 | 0 |
 
 "Wrong" also means a finalized block that is gone after a stop, or a head that isn't one of the last two choices.
+
+29 December 2026, 150 new trees with `--amsterdam` (seeds 1000 to 1149), each with 8 kills and 4 changed files, and eth-rattle v0.3.1 beside it with the same calls. Each tree goes from BPO2 to Amsterdam on most of its branches:
+
+| What | Count | Wrong |
+|---|---:|---:|
+| Blocks in the trees: valid before the fork, valid in it, invalid in it | 7,440, 9,589 and 3,107 | |
+| Of the invalid ones: with a wrong access list, with one that can't be read | 462 and 118 | |
+| Answers of this client that were checked, between the steps and beside blocks | 423,155 and 567,812 | 0 |
+| The same of eth-rattle | 431,138 and 404,126 | 0 |
+| Heads that go back, and to another branch | 1,703 and 2,085 | 0 |
+| Blocks built on a head | 1,086 | 0 |
+| Kills, and stops by SIGTERM | 1,312 and 188 | 0 |
+| Changed files: the client didn't start and said why, wasn't affected, gave an error, came back with older heads and said so | 509, 358, 75 and 26 | 0 |
+
+This found one fault: for an access list that can't be read, the client named the last valid block, where the Engine API wants no hash.
 
 114,000 more questions were about states that aren't kept, and got the error for that. Any other error counts as wrong. Of about 26,000 calls that both clients got, 718 had different answers, all of the kinds above: 648 times one said SYNCING and the other INVALID, and 70 times this client said SYNCING and eth-rattle VALID.
 
@@ -523,5 +544,16 @@ The other way round, the client was broken in one place at a time. These are the
 | Going back leaves the slots as they are | 23,196 |
 
 Two of these show how thin the official tests are there: in only 4 does the hash of an older block matter, and in only 1 does an invalid block that runs come after a valid one that could be undone.
+
+The same for the rules of Amsterdam: 137 faults, one at a time, 108 in the EVM and the import and 29 in the pool, the payloads and the genesis file. For each, the official tests of the fork ran, through `client` or `enginetest`.
+
+| Who notices it | Faults |
+|---|---:|
+| The official tests | 121 |
+| Only a test in a package, which was there already | 8 |
+| Nobody at first. Now there is a test, which was tried with the fault | 6 |
+| Nobody, since it changes no result | 2 |
+
+The six were: the builder stops although the cheapest transaction still has room, a new header hands neither its slot nor the hash of its list to the EVM (two), a network may begin with Prague, a new transaction may cost more gas than any may have, and the pool uses the rules of Osaka for good. A fault in the official tests' blind spot is most often one in what a client does of its own accord: which blocks it builds and which transactions it takes.
 
 A client that dies on some blocks, and one that never ends on them, each gave 7 failures for the 7 tests with such blocks, and the other 591 in the same files passed.
