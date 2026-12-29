@@ -232,10 +232,10 @@ class Run(long_run.Run):
         return not wrong and not any(c[1] for c in counts.values())
 
     def old_payloads(self, most=100):
-        """Asks each Lighthouse for the payloads of final blocks since the fork. It has deleted them, and asks its execution client for the
+        """Asks each Lighthouse and Lodestar for the payloads of final blocks since the fork. It has deleted them, and asks its execution client for the
         body and the access list (`engine_getPayloadBodiesByHashV2`), as it does when another node wants them."""
         fetch = lambda i, what: json.load(urllib.request.urlopen("http://127.0.0.1:%d/eth/v1/beacon/%s" % (self.ports + 52 + 1000 * i, what), timeout=20))
-        asked = [i for i, k in enumerate(self.kinds, 1) if k.endswith("/lighthouse")]
+        asked = [i for i, k in enumerate(self.kinds, 1) if k.endswith(("/lighthouse", "/lodestar"))]
         last = min(int(fetch(i, "states/head/finality_checkpoints")["data"]["finalized"]["epoch"]) for i in asked) * 32
         if last <= self.first_slot:
             self.say("payloads of final blocks: NOT CHECKED, since no block after the fork is final yet")
