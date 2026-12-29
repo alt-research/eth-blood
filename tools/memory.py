@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Whether the client needs more memory the longer it runs: memory.py PROGRAM [--blocks 10000] [--each 500] [--node] [--same]
+                                                                       [--transactions 12]
 
-Has the client build one block after the other as fast as it can, with a dozen transactions each: transfers to new accounts, contracts, new
-slots, logs. Each block becomes the head, 32 blocks later safe and 64 blocks later final, and one of 50 gets a sibling that stays outside.
-Meanwhile somebody asks for blocks, receipts, logs, fees, calls, proofs and the newest state. So a day of blocks takes a few minutes.
-Prints memory and disk after each EACH blocks. With --node, the client listens for other nodes, and keeps more states for them then. The
-client has the hashes of the newest state's trie in memory, so it needs more with each new account and slot. With --same, all blocks use the
+Has the client build one block after the other as fast as it can, with a dozen transactions each or as many as it is told: transfers to new
+accounts, contracts, new slots, logs. Each block becomes the head, 32 blocks later safe and 64 blocks later final, and one of 50 gets a
+sibling that stays outside. Meanwhile somebody asks for blocks, receipts, logs, fees, calls, proofs and the newest state. So a day of blocks
+takes a few minutes. Prints memory and disk after each EACH blocks. With --node, the client listens for other nodes, and keeps more states
+for them then. The client has the hashes of the newest state's trie in memory, so it needs more with each new account and slot. And the
+database holds what is new until that is 128 MB, and then writes a file. With --same, all blocks use the
 same thousand of them, and then nothing may grow. It fails if the last third needs more than a tenth above the most of the second third."""
 import argparse
 import os
@@ -43,6 +45,7 @@ def main():
     p.add_argument("--each", type=int, default=500)
     p.add_argument("--node", action="store_true")
     p.add_argument("--same", action="store_true")
+    p.add_argument("--transactions", type=int, default=12)
     p.add_argument("--seed", type=int, default=1)
     a = p.parse_args()
     dice = random.Random(a.seed)
@@ -66,7 +69,7 @@ def main():
             print("  blocks  memory    disk  a block")
             for number in range(2, a.blocks + 1):
                 sent = []
-                for _ in range(dice.randrange(8, 17)):
+                for _ in range(dice.randint(a.transactions * 2 // 3, a.transactions * 4 // 3)):
                     if dice.random() < 0.4:
                         sent.append(crowd.signed(nonce, some(20)))
                     else:
@@ -84,7 +87,8 @@ def main():
                 chain = chain[-65:]
                 c.choose(head, safe=chain[-33] if len(chain) > 32 else drive.ZERO, finalized=chain[0] if len(chain) > 64 else drive.ZERO)
                 c.public("eth_getBlockByNumber", "latest", True)
-                assert c.public("eth_getTransactionReceipt", hash)["blockHash"] == head
+                if sent:
+                    assert c.public("eth_getTransactionReceipt", hash)["blockHash"] == head
                 c.public("eth_getBalance", drive.ME, "latest")
                 c.public("eth_call", {"to": drive.hexed(place), "input": drive.hexed(dice.randbytes(32))}, "latest")
                 c.engine("eth_syncing")
