@@ -89,7 +89,7 @@ def with_list(block, accesses, kind, accounts, dice):
     return as_list([header, *rest]), accesses
 
 
-def run(program, first, blocks, kind, accounts):
+def run(program, first, blocks, kind, lists):
     """The seconds for each block with this list, and then for the same blocks as they are"""
     folder = tempfile.mkdtemp(prefix="lists-", dir=os.environ.get("BELOW"))
     times = [], []
@@ -97,15 +97,14 @@ def run(program, first, blocks, kind, accounts):
         cold.copy(first, folder)
         cold.forget(folder)
         client = big.Client(program, folder, os.environ.get("MORE", "").split(), cold.GENESIS)
-        dice = random.Random(kind)
-        for block, accesses in blocks:
+        for number, (block, accesses) in enumerate(blocks):
             if not accesses:  # From before the fork
                 payload, beacon = big.payload(block, accesses)
                 assert client.engine("engine_newPayloadV4", payload, [], beacon, [])["status"] == "VALID"
                 continue
             tries = [(block, accesses, "VALID")]
             if kind != "right":
-                tries.insert(0, (*with_list(block, accesses, kind, accounts, dice), "INVALID"))
+                tries.insert(0, (*lists[number], "INVALID"))
             for i, (raw, own, want) in enumerate(tries):
                 payload, beacon = big.payload(raw, own)
                 begin = time.monotonic()
@@ -126,13 +125,16 @@ def main():
     old = sum(not accesses for _, accesses in blocks)
     blocks = blocks[: old + BLOCKS]
     for kind in os.environ.get("KINDS", " ".join(KINDS)).split():
+        # Making them takes longer than a turn, so all turns have the same ones.
+        dice = random.Random(kind)
+        lists = [with_list(*it, kind, accounts, dice) if it[1] and kind != "right" else None for it in blocks]
         # For each program all blocks with this list, and all as they are, each in all turns
         seen = {p: ([[] for _ in range(BLOCKS)], [[] for _ in range(BLOCKS)]) for p in programs}
         for turn in range(turns):
             # Each one is the first as often as the others.
             for p in programs[turn % len(programs) :] + programs[: turn % len(programs)]:
                 program, _, folder = p.partition("@")
-                for all, new in zip(seen[p], run(program, folder or first, blocks, kind, accounts)):
+                for all, new in zip(seen[p], run(program, folder or first, blocks, kind, lists)):
                     for one, time_of in zip(all, new):
                         one.append(time_of)
         for p in programs:

@@ -20,4 +20,5 @@ def number:
         } end))
   } + (reduce $forks[] as $fork ({};
     (env["HIVE_" + ($fork | ascii_upcase) + "_TIMESTAMP"] | number) as $time
-    | if $time == null then . else .[$fork + "Time"] = $time end)))
+    | if $time == null then . else .[$fork + "Time"] = $time end))
+  + (env.HIVE_DEPOSIT_CONTRACT_ADDRESS // "" | if . == "" then {} else { depositContractAddress: . } end))

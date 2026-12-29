@@ -718,6 +718,18 @@ A client that reads ahead by a block's list of accesses can be sent a list that 
 
 A wrong list may not make a block slower than the slowest right one with as much gas. The longest block of each program is the first one after a start, and those with others first took 1.5 s with reading ahead and 1.4 s without it. The slowest right one took 1.1 s here, and 1.2 s in an earlier run. So a wrong list can't gain anything that this shows, but the bound holds only about as well as these times repeat.
 
+**Four versions of 29 December 2026 compared** (`36e2f0d`, `61e542a`, `d257525` and `833f602`, the last one with format 6 and a state that it made itself), since a run beside other work had shown 3 to 9 % more time for wrong lists. This one had a server with 32 threads for itself, whose disk is slower than the one above, and 12 turns, so 72 blocks for each number:
+
+| The list | `36e2f0d`: half under, longest | `833f602`: half under, longest | The same block against `36e2f0d`: `61e542a`, `d257525`, `833f602` |
+|---|---:|---:|---:|
+| Right | 488, 715 ms | 504, 708 ms | +0.3, -0.2, +1.0 % |
+| Only accounts that the block doesn't look at | 397, 505 ms | 408, 511 ms | -0.0, +0.7, +2.6 % |
+| The right ones, and as many other accounts | 619, 773 ms | 628, 787 ms | -0.1, +0.1, +1.0 % |
+| The same, but the others come first | 627, 787 ms | 643, 807 ms | +0.5, +0.6, +1.2 % |
+| The right ones, and as many slots of the largest account | 306, 1,276 ms | 314, 1,295 ms | +0.8, +0.4, +1.1 % |
+
+So the changes to long values and to codes cost nothing that can be seen, and the 3 to 9 % came from the other work. Format 6 takes 1 to 3 % longer while nothing is in memory. The same blocks right after the wrong ones, with most values in memory by then, take 2 to 3 % less with it.
+
 For blocks whose values are in the system's memory, the list saves time too, since the tries are made beside the block: 700 blocks on the state with 1 million accounts, each program four times in turns, took 31.5 to 34.8 ms at the median without reading ahead, and 17.2 to 20.2 ms with it.
 
 **What decides that a wrong list changes nothing** are the official tests, not this tool. All 54,125 tests of blocks for Amsterdam passed four times, three of them with tasks that wait at random places, and all 5,147 through the Engine API.
