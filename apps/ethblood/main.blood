@@ -193,16 +193,29 @@ priv fn answer(s: Settings, key: [u8; 32], office: peers.Office, board: std.sync
 }
 
 /// Gets the state from other nodes if there is none. When this returns, or if it does nothing, blocks are fetched and run.
-priv fn fill(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, has: live.Has, office: peers.Office)
+priv fn get_state(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, office: peers.Office)
     needs { rpc.Chain, live.BlobCheck, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { peers.NoStart } {
-    if has == .All || has == .First && !office.scout() { return }
+    let has = std.sync.Shared.with_mutex(shared) { mut n => n.has_state() }
+    if !office.is_bare() || has == .First && !office.scout() { return }
     let filler = try { live.begin_fill(shared)? } catch { rpc.Unavailable { why } => fail peers.NoStart { why } }
     defer filler.close_quiet()
     provide { snap.Stock.Table(filler), OwnGround(shared) } { office.gather()? }
 }
 
+/// Gets what isn't here from other nodes: the state, and then the blocks from before it, while new blocks come and run.
+priv fn fill(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, office: peers.Office)
+    needs { rpc.Chain, live.BlobCheck, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { peers.NoStart } {
+    get_state(shared, office)?
+    // How far back the blocks have to go is known from now on, and not only once `live.keep_old` has begun.
+    // If it can't be, the database has a fault, and every answer says so.
+    try { live.age_now(shared)? } catch { rpc.Unavailable { .. } => return }
+    let shelves = Shelves.new(std.tasks.Tasks.width())
+    defer Shelves.close(move shelves)
+    provide { OwnAttic(shared, states, shelves) } { office.dig(past.MOST_HELD) }
+}
+
 /// Runs everything until something fails. Says what.
-priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<std.sync.Mutex<live.Node>>, is_early: bool, board: std.sync.Shared<rpc.Board>)
+priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, is_early: bool, board: std.sync.Shared<rpc.Board>)
     needs {
         rpc.Chain, rpc.Runner, peers.States, net.Callers, net.Seeker, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
         std.tasks.Tasks, live.BlobCheck,
@@ -227,7 +240,7 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<
     let box = std.sync.Shared.new_mutex<Option<net.Host>>(.Some(move host))
     defer std.sync.Shared.release_mutex(move box)
     let failed = try {
-        let _ = all { answer(s, key, office, board)?, office.run(plan, box, WORKERS)?, office.follow(), fill(shared, has, office)? }
+        let _ = all { answer(s, key, office, board)?, office.run(plan, box, WORKERS)?, office.follow(), fill(shared, states, office)? }
         ""
     } catch {
         std.sys.IoError { path, kind } => "a port can't be used: $path $kind"
@@ -342,7 +355,7 @@ priv fn go(s: Settings)
         try {
             import_files(s.blocks)?
             let _ = all {
-                run(s, key, seed, shared, is_early, board)?, live.keep_house(shared, front, states), live.keep_files(shared, states),
+                run(s, key, seed, shared, states, is_early, board)?, live.keep_house(shared, front, states), live.keep_files(shared, states),
                 live.keep_old(shared, front, states), watch_room(s.folder, front),
                 live.keep_safe(shared, front, states, { text => std.sys.Stdio.eprintln("ethblood: $text") }),
             }

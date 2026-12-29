@@ -195,8 +195,6 @@ What it doesn't do yet:
 
 ### Blocks from before that state
 
-*Not in the client yet: the network's side is written and tested with a store in memory, and waits for the files that `pkg/store` gets for old blocks.*
-
 After such a sync, the client has no block from before the pivot. A consensus client that keeps no payloads asks for them with `engine_getPayloadBodiesByHash` and `ByRange`, and other nodes ask for bodies and receipts. So `pkg/past` fetches them, from the pivot back, while the client already follows the chain.
 
 **How far back.** As far as consensus clients have to serve blocks to each other: 33,024 epochs, or 14,299 once the finalized block is after Gloas, or what `--history` says. The store decides that (`store.oldest_wanted`), and drops what is older by the same number, so the two can't work against each other.
@@ -208,7 +206,7 @@ After such a sync, the client has no block from before the pivot. A consensus cl
 - **The list of accesses** of a block of Amsterdam has to have the hash in its header.
 - **The requests** of a block (EIP-7685) can't be checked, since `eth` doesn't carry them. Only their hash in the header is known to be right.
 
-**In stretches.** The blocks go in stretches of up to 2,048 numbers, each of which is one file of the store. A stretch is there as a whole or not at all, and only right below the lowest block that is here. So there is never a gap, and `earliest`, which other nodes hear, moves only when a stretch is safe on the disk. Up to four are under way at once, each with a task that writes. After a kill only those begin anew.
+**In stretches.** The blocks go in stretches of up to 2,048 numbers, each of which is one file of the store. A stretch is there as a whole or not at all, and only right below the lowest block that is here. So there is never a gap, and the lowest block moves only when a stretch is safe on the disk. Other nodes hear that number as the start of this node's range, and `earliest` means it in JSON-RPC. The Engine API gives null for a body from before it, as for any other that isn't here. Up to four are under way at once, each with a task that writes. After a kill only those begin anew.
 
 **Whom it asks.** Only nodes that say they have the block (EIP-7642), with two questions for each and 32 in all. The first ones are for about 256 KiB, by the length of the last blocks. After a quick answer it is twice as much the next time, up to 1 MiB, and after none a quarter, down to 32 KiB. At most 64 MiB are here or on the way. If the receipts of one block don't fit into an answer, the same node is asked for the rest (EIP-7975), for at most 64 parts. A node that gives nothing rests for 10 seconds, and after three times in a row the connection ends. One that lies has to go at once, as everywhere.
 

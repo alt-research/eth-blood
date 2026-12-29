@@ -1,0 +1,59 @@
+/// Where the blocks from before the first state go: the files that the store has for old blocks
+namespace ethblood
+
+/// How many files are written at the same time
+priv const PLACES: u64 = 4
+
+/// The files under way, each with a lock of its own
+struct Shelves { priv all: Vec<std.sync.Shared<std.sync.Mutex<Option<store.OldBlocks>>>> }
+
+/// Packing a block takes about 9 ms, so on a machine for few tasks there are fewer.
+fn Shelves.new(width: u64) -> Shelves {
+    let s = Shelves { all: [] }
+    for _ in 0..std.num.clamp(width / 4, 1, PLACES) { s.all.push(std.sync.Shared.new_mutex<Option<store.OldBlocks>>(.None)) }
+    s
+}
+
+/// The file at a place, which is empty afterwards. Only one task uses a place, so nobody misses it meanwhile.
+priv fn Shelves.take(s: Shelves, place: u64) -> Option<store.OldBlocks> { s.all[place].with_mutex { slot => std.mem.replace(mut slot, .None) } }
+
+priv fn Shelves.put(s: Shelves, place: u64, move old: store.OldBlocks) needs { std.sys.Fs } {
+    let was: Option<store.OldBlocks> = s.all[place].with_mutex { slot => std.mem.replace(mut slot, .Some(move old)) }
+    if move was is .Some(it) { it.drop() }
+}
+
+/// Gives up the file at a place, if there is one.
+priv fn Shelves.drop(s: Shelves, place: u64) needs { std.sys.Fs } { if move s.take(place) is .Some(old) { old.drop() } }
+
+fn Shelves.close(move s: Shelves) needs { std.sys.Fs } {
+    let Shelves { all } = move s
+    for it in move all { std.sync.Shared.release_mutex_with(move it) { move slot => if move slot is .Some(old) { old.drop() } } }
+}
+
+priv fn no_attic(move why: str) -> past.NoAttic { past.NoAttic { why } }
+
+layer OwnAttic(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, shelves: Shelves): past.Attic
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    fn lowest() -> (u64, [u8; 32]) fails { past.NoAttic } {
+        let (number, parent) = store.oldest_whole(states) ?? fail no_attic("the store can't be read")
+        (number, parent.to_be_bytes())
+    }
+    fn wanted() -> u64 { store.oldest_wanted(states) }
+    fn places() -> u64 { shelves.all.len() }
+    fn size() -> u64 { store.blocks_in_file(states) }
+    fn begin(place: u64, first: u64) fails { past.NoAttic } {
+        shelves.put(place, store.begin_old(states, first) ?? fail no_attic("a file for old blocks can't be written"))
+    }
+    fn add(place: u64, number: u64, hash: [u8; 32], header: Vec<u8>, block: Vec<u8>, receipts: Vec<u8>, accesses: Vec<u8>) fails { past.NoAttic } {
+        let .Some(old) = move shelves.take(place) else { fail no_attic("no file has begun") }
+        let done: Result<(), store.Broken> = try old.add(number, uint.U256.from_be_bytes(hash), header, block, receipts, accesses)
+        shelves.put(place, move old)
+        if done is .Err(_) { fail no_attic("a file for old blocks can't be written") }
+    }
+    fn finish(place: u64) -> bool fails { past.NoAttic } {
+        let .Some(old) = move shelves.take(place) else { fail no_attic("no file has begun") }
+        try { live.finish_old(shared, states, move old)? } catch { rpc.Unavailable { why } => fail no_attic("$why") }
+    }
+    fn drop(place: u64) { shelves.drop(place) }
+}
