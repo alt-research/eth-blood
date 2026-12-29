@@ -9,11 +9,11 @@
 set -euo pipefail
 [ $# -ge 2 ] || { sed -n '2,8p' "$0"; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd); work=$(mkdir -p "$1" && cd "$1" && pwd); what=$2; shift 2
-image=${GETH_IMAGE:-ethereum/client-go:v1.17.12}; me="$(id -u):$(id -g)"; geth=eb-net-geth; tool=snap_sync
-trap 'docker stop -t 60 $geth > /dev/null 2>&1 || true; docker logs $geth > "$work/geth.log" 2>&1 || true; docker rm -f $geth eb-net-snap > /dev/null 2>&1 || true' EXIT
+image=${GETH_IMAGE:-ethereum/client-go:v1.17.12}; me="$(id -u):$(id -g)"; tag=${TAG:-eb-net}; geth=$tag-geth; tool=snap_sync
+trap 'docker stop -t 60 $geth > /dev/null 2>&1 || true; docker logs $geth > "$work/geth.log" 2>&1 || true; docker rm -f $geth $tag-snap > /dev/null 2>&1 || true' EXIT
 python() { # OPTIONS-FOR-DOCKER -- ARGUMENTS
     local options=(); while [ "$1" != -- ]; do options+=("$1"); shift; done; shift
-    docker run --rm --name eb-net-snap --cpus "${CPUS:-6}" -e SCALE -e LINE -e SYNC -u "$me" "${options[@]}" -v /usr:/usr:ro -v "$here:/repo:ro" -v "$work:/work" -w /work \
+    docker run --rm --name $tag-snap --cpus "${CPUS:-6}" -e SCALE -e LINE -e SYNC -e CUTS -e LIAR_HOW -e LIAR_SECONDS -e LIAR_LOG -u "$me" "${options[@]}" -v /usr:/usr:ro -v "$here:/repo:ro" -v "$work:/work" -w /work \
         ubuntu:24.04 python3 -B "/repo/tools/$tool.py" "$@"
 }
 if [ "$what" = make ]; then

@@ -10,19 +10,23 @@ says so. With `--at-once`, N parts run at the same time, each with clients, fold
 for all parts but one.
 """
 import concurrent.futures
+import glob
+import http.client
 import json
 import os
 import random
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import drive
-from drive import GENESIS, ZERO, Client, Port, check, transaction
+from drive import GENESIS, ZERO, Client, Port, check, rlp, transaction
 
 LENGTH = 800
 skipped = 0
@@ -60,12 +64,65 @@ class Line(Port):
         return super().post(body, headers)
 
 
+def outpost_of(client):
+    """The process of this client that talks to other nodes, or 0"""
+    for thread in glob.glob("/proc/%d/task/*/children" % client.process.pid):
+        try:
+            for pid in open(thread).read().split():
+                if b"--others" in open("/proc/%s/cmdline" % pid, "rb").read().split(b"\0"):
+                    return int(pid)
+        except OSError:
+            pass
+    return 0
+
+
+class Cuts:
+    """Kills the process that talks to other nodes again and again, each time after between LEAST and MOST seconds, and notes how long it takes until
+    the client is connected again"""
+
+    def __init__(self, client, least, most):
+        self.client, self.least, self.most, self.count, self.back, self.is_over = client, least, most, 0, [], False
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        dice = random.Random(self.client.folder)
+        while not self.is_over:
+            time.sleep(dice.uniform(self.least, self.most))
+            pid = outpost_of(self.client)
+            try:
+                if not pid or self.is_over:
+                    continue
+                os.kill(pid, signal.SIGKILL)
+                self.count += 1
+                # The count of before may still be there for a moment.
+                begun = time.time()
+                while time.time() - begun < 20 and outpost_of(self.client) in (0, pid):
+                    time.sleep(0.005)
+                port = Port(self.client.public.number)
+                while time.time() - begun < 20 and int(port("net_peerCount"), 16) == 0:
+                    time.sleep(0.01)
+                self.back.append(round(time.time() - begun, 2))
+            except (OSError, AssertionError, http.client.HTTPException):
+                pass  # The client itself has just ended.
+
+    def __str__(self):
+        back = sorted(self.back)
+        return "%d cuts, and connected again after %s" % (self.count, "%.2f s, at most %.2f" % (back[len(back) // 2], back[-1]) if back else "no time that counts")
+
+
 class Node(Client):
-    """A client that talks to others"""
+    """A client that talks to others. With CUTS=LEAST,MOST in the environment, its process for that gets killed all the time."""
+
+    cuts = None
 
     def __init__(self, program, folder, *options):
         self.options, self.listen = list(options), free_port()
+        if os.environ.get("LIAR_HOW") and type(self) is Node:
+            os.environ["LIAR_REAL"] = os.path.abspath(program)
+            self.options += ["--test-others", os.path.join(os.path.dirname(os.path.abspath(__file__)), "lying-outpost.py")]
         super().__init__(program, folder)
+        if os.environ.get("CUTS") and type(self) is Node:
+            self.cuts = Cuts(self, *map(float, os.environ["CUTS"].split(",")))
 
     def start(self):
         engine, public, secret = free_port(), free_port(), self.folder + "/jwt.hex"
@@ -89,6 +146,10 @@ class Node(Client):
             except OSError:
                 assert self.process.poll() is None, tail(self)
         raise AssertionError("no answer 60 seconds after the start: " + tail(self))
+
+    def most_memory(self):
+        """In MB, since the start"""
+        return int(re.search(r"VmHWM:\s+(\d+)", open("/proc/%d/status" % self.process.pid).read())[1]) // 1024
 
     def name(self):
         return self.public("admin_nodeInfo")["enode"].split("?")[0]
@@ -475,6 +536,70 @@ def invalid(town, program, source, chain, raws):
     town.leave(bad, new)
 
 
+def apart(town, program, source, chain):
+    """The process that talks to other nodes ends: right after its start, while the client has a node that a user has named, and by what a node sends."""
+    new = town.node("--admin", "on")
+    new.public("admin_addPeer", source.name())
+    assert wait(lambda: new.public("net_peerCount") == "0x1", 10) is not None
+    name, old = new.name(), outpost_of(new)
+    os.kill(old, signal.SIGKILL)
+    assert wait(lambda: outpost_of(new) not in (0, old), 10) is not None
+    took = wait(lambda: [it["network"]["static"] for it in new.public("admin_peers")] == [True], 10)
+    check("a node that a user has named is there again after %s s" % took, took is not None, tail(new))
+    check("the client has the same name", new.name() == name)
+    new.point(hash_of(chain[-1]))
+    check("and it fetches from there", new.reach(chain[-1]) is not None, tail(new))
+    town.leave(new)
+
+    folder = "%s/early" % town.folder
+    os.mkdir(folder)
+    seen = []
+
+    def strike():
+        """Kills it as soon as it is there."""
+        while not seen:
+            for path in glob.glob("/proc/[0-9]*/cmdline"):
+                try:
+                    if folder.encode() in open(path, "rb").read() and b"--others" in open(path, "rb").read():
+                        seen.append(int(path.split("/")[2]))
+                        os.kill(seen[0], signal.SIGKILL)
+                except (OSError, ProcessLookupError):
+                    pass
+
+    hand = threading.Thread(target=strike)
+    hand.start()
+    new = Node(town.program, folder, "--peers", source.name())
+    town.all.append(new)
+    hand.join()
+    new.point(hash_of(chain[-1]))
+    took = new.reach(chain[-1])
+    check("killed at its start, it comes again, and all blocks in %s s" % took, took is not None, tail(new))
+    town.leave(new)
+
+    # A transaction that ends the process while it reads it, as a fault in its code would
+    bait = town.folder + "/bait.txt"
+    with open(bait, "w") as f:
+        fields = [1337, 0, 10**9, 10**11, 21000, b"\x11" * 20, 1, b"", [], 1, b"\x22" * 32, b"\xfa" * 32]
+        f.write("0x02" + rlp(fields).hex())
+    new = town.node("--peers", source.name(), "--test-faults", "on")
+    new.point(hash_of(chain[-1]))
+    assert new.reach(chain[-1]) is not None
+    before = outpost_of(new)
+    bad = liar(town, program, source, [], "--peer", new.name(), "--send", bait, "--key", "42" * 32)
+    took = wait(lambda: "has ended" in tail(new), 20)
+    check("a node ends the process, after %s s" % took, took is not None, (tail(new), tail(bad)))
+    check("that node is left alone", "will be left alone" in tail(new), tail(new))
+    took = wait(lambda: outpost_of(new) not in (0, before) and new.public("net_peerCount") == "0x1", 20)
+    check("the honest one is there again after %s s" % took, took is not None, tail(new))
+    town.leave(bad)
+    bad = liar(town, program, source, [], "--peer", new.name(), "--send", bait, "--key", "42" * 32)
+    time.sleep(5)
+    check("and the other one can't do it again", tail(new).count("has ended") == 1 and "gone" in tail(bad), (tail(new), tail(bad)))
+    built = source.make(hash_of(chain[-1]), time_of(chain[-1]) + 12)
+    check("the client takes blocks", source.give(built) == "VALID" and new.give(built) == "VALID" and new.point(hash_of(built)) == "VALID", tail(new))
+    town.leave(bad, new)
+
+
 def stops(town, source, chain):
     """The only other node is killed while the client fetches, and comes back later."""
     middle = town.node("--peers", source.name())
@@ -633,7 +758,7 @@ def beside(town, program, source, chain, nonce):
     town.leave(a, new)
 
 
-PARTS = "silence fetch named moving held branches both killed imported stops lies invalid beside states busy slow snap sent".split()
+PARTS = "silence fetch named moving held branches both killed imported stops lies invalid apart beside states busy slow snap sent".split()
 
 
 def make_chain(source):
@@ -729,6 +854,7 @@ def main():
                 ("stops", lambda: stops(town, source, chain)),
                 ("lies", peer and (lambda: lies(town, peer, source, chain, raws, "headers", "bodies", "nothing"))),
                 ("silence", peer and (lambda: lies(town, peer, source, chain, raws, "silence"))),
+                ("apart", peer and (lambda: apart(town, peer, source, chain))),
                 ("invalid", peer and (lambda: invalid(town, peer, source, chain, raws))),
                 ("beside", other_one and (lambda: beside(town, other_one, source, chain, nonce))),
                 ("states", peer and (lambda: states(town, peer, source, chain))),

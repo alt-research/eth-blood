@@ -346,6 +346,10 @@ def run(folder, program, source, kills, pace, client=None):
             check("%s: whole after %s seconds and %d blocks" % (what, took, it.blocks), it.done is not None, (it.statuses[-5:], tail(it.node)))
             check("%s: never said that a block is invalid" % what, all_are(it.statuses, ("SYNCING", "ACCEPTED", "VALID")), it.statuses)
             check("%s: all blocks after that were valid at once" % what, not it.lost, it.lost)
+            print("        %s: %d MB of memory at most" % (what, it.node.most_memory()))
+            if it.node.cuts:
+                check("%s: %s" % (what, it.node.cuts), it.node.cuts.count > 0 and max(it.node.cuts.back, default=99) < 20, tail(it.node))
+                it.node.cuts.is_over = True
             if it.done:
                 log = open(it.node.folder + "/log.txt").read()
                 lists = [int(it) for it in re.findall(r"the changes of (\d+) blocks put in", log)]

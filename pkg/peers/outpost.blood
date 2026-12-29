@@ -255,14 +255,15 @@ priv fn note(file: i32, bytes: [u8], at: u64) needs { std.os.Libc } {
     let _ = std.os.into_raw(move fd)
 }
 
-/// The nodes whose bytes were being read when the notes ended
+/// The nodes whose bytes were being read when the notes ended. They are only as long as what was written last.
 fn noted_nodes(notes: [u8]) -> Vec<[u8; 64]> {
     let out: Vec<[u8; 64]> = []
-    if notes.len() != NOTE_SIZE { return out }
+    if notes.len() > NOTE_SIZE { return out }
     for place in 0..TASK_PLACES {
+        if notes.len() < 8 * place + 8 { break }
         let conn = std.bytes.load_u64_le(notes, 8 * place)
         let at = KEYS_AT + 72 * (conn % KEY_PLACES)
-        if conn == 0 || std.bytes.load_u64_le(notes, at) != conn { continue }
+        if conn == 0 || notes.len() < at + 72 || std.bytes.load_u64_le(notes, at) != conn { continue }
         let public: [u8; 64] = [0; 64]
         for i in 0..64 { public[i] = notes[at + 8 + i] }
         if !out.any({ it => it == public }) { out.push(public) }
@@ -483,6 +484,22 @@ priv fn open_node(p: Outset) -> net.Host
     h
 }
 
+/// How often and how long to try for the port, in milliseconds. The process before this one may still say goodbye there.
+priv const TRIES: u64 = 60
+priv const BETWEEN: i64 = 50
+
+priv fn open_soon(p: Outset) -> net.Host
+    needs { net.Chain, net.Seeker, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, keys.Curve } fails { NoStart }
+{
+    for _ in 1..TRIES {
+        match (try open_node(p)) {
+            .Ok(h) => return move h
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(BETWEEN))
+        }
+    }
+    open_node(p)?
+}
+
 /// Hears what the client says, until it is gone. Then this process ends, as soon as the other nodes have heard it or a second later.
 priv fn Outpost.follow(p: Outpost) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if apart.Lines.take_last(p.lines) is .Some(line) {
@@ -552,10 +569,11 @@ pub fn Outpost.man(p: Outpost, workers: u64)
 {
     let log = std.sync.Shared.new_mutex<Log>(Log.new())
     defer std.sync.Shared.release_mutex(move log)
-    let h = open_node(p.plan)?
+    let h = open_soon(p.plan)?
+    let ready = message(Q_READY, sight_of(h, p.plan))
     let box = std.sync.Shared.new_mutex<Option<net.Host>>(.Some(move h))
     defer std.sync.Shared.release_mutex(move box)
-    apart.hear_or(p.lines, apart.begin(Q_READY), apart.Silence { })
+    apart.hear_or(p.lines, move ready, apart.Silence { })
     provide { Posted(p, log.share()) } {
         let _ = all {
             p.follow(), p.carry(p.news), std.tasks.for_n_bounded(CARRIERS, CARRIERS) { i => { p.carry(p.answers); i } }, run_node(box, workers)?,

@@ -225,6 +225,9 @@ def run(folder, program, source, kills, pace, client=None, liar=None):
             extra += one.is_done()
             time.sleep(max(0.0, one.pace(pace) - (time.time() - loop)))
         what = "%s, %d kills" % (source, one.killed)
+        if one.node.cuts:
+            check("%s: %s" % (what, one.node.cuts), one.node.cuts.count > 0 and max(one.node.cuts.back, default=99) < 20, tail(one.node))
+            one.node.cuts.is_over = True
         took = "state after %.1f s, old blocks %.1f s later" % ((one.whole or 0) - begun, one.dug - (one.whole or 0))
         check("%s: all old blocks are here (%s)" % (what, took), one.is_done(), (one.seen, tail(one.node)))
         shown = one.seen if len(one.seen) < 12 else "%s, ... %s" % (one.seen[:6], one.seen[-5:])
