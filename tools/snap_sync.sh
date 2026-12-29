@@ -13,7 +13,7 @@ image=${GETH_IMAGE:-ethereum/client-go:v1.17.12}; me="$(id -u):$(id -g)"; geth=e
 trap 'docker stop -t 60 $geth > /dev/null 2>&1 || true; docker logs $geth > "$work/geth.log" 2>&1 || true; docker rm -f $geth eb-net-snap > /dev/null 2>&1 || true' EXIT
 python() { # OPTIONS-FOR-DOCKER -- ARGUMENTS
     local options=(); while [ "$1" != -- ]; do options+=("$1"); shift; done; shift
-    docker run --rm --name eb-net-snap --cpus "${CPUS:-6}" -u "$me" "${options[@]}" -v /usr:/usr:ro -v "$here:/repo:ro" -v "$work:/work" -w /work \
+    docker run --rm --name eb-net-snap --cpus "${CPUS:-6}" -e SCALE -e LINE -u "$me" "${options[@]}" -v /usr:/usr:ro -v "$here:/repo:ro" -v "$work:/work" -w /work \
         ubuntu:24.04 python3 -B "/repo/tools/$tool.py" "$@"
 }
 if [ "$what" = make ]; then

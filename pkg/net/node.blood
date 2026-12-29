@@ -166,9 +166,9 @@ pub fn Node.open(mut n: Node, conn: u64, at: std.sys.SocketAddr, call: Option<Ca
     let .Some(open) = move link else { return false }
     n.peers.push(Peer {
         conn, at, link: move open, is_called: call.is_some(), is_named, stage: .Shaking, public: .None, client: "",
-        lanes: [], range: wire.Range { earliest: 0, latest: 0, hash: [0; 32] }, begun: n.now, heard: n.now, pinged: n.now,
+        lanes: [], range: wire.Range { earliest: 0, latest: 0, hash: [0; 32] }, begun: n.now, fed: n.now, heard: n.now, pinged: n.now,
         moved: n.now, left: 0, sent: 0, is_over: false, budget: MOST_UNASKED, counted: n.now, paused_until: 0, queue: [],
-        is_serving: false, asked: [], late: [], trouble: 0, is_slow: false, known: Memo.new(n.map_key), to_tell: [], wants: [], taken: 0, halves: [],
+        is_serving: false, asked: [], late: [], trouble: 0, is_slow: false, bodies: FIRST_BODIES, known: Memo.new(n.map_key), to_tell: [], wants: [], taken: 0, halves: [],
         offered: 0, offered_size: 0, judged: 0, refused: 0, bad: 0, torn: 0,
     })
     true
@@ -225,6 +225,7 @@ pub fn Node.feed(mut n: Node, conn: u64, bytes: [u8]) needs { Chain, keys.Curve,
     let .Some(i) = n.find(conn) else { return }
     if n.peers[i].stage == .Leaving { return }
     n.peers[i].link.feed(bytes)
+    if !bytes.is_empty() { n.peers[i].fed = n.now }
     n.pump(i)
 }
 
@@ -453,7 +454,7 @@ fn Node.ask_peer(mut n: Node, i: u64, move question: Question, purpose: Purpose)
     n.last_id += 1
     let id = n.last_id
     n.peers[i].send(lane, message_of(question), encode_question(question, id, lane.version), n.now)
-    n.peers[i].asked.push(Asked { id, question: move question, purpose, until: n.now + ANSWER_TIME })
+    n.peers[i].asked.push(Asked { id, question: move question, purpose, since: n.now, until: n.now + ANSWER_TIME })
     .Some(id)
 }
 
@@ -464,13 +465,15 @@ priv fn Node.take_answer(mut n: Node, i: u64, lane: wire.Lane, id: u64, move bod
     }
     if found is .Some(k) {
         let .Some(asked) = move take_at(mut n.peers[i].asked, k) else { return }
-        if asked.purpose == .Walk && asked.until + SLOW_TIME >= n.now + ANSWER_TIME { n.peers[i].is_slow = false }
+        n.peers[i].wait_on(n.now)
+        if asked.purpose == .Walk { n.peers[i].note_pace(asked, n.now) }
         n.jobs.push(Job { conn: n.peers[i].conn, work: Work.Check { asked: move asked, version: lane.version, body: move body } })
         return
     }
     let late = n.peers[i].late.find_index { it => it.0 == number }
     let .Some(k) = late else { fail wire.Bad { why: "an answer to nothing" } }
     let _ = take_at(mut n.peers[i].late, k)
+    n.peers[i].wait_on(n.now)
 }
 
 /// A question that this node won't get an answer to from there
@@ -502,7 +505,7 @@ pub fn Node.finish(mut n: Node, move done: Done) needs { Chain, keys.Curve, std.
                 n.peers[i].trouble = 0
                 n.peers[i].judge_state(reply)
             } else { false }
-            let Asked { id, question, purpose, until: _ } = asked
+            let Asked { id, question, purpose, .. } = asked
             match purpose {
                 .Outside => n.news.push(News.Answer { conn, id, reply: move reply }),
                 .Pool => { if question is .Cells(_) { n.take_cells(conn, move question, move reply) } else { n.take_pooled(conn, question, move reply) } },
@@ -578,17 +581,21 @@ priv fn Node.watch(mut n: Node, i: u64) {
         n.peers[i].push(wire.PING, [0xc0], now)
     }
     let conn = n.peers[i].conn
+    let is_coming = n.peers[i].is_bringing(now)
+    let has_failed = false
     let k: u64 = 0
     while k < n.peers[i].asked.len() {
-        if n.peers[i].asked[k].until >= now {
+        if n.peers[i].asked[k].until >= now || is_coming && n.peers[i].asked[k].since + LONGEST_ANSWER >= now {
             k += 1
             continue
         }
         let .Some(asked) = move take_at(mut n.peers[i].asked, k) else { break }
         n.peers[i].late.push((asked.id, now))
-        n.peers[i].trouble += 1
+        has_failed = true
+        if asked.purpose == .Walk { n.peers[i].note_pace(asked, now) }
         n.give_up(conn, asked)
     }
+    if has_failed { n.peers[i].trouble += 1 }
     n.peers[i].late.retain { it => it.1 + LATE_TIME >= now }
     if n.peers[i].trouble >= MOST_TROUBLE { n.end(i, .Useless, "too many questions without an answer", false) }
 }

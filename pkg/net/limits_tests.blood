@@ -65,7 +65,7 @@ test "eight questions wait for a node at once" {
         provide { Chain.Memory(state.share()) } {
             let (n, p) = ready_node(2)?
             let taken: u64 = 0
-            for _ in 0..20 { if n.ask(1, Question.Codes([[7; 32]])) is .Some(_) { taken += 1 } }
+            for _ in 0..20 { if n.ask(1, Question.Codes { hashes: [[7; 32]], size: 9999 }) is .Some(_) { taken += 1 } }
             assert taken == 8
             // An answer makes room for one more.
             p.swap(mut n)?
@@ -74,7 +74,89 @@ test "eight questions wait for a node at once" {
             p.link.send(codes.at + wire.CODES, wire.Parts { id: first, parts: [] }.encode())?
             p.swap(mut n)?
             assert ending(mut n) == "still there"
-            assert n.ask(1, Question.Codes([[7; 32]])) is .Some(_) && n.ask(1, Question.Codes([[7; 32]])) is .None
+            assert n.ask(1, Question.Codes { hashes: [[7; 32]], size: 9999 }) is .Some(_) && n.ask(1, Question.Codes { hashes: [[7; 32]], size: 9999 }) is .None
+        }
+    }
+}
+
+priv fn some_list(hashes: Vec<[u8; 32]>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    wire.push_hashes(mut out, hashes)
+    out
+}
+
+/// Feeds the next part of some bytes, and lets a second go by.
+priv fn Puppet.drip(mut p: Puppet, mut n: Node, bytes: Vec<u8>, from: u64, count: u64) needs { Chain, keys.Curve, std.sys.Random } fails { wire.Bad } {
+    n.feed(p.conn, bytes[std.num.min(from, bytes.len())..std.num.min(from + count, bytes.len())])
+    let _ = work(mut n)
+    p.wait(mut n, 1000)?
+}
+
+test "an answer may take most of a minute while it comes in, and those behind it have their time after it" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let seed: u64 = 94
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(94, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        let code = some_bytes(mut seed, 100_000)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            let snap = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
+            let id = n.ask(1, Question.Codes { hashes: [std.crypto.keccak256(code)], size: 99_999 }) ?? fail std.NotFound {}
+            for _ in 0..3 { assert n.ask(1, Question.Codes { hashes: [[7; 32]], size: 9999 }) is .Some(_) }
+            p.swap(mut n)?
+            // 50 seconds for one answer, and nothing else comes meanwhile.
+            p.link.send(snap.at + wire.CODES, wire.Parts { id, parts: [code.clone()] }.encode())?
+            let bytes = std.mem.take(mut p.link.going)
+            let step = bytes.len() / 50 + 1
+            for i in 0..49 { p.drip(mut n, bytes, i * step, step)? }
+            assert n.peers[0].asked.len() == 4 && n.peers[0].trouble == 0
+            p.drip(mut n, bytes, 49 * step, step)?
+            assert heard(mut n).any({ it => it is .Answer { id: number, .. } && number == id }) && n.peers[0].asked.len() == 3
+            // The others were asked for 50 seconds ago, so they have only ten more. That they run out counts once.
+            p.wait(mut n, 8000)?
+            assert n.peers[0].asked.len() == 3
+            p.wait(mut n, 3000)?
+            assert n.peers[0].asked.is_empty() && n.peers[0].trouble == 1 && ending(mut n) == "still there"
+        }
+    }
+}
+
+test "a message that comes in without an end holds nobody up for longer than a minute" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(95, 3, 2)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            // One goes on byte by byte, and one stops after the first ones.
+            for (count, most) in [(1u64, 62u64), (0, 20)] {
+                let (n, p) = ready_node(2)?
+                let snap = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
+                assert n.ask(1, Question.Codes { hashes: [[7; 32]], size: 9999 }) is .Some(_)
+                p.link.send(snap.at + wire.CODES, long_question(100_000))?
+                let bytes = std.mem.take(mut p.link.going)
+                n.feed(p.conn, bytes[0..100])
+                let time: u64 = 0
+                while n.peers.len() == 1 && !n.peers[0].asked.is_empty() && time < 100 {
+                    p.drip(mut n, bytes, 100 + time, count)?
+                    time += 1
+                }
+                assert time <= most && time > most - 6
+            }
+
+            // One that sends other messages all the time isn't silent, and yet doesn't get longer for its answer.
+            let (n, p) = ready_node(2)?
+            assert n.ask(1, Question.Codes { hashes: [[7; 32]], size: 9999 }) is .Some(_)
+            for number in 0..6u8 {
+                let hashes: Vec<[u8; 32]> = []
+                for k in 0..3000 { hashes.push(std.crypto.keccak256([number, (k & 0xff).to_u8(), (k >> 8).to_u8()])) }
+                p.link.send(16 + wire.TRANSACTIONS, wire.encode_transactions([wire.as_list(some_list(hashes))]))?
+            }
+            let bytes = std.mem.take(mut p.link.going)
+            let (time, step) = (0u64, bytes.len() / 120)
+            while n.peers.len() == 1 && !n.peers[0].asked.is_empty() && time < 100 {
+                p.drip(mut n, bytes, time * step, step)?
+                time += 1
+            }
+            assert n.peers.len() == 1 && n.peers[0].trouble == 1 && time > 58 && time <= 62
         }
     }
 }
@@ -87,7 +169,7 @@ test "an answer of 10 MiB is the longest, and it may come a minute late" {
             for (size, is_right) in [(10_485_760u64, true), (10_485_761, false)] {
                 let (n, p) = ready_node(2)?
                 let snap = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
-                assert n.ask(1, Question.Codes([[7; 32]])) is .Some(_)
+                assert n.ask(1, Question.Codes { hashes: [[7; 32]], size: 9999 }) is .Some(_)
                 p.link.send(snap.at + wire.CODES, long_question(size))?
                 n.feed(1, p.link.going)
                 // The shorter one is unpacked, and only then it turns out to be no answer.
@@ -98,7 +180,7 @@ test "an answer of 10 MiB is the longest, and it may come a minute late" {
             for (time, why) in [(74_000u64, "still there"), (77_000, "an answer to nothing")] {
                 let (n, p) = ready_node(2)?
                 let snap = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
-                let id = n.ask(1, Question.Codes([[7; 32]])) ?? fail std.NotFound {}
+                let id = n.ask(1, Question.Codes { hashes: [[7; 32]], size: 9999 }) ?? fail std.NotFound {}
                 while p.now < 1000 + time {
                     p.wait(mut n, 1000)?
                     // Not silent, but not an answer either
@@ -278,7 +360,7 @@ test "100,000 blocks back, 1024 bodies ahead and 64 MiB of them" {
                 assert n.walk.steps.len() == if is_far { 0 } else { 100_000 }
             }
 
-            // 20 nodes could be asked for 64 bodies each.
+            // 20 nodes that have shown how fast they are could be asked for 64 bodies each.
             let n = some_node(1, 1000)?
             let all: Vec<Puppet> = []
             call_with_many(mut n, 11, 20, mut all)?
@@ -288,7 +370,10 @@ test "100,000 blocks back, 1024 bodies ahead and 64 MiB of them" {
                 n.walk.is_linked = true
                 n.walk.steps = some_steps(3000, facts)
                 n.walk.held = held
-                for i in 0..n.peers.len() { n.peers[i].asked = [] }
+                for i in 0..n.peers.len() {
+                    n.peers[i].asked = []
+                    n.peers[i].bodies = BODIES_AT_ONCE
+                }
                 n.go_on()
                 let asked: u64 = 0
                 for it in n.walk.steps { if it.asked != 0 { asked += 1 } }

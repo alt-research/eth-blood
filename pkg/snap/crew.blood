@@ -5,10 +5,14 @@ namespace snap
 /// Questions that wait at one node, and at all of them
 const ASKED_OF_ONE: u64 = 4
 const ASKED_OF_ALL: u64 = 32
+/// How many bytes an answer may have: from a node that hasn't answered yet, at most, and from the slowest one
 const FIRST_SIZE: u64 = 0x1_0000
 const MOST_SIZE: u64 = 0x8_0000
+const LEAST_SIZE: u64 = 0x2000
 /// If an answer comes within this time, the next one may be larger. All times are in milliseconds.
 const QUICK: u64 = 2000
+/// If it takes longer than this, the next one has to be smaller, and nobody gets a further question whose answer would take that long.
+const LONG: u64 = 5000
 /// An answer with fewer bytes doesn't show how fast a node is.
 const LEAST_SHOWN: u64 = 0x8000
 /// What a node costs that has given nothing, at first and at most: microseconds for 1024 bytes
@@ -55,6 +59,8 @@ fn Crew.choose(mut c: Crew, now: u64) -> Option<(u64, u64, u64)> {
         let is_tried = h.cost == 0 || h.cost == MOST_COST
         if h.rests_until > now || h.asked >= ASKED_OF_ONE || is_tried && h.asked > 0 { continue }
         let time = (h.asked + 1) * h.cost
+        // What waits at a node on a slow line would come so late that it's better not to have asked.
+        if h.asked > 0 && time * (h.size / 1024) > LONG * 1000 { continue }
         if best is .Some(it) && it.0 <= time { continue }
         best = .Some((time, i))
     }
@@ -74,8 +80,10 @@ fn Crew.free(mut c: Crew, conn: u64) {
 fn Crew.praise(mut c: Crew, conn: u64, size: u64, time: u64, ahead: u64, is_cut: bool) {
     let .Some(i) = c.find(conn) else { return }
     c.hands[i].note(size, time, ahead, is_cut)
-    c.hands[i].size = std.num.clamp(c.hands[i].size, c.first_size, c.most_size)
+    c.hands[i].size = std.num.clamp(c.hands[i].size, c.least_size(), c.most_size)
 }
+
+priv fn Crew.least_size(c: Crew) -> u64 { std.num.min(c.first_size, LEAST_SIZE) }
 
 priv fn Hand.note(mut h: Hand, size: u64, time: u64, ahead: u64, is_cut: bool) {
     // Whoever gives only crumbs would hold everything up, however quick it is.
@@ -84,7 +92,7 @@ priv fn Hand.note(mut h: Hand, size: u64, time: u64, ahead: u64, is_cut: bool) {
         let cost = std.num.min(MOST_COST - 1, time * 1000 / (ahead * (std.num.max(size, LEAST_SHOWN) / 1024)) + 1)
         h.cost = if h.cost == 0 { cost } else { (3 * h.cost + cost) / 4 }
     }
-    if time < QUICK { h.size *= 2 }
+    if time < QUICK { h.size *= 2 } else if time > LONG { h.size /= 2 }
 }
 
 priv fn Hand.slow_down(mut h: Hand) {
@@ -96,7 +104,7 @@ priv fn Hand.slow_down(mut h: Hand) {
 fn Crew.blame(mut c: Crew, conn: u64) {
     let .Some(i) = c.find(conn) else { return }
     c.hands[i].slow_down()
-    c.hands[i].size = std.num.max(c.hands[i].size, c.first_size)
+    c.hands[i].size = std.num.max(c.hands[i].size, c.least_size())
 }
 
 /// A node doesn't have the state.
@@ -138,7 +146,50 @@ test "any number of failures, and a way back" {
     let c = Crew.new()
     c.join(1)
     for _ in 0..200 { c.blame(1) }
-    assert c.hands[0].cost == MOST_COST && c.hands[0].size == FIRST_SIZE
+    assert c.hands[0].cost == MOST_COST && c.hands[0].size == LEAST_SIZE
     for _ in 0..60 { c.praise(1, MOST_SIZE, 50, 1, false) }
     assert c.hands[0].cost < FAIL_COST && c.hands[0].size == MOST_SIZE
+}
+
+test "on a slow line nobody is asked for more than comes in a few seconds" {
+    let c = Crew.new()
+    c.join(1)
+    c.join(2)
+    // Both share 40 KB in a second, and so each has 20.
+    let (now, sizes): (u64, Vec<u64>) = (0, [])
+    for _ in 0..12 {
+        let asked: Vec<(u64, u64, u64)> = []
+        while c.choose(now) is .Some(it) { asked.push(it) }
+        let sum: u64 = 0
+        for it in asked { sum += it.1 }
+        sizes.push(sum)
+        for (conn, size, ahead) in asked {
+            c.free(conn)
+            c.praise(conn, size, sum / 40, ahead, true)
+        }
+        now += sum / 40
+    }
+    // Two answers of 64 KiB take 3.3 seconds. A second one from each would take more than five.
+    assert sizes.all({ it => it == 2 * FIRST_SIZE })
+    // With 2 KB in a second, they get smaller, down to what still makes sense.
+    for _ in 0..8 {
+        let asked: Vec<(u64, u64, u64)> = []
+        while c.choose(now) is .Some(it) { asked.push(it) }
+        for (conn, size, ahead) in asked {
+            c.free(conn)
+            c.praise(conn, size, 2 * size / 2, ahead, true)
+        }
+    }
+    assert c.hands.all({ it => it.size == LEAST_SIZE }) && c.asked == 0
+    // And when the line is good again, so are the answers.
+    for _ in 0..12 {
+        let asked: Vec<(u64, u64, u64)> = []
+        while c.choose(now) is .Some(it) { asked.push(it) }
+        assert !asked.is_empty()
+        for (conn, size, ahead) in asked {
+            c.free(conn)
+            c.praise(conn, size, 50, ahead, true)
+        }
+    }
+    assert c.hands.all({ it => it.size == MOST_SIZE })
 }

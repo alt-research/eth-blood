@@ -200,7 +200,7 @@ test "a node that doesn't answer, beside one that does" {
     }
 }
 
-test "a node that was slow is asked for fewer blocks at once" {
+test "how many blocks a node is asked for at once follows how long its answers take" {
     provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
         let chain = some_chain(79, 200, 1)?
         let mine = std.sync.Shared.new_mutex<Memory>(first_part(chain, 0)?)
@@ -214,9 +214,9 @@ test "a node that was slow is asked for fewer blocks at once" {
             for i in 0..200 { headers.push(chain.blocks[200 - i].header.clone()) }
             p.link.send(16 + wire.HEADERS, wire.Answer { id: g.id, is_cut: false, items: move headers }.encode(false))?
             p.swap(mut n)?
-            // Nothing for 15 seconds, and it isn't asked for ten more. Then an answer after five, then one at once: how many it is asked for
-            // each time
-            for (count, time) in [(64u64, 26_000u64), (8, 5000), (8, 0), (64, 0)] {
+            // Nothing for 15 seconds, and it isn't asked for ten more. Then an answer after five, one after three, and the others at once: how
+            // many it is asked for each time
+            for (count, time) in [(4u64, 26_000u64), (2, 5000), (1, 3000), (1, 0), (2, 0), (4, 0), (8, 0), (16, 0), (32, 0), (64, 0), (64, 0)] {
                 // A ping may come after it.
                 let last: Vec<u8> = []
                 for it in p.got { if it.0 == 16 + wire.GET_BODIES { last = it.1.clone() } }
@@ -230,6 +230,85 @@ test "a node that was slow is asked for fewer blocks at once" {
                 p.swap(mut n)?
             }
             assert ending(mut n) == "still there"
+        }
+    }
+}
+
+/// One node fetches blocks from three others, whose bytes all come over one line. It brings the whole chain in `time` milliseconds, if nothing
+/// comes twice. The wanted block is the 150th at first, and the next one each six seconds. Says after which time the node has all of the 170, and
+/// how many connections have ended until then.
+priv fn over_a_line(time: u64, longest: u64) -> (u64, u64) needs { keys.Curve, std.sys.Random } fails { std.NotFound, wire.Bad } {
+    let chain = some_chain(80, 170, 24)?
+    let (names, total): (Vec<[u8; 32]>, u64) = ([], 0)
+    for it in chain.blocks {
+        names.push(it.facts.hash)
+        total += it.header.len() + it.body.len()
+    }
+    let mine = std.sync.Shared.new_mutex<Memory>(first_part(chain, 0)?)
+    defer std.sync.Shared.release_mutex(move mine)
+    let theirs = std.sync.Shared.new_mutex<Memory>(move chain)
+    defer std.sync.Shared.release_mutex(move theirs)
+    let (n, others, now, seed): (Node, Vec<Node>, u64, u64) = (some_node(9, 1000)?, [], 1000, 80)
+    for k in 1..4u64 {
+        let it = some_node(k.to_u8(), 1000)?
+        assert n.open(k, HOME, .Some(Call { at: HOME, public: it.public(), is_named: true })) && it.open(k, HOME, .None)
+        others.push(move it)
+    }
+    let (room, ended, wanted, turn): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    while now < 1000 + longest {
+        now += 50
+        provide { Chain.Memory(mine.share()) } {
+            n.tick(now)
+            let next = std.num.min(150 + (now - 1000) / 6000, 170)
+            if n.ready().len() == 3 && next > wanted || now % 1000 == 0 && wanted > 0 {
+                wanted = next
+                n.want_block(names[wanted])
+            }
+        }
+        room = std.num.min(room + total * 50 / time, total)
+        for k in 1..4u64 {
+            provide { Chain.Memory(theirs.share()) } {
+                others[k - 1].tick(now)
+                // Questions are short and come at once.
+                while carry(mut n, mut others[k - 1], k, mut seed) > 0 {}
+                let _ = work(mut others[k - 1])
+            }
+        }
+        provide { Chain.Memory(mine.share()) } {
+            // The connections take turns, each with 100 bytes.
+            let idle: u64 = 0
+            while idle < 3 && room >= 100 {
+                turn += 1
+                let k = turn % 3 + 1
+                let count = std.num.min(others[k - 1].unsent(k).len(), 100)
+                if count == 0 || !n.wants_bytes(k) { idle += 1; continue }
+                let bytes = std.slice.to_vec(others[k - 1].unsent(k)[..count])
+                room -= count
+                others[k - 1].sent(k, count)
+                n.feed(k, bytes)
+                idle = 0
+            }
+            let _ = work(mut n)
+        }
+        for k in 1..4u64 {
+            if !n.is_over(k) && !others[k - 1].is_over(k) { continue }
+            n.lost(k)
+            others[k - 1].lost(k)
+            ended += 1
+        }
+        if height(mine) == 170 { return (now - 1000, ended) }
+        // Nobody is called again here.
+        if ended == 3 { break }
+    }
+    (std.u64.MAX, ended)
+}
+
+test "over a slow line blocks come as well, while the head moves on" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        // The last head comes after two minutes. If the line needs longer than that for everything, half as much more has to be enough.
+        for (time, most) in [(40_000u64, 121_000u64), (80_000, 121_000), (160_000, 240_000), (320_000, 480_000)] {
+            let (took, ended) = over_a_line(time, 500_000)?
+            assert ended == 0 && took < most
         }
     }
 }

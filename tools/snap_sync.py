@@ -13,9 +13,13 @@ block without a sync. Its state has a million accounts, three contracts with 150
 code of its own. With `amsterdam` as one more word for `genesis`, it comes to that fork 40 blocks after Osaka. While ethblood syncs, there is a new block each PACE seconds, which changes, adds and removes accounts and slots. KILLS
 is how often the program is killed on its way, and with commas between several numbers so many programs sync at the same time.
 
+With SCALE=N in the environment, the state is N times smaller, for `make` and all that comes after it. With LINE=N the clients reach the
+others over one line that brings only N KB in a second, all together.
+
 After the sync the client has to say VALID to the newest blocks, which it can only if it runs them on the right state. Then it is stopped,
 and `ethblood --examine on` reads all of the state again and makes the tries anew.
 """
+import asyncio
 import concurrent.futures
 import hashlib
 import http.client
@@ -25,6 +29,7 @@ import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import drive
@@ -32,8 +37,9 @@ import net_sync
 from drive import ZERO, check, keccak, rlp
 from net_sync import Line, Node, Other, tail, wait
 
-ACCOUNTS, WITHDRAWN = 1_000_000, 10_000
-LARGE, SLOTS, SMALL = 3, 150_000, 20_000
+SCALE = int(os.environ.get("SCALE") or 1)
+ACCOUNTS, WITHDRAWN = 1_000_000 // SCALE, 10_000
+LARGE, SLOTS, SMALL = 3, 150_000 // SCALE, 20_000 // SCALE
 GAS = 1_000_000_000
 # Prague's blocks: for the accounts, for the contracts with many slots, for the small ones, and a few more
 EARLY = ACCOUNTS // WITHDRAWN + LARGE * 4 + 6 + 10
@@ -249,6 +255,46 @@ def bring_up(other, folder):
         assert other.point(built["executionPayload"]["blockHash"]) == "VALID"
 
 
+def slow_line(names, rate):
+    """Other names for these nodes, which lead to them over one line with so many bytes in a second. The way there isn't slow."""
+    free, ports, is_open = time.monotonic(), [], threading.Event()
+
+    async def pipe(r, w, is_slow):
+        nonlocal free
+        try:
+            while data := await r.read(4096):
+                if is_slow:
+                    free = max(free, time.monotonic()) + len(data) / rate
+                    await asyncio.sleep(free - time.monotonic())
+                w.write(data)
+                await w.drain()
+        except OSError:
+            pass
+        finally:
+            w.close()
+
+    def to(port):
+        async def serve(r, w):
+            try:
+                r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            except OSError:
+                return w.close()
+            await asyncio.gather(pipe(r, w2, False), pipe(r2, w, True))
+
+        return serve
+
+    async def serve_all():
+        for name in names:
+            server = await asyncio.start_server(to(int(name.split("?")[0].rsplit(":", 1)[1])), "127.0.0.1", 0)
+            ports.append(server.sockets[0].getsockname()[1])
+        is_open.set()
+        await asyncio.Event().wait()
+
+    threading.Thread(target=asyncio.run, args=(serve_all(),), daemon=True).start()
+    assert is_open.wait(10)
+    return ["%s:%d?discport=0" % (name.split("?")[0].rsplit(":", 1)[0], port) for name, port in zip(names, ports)]
+
+
 def run(folder, program, source, kills, pace, client=None):
     geth = Geth(folder)
     chain = Chain(geth, folder)
@@ -267,6 +313,8 @@ def run(folder, program, source, kills, pace, client=None):
         # Geth may be further on than the file, if this isn't the first run.
         other.point(chain.parent)
         assert wait(lambda: other.number() == chain.number, 300) is not None, ("eth-rattle doesn't follow", tail(other))
+    if os.environ.get("LINE"):
+        names = slow_line(names, 1000 * int(os.environ["LINE"]))
     # Every other one hears of a finalized block that is far back, as if the network couldn't finalize any for a long time.
     old = geth.public("eth_getBlockByNumber", "0x5", False)["hash"]
     some = [
