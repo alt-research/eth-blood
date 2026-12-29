@@ -89,7 +89,8 @@ pub enum Patience {
 /// number of all transactions if there is none. There are `many` such lines.
 struct Lines { before: Vec<u64>, after: Vec<u64>, many: u64 = 0 }
 
-/// The transactions of one sender mostly depend on each other: they change his nonce, and often the same slots.
+/// The transactions of one sender mostly depend on each other: they change his nonce, and often the same slots. But one with much gas may
+/// take so long that it is worth to try it at the same time as the others, so it is a line of its own.
 fn lines_of(transactions: Vec<evm.Transaction>, simple: Vec<u64>, key: std.crypto.SipKey) -> Lines {
     let many = transactions.len()
     let out = Lines { before: Vec.filled(many, many), after: Vec.filled(many, many) }
@@ -98,6 +99,7 @@ fn lines_of(transactions: Vec<evm.Transaction>, simple: Vec<u64>, key: std.crypt
     let k: u64 = 0
     for i in 0..many {
         if k < simple.len() && simple[k] == i { k += 1; continue }
+        if transactions[i].gas >= LARGE { out.many += 1; continue }
         let sender = Address { word: transactions[i].sender }
         if last.get_cloned(sender) is .Some(j) { out.before[i] = j; out.after[j] = i } else { out.many += 1 }
         last.insert(sender, i)
@@ -152,7 +154,10 @@ struct Signals {
 /// take over what somebody else has left, and in a block full of them, everybody would run after the same few accounts. So these
 /// don't run ahead. Others only read their two accounts, and run those whose targets have code. (That blocks full of transfers got slower
 /// by runs ahead was the finding of a measurement. eth-rattle leaves out blocks with little gas for the same reason.)
+///
+/// Whoever only wants to move ether has no use for much gas.
 priv fn is_simple(tx: evm.Transaction) -> bool {
+    if tx.gas >= LARGE { return false }
     let .Some(to) = tx.to else { return false }
     // The protocol's own contracts have no code in the state.
     tx.input.is_empty() && !evm.is_builtin(to) && tx.access_list.is_empty() && tx.authorizations is .None && tx.blobs is .None
@@ -177,6 +182,9 @@ fn worth(transactions: Vec<evm.Transaction>, simple: Vec<u64>, lines: Lines) -> 
 /// How much gas and how many simple transactions make it worth to call one more task. (The gas is eth-rattle's number.)
 const GAS_FOR_ONE: u64 = 0x10_0000
 const SIMPLE_FOR_ONE: u64 = 64
+
+/// A transaction with this much gas may take long.
+const LARGE: u64 = 500_000
 
 /// The gas of a transaction that does nothing else than move ether
 const TRANSFER: u64 = 21_000
@@ -395,7 +403,7 @@ fn run_early(
             has_run = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake) || has_run
         }
         if has_run { continue }
-        if begins_simple && look_at_simple(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, key, shake) { continue }
+        if begins_simple && look_at_simple(parts, s, ends, transactions) { continue }
         // Then one that nobody has run. It may be one that somebody runs right now, and then the next one's turn comes.
         if s.fresh.load(.Relaxed) < many {
             let i = s.fresh.fetch_add(1, .Relaxed)
@@ -408,7 +416,7 @@ fn run_early(
             if !s.runs[i].load(.Relaxed) { continue }
             has_run = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake) || has_run
         }
-        has_run = has_run || look_at_simple(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, key, shake)
+        has_run = has_run || look_at_simple(parts, s, ends, transactions)
         if has_run { continue }
         if is_over(ends) || s.next.load(.Relaxed) >= many { return }
         let _ = s.idle.fetch_add(1, .SeqCst)
@@ -418,14 +426,14 @@ fn run_early(
     }
 }
 
-/// Reads the accounts of some simple transactions, so that the block finds them here, and runs those that aren't simple after all. Says
-/// whether there were any.
+/// Reads the accounts of some simple transactions, so that the block finds them here, and lets everybody run those that aren't simple after
+/// all. Says whether there were any simple ones left.
 priv fn look_at_simple(
-    turns: Vec<std.sync.Mutex<Place>>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>, helpers: u64,
-    mut m: evm.Machine, mut shelf: Shelf, mut env: evm.Env, transactions: Vec<evm.Transaction>, key: std.crypto.SipKey, shake: u64,
-) -> bool needs { evm.Curves, state.Source } {
+    parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>, transactions: Vec<evm.Transaction>,
+) -> bool needs { state.Source } {
     if s.looked.load(.Relaxed) >= s.simple.len() { return false }
     let from = s.looked.fetch_add(SIMPLE_AT_ONCE, .Relaxed)
+    let found: u64 = 0
     for k in from..std.num.min(from + SIMPLE_AT_ONCE, s.simple.len()) {
         let i = s.simple[k]
         if is_over(ends) { return true }
@@ -435,8 +443,12 @@ priv fn look_at_simple(
         let _ = find(parts, .Account { address: transactions[i].sender }) { want => state.Source.look(want) }
         if target is .Account(record) && record is .Some(it) && it.code != evm.NO_CODE {
             s.runs[i].store(true, .SeqCst)
-            let _ = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut env, transactions, i, key, shake)
+            found += 1
         }
+    }
+    if found > 0 {
+        let _ = s.changes.fetch_add(1, .SeqCst)
+        s.bell.release(std.num.min(found, s.idle.load(.SeqCst)))
     }
     true
 }

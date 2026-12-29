@@ -128,16 +128,16 @@ A run ahead has a price beside the transaction's own work: somebody writes down 
 
 None of this decides what is right. That is still only `World.agrees`.
 
-Milliseconds from `newPayload` to `VALID` for blocks that the client itself has built, when it knows their transactions, on a server where nothing else ran (the middle of three times five blocks, in turns; "before" is from a round an hour earlier):
+Milliseconds from `newPayload` to `VALID` for blocks that the client itself has built, when it knows their transactions, on a server where nothing else ran. "Before" and "now" took turns, the middle of three times five blocks; the two others are from a round five hours earlier, with an older copy of the EVM's library:
 
 | Block | Without helpers | Before | Now | eth-rattle |
 |---|---:|---:|---:|---:|
-| 2,857 transfers of one sender | 27.2 | 52.2 | 28.8 | 37.8 |
-| 2,857 transfers of as many senders | 85.8 | 100.2 | 76.6 | 89.1 |
-| 550 calls of a token by one sender | 16.4 | 22.4 | 16.4 | 42.8 |
-| 550 calls of a token by as many senders | 26.0 | 28.6 | **30.9** | 26.7 |
+| 2,857 transfers of one sender | 27.2 | 51.0 | 24.4 | 37.8 |
+| 2,857 transfers of as many senders | 85.8 | 89.7 | 63.6 | 89.1 |
+| 550 calls of a token by one sender | 16.4 | 36.2 | 15.8 | 42.8 |
+| 550 calls of a token by as many senders | 26.0 | 30.5 | 30.8 | 26.7 |
 
-The last block is still slower than without helpers: each of its transactions runs in a few microseconds, and that can't be seen before they run. Blocks of the main network stay as they were: 48.5 ms on average for the 147 real ones with 16 cores, 47.4 before, with halves under 45.9 and 46.4 (three rounds in turns). eth-rattle took 33.0 in the round before that one.
+The last kind is still slower than without helpers: the block runs each of these transactions in 14 µs itself, and takes about as long to take over what a helper has left. RACE
 
 ### What a hostile block can do
 
