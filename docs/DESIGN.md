@@ -308,6 +308,33 @@ All files of the database are mapped into memory: the old ones when it opens, an
 - The index of all files is in memory, 16 bytes for each block of a table. It grows with the state: about 1.4 GB for one of 350 GB.
 - With every change of the list of files, the list is written anew, about 200 bytes for each file. That takes longer with more files, but not with the lock.
 
+### What grows with the state
+
+A lookup, a block and a merge step grow with the logarithm of the state at most. These grow with the state itself:
+
+- **The time of a start.** `kv` compares the checksums of each table's filter and index when it opens the table, and it opens all of them, one after the other. That is about 3.5 % of the state: 628 MB of 17.7 GB. So a start on a state that the system has nothing of in memory takes 0.17 s with 0.6 GB, 0.4 s with 2.3 GB and 3.5 s with 17.7 GB, on a disk of a cloud with 180 MB a second, and 0.8 s if those 17.7 GB were open before ([TESTS.md](TESTS.md#a-start-on-a-large-state)). A state of 350 GB would need 12 GB, which is more than a minute on that disk. Nobody has tried that.
+- **The index and the filters in memory**, which the system can drop and read again since they are mapped. 103 MB of the client's own memory were taken after a start with 17.7 GB, and less than 30 MB with 2.3 GB.
+- **The list of files**, 200 bytes for each, written anew with each change, and two maps and an open file for each table.
+
+Before the database opens, the client asks the system for just these parts of all tables (`store.ask_for_ends`), so that the disk gives them in one go: first the last page of each table, and from what is in there exactly the filter and the index. On 2.3 GB that takes a fifth off a start, and on 17.7 GB only 2 %, since the disk is at its limit there anyway.
+
+The way out is to compare a table's filter and index when something first needs them, as Pebble does, or right after the start beside everything else. That isn't done.
+
+### Beside other clients' databases
+
+These are the choices in their code, not a comparison of speed. Pebble is what Geth 1.17.0 uses (`ethdb/pebble/pebble.go`, Pebble 1.1.5), and MDBX what Reth used on 29 December 2026 (`crates/storage/db/src/implementation/mdbx/mod.rs`).
+
+| | Here | Geth, Pebble | Reth, MDBX | eth-rattle |
+|---|---|---|---|---|
+| Kind | LSM tree, five levels | LSM tree, seven levels | B+ tree in one mapped file, pages are copied when they change | A file of nodes that only grows with a hash table beside it, and a hash table of values whose pages change in place |
+| Reads for a value that isn't in memory | One, plus what the filters let through by mistake | One, but the last level has no filter, so a key that isn't there costs a read | One for each level of the tree that isn't in memory | One |
+| When a write is on the disk | After the answer, 16 blocks or 64 MB later at most | Not asked for (`NoSync`). Geth writes its own journal and freezer beside it | With each transaction (`Durable`), or up to a minute later if somebody chooses `SafeNoSync` | At each saved state |
+| Merges | One at a time, beside the blocks | As many as there are cores | None. Free pages are used again, and the file never gets smaller by itself | A copy without what nobody needs |
+| Filters | All levels | 10 bits for each key, none in the last level | None | For keys that aren't there |
+| A start reads | The filters and indexes of all tables | The size of each file. A table is opened when it is first needed | The first pages | The logs since the last base, about 256 MB at most |
+
+What follows from it: a read costs as much as in the others or less, and a key that isn't there costs no read, which Pebble has to pay for in its last level. Merges are slower than Pebble's when much is written at once, as in a sync, since only one runs. A start is slower than all others' on a large state.
+
 A node from the database isn't compared with its hash when a block is written, since a wrong one leads to a wrong root anyway. Only if the root is wrong, everything is done once more with all nodes compared. If the database is at fault, the error is `Broken` and not an invalid block. For a block that is being built nobody knows the right root, so there the nodes are always compared.
 
 To go back, the changes of a block are turned around and go through the same code as a new block's. The root has to come out as that of the parent, so a fault in the record of a block's changes can't go unseen.

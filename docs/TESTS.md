@@ -548,6 +548,26 @@ It runs for a second with each push. For a longer run, `MANY_BATCHES` and `MANY_
 
 Four faults on purpose were noticed, one at a time: a kept state that is read as of now, one without the rows in memory, a lookup that forgets the table on its way to a file, and merges that throw away what only a kept state still needs. The last one was not at first, since six kept states were gone before a merge came to them. That's why there are 40 now, and why the random steps in `vendor/kv/beside_tests.blood` keep snapshots too.
 
+## A large state
+
+`apps/bigstate make` makes a state of any size, with accounts whose slots differ from none to millions, and `bigstate blocks` makes blocks on it that read and change about 2,000 and 1,000 values each.
+
+### A start on a large state
+
+```
+tools/cold-start.py FOLDER TURNS ETHBLOOD [ETHBLOOD...]
+```
+
+The programs take turns on linked copies of the folder, once with nothing of it in the system's memory and once with all that a start needs. The time is from the start of the program until it answers. 29 December 2026, on a disk of a cloud, five turns each:
+
+| State | Tables | Read from the disk | Cold | Warm | Memory of its own | Load |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 million accounts, 1.2 million slots | 9, 568 MB | - | 0.17 to 0.18 s | 0.06 s | - | - |
+| 2 million accounts, 8 million slots | 36, 2,283 MB | 70 MB | 0.37 to 0.40 s | 0.12 s | 25 MB | about 15 |
+| 18 million accounts, 72 million slots | 281, 17,734 MB | 628 MB | 3.45 to 3.47 s | 0.79 s | 103 MB | 4 to 5 |
+
+So a start takes as long as the state is large ([DESIGN.md](DESIGN.md#what-grows-with-the-state)). In the same turns the version before, which asked for the last 128th of each table ahead, took 0.44 to 0.60 s for the second state and 3.50 to 3.78 s for the third.
+
 ## Hive
 
 [Hive](https://github.com/ethereum/hive) starts clients in Docker and asks them over HTTP, as a consensus client does.

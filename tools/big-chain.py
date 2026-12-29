@@ -164,6 +164,7 @@ def main():
         p.add_argument(name, type=int, default=value)
     p.add_argument("--pause", type=float, default=0, help="seconds to wait after each block")
     p.add_argument("--more", default="", help="more settings for the client")
+    p.add_argument("--quick", action="store_true", help="don't let the client examine everything at the end, which takes long on a large state")
     p.add_argument("--genesis", default=drive.NEWER)
     p.add_argument("--old", default="", help="how many blocks stay, how far behind the head old ones are, and how many are in a file")
     a = p.parse_args()
@@ -328,11 +329,12 @@ def main():
         except subprocess.TimeoutExpired:
             wrong.append("the client doesn't end")
             client.kill()
-        args = [client.program, "--genesis", client.genesis, "--folder", a.folder, "--jwt-secret", a.folder + "/jwt.hex", *client.more]
-        out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        print("examined: " + out.stdout.strip().split("\n")[-1])
-        if out.returncode:
-            wrong.append("a look at everything finds a fault")
+        if not a.quick:
+            args = [client.program, "--genesis", client.genesis, "--folder", a.folder, "--jwt-secret", a.folder + "/jwt.hex", *client.more]
+            out = subprocess.run(args + ["--examine", "on"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            print("examined: " + out.stdout.strip().split("\n")[-1])
+            if out.returncode:
+                wrong.append("a look at everything finds a fault")
     print("%d blocks in %.0f s. New blocks: %s" % (i, time.time() - begin, spread(whole[0])))
     print("  readers: %s" % spread(whole[2]))
     ready = ", then ready in %.2f to %.2f s" % (min(starts), max(starts)) if starts else ""
