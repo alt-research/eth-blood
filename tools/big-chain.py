@@ -160,9 +160,11 @@ def without_key(folder):
     """How many files of the database have a filter without a key of its own (`FLAG_KEYED_FILTER` in vendor/kv), and how many there are"""
     count = old = 0
     for name in os.listdir(folder + "/state"):
+        if not name.endswith(".sst"):
+            continue
         try:
             with open(folder + "/state/" + name, "rb") as f:
-                if name.endswith(".sst") and os.fstat(f.fileno()).st_size > 120:
+                if os.fstat(f.fileno()).st_size > 120:
                     f.seek(-120, 2)
                     count, old = count + 1, old + (not f.read(16)[12] & 8)
         except FileNotFoundError:

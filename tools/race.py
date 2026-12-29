@@ -4,7 +4,7 @@
     tools/race.py FOLDER ROUNDS NAME=KIND:PROGRAM... [settings]
 
     settings: --cpus FIRST-LAST (all), --pause MS (0), --cold, --blocks N (all), --warm N (0) first blocks that don't count,
-              --wait S (5) after the start, --work FOLDER, --more "NAME=OPTIONS", --final
+              --wait S (5) after the start, --work FOLDER, --more "NAME=OPTIONS", --final, --quiet CORES
 
 FOLDER has `genesis.json` and `blocks.jsonl`, as `tools/real-blocks.sh` makes them. KIND is ethblood, rattle, geth, reth or ethrex. The
 last three need a chain that begins with block 0. They have the settings that they come with, but for what `Other` below adds: no other
@@ -13,6 +13,9 @@ Each turn then starts from a copy of these: either the system has just read all 
 The program gets each block with `engine_newPayloadV4`, which has to say VALID, and is then told that this is the head. After each block
 there is a pause, in which it can do what it has put off. With --final each choice also names a safe and a final block as a consensus client
 does: the first blocks of the last epoch and of the one before it, with 32 blocks in each, or the first one of all. Otherwise it names none.
+
+With --quiet, a turn begins only once all other programs together keep fewer CORES than that busy, and if they kept more busy during the turn,
+it doesn't count and is run again.
 
 What it says is the time until the answer, as the one who asks sees it: for the block, for the choice of the head, and for both. For each
 block the middle one of its turns counts. The last lines have the middle block of each round, which shows how much rounds differ.
@@ -122,6 +125,31 @@ def of_process(pid, name):
                     return int(line.split()[1])
 
 
+def used(pid=None):
+    """The seconds that all processors have worked so far (Linux), or that one program has"""
+    with open("/proc/%d/stat" % pid if pid else "/proc/stat") as f:
+        if pid:
+            fields = f.read().rsplit(")", 1)[1].split()
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        fields = [int(x) for x in f.readline().split()[1:9]]
+        return (sum(fields) - fields[3] - fields[4]) / os.sysconf("SC_CLK_TCK")
+
+
+def wait_for_quiet(most):
+    """Until less than so many cores work, all in all, for a second"""
+    is_said = False
+    while True:
+        before, begin = used(), time.time()
+        time.sleep(1)
+        busy = (used() - before) / (time.time() - begin)
+        if busy < most:
+            return
+        if not is_said:
+            print("%13swaits, since others keep %.1f cores busy" % ("", busy), flush=True)
+        is_said = True
+        time.sleep(4)
+
+
 def run(client, bodies, pause):
     """The times of all blocks in milliseconds, for the block and for the head"""
     port, out = client.engine, []
@@ -167,6 +195,7 @@ def main():
     parser.add_argument("--wait", type=float, default=5)
     parser.add_argument("--work", default="race")
     parser.add_argument("--more", action="append", default=[])
+    parser.add_argument("--quiet", type=float, default=0)
     s = parser.parse_args()
     if s.cpus:
         first, _, last = s.cpus.partition("-")
@@ -203,25 +232,35 @@ def main():
         for k in range(len(programs)):
             name, kind, program, base = programs[(turn + k) % len(programs)]
             folder = "%s/%s-now" % (s.work, name)
-            shutil.rmtree(folder, ignore_errors=True)
-            shutil.copytree(base, folder, ignore=shutil.ignore_patterns("*.sock"))
-            client = client_of(kind, program, genesis, folder, more.get(name, ()))
-            get_ready(folder, s.cold)
-            assert client.start(1800), client.said
-            time.sleep(s.wait)
-            if s.cold:
-                get_ready(folder, True)
-            pid = client.process.pid
-            before = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
-            try:
-                times[name].append(run(client, bodies, s.pause / 1000)[s.warm :])
-                after = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
-                peak = of_process(pid, "VmHWM:")
-            finally:
-                client.end(signal.SIGTERM)
-            say(name, times[name][-1])
-            print("%13s%d MB read, %d MB written, at most %d MB of memory" % ("", *((b - a) // 1_000_000 for a, b in zip(before, after)), peak // 1000), flush=True)
-            shutil.rmtree(folder)
+            while True:
+                shutil.rmtree(folder, ignore_errors=True)
+                shutil.copytree(base, folder, ignore=shutil.ignore_patterns("*.sock"))
+                client = client_of(kind, program, genesis, folder, more.get(name, ()))
+                get_ready(folder, s.cold)
+                if s.quiet:
+                    wait_for_quiet(s.quiet)
+                assert client.start(1800), client.said
+                time.sleep(s.wait)
+                if s.cold:
+                    get_ready(folder, True)
+                pid = client.process.pid
+                before = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
+                try:
+                    began, busy = time.time(), used() - used(pid) - time.process_time()
+                    found = run(client, bodies, s.pause / 1000)[s.warm :]
+                    others = (used() - used(pid) - time.process_time() - busy) / (time.time() - began)
+                    after = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
+                    peak = of_process(pid, "VmHWM:")
+                finally:
+                    client.end(signal.SIGTERM)
+                shutil.rmtree(folder)
+                if s.quiet and others >= s.quiet:
+                    print("%-12s doesn't count, since others kept %.1f cores busy" % (name, others), flush=True)
+                    continue
+                times[name].append(found)
+                say(name, found)
+                print("%13s%d MB read, %d MB written, at most %d MB of memory; others kept %.2f cores busy" % ("", *((b - a) // 1_000_000 for a, b in zip(before, after)), peak // 1000, others), flush=True)
+                break
     print("The middle one of the turns for each block:")
     for name, *_ in programs:
         turns = times[name]

@@ -481,6 +481,10 @@ With seed 67, 600 more cases ran on the client that has a note of how far its lo
 
 With format 6, where the state after a block is written after its answer, 2,400 cases with seeds 201 to 203 and 205 to 207 were right. They have a seventh kind of fault, a write of the file `choices` that fails, which may change nothing either.
 
+**A disk that doesn't answer** (one more case for every seven of the others): from some sync on, none ends. The client takes blocks until 16 wait for the disk, and the next one waits too. SIGTERM has to end it all the same. In every case where it gets SIGTERM, it has to be gone within two seconds, with 0 as its answer and one line about it, and after the power cuts all blocks that a sync had covered have to be there. One case has a full pipe as stderr that nobody reads. On 29 December 2026, with seeds 5 and 91127: 540 cases as before, 77 whose syncs never end, and 2 with a full pipe, 0 wrong. The version before these tests ended just as fast, but said nothing, and the tool counts that as wrong.
+
+That the sleeping sync stands in the program and not in the kernel is the limit of this: a disk that hangs inside Linux keeps every process that waits for it, also after SIGKILL. No test here has that.
+
 The version before this test still called a block valid after the fault if it had been valid before and was among the last ones, and it said nothing on stderr. A version that doesn't write anything again at its start is wrong in 15 of 100 cases: a loss of power after the new start took up to three blocks that it had gone on from, and one folder didn't open anymore.
 
 `pkg/store/sync_tests.blood` has the same with simulated disks, at each write and sync in turn, at each size of a disk and with each write cut in half, and `pkg/live/fault_tests.blood` with the whole node.
@@ -534,7 +538,9 @@ The third is harmless on a full disk, since the log has no room either then, and
 tools/formats.py OLD NEW
 ```
 
-A client of one format makes a folder, and one of the next format gets it, and the other way round: after a kill, after an orderly end, and without a single block. Each time the second one refuses, also with `--examine on`, and says which format the folder has and which one it needs. No file has changed by then, neither in its bytes nor in its time, and the first client goes on from its head and takes the next block. All of that held on 29 December 2026, for formats 3 and 4, 4 and 5, and 5 and 6. Nothing converts an older folder ([DESIGN.md](DESIGN.md#the-database)).
+A client of one format makes a folder, and one of the next format gets it, and the other way round: after a kill, after an orderly end, and without a single block. If the second one refuses, also with `--examine on`, it has to say which format the folder has and which one it needs. No file may have changed by then, neither in its bytes nor in its time, and the first client goes on from its head and takes the next block. A newer client may also go on with the folder. Then it has to do so from the same head and take the next block, and the older one has to refuse from then on. All of that held on 29 December 2026: formats 3 and 4, 4 and 5, and 5 and 6 refuse each other, 7 goes on with a folder of format 6, and 6 refuses one of format 7 ([DESIGN.md](DESIGN.md#the-database)).
+
+RENEWED
 
 #### How long a new folder takes
 
