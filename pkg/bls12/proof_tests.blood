@@ -1,0 +1,206 @@
+/// The check of KZG proofs against c-kzg-4844, which does it in another way: right proofs, and wrong ones of each kind
+namespace bls12
+
+/// s·G1, the second one of these points in the trusted setup
+priv const S_G1: str = "ad3eb50121139aa34db1d545093ac9374ab7bca2c0f3bf28e27c8dcd8fc7cb42d25926fc0c97b336e9f0fb35e5a04c81"
+
+/// The largest number that z and y may be
+priv const LARGEST: str = "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+
+@derive(Copy)
+priv struct Case { commitment: [u8; 48], z: [u8; 32], y: [u8; 32], proof: [u8; 48] }
+
+priv fn part_32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out[..], bytes)
+    out
+}
+
+priv fn part_48(bytes: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut out[..], bytes)
+    out
+}
+
+/// A number below 2²⁵⁴ that looks random, or one of those at the ends
+priv fn below(seed: u64) -> [u8; 32] {
+    match seed {
+        0 => part_32(number(0))
+        1 => part_32(number(1))
+        2 => part_32(unhex(LARGEST))
+        _ => {
+            let out = std.crypto.sha256(number(seed))
+            out[0] &= 0x3f
+            out
+        }
+    }
+}
+
+/// The 48 bytes of a point, from its 128
+priv fn short(point: [u8]) -> [u8; 48] {
+    let out = part_48(point[16..64])
+    if std.slice.eq(point, zeros(128)) {
+        out[0] = 0xc0
+        return out
+    }
+    // The larger one of y and p - y has its own bit.
+    let other = std.slice.to_vec(point)
+    negate(mut other, 64)
+    out[0] |= if std.slice.cmp(point[64..128], other[64..128]) == .Greater { 0xa0 } else { 0x80 }
+    out
+}
+
+/// The sum of points that may be at infinity, each times its number
+priv fn total(parts: [(P1Affine, [u8; 32])]) -> Vec<u8> needs { Blst } {
+    let input: Vec<u8> = []
+    for (p, k) in parts {
+        let whole = NO_P1
+        Blst.p1_from_affine(mut whole, p)
+        input.push_bytes(write_p1(whole))
+        input.push_bytes(k)
+    }
+    sum_g1(input) ?? []
+}
+
+/// A proof w·G1 that y is the value at z, and the commitment for that: y·G1 + (s - z)·w·G1. Every right proof is one of these.
+priv fn make(w: [u8; 32], z: [u8; 32], y: [u8; 32]) -> Option<Case> needs { Blst } {
+    let (one, s) = (read_g1(unhex(G), 0)?, read_short(part_48(unhex(S_G1)))?)
+    let proof = total([(one, w)])
+    let other = if std.slice.eq(proof, zeros(128)) { NO_P1_AFFINE } else { read_g1(minus_g1(proof), 0)? }
+    let commitment = total([(one, y), (s, w), (other, z)])
+    .Some(Case { commitment: short(commitment), z, y, proof: short(proof) })
+}
+
+/// What c-kzg-4844 says
+priv fn theirs(setup: kzg.Setup, c: Case) -> Option<bool> needs { kzg.Ckzg } fails { kzg.Error } {
+    try { .Some(kzg.verify_kzg_proof(setup, c.commitment, c.z, c.y, c.proof)?) } catch {
+        kzg.Error.BadInput => .None
+        kzg.Error.Broken => fail .Broken
+    }
+}
+
+/// Both answers, which have to be the same
+priv fn ask(checker: Checker, setup: kzg.Setup, c: Case) -> Option<bool> needs { Blst, kzg.Ckzg } fails { kzg.Error } {
+    let ours = checker.is_proved(c.commitment, c.z, c.y, c.proof)
+    let right = theirs(setup, c)?
+    assert ours == right
+    ours
+}
+
+test "proofs are judged as c-kzg-4844 does, right ones and wrong ones" {
+    provide { Blst, kzg.Ckzg } {
+        let setup = kzg.Setup.load(0)?
+        let .Some(checker) = Checker.new() else { assert false; return }
+        // s·G1 is what commits to X, whose value at 0 is 0, with G1 as the proof. So this also says that S_G2 is that of the setup.
+        assert ask(checker, setup, Case { commitment: part_48(unhex(S_G1)), z: below(0), y: below(0), proof: short(unhex(G)) })? == .Some(true)
+        let (yes, no, bad) = (0u64, 0u64, 0u64)
+        for i in 0..100 {
+            // First all of 0, 1, the largest and a random one, and then only random ones
+            let (w, z, y) = if i < 64 { (i % 4, i / 4 % 4, i / 16) } else { (1000 + 3 * i, 1001 + 3 * i, 1002 + 3 * i) }
+            let .Some(c) = make(below(w), below(z), below(y)) else { assert false; return }
+            assert ask(checker, setup, c)? == .Some(true)
+            yes += 1
+            let others: Vec<Case> = []
+            // Another number, another point, the other sign, the two points in each other's place, none
+            let far = below(5000 + i)
+            others.push(Case { z: far, ..c })
+            others.push(Case { y: far, ..c })
+            others.push(Case { z: c.y, y: c.z, ..c })
+            others.push(Case { commitment: c.proof, proof: c.commitment, ..c })
+            others.push(Case { commitment: c.proof, ..c })
+            others.push(Case { proof: c.commitment, ..c })
+            let none = short(zeros(128))
+            others.push(Case { commitment: none, ..c })
+            others.push(Case { proof: none, ..c })
+            for at in [0u64, 47] {
+                for bit in [1u8, 0x20, 0x40, 0x80] {
+                    let one = c
+                    one.commitment[at] ^= bit
+                    others.push(one)
+                    one = c
+                    one.proof[at] ^= bit
+                    others.push(one)
+                }
+            }
+            for it in others {
+                match ask(checker, setup, it)? {
+                    .Some(true) => yes += 1
+                    .Some(false) => no += 1
+                    .None => bad += 1
+                }
+            }
+        }
+        // A few of these others are right after all, where a number was 0 or the point was at infinity.
+        assert yes > 100 && yes < 400 && no > 600 && bad > 800
+        kzg.Setup.free(move setup)
+    }
+}
+
+priv fn ones(size: u64) -> Vec<u8> { Vec.filled(size, 0xff) }
+
+/// 48 bytes with these flags in front, and x at the end
+priv fn with_x(flags: u8, x: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    for i in 0..x.len() { out[48 - x.len() + i] = x[i] }
+    out[0] |= flags
+    out
+}
+
+test "bad points and numbers are refused as c-kzg-4844 does, at each place" {
+    provide { Blst, kzg.Ckzg } {
+        let setup = kzg.Setup.load(0)?
+        let .Some(checker) = Checker.new() else { assert false; return }
+        let .Some(c) = make(below(77), below(78), below(79)) else { assert false; return }
+        assert ask(checker, setup, c)? == .Some(true)
+
+        // C - y·G1 + z·W is the point at infinity here, and W isn't: the two sides can't be the same.
+        let .Some(one) = read_g1(unhex(G), 0) else { assert false; return }
+        let .Some(w) = read_short(c.proof) else { assert false; return }
+        let minus_w = P1Affine { x: w.x, y: minus(w.y) }
+        assert ask(checker, setup, Case { commitment: short(total([(one, c.y), (minus_w, c.z)])), ..c })? == .Some(false)
+
+        // The bytes of p, and of p + 1
+        let (p, more) = (P[16..64].to_vec(), P[16..64].to_vec())
+        more[47] += 1
+        // The curve has points of order 3 at x = 0. A pairing takes no notice if somebody adds one, so only the check of the group does.
+        let (three, outside) = (zeros(128), unhex(OUTSIDE_1))
+        three[127] = 2
+        let moved: Vec<[u8; 48]> = []
+        for it in [c.commitment, c.proof] {
+            let .Some(point) = read_short(it) else { assert false; return }
+            let whole = NO_P1
+            Blst.p1_from_affine(mut whole, point)
+            moved.push(short(add_g1(join([write_p1(whole), three])) ?? []))
+        }
+        let points: Vec<([u8; 48], str)> = [
+            (short(three), "a point of order 3"), (short(outside), "a point outside of the group"),
+            (with_x(0x80, p), "x is p"), (with_x(0xa0, more), "x is p + 1"), (with_x(0x80, []), "x is 0, the other sign"),
+            (with_x(0x9f, ones(47)), "x has all bits"), (with_x(0x80, [1]), "no point has this x"),
+            (with_x(0x40, []), "infinity, not said to be short"), (with_x(0xe0, []), "infinity with a sign"), (with_x(0xc0, [1]), "infinity with an x"),
+            (with_x(0, []), "no flags"), (part_48(zeros(48)), "zeros"), (part_48(ones(48)), "all bits"),
+        ]
+        for (bytes, what) in points {
+            let (first, second) = (ask(checker, setup, Case { commitment: bytes, ..c })?, ask(checker, setup, Case { proof: bytes, ..c })?)
+            if first is .Some(_) || second is .Some(_) { assert what == "" }
+        }
+        assert ask(checker, setup, Case { commitment: moved[0], ..c })? is .None && ask(checker, setup, Case { proof: moved[1], ..c })? is .None
+
+        // The order of the groups and all above
+        let order = part_32(unhex(ORDER))
+        let above = order
+        above[31] += 1
+        let again = below(78)
+        // z + the order, which has the same value for a curve
+        let carry: u16 = 0
+        for i in 0..32 {
+            let sum = again[31 - i].to_u16() + order[31 - i].to_u16() + carry
+            again[31 - i] = (sum & 0xff).to_u8()
+            carry = sum >> 8
+        }
+        assert carry == 0
+        for large in [order, above, again, part_32(ones(32))] {
+            assert ask(checker, setup, Case { z: large, ..c })? is .None && ask(checker, setup, Case { y: large, ..c })? is .None
+        }
+        kzg.Setup.free(move setup)
+    }
+}

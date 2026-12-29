@@ -1,0 +1,161 @@
+/// The check of a KZG proof (EIP-4844, `verify_kzg_proof` of the consensus specs): whether the polynomial p behind a commitment C has the
+/// value y at z. The proof is a point W, and s is the secret of Ethereum's ceremony.
+///
+/// The specs ask whether e(C - y·G1, G2) = e(W, s·G2 - z·G2). Here z goes to the other side, which is the same by the laws of pairings:
+///
+///     e(W, s·G2) · e(C - y·G1 + z·W, -G2) = 1
+///
+/// Then both points of the second group are always the same. Their lines are computed once, and nothing is multiplied there. That takes
+/// two thirds of the time.
+namespace bls12
+
+/// What every check needs. One is enough for a program, and all threads may read it at once.
+pub struct Checker {
+    /// For each step of the pairing the line of s·G2, and then that of -G2
+    priv lines: Vec<(Line, Line)>
+    priv minus_one: P1Affine
+}
+
+/// How many steps a pairing has: one for each bit of `ROUNDS` below its highest, and another one for each that is set
+priv const LINES: u64 = 68
+priv const ROUNDS: u64 = 0xd201_0000_0001_0000
+
+/// s·G2, the second one of the 65 points of the second group in the trusted setup, as EIP-2537 writes it
+priv const S_G2: str = """
+    00000000000000000000000000000000185cbfee53492714734429b7b38608e23926c911cceceac9a36851477ba4c60b087041de621000edc98edada20c1def2
+    0000000000000000000000000000000015bfd7dd8cdeb128843bc287230af38926187075cbfbefa81009a2ce615ac53d2914e5870cb452d2afaaab24f3499f72
+    00000000000000000000000000000000014353bdb96b626dd7d5ee8599d1fca2131569490e28de18e82451a496a9c9794ce26d105941f383ee689bfbbb832a99
+    000000000000000000000000000000001666c54b0a32529503432fcae0181b4bef79de09fc63671fda5ed1ba9bfa07899495346f3d7ac9cd23048ef30d0a154f
+    """
+
+/// The bases of the groups
+priv const ONE_G1: str = """
+    0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb
+    0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1
+    """
+priv const ONE_G2: str = """
+    00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8
+    0000000000000000000000000000000013e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e
+    000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801
+    000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be
+    """
+
+/// The order of the groups. z and y have to be below it.
+priv const GROUP_SIZE: [u8; 32] = [
+    0x73, 0xed, 0xa7, 0x53, 0x29, 0x9d, 0x7d, 0x48, 0x33, 0x39, 0xd8, 0x08, 0x09, 0xa1, 0xd8, 0x05,
+    0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+]
+
+/// The bytes of a constant from above
+priv fn bytes_of(lines: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for line in lines.lines() { try { let _ = out.push_hex_decoded(line)? } catch { std.Malformed { .. } => return [] } }
+    out
+}
+
+priv fn minus(a: Fp) -> Fp needs { Blst } {
+    let out = NO_FP
+    Blst.fp_negate(mut out, a, 1)
+    out
+}
+
+priv fn lines_of(q: P2Affine) -> Vec<Line> needs { Blst } {
+    let out: Vec<Line> = Vec.filled(LINES, NO_LINE)
+    Blst.lines_of(mut out, q)
+    out
+}
+
+/// Nothing if one of the constants isn't a point of its group. The tests make sure that all are.
+pub fn Checker.new() -> Option<Checker> needs { Blst } {
+    let (first, s, second) = (bytes_of(ONE_G1), bytes_of(S_G2), bytes_of(ONE_G2))
+    if first.len() != G1_SIZE || s.len() != G2_SIZE || second.len() != G2_SIZE { return .None }
+    let (g, power, h) = (read_g1(first, 0)?, read_g2(s, 0)?, read_g2(second, 0)?)
+    let (left, right) = (lines_of(power), lines_of(P2Affine { x: h.x, y: Fp2 { c0: minus(h.y.c0), c1: minus(h.y.c1) } }))
+    let lines: Vec<(Line, Line)> = []
+    for i in 0..LINES { lines.push((left[i], right[i])) }
+    .Some(Checker { lines, minus_one: P1Affine { x: g.x, y: minus(g.y) } })
+}
+
+/// The point behind 48 bytes, if it is in the group
+priv fn read_short(bytes: [u8; 48]) -> Option<P1Affine> needs { Blst } {
+    let p = NO_P1_AFFINE
+    if Blst.p1_read(mut p, bytes) != 0 { return .None }
+    if p != NO_P1_AFFINE && Blst.p1_in_group(p) == 0 { .None } else { .Some(p) }
+}
+
+/// A point of the first group as the lines want it: -2x and 2y
+priv fn place(p: P1Affine) -> P1Affine needs { Blst } {
+    let (x, y) = (NO_FP, NO_FP)
+    let other = minus(p.x)
+    Blst.fp_add(mut x, other, other)
+    Blst.fp_add(mut y, p.y, p.y)
+    P1Affine { x, y }
+}
+
+/// Takes one line into the product, at a point from `place`.
+priv fn take_line(mut f: Fp12, line: Line, p: P1Affine) needs { Blst } {
+    let here = NO_LINE
+    here.a = line.a
+    Blst.fp_mul(mut here.b.c0, line.b.c0, p.x)
+    Blst.fp_mul(mut here.b.c1, line.b.c1, p.x)
+    Blst.fp_mul(mut here.c.c0, line.c.c0, p.y)
+    Blst.fp_mul(mut here.c.c1, line.c.c1, p.y)
+    let before = f
+    Blst.fp12_mul_line(mut f, before, here)
+}
+
+/// Whether e(left, s·G2) · e(right, -G2) is 1. Both points are in the group.
+priv fn Checker.are_equal(c: Checker, left: P1Affine, right: P1Affine) -> bool needs { Blst } {
+    // The pairing with the point at infinity is 1, so nothing has to be computed for it.
+    let (has_left, has_right) = (left != NO_P1_AFFINE, right != NO_P1_AFFINE)
+    if !has_left && !has_right { return true }
+    let (p, q) = (place(left), place(right))
+    // 1 in blst's own form is 2³⁸⁴ modulo p.
+    let f = Fp12 { words: [0; 72] }
+    let one = NO_FP
+    let bytes: [u8; 48] = [0; 48]
+    bytes[47] = 1
+    Blst.read_fp(mut one, bytes)
+    for i in 0..6 { f.words[i] = one.words[i] }
+    let at: u64 = 0
+    for i in 0..63 {
+        if i != 0 {
+            let before = f
+            Blst.fp12_square(mut f, before)
+        }
+        for _ in 0..1 + (ROUNDS >> (62 - i) & 1) {
+            let (first, second) = c.lines[at]
+            if has_left { take_line(mut f, first, p) }
+            if has_right { take_line(mut f, second, q) }
+            at += 1
+        }
+    }
+    // `ROUNDS` stands for a negative number, so the product is the conjugate of the right one. One is 1 if the other is.
+    let last = f
+    Blst.final_power(mut last, f)
+    Blst.fp12_is_one(last) != 0
+}
+
+/// Whether the polynomial behind the commitment has the value `y` at `z`. Nothing if the commitment or the proof is no point of the group,
+/// or a number too large.
+pub fn Checker.is_proved(c: Checker, commitment: [u8; 48], z: [u8; 32], y: [u8; 32], proof: [u8; 48]) -> Option<bool> needs { Blst } {
+    if std.slice.cmp(z, GROUP_SIZE) != .Less || std.slice.cmp(y, GROUP_SIZE) != .Less { return .None }
+    let (value, w) = (read_short(commitment)?, read_short(proof)?)
+    // C - y·G1 + z·W
+    let points: Vec<P1Affine> = []
+    let factors: Vec<[u8; 32]> = []
+    if read_factor(y, 0) is .Some(factor) {
+        points.push(c.minus_one)
+        factors.push(factor)
+    }
+    if w != NO_P1_AFFINE && read_factor(z, 0) is .Some(factor) {
+        points.push(w)
+        factors.push(factor)
+    }
+    let sum = add_up(points, factors)
+    let before = sum
+    Blst.p1_add(mut sum, before, value)
+    let right = NO_P1_AFFINE
+    Blst.p1_to_affine(mut right, sum)
+    .Some(c.are_equal(w, right))
+}

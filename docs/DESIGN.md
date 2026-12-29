@@ -9,9 +9,9 @@
 | `pkg/senders` | A table of signers that were found out, so that nobody does it twice ([CRYPTO.md](CRYPTO.md#who-has-signed-what)) | none |
 | `pkg/roots` | Roots of lists, on all cores | none |
 | `pkg/bn254`, `pkg/p256`, `pkg/inverse` | Precompiled contracts on curves, faster than the EVM's plain way ([CRYPTO.md](CRYPTO.md)) | none |
-| `pkg/precompiles`, `pkg/bls12`, `vendor/kzg` | Those that need native code, and the EVM's way to all of them | native code |
+| `pkg/precompiles`, `pkg/bls12` | Those that need native code, and the EVM's way to all of them | native code |
 | `pkg/heap` | How much freed memory the C library may keep | native code |
-| `pkg/kzg_setup` | The trusted setup for KZG proofs, one for the whole program | native code |
+| `pkg/kzg_setup`, `vendor/kzg` | The trusted setup for KZG proofs, one for the whole program, and c-kzg-4844 for the blobs of the pool | native code |
 | `pkg/mpt` | Merkle Patricia tries that change a little at a time | none |
 | `pkg/state` | Accounts and slots as the tries hold them, and what a block changes in them | none |
 | `pkg/store` | State and blocks on disk | files |

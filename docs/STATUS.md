@@ -52,7 +52,7 @@ All contracts of Osaka are there. [CRYPTO.md](CRYPTO.md) says how they work and 
 | Official tests for Osaka, BPO1 and BPO2 (tests@v21.0.3): states, blocks and payloads | 50,467 passed, 0 failed, 0 skipped, on the EVM alone and again through the import with its database. Before this work 3,541 of the states and blocks weren't checked |
 | The same payloads and those with choices of the head, through the Engine API (`enginetest`) | 17,994 passed, 0 failed, 0 skipped |
 | 6, 7 and 8, bn254 sums, multiples and pairing | 16 of 16, 19 of 19 and 14 of 14 cases of Geth |
-| 10, KZG point evaluation | 122 of 122 cases of `verify_kzg_proof` (consensus-specs v1.6.1) |
+| 10, KZG point evaluation | 122 of 122 cases of `verify_kzg_proof` (consensus-specs v1.6.1), and the same answers as c-kzg-4844 for 200,000 inputs |
 | 11 to 17, BLS12-381 | 473 of 473 cases in the files of EIP-2537 |
 | 0x100, signatures on P-256 | 782 of 782 cases of Geth, which hold those of Wycheproof |
 | Comparison with eth-rattle | 480,000 random inputs, 100,000 for each of 6, 7 and 0x100 and 20,000 for each of the others, about a third of them damaged on purpose: the same output and gas for all |
@@ -159,7 +159,7 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 | One changed file of the database | 3,888 tries, among them each log of the database removed by itself: never a wrong answer, and never a loss without a word |
 | Whether it can fail | 36 changed tests, 8 changed mainnet blocks and witnesses, and 12 broken clients: all noticed. Of 29 faults in the parts for branches and saving, the random chains find 28; the last one has no effect |
 | Hive, over HTTP | `eels/consume-engine` for Osaka's EIPs 1,464 of 1,464, `eels/consume-enginex` for all of Osaka, BPO1 and BPO2 17,911 of 17,911, `eels/consume-reorg` 83 of 83. `eels/consume-sync` 9 of 9, `eels/consume-rlp` for five of the EIPs 301 of 301. Not covered: `ethereum/engine` and `ethereum/rpc-compat`, which begin with older forks |
-| Most of this before a push | `tools/check.sh`, about two minutes |
+| Most of this before a push, with the tests in all packages | `tools/check.sh`, about seven minutes on a busy machine |
 
 ### Next
 

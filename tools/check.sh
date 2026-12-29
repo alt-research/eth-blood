@@ -13,12 +13,13 @@
 #   - those with choices of the head, and those with payloads for the rules of Osaka and of Amsterdam, through the Engine API,
 #   - how much one value takes from the disk, on a state of a million slots that isn't in memory,
 #   - chains with branches, given to the program in a random order, with kills and changed files on the way,
+#   - the tests in all packages, unless TESTS=0,
 #
 # and a part of the mainnet blocks. Which part it is depends on the commit, so that over time all have their turn, and so
 # does the order of the chains. PART=K/N chooses another part and SEED=N another order, THREADS says how many run at once
 # (16), and OUT where programs and results go (out/check). With RATTLE=PROGRAM, eth-rattle's client, there are new chains too.
 set -eu
-[ $# -ge 1 ] || { sed -n '2,19s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 2; }
 fixtures=$1
 mainnet=${2:-}
 cd "$(dirname "$0")/.."
@@ -52,8 +53,41 @@ step() { run "$@" || failed="$failed $1"; }
 # This looks at the tests in the packages too, and goes on beside the rest.
 run check blood check &
 checking=$!
+
+# So do the tests in the packages. Blood runs them almost one after the other, so they go in groups that take about as long as each other,
+# each with a store of its own for the compiler: with the same one, a build would stop them. On a busy machine a few of them take more than
+# the 30 seconds that are the rule.
+packages() {
+    # Only packages with tests of their own: for others, Blood takes the tests of those who use them.
+    others=$(grep -rl '^test "' --include='*.blood' vendor pkg apps | cut -d / -f 1,2 | sort -u |
+        grep -v -x -e pkg/store -e vendor/evm -e vendor/discv5 -e pkg/snap -e pkg/mpt -e pkg/net -e pkg/live -e vendor/kv)
+    started=
+    for group in "pkg/store" "vendor/evm vendor/discv5" "pkg/snap pkg/mpt" "pkg/net pkg/live vendor/kv" "$(echo $others)"; do
+        first=$(echo "${group%% *}" | tr / -)
+        BLOOD_TEST_TIMEOUT_MS=180000 blood --db "$out/compiler/$first" test $group > "$out/tests-$first.txt" 2>&1 &
+        started="$started $!:$first"
+    done
+    passed=0
+    bad=
+    for one in $started; do
+        file="$out/tests-${one#*:}.txt"
+        wait "${one%%:*}" || true
+        # The last line says ok only if nothing failed, and nothing was refused.
+        count=$(sed -n '$s/^ok .* passed=\([0-9]*\) failed=0 .*refused=0.*/\1/p' "$file")
+        if [ -n "$count" ] && [ "$count" != 0 ]; then passed=$((passed + count)); continue; fi
+        bad="$bad $file"
+        grep -E '^(refused|error)|^  (fail|timeout|trap|rerun)|listed=' "$file" || true
+    done
+    [ -z "$bad" ] || { echo "see$bad"; return 1; }
+    # A package that is in no group would only make the number smaller, and nobody would see it.
+    all=$(blood --db "$out/compiler/pkg-store" test --list 2>&1 | sed -n '$s/^ok listed=\([0-9]*\) .*/\1/p')
+    [ "$passed" = "$all" ] || { echo "$passed tests passed, but there are $all"; return 1; }
+    echo "$passed passed, 0 failed"
+}
+testing=
+[ "${TESTS:-1}" = 0 ] || { run packages packages & testing=$!; }
 for app in ethtest enginetest ethblood bigstate; do step "build-$app" blood build "apps/$app" -o "$out/$app"; done
-[ -z "$failed" ] || { wait $checking || true; exit 1; }
+[ -z "$failed" ] || { wait $checking $testing || true; exit 1; }
 
 # A folder that is missing would only make the numbers smaller, and nobody would see it.
 folders=
@@ -89,5 +123,6 @@ if [ -n "$mainnet" ]; then
     step mainnet "$out/ethtest" --part "$PART" --threads "$threads" "$mainnet"
 fi
 wait $checking || failed="$failed check"
+[ -z "$testing" ] || wait $testing || failed="$failed packages"
 [ -z "$failed" ] || { echo "wrong:$failed"; exit 1; }
 note "all is right, with the part $part for the disk and the order $SEED of the chains"

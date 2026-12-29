@@ -1,16 +1,17 @@
-/// Answers for the EVM: from blst and c-kzg-4844, and from our own packages for bn254 and P-256
+/// Answers for the EVM: from blst, and from our own packages for bn254 and P-256
 namespace precompiles
 
-/// The first point evaluation waits until the trusted setup is there. A client had better call `are_ready` beside its start,
-/// so that no block has to.
-pub layer Native(): evm.Curves needs { bls12.Blst, kzg.Ckzg, kzg_setup.Source } {
+/// Any number of threads may ask at once. It starts with half a millisecond of work for the point evaluation.
+pub layer Native(): evm.Curves needs { bls12.Blst } {
+    let checker: Option<bls12.Checker> = bls12.Checker.new()
+
     fn run(number: u64, input: [u8]) -> evm.Answer {
         match number {
             6 => point(bn254.add(input))
             7 => point(bn254.multiply(input))
             // A wrong signature isn't a failure. It has no output.
             0x100 => .Output { bytes: if p256.is_signed(input) { word(true) } else { [] } }
-            10 => check_point(input)
+            10 => check_point(checker, input)
             11 => answer(bls12.add_g1(input))
             12 => answer(bls12.sum_g1(input))
             13 => answer(bls12.add_g2(input))
@@ -64,7 +65,7 @@ priv const PROVED: [u8; 64] = [
 
 /// The KZG point evaluation (EIP-4844): whether the blob behind a versioned hash has the value y at z. The input is that
 /// hash, z, y, the commitment and the proof.
-priv fn check_point(input: [u8]) -> evm.Answer needs { kzg.Ckzg, kzg_setup.Source } {
+priv fn check_point(checker: Option<bls12.Checker>, input: [u8]) -> evm.Answer needs { bls12.Blst } {
     if input.len() != 192 { return .Refused }
     let commitment = part_48(input[96..144])
     let hash = std.crypto.sha256(commitment)
@@ -73,19 +74,9 @@ priv fn check_point(input: [u8]) -> evm.Answer needs { kzg.Ckzg, kzg_setup.Sourc
     let z = part_32(input[32..64])
     let y = part_32(input[64..96])
     let proof = part_48(input[144..192])
-    // If the setup isn't there, or the library is at fault, that isn't the block's fault.
-    let taken = kzg_setup.Source.take()
-    let .Some(setup) = (move taken) else { return .Unknown }
-    let answer: evm.Answer = setup.with { it =>
-        try {
-            if kzg.verify_kzg_proof(it, commitment, z, y, proof)? { .Output { bytes: std.slice.to_vec(PROVED) } } else { .Refused }
-        } catch {
-            kzg.Error.BadInput => .Refused
-            kzg.Error.Broken => .Unknown
-        }
-    }
-    kzg_setup.give_back(move setup)
-    answer
+    // Without a checker the program is at fault, and not the block.
+    let .Some(it) = checker else { return .Unknown }
+    if it.is_proved(commitment, z, y, proof) == .Some(true) { .Output { bytes: std.slice.to_vec(PROVED) } } else { .Refused }
 }
 
 /// A proof for the polynomial X at 0: its versioned hash, z, y, the commitment, which is the setup's second point, and the
@@ -98,7 +89,7 @@ priv const PROOF_OF_X: str = """
     97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb
     """
 
-/// Whether the point evaluation says yes to a right proof and no to a wrong one. The first call loads the trusted setup.
+/// Whether the point evaluation says yes to a right proof and no to a wrong one
 pub fn are_ready() -> bool needs { evm.Curves } {
     let input: Vec<u8> = []
     for line in PROOF_OF_X.lines() {

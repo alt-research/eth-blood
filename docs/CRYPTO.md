@@ -4,8 +4,8 @@
 |---|---|---|
 | 1 to 5, 9 | `vendor/evm` | evm-blood, in Blood |
 | 6, 7 and 8, sums, multiples and the pairing on bn254 | `pkg/bn254` | written here, in Blood |
-| 10, KZG point evaluation | `vendor/kzg` | eth-cl-blood, on c-kzg-4844 v2.1.8 and blst |
-| 11 to 17, BLS12-381 | `pkg/bls12` | written here, on blst v0.3.17 |
+| 10, KZG point evaluation | `pkg/bls12` | written here, on blst v0.3.17 |
+| 11 to 17, BLS12-381 | `pkg/bls12` | the same |
 | 0x100, signatures on P-256 | `pkg/p256` | written here, in Blood |
 
 `pkg/bn254`, `pkg/bls12` and `pkg/p256` take bytes, give an answer, and know nothing of the EVM or of gas, so that other programs can use them. The gas is in `vendor/evm/builtins.blood`. `pkg/inverse` has the inversion that both packages in Blood use.
@@ -14,26 +14,26 @@
 
 `vendor/evm` has no C code and asks for none. It declares a service, `evm.Curves`, and calls it for the contracts 6, 7, 10 to 17 and 0x100 once their gas is paid. The program around it provides an answer:
 
-- `precompiles.Native`, from `pkg/precompiles`, asks blst and c-kzg-4844, and for 6, 7 and 0x100 our own packages. The client and `ethtest` provide it.
+- `precompiles.Native`, from `pkg/precompiles`, asks blst, and for 6, 7 and 0x100 our own packages. The client and `ethtest` provide it.
 - `evm.NoCurves`, the default, says `Unknown`. For 6, 7 and 0x100 the EVM then goes its own, slower way. For the others `Machine.missing` has a bit for the contract, and the block is "not checked", never valid or invalid.
 
-`Unknown` is also the answer if c-kzg-4844 reports a fault of its own, such as no memory. Input that breaks the rules is `Refused`, and the call fails.
+Input that breaks the rules is `Refused`, and the call fails.
 
 Every function on the way from `main` to the EVM has `needs { evm.Curves }`. That is how Blood shows that a program can reach native code.
 
 ## The trusted setup
 
-One setup serves the whole program: `kzg_setup.One`, from `pkg/kzg_setup`, gives shares of it to the point evaluation and to the checks of blobs for the pool. The first who asks loads it, and those who ask meanwhile wait. Later only taking a share needs a lock, and no proof is checked under it, so a block doesn't wait for the blobs of the pool.
+Only c-kzg-4844 needs it, which checks the blobs of the pool (`vendor/kzg` from eth-cl-blood, v2.1.8). A block needs just one point of it, which is a constant in `pkg/bls12/proof.blood` (see below). One setup serves the whole program: `kzg_setup.One`, from `pkg/kzg_setup`, gives shares of it. The first who asks loads it, and those who ask meanwhile wait. Later only taking a share needs a lock, and no proof is checked under it.
 
-Loading takes 2.6 s of one core, and the client does it beside the rest of its start. Before, there were two setups, loaded one after the other before anything else:
+Loading takes 2.6 s of one core, and the client does it beside the rest of its start. No block waits for it. Before, there were two setups, loaded one after the other before anything else:
 
 | On the same machine, a new folder | Before | Now |
 |---|---|---|
 | Until the ports answer | 5.4 s | 0.05 s |
-| Until a call with a KZG proof has its answer | 5.4 s | 2.6 s |
+| Until a call with a KZG proof has its answer | 5.4 s | at once |
 | CPU time of the start | 5.3 s | 2.65 s |
 
-Once the setup is there, the client tries one right and one wrong proof. If one of these answers is wrong, or the setup can't be loaded, it says so and ends, also when its ports are open by then. Calls that wait at that moment get no answer. Without a setup, the point evaluation is `Unknown` and a blob "not checked", never valid or invalid.
+At its start the client tries one right and one wrong proof, and loads the setup. If one of these answers is wrong, or the setup can't be loaded, it says so and ends, also when its ports are open by then. Without a setup a blob is "not checked", never valid or invalid.
 
 Where the time goes, in c-kzg-4844 v2.1.8:
 
@@ -46,7 +46,32 @@ Where the time goes, in c-kzg-4844 v2.1.8:
 
 So 93 % goes into something that this client never uses, since it only checks proofs. c-kzg-4844 has no way to leave it out. The library doesn't check that the points are in their group (0.5 s for all). The hash of the file in the code makes up for that.
 
-Geth loads its setup once, in a goroutine beside the start, and ends if that fails. Reth loads it once, in a task in the background when it makes the pool, so that neither the first block nor the first blob has to wait. For the point evaluation alone, revm can do without c-kzg-4844: with blst it needs just one point of the setup.
+Geth loads its setup once, in a goroutine beside the start, and ends if that fails. Reth loads it once, in a task in the background when it makes the pool, so that neither the first block nor the first blob has to wait. For the point evaluation alone, revm can do without c-kzg-4844: with blst it needs just one point of the setup. So does this client.
+
+## The point evaluation
+
+The specs ask whether e(C - y·G1, G2) = e(W, s·G2 - z·G2), for a commitment C and a proof W. c-kzg-4844, go-eth-kzg and revm compute it in this form, with z·G2 and the lines of both points of the second group made anew each time. `pkg/bls12/proof.blood` moves z to the other side, as eth-rattle does:
+
+    e(W, s·G2) · e(C - y·G1 + z·W, -G2) = 1
+
+Then both points of the second group are always the same. Their lines are computed once at the start, in half a millisecond, and both pairings go through one loop. The parts, with the functions of blst on a Xeon at 2.2 GHz, at best:
+
+| Part | In c-kzg-4844 | Here |
+|---|---:|---:|
+| Two points from their bytes, with the check of the group | 159 µs | 159 µs |
+| y·G1, and z·G2 there or z·W here | 356 µs | 209 µs |
+| The lines and the loop | 754 µs | 415 µs |
+| The last power | 511 µs | 511 µs |
+| The whole contract, the mean of 11 proofs, the best of three rounds in turns | 1,830 µs | 1,310 µs |
+
+A table for y·G1 would save another 50 µs. The last power can't go, since each proof needs an answer of its own.
+
+This is a check that blocks depend on, so c-kzg-4844 stays as the one to compare with:
+
+- All 122 cases of `verify_kzg_proof` from the consensus specs v1.6.1 are right, with exact gas.
+- 200,000 inputs have the same answer as with c-kzg-4844: 54,014 right proofs, and 145,986 that are refused. Among those are changed bits, another sign, exchanged parts, z and y from the order upwards, points outside the group, points with one of order 3 added, points at infinity, and x of p and more.
+- The tests of the package compare 100 right proofs and 24 changes of each with c-kzg-4844, also whether it calls the input wrong or only the proof. One of them shows that the constant is s·G2 of the setup: both say that G1 proves the value of X at 0.
+- 20 faults were put into the new code, one at a time. The tests notice 18. The other two compute lines for a point at infinity, which changes no answer, since the last power takes away what they bring.
 
 ## Why blst for BLS12-381, and Blood for bn254
 
@@ -189,7 +214,7 @@ One thread of a Xeon at 2.2 GHz, both programs with link-time optimization (`--l
 | 8, bn254 pairing | 1 pair | 79,000 | 0.71 ms | 112 | 0.90 ms |
 | | 10 pairs | 385,000 | 2.51 ms | 153 | 2.81 ms |
 | | 400 pairs | 13,645,000 | 73.6 ms | 185 | 84.2 ms |
-| 10, point evaluation | a proof | 50,000 | 1.85 ms | 27 | 1.78 ms |
+| 10, point evaluation | a proof | 50,000 | 1.31 ms | 38 | 1.78 ms |
 | 11, G1 addition | | 375 | 5.4 µs | 69 | 4.7 µs |
 | 12, G1 sum | 1 point | 12,000 | 0.23 ms | 53 | 0.20 ms |
 | | 128 points | 797,184 | 11.9 ms | 67 | 14.7 ms |
@@ -204,7 +229,7 @@ One thread of a Xeon at 2.2 GHz, both programs with link-time optimization (`--l
 | 16, a number to G1 | | 5,500 | 58 µs | 95 | 75 µs |
 | 17, two numbers to G2 | | 23,800 | 208 µs | 114 | 423 µs |
 
-The dearest block for its gas holds nothing but point evaluations. With 60 million gas it takes 2.2 s on one thread, a fifth of a slot, and nearly all of that is in c-kzg-4844. No other contract gets above 1.4 s.
+The dearest block for its gas holds nothing but point evaluations. With 60 million gas it takes 1.6 s on one thread, an eighth of a slot, and nearly all of that is in blst. No other contract gets above 1.4 s.
 
 Without `--lto full` the bn254 pairing takes 1.6 to 1.9 times as long.
 

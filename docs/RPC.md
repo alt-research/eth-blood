@@ -275,7 +275,7 @@ What one call takes at its peak beside what the client has anyway, on a server (
 - A block still waits when more than 16 of them, or 64 MB, aren't on the disk yet. The client says so once on stderr. With syncs of 3 s and a block every 50 ms the longest answer took 3.0 s.
 - 13 ms of a block that writes 2,200 new slots go into the database's table in memory (6,314 entries, 1 MB), and nobody can read there meanwhile. Making the batch takes 0.7 ms, and the write to the log 0.8 ms. The sync after the answer takes 7 ms (`bigstate writes`, on a server).
 - The search for transactions that aren't among the last blocks, or nowhere at all, waits for the node.
-- The trusted setup is there 2.6 s after the start. Until then, a block with a point evaluation and a transaction with blobs wait for it. The proofs of six blobs take 0.03 s then.
+- The trusted setup is there 2.6 s after the start. Until then, a transaction with blobs waits for it. No block needs it. The proofs of six blobs take 0.03 s then.
 - Only networks that begin with Osaka. A genesis file with a later start of Osaka is refused.
 - A fork that the genesis file names and this client doesn't know, such as `bogotaTime`: the client says so at the start, and from that time on a block isn't checked, so `newPayload` answers `SYNCING` and no payload is built. `eth_config` doesn't name such a fork, nor does the identifier that other nodes see.
 - A block on an old parent moves the state back to it, however far that is, at about 4.5 ms for each block on a laptop. 1,200 blocks back and forward again work. -38006 for reorganizations that are too deep isn't used.
