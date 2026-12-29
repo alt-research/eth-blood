@@ -28,7 +28,7 @@
  }
 --- a/filter_tests.blood
 +++ b/filter_tests.blood
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,123 @@
 +/// The filters of tables with a key of their own, beside tables without one
 +namespace kv
 +
@@ -109,8 +109,10 @@
 +        }
 +        keys.sort()
 +        assert keys == [0u64, 77u64, 0x0101_0101_0101_0101u64, 0x0202_0202_0202_0202u64] && open == 1u64
-+        // A merge writes all of them anew.
-+        db.compact()?
++        assert db.count_open_filters() == (1u64, 4u64)
++        // This writes all of them anew.
++        db.renew_tables()?
++        assert db.count_open_filters().0 == 0u64
 +        db.remap_tables()?
 +        for (key, count) in ft_let_by(db)? { assert key == 77u64 && count < 50u64 }
 +        assert ft_read(mut db, 4u64)? == (FT_KEYS, 0u64)
@@ -131,9 +133,28 @@
 +    for i: u64 in 0u64..200u64 { if may_contain(bytes.view_of(), read, [1u8, i.to_u8()], key_hash([1u8, i.to_u8()]))? { count += 1u64 } }
 +    assert count >= 100u64 && count < 110u64
 +}
++
++test "writing all tables anew does so with a single one too" {
++    provide { std.sys.MemFs } {
++        let db: KvDb = KvDb.open_mapped("/one", Config { memtable_bytes: 0x1000_0000u64, auto_compact: false })?
++        defer db.close_quiet()
++        ft_put(mut db, 0u64)?
++        db.hide_places([9u8; 16])
++        assert db.count_open_filters() == (1u64, 1u64)
++        db.renew_tables()?
++        db.remap_tables()?
++        assert db.count_open_filters() == (0u64, 1u64)
++        assert ft_read(mut db, 1u64)? == (FT_KEYS / 4u64, 0u64)
++        // With rows in memory only, and with nothing at all
++        ft_put(mut db, 1u64)?
++        db.renew_tables()?
++        db.remap_tables()?
++        assert ft_read(mut db, 2u64)? == (FT_KEYS / 2u64, 0u64)
++    }
++}
 --- a/front.blood
 +++ b/front.blood
-@@ -154,8 +154,10 @@
+@@ -154,12 +154,32 @@
      priv seq: u64,
  }
  
@@ -145,6 +166,28 @@
      db.places_key = std.crypto.SipKey.from_bytes(secret)
      // The next front makes it anew.
      drop_fresh(std.mem.replace(mut db.fresh, Option<std.sync.Shared<Fresh>>.None))
+     drop_fresh(std.mem.replace(mut db.fresh_aside, Option<std.sync.Shared<Fresh>>.None))
++}
++
++/// How many tables have a filter without a key of its own ([[Config.filter_key]]), and how many tables there are
++pub fn KvDb.count_open_filters(db: KvDb) -> (u64, u64) {
++    let open: u64 = 0u64
++    let all: [OpenTable] = db.tables.view_linear()
++    for i: u64 in 0u64..all.len { if all[i].meta.filter_blocks > 0u32 && !all[i].meta.has_filter_key { open += 1u64 } }
++    (open, all.len)
++}
++
++/// Writes all tables anew, into the last level that has any. That takes as long as reading and writing all of them, and as much room again
++/// until they are there.
++pub fn KvDb.renew_tables(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
++    let last: u8 = 1u8
++    for l: u64 in 1u64..NUM_LEVELS { if db.manifest.levels[l].len() > 0u64 { last = l.to_u8() } }
++    // The only table of level 0 would just change its level, but not on the way to one that is packed.
++    if db.manifest.levels[0u64].len() == 1u64 && db.manifest.total_sst_count() == 1u64 { last = 3u8 }
++    db.compact_to_level(last)?
+ }
+ 
+ /// The database as it is now. None if it has no set of files for lookups.
 --- a/key_hash.blood
 +++ b/key_hash.blood
 @@ -13,4 +13,31 @@

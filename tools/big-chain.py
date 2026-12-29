@@ -4,9 +4,11 @@
     bigstate make FOLDER GENESIS ACCOUNTS SLOTS SEED
     bigstate blocks COPY GENESIS ACCOUNTS SLOTS SEED COUNT FILE
     tools/big-chain.py ./ethblood FOLDER FILE ACCOUNTS SLOTS_OF_THE_LARGEST [--every 100] [--kills 5] [--readers 2] [--pause 0]
-        [--old BLOCKS,SLACK,IN_FILE] [--genesis FILE]
+        [--old BLOCKS,SLACK,IN_FILE] [--genesis FILE] [--next ETHBLOOD --next-after 1]
 
 GENESIS is apps/ethblood/amsterdam-genesis.json, whose third block is the first one of Amsterdam, unless `--genesis` names another one.
+With `--next`, another version of the client goes on with the folder after that kill, and stays until the end. It says how many files of the
+database have a filter without a key of its own, which are those from before format 7.
 With `--old` the client keeps only so many blocks (its own `--test-history`), so that blocks get packed and given up on the way.
 
 Meanwhile readers ask for balances and slots at random places, and for older blocks with their receipts. After each EVERY blocks it says how long blocks and answers took, how
@@ -154,6 +156,20 @@ def on_disk(folder):
     return sizes[0] / 1e6, count(names[0], ".sst"), sizes[1] / 1e6, count(names[1], ".raw"), count(names[1], ".old")
 
 
+def without_key(folder):
+    """How many files of the database have a filter without a key of its own (`FLAG_KEYED_FILTER` in vendor/kv), and how many there are"""
+    count = old = 0
+    for name in os.listdir(folder + "/state"):
+        try:
+            with open(folder + "/state/" + name, "rb") as f:
+                if name.endswith(".sst") and os.fstat(f.fileno()).st_size > 120:
+                    f.seek(-120, 2)
+                    count, old = count + 1, old + (not f.read(16)[12] & 8)
+        except FileNotFoundError:
+            pass
+    return old, count
+
+
 def main():
     p = argparse.ArgumentParser()
     for name in ["program", "folder", "blocks"]:
@@ -166,6 +182,8 @@ def main():
     p.add_argument("--more", default="", help="more settings for the client")
     p.add_argument("--quick", action="store_true", help="don't let the client examine everything at the end, which takes long on a large state")
     p.add_argument("--genesis", default=drive.NEWER)
+    p.add_argument("--next", default="", help="the program that goes on after a kill")
+    p.add_argument("--next-after", type=int, default=1, help="after which kill")
     p.add_argument("--old", default="", help="how many blocks stay, how far behind the head old ones are, and how many are in a file")
     a = p.parse_args()
     dice = random.Random(a.seed)
@@ -265,7 +283,10 @@ def main():
             if len(starts) >= sent:
                 foreign.append(number)  # This tool didn't do it. The system does, if there is a limit of memory.
                 sent += 1
-            client = Client(client.program, a.folder, client.more, client.genesis)
+            program = os.path.abspath(a.next) if a.next and len(starts) + 1 >= a.next_after else client.program
+            if program != client.program:
+                print("now the other version goes on. %d of %d tables have no key for their filter" % without_key(a.folder), flush=True)
+            client = Client(program, a.folder, client.more, client.genesis)
             starts.append(client.started)
             at = int(client.public("eth_blockNumber"), 16)
             hash = client.public("eth_getBlockByNumber", hex(at), False)["hash"]
@@ -284,6 +305,8 @@ def main():
                 answers = asked[:]
                 asked.clear()
             peak = max(peak, now[2])
+            if a.next:
+                print("%d of %d tables have no key for their filter" % without_key(a.folder))
             count = len(new)
             print("block %d, %.0f s: new block: %s" % (first + i - 1, time.time() - begin, spread(new)))
             print("  its choice: %s" % spread(chosen))

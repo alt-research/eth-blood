@@ -53,6 +53,9 @@ come back with an older head. What it may never do is to give a wrong answer or 
 `logs-branches` and `mixed-branches` do the same with the chain of `branches`. So a log can end where the head has just gone back, and files
 from before that can lie beside those from after it.
 
+With FIRST=ETHBLOOD, another version of the client writes the files until the first start is over, which are the first 12 or 28 blocks. The other
+one goes on with them. So most of the first cuts and kills leave a folder of the older version, and later ones one with files of both.
+
 THREADS says how many clients run at once (8). The end is 1 if anything was wrong, and KEEP=1 keeps the folders of such cases.
 """
 import bisect
@@ -609,7 +612,7 @@ def watched(program, dice, top, forks=False, slow=False):
     """A chain of 64 blocks, with all calls that made its files, and the moment of the first start's end"""
     client = Quiet.__new__(Quiet)
     os.mkdir(top + "/first")
-    client.program, client.folder, client.genesis, client.calls = program, top + "/first", GENESIS, top + "/calls0"
+    client.program, client.folder, client.genesis, client.calls = os.path.abspath(os.environ.get("FIRST") or program), top + "/first", GENESIS, top + "/calls0"
     delays, writes = dice.sample(DELAYS, len(DELAYS)), dice.sample(WRITES, len(WRITES)) if slow else [0] * len(DELAYS)
     # Each start gets twelve blocks, and the one with the slowest disk gets 28, so that more would wait there than may.
     ends = list(itertools.accumulate(28 if it == max(DELAYS) else 12 for it in delays))[:-1]
@@ -630,6 +633,7 @@ def watched(program, dice, top, forks=False, slow=False):
             client.stop(signal.SIGTERM if i + 1 == ends[1] else signal.SIGKILL)
             client.calls = top + "/calls%d" % len(logs)
             logs.append(client.calls)
+            client.program = program
             start()
 
     chain = Chain(client, 64, dice, after, forks)

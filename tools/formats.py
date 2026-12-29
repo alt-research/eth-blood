@@ -5,11 +5,13 @@
 
 OLD makes a chain and is killed, or ends in an orderly way, or has never made a block. If the two programs have different formats, NEW has to
 say so and to change nothing, neither when it should go on from there nor when it should examine the folder. Then OLD has to go on as if nothing
-had happened. The same follows the other way round. If both have the same format, each has to go on from the head of the other one.
+had happened. A NEW that can go on with an older format has to do so, from the head and with the next block, and from then on OLD has to refuse
+the folder. The same follows the other way round. If both have the same format, each has to go on from the head of the other one.
 """
 import hashlib
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,8 @@ def everything(folder):
     for top, folders, names in os.walk(folder):
         for name in folders + names:
             path = os.path.join(top, name)
+            if stat.S_ISSOCK(os.lstat(path).st_mode):
+                continue  # The way to the second process, after a kill
             it = os.stat(path)
             text = hashlib.sha256(open(path, "rb").read()).hexdigest() if name in names else ""
             out[os.path.relpath(path, folder)] = (it.st_size, it.st_mtime_ns, text)
@@ -45,7 +49,7 @@ def refuses(program, folder, more=()):
     ports = ["--engine-port", str(drive.free_port()), "--port", str(drive.free_port())]
     args = [program, "--genesis", drive.GENESIS, "--folder", folder + "/data", "--jwt-secret", folder + "/jwt.hex", *ports, *more]
     try:
-        out = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20)
+        out = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
     except subprocess.TimeoutExpired:
         return None
     return out.stdout.strip() if out.returncode > 0 else None
@@ -71,20 +75,28 @@ def main():
                 with tempfile.TemporaryDirectory() as other:
                     drive.Client(second, other).kill()
                     is_same = format_of(other) == written
+                # A newer version may go on with an older folder. Then it runs until the time is over, and is killed.
+                goes_on = is_same or not refuses(second, folder)
+                if goes_on and not is_same:
+                    drive.check("the folder had %s and has %s now" % (written, format_of(folder)), format_of(folder) > written)
+                    before, first, second = everything(folder), second, first
+                    drive.check("the older one refuses it", refuses(second, folder), "it goes on")
                 if not is_same:
                     for more in ((), ("--examine", "on")):
                         said = refuses(second, folder, more)
-                        drive.check("it refuses %s%s" % (written, " to be examined" if more else ""), said and "version" in said and "format" in said, said)
+                        drive.check("it refuses %s%s" % (format_of(folder), " to be examined" if more else ""), said and "version" in said and "format" in said, said)
                         after = everything(folder)
                         drive.check("nothing has changed", after == before, [k for k in {*before, *after} if before.get(k) != after.get(k)])
                     print("        " + said.split("\n")[-1])
                 client = drive.Client(second if is_same else first, folder)
                 try:
-                    drive.check("%s goes on from its head" % ("the other one" if is_same else "the first one"), head_of(client)[0] == head)
+                    drive.check("%s goes on from its head" % ("the other one" if goes_on else "the first one"), head_of(client)[0] == head)
                     more = client.make(head, at + 12)["executionPayload"]["blockHash"]
                     drive.check("and takes the next block", head_of(client)[0] == more)
                 finally:
                     client.kill()
+                if goes_on and not is_same:
+                    first, second = second, first
     sys.exit(bool(drive.failed))
 
 
