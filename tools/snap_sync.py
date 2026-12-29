@@ -230,11 +230,11 @@ def make(folder):
 
 def more(folder, count):
     chain = Chain(Geth(folder), folder)
-    begun = time.time()
-    for i in range(count):
-        # Right after its start, Geth takes longer to have the transactions ready.
-        assert chain.traffic(0.05 if i else 1)[1] > 0
-    print("%d blocks more, up to %d, in %d s" % (count, chain.number, time.time() - begun))
+    begun, empty = time.time(), 0
+    for _ in range(count):
+        # Geth begins with an empty block and has that until it's done with a better one. On a busy machine that takes a while.
+        empty += chain.traffic(0.1)[1] == 0
+    print("%d blocks more, up to %d, in %d s, %d of them without transactions" % (count, chain.number, time.time() - begun, empty))
 
 
 def bring_up(other, folder):

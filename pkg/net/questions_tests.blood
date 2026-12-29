@@ -102,7 +102,8 @@ test "a state, part by part" {
         let from: [u8; 32] = [0; 32]
         while true {
             let answer = p.ask(a, b, Question.Accounts { root, from, to: [0xff; 32], size: 5000 })
-            let .Some(.Accounts { leaves, has_more }) = answer else { assert false }
+            let .Some(.Accounts { leaves, has_more, is_torn }) = answer else { assert false }
+            assert !is_torn
             parts += 1
             assert !leaves.is_empty()
             found.append_move(copy_leaves(leaves))
@@ -311,6 +312,64 @@ test "slots that aren't whole now and then are a mistake, and too often they are
         assert p.a.ready().len() == 1
         let _ = p.ask(a, b, only.clone())
         assert p.a.ready().is_empty()
+    }
+}
+
+/// What this node makes of an answer for accounts with these leaves and this proof
+priv fn read_accounts(root: [u8; 32], from: [u8; 32], move leaves: Vec<wire.Leaf>, proof: Vec<Vec<u8>>) -> Reply fails { wire.Bad } {
+    let q = Question.Accounts { root, from, to: [0xff; 32], size: 5000 }
+    read_reply(q, 1, wire.Accounts { id: 1, leaves: move leaves, proof: proof.clone() }.encode())?
+}
+
+test "no accounts, with a proof that there are some, isn't a lie at once" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let seed: u64 = 15
+        let chain = some_chain(15, 2, 1)?
+        let first = first_part(chain, 0)?
+        chain.states.push(some_state(mut seed, 60))
+        let root = chain.states[0].root
+        let all = copy_leaves(chain.states[0].accounts)
+        let a = std.sync.Shared.new_mutex<Memory>(move first)
+        defer std.sync.Shared.release_mutex(move a)
+        let b = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move b)
+        provide { Chain.Memory(b.share()) } {
+            // The proof for the first key alone, as Geth gives it when it stops too early
+            for (from, is_torn) in [([0u8; 32], true), (all[30].key, true), ([0xff; 32], false)] {
+                let .Accounts { leaves, has_more, is_torn: seen } = read_accounts(root, from, [], Chain.way(root, .None, from))? else { assert false }
+                assert leaves.is_empty() && !has_more && seen == is_torn
+            }
+            // Accounts that are there but not all right are a lie as before.
+            let few: Vec<wire.Leaf> = [wire.Leaf { key: all[31].key, value: shorten(all[31].value)? }]
+            let proof = Chain.way(root, .None, all[30].key)
+            proof.append_move(Chain.way(root, .None, all[31].key))
+            assert (try { let _ = read_accounts(root, all[30].key, move few, proof)?; true } catch { wire.Bad { .. } => false }) == false
+        }
+        let _ = a
+    }
+}
+
+test "no accounts although there are some, again and again, ends the connection" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let seed: u64 = 16
+        let chain = some_chain(16, 2, 1)?
+        chain.states.push(some_state(mut seed, 60))
+        let root = chain.states[0].root
+        let state = std.sync.Shared.new_mutex<Memory>(move chain)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            let (n, p) = ready_node(2)?
+            let snap = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
+            let count: u64 = 0
+            while n.peers.len() == 1 && count < 100 {
+                let id = n.ask(1, Question.Accounts { root, from: [0; 32], to: [0xff; 32], size: 5000 }) ?? break
+                let answer = wire.Accounts { id, leaves: [], proof: Chain.way(root, .None, [0; 32]) }
+                p.link.send(snap.at + wire.GET_ACCOUNTS + 1, answer.encode())?
+                p.swap(mut n)?
+                count += 1
+            }
+            assert count == 10 && ending(mut n) == "accounts or slots that aren't whole, again and again"
+        }
     }
 }
 
