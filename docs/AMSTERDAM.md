@@ -80,6 +80,65 @@ One rule makes this safe: **the list of a payload is only a claim until the bloc
 - The limit of one item for 2,000 gas is checked before anything is loaded. So a list can't make the client read more than about 30,000 things for a block with 60 million gas.
 - Codes: a list can name many more accounts with long codes than the block can run. So they are read ahead only up to half a byte for each gas of the block, and beyond that only as many as the block itself has asked for. Those that run ahead have the first of these limits together.
 
+## What a hostile block costs
+
+Each kind here fills a block of 60 million gas with one thing (`tools/heavy-blocks.py`). Before the fork a transaction could have 16.7 million gas at most, so most kinds have four of them with 15 million each. The time is that of `engine_newPayloadV5` at the client's port, with the block's own list beside it: milliseconds, the median of 5 turns. The client has seen neither the block nor what it reads, and the state is in the system's memory. All ran on a server with 32 threads, bound to 16 or to 4 of them, with eth-rattle v0.3.1 in turns. Others used the server too, so a turn only counted while they kept fewer than 6 cores busy. 29 December 2026. The rows for balances, sizes of codes, new slots, new values and codes that are called once were measured again after the database's format 6.
+
+| What the block does | ethblood, 16 | 4 | eth-rattle, 16 | 4 | What limits it here |
+|---|--:|--:|--:|--:|---|
+| Proofs of blobs, by the contract of EIP-4844 | 488 | 474 | 780 | 758 | the pairing, 1.3 ms on one core for each of 1,190 |
+| Signatures, by contract 1 | 274 | 274 | 284 | 306 | four transactions, so four cores at most |
+| Hashes of a megabyte | 250 | 252 | 353 | 352 | the same |
+| Hashes of 32 bytes | 172 | 190 | 246 | 254 | the same |
+| MULMOD by four words | 137 | 140 | 153 | 157 | the same |
+| Deposits | 122 | 121 | 133 | 132 | 2 MB of requests, 4 MB as text, that come with the block. One task makes them again and compares |
+| Authorizations (EIP-7702) | 112 | 176 | 68 | 149 | 7,200 signatures, a payload of 1.7 MB, and the one lock of the database |
+| DIV, MOD, SDIV and SMOD by four words | 88 | 87 | 123 | 120 | four transactions |
+| Balances of new addresses | 87 | 78 | 95 | 104 | a list of 0.5 MB, 1 MB as text, and the same lock |
+| Logs with nothing in them | 83 | 82 | 119 | 114 | hashes for the bloom filter |
+| Logs with four topics | 82 | 81 | 151 | 140 | hashes for the bloom filter |
+| Sizes of codes at new addresses | 76 | 80 | 90 | 102 | as for balances |
+| 2 MB of memory for SHA-256 | 72 | 79 | 132 | 146 | four transactions |
+| Transactions with nothing in them | 66 | 108 | 66 | 108 | 4,000 signatures and a payload of 1.2 MB |
+| Transfers | 63 | 92 | 55 | 89 | 2,860 signatures, and as many changes of the state |
+| New values for slots | 52 | 54 | 48 | 80 | the tries, which are done after the run, and what the store writes |
+| One code of 64 KB, called again and again | 52 | 54 | 104 | 125 | four transactions |
+| Slots that are read in frames that fail | 50 | 45 | 71 | 78 | as for new slots |
+| New slots with keys of 32 bytes, which make the longest list | 50 | 50 | 80 | 82 | a list of 0.9 MB, 1.8 MB as text |
+| New slots with short keys | 43 | 44 | 75 | 81 | a list of 0.6 MB, 1.1 MB as text |
+| Codes of 128 KB for creations | 42 | 46 | 87 | 85 | four transactions |
+| 800 codes of 64 KB, each called once, and nothing else | 29 | 45 | 30 | 30 | reading 52 MB |
+| 2 MB of memory for an address without code | 28 | 27 | 35 | 33 | four transactions |
+| Small steps, EXP, one slot again and again, memory for a call that fails, memory that comes back, transfers to new accounts, requests | 7 to 24 | 7 to 35 | 10 to 73 | 9 to 71 | |
+
+- **The worst of these takes half a second, a twenty-fourth of a slot.** Before transactions ran side by side by the list, the proofs took 1.6 s, signatures 1.0 s and long hashes 0.9 s. Kinds that mostly read the state got slower by up to 18 % with that, and no kind by more than a quarter and a millisecond.
+- **Four transactions keep four cores busy at most**, however many there are. Blocks with more and smaller transactions use more of them.
+- **With 4 cores the block has three helpers**, and it runs a large first transaction itself (`Signals.leave_first`). Before that it waited for the first of four, and nobody began the last one meanwhile: hashes took 306 ms at the median and now 168, signatures 494 and now 273.
+- **Where a block reads much, its list costs about as much as the reads.** It comes as text, is decoded, and is made again from what the run has done.
+- **Authorizations are the one kind where eth-rattle is much faster with 16 cores.** It keeps 8 of them busy there, and this client 5.
+- **A list that is wrong on purpose** makes the block invalid, and that takes longer: hashes with a wrong value for a slot that each transaction reads at its end took 499 ms instead of 169, since each has to run again. Without helpers the block takes about 590 ms. eth-rattle takes 243 ms. For lists that name what the block never reads, on a state of two million accounts with nothing of it in memory, `tools/hostile-lists.py` measured 107 to 193 ms at the median, and 1,054 ms for the worst of all blocks.
+
+### Very many codes
+
+One kind is far worse than those above, and needs 480 MB of codes: 19,500 contracts with a code of 24,576 bytes each, all called once (`tools/many-codes.py --new`). That is what 60 million gas pay for. Before the fork such a contract costs about 5 million gas to make, once, and afterwards 38 million, since each byte of new code pays 1,530. So whoever wants this block has made the contracts before the fork, or takes those of others. A code of 64 KB would need 100 million gas, more than a whole block has, so the 800 in the table above can't come together before the limit of a block grows.
+
+| Milliseconds for a block | The first | Later ones | Later ones, when the system has forgotten all files (`--cold`) |
+|---|--:|--:|--:|
+| ethblood, before | 1,925 | 1,262 to 1,342 | 7,827 to 7,981 |
+| ethblood | 528 to 546 | 209 to 366 | 3,000 to 4,635 |
+| eth-rattle v0.3.1 | 2,074 to 2,687 | 107 to 275 | - |
+
+What made it slow, and what is done now:
+
+1. The database held a lock on a file of large values while it read and checked one. So all helpers stood in a line. Now nobody holds a lock while he reads.
+2. The tasks that go by the list stopped after 30 MB of codes, a sixteenth of what this block needs, and the block read the rest alone. Now they may load as much again as the block itself has asked for. **So a list that is wrong on purpose costs at most those 30 MB, and as many bytes again as the block really runs.**
+
+**With a cold disk this block still takes seconds**, a quarter to almost 40 % of a slot. 480 MB in that time are 100 to 160 MB a second, and probably the disk of that server gives no more. Nobody has measured it on a local SSD. eth-rattle has no number there, since it maps its files into memory, and the system doesn't forget pages that a program has mapped. With a restart before the block, as `heavy-blocks.py --cold` does it, 800 codes of 64 KB took ethblood 162 ms and eth-rattle 426.
+
+**Before Amsterdam there is no list**, and 60 million gas pay for 22,500 calls. A run ahead stops after 2 MB of codes, since nobody knows yet whether anybody needs it, so the block reads nearly all of them alone, one after the other. Later blocks take 0.6 to 1.3 s, the first one 1.5, and 8.0 to 8.7 s with a cold disk (12.4 for the first). eth-rattle takes about 0.2 s, and 7 s for the first. That is this client's worst block.
+
+**Its memory grows with such blocks**: without a list from 2.6 GB, most of it the state that the tool begins with, to 6.9 GB after 14 blocks, and then no further in two more. At most 256 MB of codes stay on purpose. The rest is probably what glibc's 16 heaps keep of the 550 MB that each block has needed.
+
 ## What is missing
 
 - **Lists of blocks that weren't run here.** EIP-7928 says that the client MUST keep the lists for at least 14,299 epochs, about 64 days, and give them to the consensus client (`engine_getPayloadBodiesByHashV2`). The store keeps the list of each block that was run here as long as the block, with the bytes that the header's hash covers (`store.accesses_of`, [DESIGN.md](DESIGN.md#old-blocks)). Blocks from before the start of a sync with a state come with them from nodes that speak eth/71, and without them from others. Then the answer has null in their place. That isn't harmless: Lighthouse 9.0.0 and Lodestar 2.1.1 delete the payloads of final blocks and get them back with this call when another node or their own API wants them. While the store kept no lists, Lighthouse behind Geth and behind eth-rattle gave back all 28 payloads of the first final epoch after the fork, and behind ethblood none: `PayloadBodyMissingBlockAccessList`. No official test shows this. Since then it gets all of them, and so does Lodestar ([RPC.md](RPC.md#over-the-fork-to-amsterdam)).

@@ -107,7 +107,7 @@ The fork of 26 January 2027. [AMSTERDAM.md](AMSTERDAM.md) says what changes, how
 | Trees of blocks that go through the fork, with kills and damaged files, and eth-rattle beside it (`tools/random-chains.py --amsterdam`) | 610 trees, 0 wrong answers |
 | 137 faults put into the new rules, one at a time | The official tests notice 121, tests in the packages 14, and 2 change no result |
 | The real program from Osaka into the fork, back over it and in again, with a kill (`tools/drive.py ETHBLOOD amsterdam`) | 18 checks passed, 0 failed |
-| A heavy block of 60 million gas through `newPayload`, new to the client, on a busy server | 2,800 transfers 94 ms at the median, 326 transfers to new accounts 38 ms, 17,000 new addresses asked for their balance 65 ms, as many slots 42 ms, a loop 65 ms. All on one core, but for the signers |
+| Hostile blocks of 60 million gas through `newPayload`, new to the client, on a server ([AMSTERDAM.md](AMSTERDAM.md#what-a-hostile-block-costs)) | Of 31 kinds the worst, proofs of blobs, takes 0.49 s with 16 cores and 0.47 with 4 (eth-rattle 0.78 and 0.76). **A block that calls 19,500 different codes takes 0.2 to 0.5 s, and 3 to 4.6 s with a cold disk** |
 | Access lists of older blocks | Kept as long as the blocks that were run here, and the consensus client gets them (`engine_getPayloadBodiesByHashV2` and `ByRangeV2`) |
 | Several cores for one block | Works, by its list of accesses, which nobody has to believe ([DESIGN.md](DESIGN.md#by-the-list-of-accesses)) |
 
