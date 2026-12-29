@@ -8,8 +8,12 @@ const KEEPER: u64 = 0xcc01
 priv fn note(nonce: u64, slot: u64, value: u64) -> Vec<u8> {
     let input: Vec<u8> = []
     for x in [slot, value] { input.append_copy(word(x).to_be_bytes().to_vec()) }
+    ask(nonce, 500_000, input)
+}
+
+priv fn ask(nonce: u64, gas: u64, input: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
-    for x in [1u64, nonce, 1, 1_000_000_000, 500_000] { evm.push_number(mut out, word(x)) }
+    for x in [1u64, nonce, 1, 1_000_000_000, gas] { evm.push_number(mut out, word(x)) }
     evm.push_bytes(mut out, evm.address_bytes(word(KEEPER)))
     evm.push_number(mut out, uint.U256.ZERO)
     evm.push_bytes(mut out, input)
@@ -21,14 +25,21 @@ priv fn note(nonce: u64, slot: u64, value: u64) -> Vec<u8> {
 }
 
 /// Imports a block with this list beside it, by four tasks that take part whatever the list is worth. Says what came of it, and how many
-/// tries of slots the store took from them.
+/// tries of slots the store took from them. A chain doesn't run a block twice, so each time the block gets other extra data.
 priv fn with_hint(mut c: Chain, mut s: store.Store, block: [u8], list: [u8], shake: u64) -> (str, u64)
     needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } {
     c.helpers = 4
     c.needs_worth = false
     c.shake = shake
     let said = try {
-        let _ = c.put_ready(mut s, read_by(std.slice.to_vec(block), signer)?.with_list(list))?
+        let header = read_by(std.slice.to_vec(block), signer)?.block.header.clone()
+        let extra = evm.keccak(std.slice.to_vec(list))
+        header.extra = extra.to_be_bytes().to_vec()
+        while s.knows(evm.keccak(encode_header(header)))? {
+            extra = extra.wrapping_add(uint.U256.ONE)
+            header.extra = extra.to_be_bytes().to_vec()
+        }
+        let _ = c.put_ready(mut s, read_by(with_header(block, header)?, signer)?.with_list(list))?
         "valid"
     } catch {
         Invalid { why } => "$why"
@@ -138,6 +149,36 @@ test "a wrong list changes nothing, and a right one doesn't help a wrong block" 
             let (said, _) = with_hint(mut c, mut s, with_header(next.block, bad)?, right, 0)
             assert said == "BadBlock.StateRoot"
         }?
+    }
+}
+
+test "a run by the list that the block can't take shows that the list is wrong" {
+    // Without input, the contract hashes a megabyte and puts 7 into slot 0. With some, it writes what slot 0 has into the slot that it names.
+    let code: Vec<u8> = [0x36, 0x60, 0x12, 0x57, 0x62, 0x0f, 0xff, 0xff, 0x60, 0, 0x20, 0x50, 0x60, 7, 0x60, 0, 0x55, 0, 0x5b, 0x5f, 0x54, 0x5f, 0x35, 0x55, 0]
+    provide { std.sys.MemFs, std.tasks.PoolTasks, evm.NoCurves } {
+        let s = store.Store.open("/shown", kv.Config { })?
+        defer s.close_quiet()
+        let (c, first) = start_with(mut s, first_header(WIDE, 0, 0), [(KEEPER, code)])?
+        c.patience = .Endless
+        let calls: Vec<Vec<u8>> = [ask(0, 5_000_000, [])]
+        for i in 1u64..8 { calls.push(ask(i, 300_000, word(i).to_be_bytes())) }
+        let next = c.build_by(mut s, first, wish(STEP, [], WIDE), calls, signer)?
+        assert count_good(next.outcome.receipts)? == 8
+        // The first one takes long, and its place in the list says 8 instead of 7.
+        let list = access_list.decode(list_of(next), 8, WIDE / 2000) ?? evm.access_list.AccessList { accounts: [] }
+        for i in 0..list.accounts.len() {
+            if list.accounts[i].address == word(KEEPER) { list.accounts[i].written[0].changes[0].value = word(8) }
+        }
+        let wrong = list.encode()
+        let (taken, again) = (0u64, 0u64)
+        for _ in 0..40 {
+            assert with_hint(mut c, mut s, next.block, list_of(next), 0).0 == "valid" && c.early.again == 0 && !c.early.is_misled
+            taken += c.early.taken
+            assert with_hint(mut c, mut s, next.block, wrong, 0).0 == "valid" && (c.early.again == 0 || c.early.is_misled)
+            again += c.early.again
+            if taken > 0 && again > 0 { break }
+        }
+        assert taken > 0 && again > 0
     }
 }
 
