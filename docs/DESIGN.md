@@ -254,11 +254,17 @@ Without the limits and the stops, the first three had taken 292, 488 and 889 ms.
 
 | | Side by side, 16 cores | 4 | In a line, 16 cores | 4 |
 |---|--:|--:|--:|--:|
-| Proofs of blobs | 451 | 466 | **1,591** | 1,590 |
-| Signatures, by contract 1 | 270 | 280 | 957 | 959 |
+| Proofs of blobs, always the same one | 5 | 4 | 6 | 5 |
+| Proofs that are all different, by the number in the slot | | | **1,590** | 1,590 |
+| Signatures, by contract 1, the same in each transaction | 278 | 277 | 287 | 285 |
+| Signatures that are all different, by the number in the slot | | | 987 | 985 |
 | Hashes of a megabyte | 246 | 247 | 858 | 855 |
 
-A slot has 12 seconds, and the time grows with the gas of a block. In Amsterdam the block's list says what each transaction reads, so they run side by side. Other clients keep the results of such contracts, also from runs that were for nothing: eth-rattle 0.3.1 takes 313 ms for the signatures in a line. This client doesn't yet.
+A slot has 12 seconds, and the time grows with the gas of a block. In Amsterdam the block's list says what each transaction reads, so they run side by side.
+
+**What a contract has given is kept for the rest of the block** (`pkg/chain/known.blood`), so a transaction that ran ahead for nothing doesn't ask the same again. That is for the contracts of `evm.Curves` that take 30 µs and more. The key is the whole input, and a hash of it with a secret of the folder says where it lies. 32 MB at most are kept, and then nothing more. Nobody can have bytes copied that he hasn't paid for: sums and pairings have a price for each point, and of the others only inputs of the right length are kept, or the bytes that the contract reads. eth-rattle does the same, and Geth, Reth, Nethermind and Besu keep results from one block to the next as well.
+
+**It doesn't help if the inputs depend on the slot too.** Then a run ahead with the wrong slot has asked for other things. eth-rattle also goes on as if a proof were right, while other cores check it. We don't: a hostile transaction only has to begin with one wrong proof, and what comes after it depends on that answer. So the worst case stays the same. Keeping what nobody asks for again costs up to 3 %.
 
 So blocks of 70 ms and more lose up to 13 %, and shorter ones up to 20 %. One kind goes beyond that: four transactions with 15 million gas each that read and write many slots lose 8 ms of 21.5. That is 2 ms more than the block may wait. Probably the block itself gets slower while four others fill as much memory beside it, but nobody has measured that. A block that takes much less than 6 ms can lose more than half, since a millisecond is always allowed. `tools/reads.sh` counts the gas that runs ahead burn in such blocks, without any clock.
 
@@ -331,6 +337,7 @@ Anybody can make a contract and write slots with the numbers that he likes, or s
 | What a flush or a merge puts together by account (`groups.blood`) | Addresses, only with 2^64 tries for the trick of `wyhash` | `wyhash`, with another number after 128 steps for one key | Made anew once for each such number |
 | Accounts and slots of a block (`vendor/evm/world.blood`), and all that is guessed or read ahead (`pkg/chain`) | Anybody | SipHash, a secret of the process | Even. For the 64 locks of the guesses a fixed product chooses, so many tasks can be led to one lock |
 | Codes that are ready (`pkg/store/look.blood`), codes and nodes of a witness (`pkg/chain/witness.blood`) | Anybody | SipHash, the folder's secret, or one of the process | Even |
+| What contracts have given in a block (`pkg/chain/known.blood`) | Anybody | SipHash, a secret of the process, and the whole input is compared | Even |
 | Waiting transactions, senders, blobs (`pkg/live`, `pkg/senders`) | Anybody | SipHash, a secret of the process | Even |
 | Nodes, calls, sessions, announced transactions (`pkg/net`, `pkg/peers`, `pkg/seek`, `vendor/discv5`) | Anybody | SipHash, a secret of the process | Even |
 | Codes that a sync asks for (`pkg/snap/look.blood`) | Anybody, and the node that answers | SipHash, a secret of the process | Even |
