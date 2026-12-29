@@ -11,7 +11,7 @@ priv const BN_H: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7
 priv layer Echo: Curves {
     fn run(number: u64, input: [u8]) -> Answer {
         if input.len() > 0 && input[0] == 1 { return .Refused }
-        .Output { bytes: [number.to_u8(), (input.len() >> 8).to_u8(), (input.len() & 0xff).to_u8()] }
+        .Output { bytes: [(number & 0xff).to_u8(), (input.len() >> 8).to_u8(), (input.len() & 0xff).to_u8()] }
     }
     fn is_stopped() -> bool { false }
 }
@@ -50,9 +50,11 @@ test "the pairing on bn254: price, answers and failures" {
     }
 }
 
-test "the prices of the contracts of a native library" {
+test "the prices of the contracts that others may run" {
     provide { Echo } {
         let input: Vec<u8> = Vec.zeroed_u8(1000)
+        assert costs(1, input[0..128], 3000) && costs(6, input[0..128], 150) && costs(7, input[0..96], 6000)
+        assert costs(0x100, input[0..160], 6900)
         assert costs(10, input[0..192], 50_000)
         assert costs(11, input[0..256], 375)
         assert costs(12, input[0..160], 12_000) && costs(12, input[0..320], 22_776)
@@ -77,15 +79,53 @@ test "the prices of sums of 0 to 199 points" {
     assert std.slice.eq(std.crypto.sha256(all), unhex("bbd1dcd5338cb8919c7771726d61928da5fbb45a2c839c79663ea7564693133a"))
 }
 
-test "a native library's answers reach the caller" {
+test "the answers of others reach the caller" {
     provide { Echo } {
         let m = Machine.new()
-        for number in 10u64..18 {
+        for number in [1u64, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 0x100] {
             let ending = m.run_builtin(number, [0; 259], 1_000_000)
-            assert ending.is_ok && ending.output == [number.to_u8(), 1, 3]
+            assert ending.is_ok && ending.output == [(number & 0xff).to_u8(), 1, 3]
             let refused = m.run_builtin(number, [1; 259], 1_000_000)
             assert !refused.is_ok && refused.gas == 0 && refused.output.is_empty()
         }
+        assert m.missing == 0
+    }
+}
+
+/// A signature of a hash on secp256k1 whose r is the x of the curve's base point and whose s is 1. The hash 1 has no signer.
+priv fn signature(hash: u64, v: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let base = secp256k1().base.coordinates(secp256k1()) ?? (ZERO, ZERO)
+    for x in [small(hash), small(v), base.0, ONE] { out.append_copy(std.slice.to_vec(x.to_be_bytes())) }
+    out
+}
+
+test "if nobody else has an answer, the EVM has its own for four contracts" {
+    provide { NoCurves } {
+        let m = Machine.new()
+        let signed = m.run_builtin(1, signature(2, 27), 3000)
+        let base = secp256k1().base.coordinates(secp256k1()) ?? (ZERO, ZERO)
+        let signer = recover(small(2), false, base.0, ONE) ?? ZERO
+        assert signed.is_ok && signed.gas == 0 && !signer.is_zero() && signed.output == std.slice.to_vec(signer.to_be_bytes())
+        // What isn't a signature gives no output, but is no failure.
+        for input in [signature(2, 29), signature(1, 27), []] {
+            let wrong = m.run_builtin(1, input, 3001)
+            assert wrong.is_ok && wrong.gas == 1 && wrong.output.is_empty()
+        }
+        // Opposite points add up to the one at infinity, and once a point is that point.
+        let none = m.run_builtin(6, unhex("$BN_G$BN_MINUS_G"), 151)
+        assert none.is_ok && none.gas == 1 && none.output == Vec.zeroed_u8(64)
+        let once = m.run_builtin(7, unhex("${BN_G}0000000000000000000000000000000000000000000000000000000000000001"), 6001)
+        assert once.is_ok && once.gas == 1 && once.output == unhex(BN_G)
+        // The point (1, 3) isn't on the curve.
+        let off = unhex(BN_G)
+        off[63] = 3
+        for number in [6u64, 7] {
+            let refused = m.run_builtin(number, off, 1_000_000)
+            assert !refused.is_ok && refused.gas == 0 && refused.output.is_empty()
+        }
+        let unsigned = m.run_builtin(0x100, Vec.zeroed_u8(160), 6901)
+        assert unsigned.is_ok && unsigned.gas == 1 && unsigned.output.is_empty()
         assert m.missing == 0
     }
 }

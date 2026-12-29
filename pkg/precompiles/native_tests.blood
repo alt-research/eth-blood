@@ -124,6 +124,144 @@ test "sums, multiples and signatures give the same as the EVM's own code" {
     assert count[0] > 20 && count[1] > 50
 }
 
+/// The order of secp256k1 plus or minus a small number
+priv fn near_order(more: u64, less: u64) -> uint.U256 { evm.ORDER.wrapping_add(uint.U256.from_u64(more)).wrapping_sub(uint.U256.from_u64(less)) }
+
+priv fn word_of(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+/// A word that looks random, the same for the same `i`
+priv fn some_word(i: u64) -> uint.U256 {
+    let out: Vec<u8> = []
+    for j in 0..32 { out.push(byte(32 * i + j + 1_000_000)) }
+    evm.load_padded(out, 0)
+}
+
+priv fn recovery_input(hash: uint.U256, v: uint.U256, r: uint.U256, s: uint.U256) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in [hash, v, r, s] { out.append_copy(std.slice.to_vec(x.to_be_bytes())) }
+    out
+}
+
+/// What the client says about an input for contract 1, after comparing it with the EVM's own code, which knows nothing of `signer`
+priv fn who_signed(input: [u8]) -> Vec<u8> needs { bls12.Blst } {
+    let m = evm.Machine.new()
+    for gas in [0u64, 2999, 3000, 3009] {
+        let own = provide { evm.NoCurves } { m.run_builtin(1, input, gas) }
+        let fast = provide { Native() } { m.run_builtin(1, input, gas) }
+        // What isn't a signature is no failure. Only too little gas is one.
+        assert own.is_ok == (gas >= 3000) && fast.is_ok == own.is_ok && fast.gas == (if gas >= 3000 { gas - 3000 } else { 0 })
+        assert fast.gas == own.gas && fast.output == own.output && m.missing == 0
+    }
+    provide { evm.NoCurves } { assert evm.Curves.run(1, input) is .Unknown }
+    let said = provide { Native() } { evm.Curves.run(1, input) }
+    if said is .Output { bytes } {
+        if !bytes.is_empty() {
+            assert bytes.len() == 32
+            for i in 0..12 { assert bytes[i] == 0 }
+        }
+        return bytes.clone()
+    }
+    assert false
+    []
+}
+
+test "who signed a hash: known answers, and inputs of any length" {
+    provide { bls12.Blst } {
+        let hash = "456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3"
+        let v = "000000000000000000000000000000000000000000000000000000000000001c"
+        let r = "9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608"
+        let s = "4f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada"
+        let input = hex("$hash$v$r$s")
+        let who = hex("0000000000000000000000007156526fbd7a3c72969b54f64e42c10fbb768c8a")
+        assert who_signed(input) == who
+        // More bytes don't count.
+        for more in [1u64, 32, 1000] {
+            let longer = input.clone()
+            for i in 0..more { longer.push(byte(i)) }
+            assert who_signed(longer) == who
+        }
+        // Missing ones are zeros: then s is another number, or 0, and with even less r and v are 0 too.
+        for size in 0u64..128 {
+            let short = input[0..size].to_vec()
+            let filled = short.clone()
+            while filled.len() < 128 { filled.push(0) }
+            let said = who_signed(short)
+            assert said == who_signed(filled) && said != who && said.is_empty() == (size <= 96)
+        }
+        // An s that ends in zeros needs none of them.
+        let round = input.clone()
+        for i in 120..128u64 { round[i] = 0 }
+        assert !who_signed(round).is_empty() && who_signed(round[0..120]) == who_signed(round)
+    }
+}
+
+test "who signed a hash: v, r and s that are wrong, and those that only look so" {
+    provide { bls12.Blst } {
+        let hash = some_word(1)
+        let (v, other) = (word_of(27), word_of(28))
+        // A number that is the x of a point, and one that isn't
+        let (point, no_point) = (some_word(2), some_word(2))
+        for i in 2u64..40 {
+            let x = some_word(i)
+            if who_signed(recovery_input(hash, v, x, word_of(5))).is_empty() { no_point = x } else { point = x }
+        }
+        assert point != no_point
+        let s = some_word(3)
+        let first = who_signed(recovery_input(hash, v, point, s))
+        let second = who_signed(recovery_input(hash, other, point, s))
+        assert !first.is_empty() && !second.is_empty() && first != second
+        // The other s of a signature has the other point. Transactions can't have both, but a contract may ask for either.
+        let mirrored = evm.ORDER.wrapping_sub(s)
+        assert who_signed(recovery_input(hash, other, point, mirrored)) == first && who_signed(recovery_input(hash, v, point, mirrored)) == second
+        assert evm.is_in_range(point, s) != evm.is_in_range(point, mirrored)
+        // Any v but these two, also if only its last byte or its last 8 look right
+        for wrong in [0u64, 1, 26, 29, 35, 36, 27 + 256, 28 + 256, std.u64.MAX] { assert who_signed(recovery_input(hash, word_of(wrong), point, s)).is_empty() }
+        for at in 0u64..31 {
+            for last in [27u8, 28] {
+                let input = recovery_input(hash, v, point, s)
+                input[63] = last
+                input[32 + at] = 1
+                assert who_signed(input).is_empty()
+            }
+        }
+        let largest = uint.U256.MAX
+        for good in [v, other] {
+            assert who_signed(recovery_input(hash, good, no_point, s)).is_empty()
+            for wrong in [uint.U256.ZERO, evm.ORDER, near_order(1, 0), near_order(2, 0), largest] {
+                assert who_signed(recovery_input(hash, good, wrong, s)).is_empty()
+                assert who_signed(recovery_input(hash, good, point, wrong)).is_empty()
+            }
+            for right in [word_of(1), word_of(2), near_order(0, 1), near_order(0, 2), evm.ORDER.shr(1), evm.ORDER.shr(1).wrapping_add(word_of(1))] {
+                assert !who_signed(recovery_input(hash, good, point, right)).is_empty()
+            }
+            // Any hash will do, also one that isn't below the order, which counts like what is left of it.
+            for any in [uint.U256.ZERO, word_of(1), near_order(0, 1), evm.ORDER, near_order(1, 0), largest] {
+                assert !who_signed(recovery_input(any, good, point, s)).is_empty()
+            }
+            assert who_signed(recovery_input(near_order(7, 0), good, point, s)) == who_signed(recovery_input(word_of(7), good, point, s))
+            // G itself, where the key can come out as nowhere: with r = s = hash and R = G it is 1/r·(s·G - hash·G).
+            let x = evm.load_padded(hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"), 0)
+            let _ = who_signed(recovery_input(x, good, x, x))
+        }
+        let x = evm.load_padded(hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"), 0)
+        // The y of G is even, so v = 27 is G and gives no key at all, and 28 is its mirror image.
+        assert who_signed(recovery_input(x, v, x, x)).is_empty() && !who_signed(recovery_input(x, other, x, x)).is_empty()
+    }
+}
+
+test "who signed a hash: random numbers" {
+    provide { bls12.Blst } {
+        let found: u64 = 0
+        for i in 0u64..400 {
+            let input = recovery_input(some_word(4 * i), word_of(27 + i % 2), some_word(4 * i + 1), some_word(4 * i + 2))
+            if i % 10 == 9 { input.truncate(100 + i % 28) }
+            if !who_signed(input).is_empty() { found += 1 }
+        }
+        // Half of all numbers are the x of a point.
+        assert found > 150 && found < 250
+    }
+}
+
 test "threads that all ask first get right answers" {
     provide { bls12.Blst, std.tasks.PoolTasks, Native() } {
         let turns: Vec<u64> = []

@@ -519,8 +519,8 @@
 +}
 --- a/builtins.blood
 +++ b/builtins.blood
-@@ -154,10 +154,14 @@ pub shareable service Curves default NoCurves {
- /// know a faster way. If the answer is `Unknown`, it goes its own.
+@@ -156,10 +156,14 @@ pub shareable service Curves default NoCurves {
+ /// The EVM takes the gas for all of them, and asks only if there is enough.
  pub shareable service Curves default NoCurves {
      fn run(number: u64, input: [u8]) -> Answer
 +    /// Whether nobody needs what runs in a world that can be stopped (`World.let_stop`) anymore. The run then fails with
@@ -536,7 +536,7 @@
  /// The price of a contract of `Curves`
 --- a/calls.blood
 +++ b/calls.blood
-@@ -27,9 +27,15 @@ pub struct Machine {
+@@ -27,11 +27,17 @@ pub struct Machine {
  pub struct Machine {
      frames: Vec<Frame>
      stacks: Vec<Stack>
@@ -545,6 +545,8 @@
      /// The precompiled contracts that something called and that nobody could answer for, a bit for each number. Unless this
      /// is 0, neither a result nor an error counts. Nothing here clears it.
      pub missing: u64 = 0
+     /// How many bytes SHA-256 and RIPEMD-160 have hashed. Tests see by it that nobody gets this for nothing.
+     hashed: u64 = 0
 +    /// How often each opcode had to wait for something that wasn't here
 +    pub waits: [u64; 256] = [0; 256]
 +    /// How much gas the last transaction took that ran by itself, or all that it had if it didn't come to its end
@@ -552,7 +554,7 @@
  }
  
  pub fn Machine.new() -> Machine { Machine { frames: [], stacks: [] } }
-@@ -123,15 +129,22 @@ pub fn Machine.execute(
+@@ -125,15 +131,22 @@ pub fn Machine.execute(
      }
      // What was paid before the frame started belongs to it, and comes back if it fails.
      m.frames[0].state = state
@@ -577,7 +579,7 @@
  /// A message that couldn't pay for what comes before its first frame. That takes the gas, but not the gas for new state.
  priv fn not_run(message: Message) -> Ending {
      Ending { is_ok: false, gas: 0, output: [], state: StateGas.of(message.state_gas), has_run: false }
-@@ -146,7 +159,7 @@ priv fn Machine.go_on(
+@@ -148,7 +161,7 @@ priv fn Machine.go_on(
          let depth = m.frames.len() - 1
          let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w, halt)
          // Before a call or a creation starts, and before the caller goes on
@@ -586,7 +588,7 @@
          let ended: Option<Ending> = if exit == .Waits {
              m.start(mut codes, env, mut w)
          } else {
-@@ -165,7 +178,7 @@ priv fn Machine.go_on(
+@@ -167,7 +180,7 @@ priv fn Machine.go_on(
          if move ended is .Some(ending) {
              if m.frames.is_empty() {
                  // What was to be undone may still be there.
@@ -595,7 +597,7 @@
                  return .Some(move ending)
              }
              m.resume(move ending)
-@@ -202,7 +215,7 @@ priv fn Machine.start(mut m: Machine, mut codes: Vec<C
+@@ -204,7 +217,7 @@ priv fn Machine.start(mut m: Machine, mut codes: Vec<C
          w.set_nonce(me, w.accounts[me].nonce + 1)
          return m.create(mut codes, env.fork, mut w, me, address, move ask)
      }
@@ -604,7 +606,7 @@
          return .Some(Ending { is_ok: false, gas: ask.gas, output: [], state: StateGas.of(ask.state_gas) })
      }
      // A call pays for its input only once, when the memory grows to hold it. So a caller may pass on the same large input over
-@@ -223,6 +236,9 @@ priv fn Machine.start(mut m: Machine, mut codes: Vec<C
+@@ -225,6 +238,9 @@ priv fn Machine.start(mut m: Machine, mut codes: Vec<C
      m.call(env, mut w, me, address, address, value, is_static, is_lent, move ask)
  }
  
@@ -614,7 +616,7 @@
  /// Starts a call that `from` makes. The frame reads `caller` and `value`, which are other ones in a DELEGATECALL. If the input
  /// is lent, it is the memory of the top frame.
  priv fn Machine.call(
-@@ -237,13 +253,19 @@ priv fn Machine.call(
+@@ -239,13 +255,19 @@ priv fn Machine.call(
          if env.fork != .Osaka && from != me { w.log_transfer(from_address, w.accounts[me].address, ask.value) }
      }
      if ask.builtin != 0 {
@@ -635,7 +637,7 @@
      m.enter(Frame {
          code: ask.code, me, address, caller, value, input: std.mem.take(mut ask.input), in_at: ask.in_at, in_size: ask.in_size,
          is_lent, is_static, creates: false, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [],
-@@ -265,6 +287,7 @@ priv fn Machine.create(
+@@ -267,6 +289,7 @@ priv fn Machine.create(
      let code = codes.len()
      // No account has this code, so nothing can ask for its hash.
      codes.push(Code.of(std.mem.take(mut ask.input), ZERO))
@@ -659,7 +661,7 @@
 +++ b/curves_tests.blood
 @@ -13,6 +13,7 @@ priv layer Echo: Curves {
          if input.len() > 0 && input[0] == 1 { return .Refused }
-         .Output { bytes: [number.to_u8(), (input.len() >> 8).to_u8(), (input.len() & 0xff).to_u8()] }
+         .Output { bytes: [(number & 0xff).to_u8(), (input.len() >> 8).to_u8(), (input.len() & 0xff).to_u8()] }
      }
 +    fn is_stopped() -> bool { false }
  }
@@ -694,6 +696,16 @@
      }
      hasher.update(bytes[at..bytes.len()])
      .Some(uint.U256.from_be_bytes(hasher.finish()))
+--- a/price_tests.blood
++++ b/price_tests.blood
+@@ -8,6 +8,7 @@ priv layer Counting(asked: std.sync.Shared<std.sync.At
+         let _ = std.sync.Shared.with(asked) { it => it.fetch_add(1, .Relaxed) }
+         if knows { .Output { bytes: [] } } else { .Unknown }
+     }
++    fn is_stopped() -> bool { false }
+ }
+ 
+ test "hashes are paid for before they are made" {
 --- a/run.blood
 +++ b/run.blood
 @@ -11,7 +11,7 @@ pub fn run(

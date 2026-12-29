@@ -1,9 +1,8 @@
 #!/bin/sh
 # The EVM is a copy of the folder `evm` of evm-blood at the commit in vendor/evm.commit, with these changes, one after the other:
 #
-#   vendor/evm.patch         what the client calls and evm-blood keeps to itself, and our contracts on bn254
+#   vendor/evm.patch         what the client calls and evm-blood keeps to itself
 #   vendor/evm-ahead.patch   lets transactions run by themselves ahead of their block, and lets `Curves` stop a run
-#   vendor/evm-price.patch   tests that no precompiled contract works before it is paid
 #   vendor/evm-faults.patch  says why a message has failed, as Geth names it
 #   vendor/evm-trace.patch   lets somebody watch a message
 #   vendor/evm-messages.patch  runs a message that nobody has signed as a transaction, and names what a trace shows in Amsterdam
@@ -29,7 +28,7 @@ trap 'rm -rf "$new"' EXIT
 git -C "$clone" archive "$commit" evm LICENSE > "$new/evm.tar"
 tar -xf "$new/evm.tar" -C "$new"
 mv "$new/LICENSE" "$new/evm/LICENSE"
-for part in evm evm-ahead evm-price evm-faults evm-trace evm-messages evm-codes evm-deposits evm-lend evm-maps evm-notes evm-sums; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
+for part in evm evm-ahead evm-faults evm-trace evm-messages evm-codes evm-deposits evm-lend evm-maps evm-notes evm-sums; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
 case $1 in
 check)
     diff -r "$new/evm" "$root/vendor/evm" && echo "vendor/evm is evm-blood at $commit with its patches"

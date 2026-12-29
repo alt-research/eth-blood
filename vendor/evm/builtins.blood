@@ -87,19 +87,17 @@ priv fn point_bytes(q: Point, c: Curve) -> Vec<u8> {
     out
 }
 
-priv fn run_point_sum(input: [u8], gas: u64) -> Ending {
-    if gas < 150 { return failed() }
+priv fn run_point_sum(input: [u8]) -> Answer {
     let c = bn254()
-    let .Some(q) = read_point(input, 0, c) else { return failed() }
-    let .Some(r) = read_point(input, 64, c) else { return failed() }
-    paid(gas, 150, point_bytes(q.add(r, c), c))
+    let .Some(q) = read_point(input, 0, c) else { return .Refused }
+    let .Some(r) = read_point(input, 64, c) else { return .Refused }
+    .Output { bytes: point_bytes(q.add(r, c), c) }
 }
 
-priv fn run_point_multiple(input: [u8], gas: u64) -> Ending {
-    if gas < 6000 { return failed() }
+priv fn run_point_multiple(input: [u8]) -> Answer {
     let c = bn254()
-    let .Some(q) = read_point(input, 0, c) else { return failed() }
-    paid(gas, 6000, point_bytes(q.times(load_padded(input, 64), c), c))
+    let .Some(q) = read_point(input, 0, c) else { return .Refused }
+    .Output { bytes: point_bytes(q.times(load_padded(input, 64), c), c) }
 }
 
 /// The pairing on bn254 (EIP-197, with the prices of EIP-1108)
@@ -141,17 +139,21 @@ priv fn sum_cost(count: u64, price: u64, discounts: [u64; 128]) -> u64 {
 /// What becomes of a call to a contract of `Curves`
 pub enum Answer {
     Output { bytes: Vec<u8> }
-    /// The input breaks the contract's rules, so the call fails.
+    /// The input breaks the contract's rules, so the call fails. 1 and 0x100 have no such rules: what isn't a signature gives
+    /// an empty output.
     Refused
-    /// Nobody here can say, so neither is the block valid nor is it not.
+    /// Nobody here can say. The EVM then goes its own way for 1, 6, 7 and 0x100. For the others, neither is the block valid nor
+    /// is it not.
     Unknown
 }
 
 /// The precompiled contracts that this EVM leaves to the program around it, as they need a native library: 10, which checks
-/// a KZG proof (EIP-4844), and 11 to 17, those on BLS12-381 (EIP-2537). The EVM takes the gas for them.
+/// a KZG proof (EIP-4844), and 11 to 17, those on BLS12-381 (EIP-2537).
 ///
-/// It also asks for 6 and 7, sums and multiples of points of bn254, and 0x100, the signatures on P-256, since a program may
-/// know a faster way. If the answer is `Unknown`, it goes its own.
+/// It also asks for four that it can run by itself, since a program may know a faster way: 1, ECRECOVER, 6 and 7, sums and
+/// multiples of points of bn254, and 0x100, signatures on P-256.
+///
+/// The EVM takes the gas for all of them, and asks only if there is enough.
 pub shareable service Curves default NoCurves {
     fn run(number: u64, input: [u8]) -> Answer
     /// Whether nobody needs what runs in a world that can be stopped (`World.let_stop`) anymore. The run then fails with
@@ -167,6 +169,7 @@ pub layer NoCurves: Curves {
 /// The price of a contract of `Curves`
 priv fn curve_cost(number: u64, size: u64) -> u64 {
     match number {
+        1 => 3000
         6 => 150
         7 => 6000
         10 => 50_000
@@ -181,20 +184,28 @@ priv fn curve_cost(number: u64, size: u64) -> u64 {
     }
 }
 
+/// The EVM's own answer, for a program that has none
+priv fn own_answer(number: u64, input: [u8]) -> Answer {
+    match number {
+        1 => .Output { bytes: run_recovery(input) }
+        6 => run_point_sum(input)
+        7 => run_point_multiple(input)
+        0x100 => .Output { bytes: run_p256(input) }
+        _ => .Unknown
+    }
+}
+
 priv fn Machine.run_curve(mut m: Machine, number: u64, input: [u8], gas: u64) -> Ending needs { Curves } {
     let cost = curve_cost(number, input.len())
     if gas < cost { return failed() }
-    match Curves.run(number, input) {
+    let answer = Curves.run(number, input)
+    if answer is .Unknown { answer = own_answer(number, input) }
+    match answer {
         .Output { bytes } => paid(gas, cost, bytes)
         .Refused => failed()
-        .Unknown => match number {
-            6 => run_point_sum(input, gas)
-            7 => run_point_multiple(input, gas)
-            0x100 => paid(gas, cost, run_p256(input))
-            _ => {
-                m.missing |= 1 << number
-                failed()
-            }
+        .Unknown => {
+            m.missing |= 1 << number
+            failed()
         }
     }
 }
@@ -214,14 +225,13 @@ pub fn Machine.run_builtin(mut m: Machine, number: u64, input: [u8], gas: u64) -
     let size = words(input.len())
     // Each looks at the gas before it does anything else. A call that brings too little costs next to nothing.
     match number {
-        1 => if gas < 3000 { failed() } else { paid(gas, 3000, run_recovery(input)) }
         2 => if gas < 60 + 12 * size { failed() } else { paid(gas, 60 + 12 * size, m.digest(number, input)) }
         3 => if gas < 600 + 120 * size { failed() } else { paid(gas, 600 + 120 * size, m.digest(number, input)) }
         4 => paid(gas, 15 + 3 * size, input)
         5 => run_power(input, gas)
         8 => run_pairing(input, gas)
         9 => run_blake2(input, gas)
-        6 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 0x100 => m.run_curve(number, input, gas)
+        1 | 6 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 0x100 => m.run_curve(number, input, gas)
         _ => {
             m.missing |= 1 << number
             failed()

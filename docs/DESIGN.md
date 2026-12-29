@@ -49,11 +49,10 @@ machine.execute(mut codes, env, mut w, message) { mut w, mut codes, want => s.gi
 
 ## The EVM
 
-evm-blood is a private repository, and the machines that build this one have no keys for it. So `vendor/evm` is a copy of its folder `evm` at the commit in `vendor/evm.commit`, with patches on top. `tools/evm.sh check CLONE` says whether that is so, and `tools/evm.sh update CLONE COMMIT` makes it anew. Since 0828703 the library itself asks for the state piece by piece, lends large inputs to calls instead of copying them, takes signers from a table, ends a run that somebody has stopped, and has the rules of Amsterdam. What is left for the patches, one after the other:
+evm-blood is a private repository, and the machines that build this one have no keys for it. So `vendor/evm` is a copy of its folder `evm` at the commit in `vendor/evm.commit`, with patches on top. `tools/evm.sh check CLONE` says whether that is so, and `tools/evm.sh update CLONE COMMIT` makes it anew. Since 0828703 the library itself asks for the state piece by piece, lends large inputs to calls instead of copying them, takes signers from a table, asks the client for the contracts 1, 6, 7 and 0x100 before it uses its own code, ends a run that somebody has stopped, and has the rules of Amsterdam. What is left for the patches, one after the other:
 
-- `evm.patch`: a few functions that the client calls and the library keeps to itself, and the contracts of `pkg/precompiles`.
+- `evm.patch`: a few functions that the client calls and the library keeps to itself.
 - `evm-ahead.patch`: what transactions need that run ahead, in a file of its own, `apart.blood`, with a few lines that notice when something looks at a balance. And `World.let_stop`, by which `Curves.is_stopped` can end a run as well.
-- `evm-price.patch`: tests that no precompiled contract does anything before its gas is taken, since a call with 1 gas can hand over 2 MB that were paid for once.
 - `evm-faults.patch`: why a message has failed, in Geth's words.
 - `evm-trace.patch`: somebody can watch a message, opcode by opcode.
 - `evm-messages.patch`: `Machine.run_on`, the part of `Machine.transact` after its checks, so that a call that nobody has signed runs by the same code, with prices and a gas limit of its own. And what a trace shows of creations and of the two kinds of gas in Amsterdam.

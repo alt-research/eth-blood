@@ -1,6 +1,6 @@
 --- a/block.blood
 +++ b/block.blood
-@@ -106,7 +106,7 @@ pub fn requests_hash(requests: Vec<Vec<u8>>) -> uint.U256 {
+@@ -106,7 +106,7 @@ pub fn requests_hash(requests: Vec<Vec<u8>>) -> uint.U
  }
  
  /// The protocol's own call of a contract. It costs nobody anything.
@@ -9,7 +9,7 @@
      mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, to: uint.U256, move input: Vec<u8>,
      read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
  ) -> Ending needs { Curves } fails { E, NotGiven, Halted } {
-@@ -158,6 +158,17 @@ pub struct Block {
+@@ -158,6 +158,17 @@ pub fn read_block(bytes: [u8]) -> Block fails { TooLon
  
  /// The block with these bytes, and who sent each of its transactions
  pub fn read_block(bytes: [u8]) -> Block fails { TooLong, NotRlp, BadSignature } {
@@ -27,7 +27,7 @@
      if bytes.len() > MOST_BYTES { fail TooLong { } }
      let parts = read_list(bytes)?
      if parts.len() != 4 { fail NotRlp { } }
-@@ -165,15 +176,13 @@ pub fn read_block(bytes: [u8]) -> Block fails { TooLong, NotRlp, BadSignature }
+@@ -165,15 +176,13 @@ pub fn read_block(bytes: [u8]) -> Block fails { TooLon
      if !read_items(bytes, parts[2])?.is_empty() { fail NotRlp { } }
  
      let sent: Vec<Vec<u8>> = []
@@ -45,104 +45,6 @@
      let returned: Vec<Vec<u8>> = []
      let withdrawals: Vec<Withdrawal> = []
      for item in read_items(bytes, parts[3])? {
---- a/builtins.blood
-+++ b/builtins.blood
-@@ -149,6 +149,9 @@ pub enum Answer {
- 
- /// The precompiled contracts that this EVM leaves to the program around it, as they need a native library: 10, which checks
- /// a KZG proof (EIP-4844), and 11 to 17, those on BLS12-381 (EIP-2537). The EVM takes the gas for them.
-+///
-+/// It also asks for 6 and 7, sums and multiples of points of bn254, and 0x100, the signatures on P-256, since a program may
-+/// know a faster way. If the answer is `Unknown`, it goes its own.
- pub shareable service Curves default NoCurves {
-     fn run(number: u64, input: [u8]) -> Answer
- }
-@@ -160,6 +163,8 @@ pub layer NoCurves: Curves {
- /// The price of a contract of `Curves`
- priv fn curve_cost(number: u64, size: u64) -> u64 {
-     match number {
-+        6 => 150
-+        7 => 6000
-         10 => 50_000
-         11 => 375
-         12 => sum_cost(size / 160, 12_000, G1_DISCOUNTS)
-@@ -167,7 +172,8 @@ priv fn curve_cost(number: u64, size: u64) -> u64 {
-         14 => sum_cost(size / 288, 22_500, G2_DISCOUNTS)
-         15 => 37_700 + 32_600 * (size / 384)
-         16 => 5500
--        _ => 23_800
-+        17 => 23_800
-+        _ => 6900
-     }
- }
- 
-@@ -177,9 +183,14 @@ priv fn Machine.run_curve(mut m: Machine, number: u64, input: [u8], gas: u64) ->
-     match Curves.run(number, input) {
-         .Output { bytes } => paid(gas, cost, bytes)
-         .Refused => failed()
--        .Unknown => {
--            m.missing |= 1 << number
--            failed()
-+        .Unknown => match number {
-+            6 => run_point_sum(input, gas)
-+            7 => run_point_multiple(input, gas)
-+            0x100 => paid(gas, cost, run_p256(input))
-+            _ => {
-+                m.missing |= 1 << number
-+                failed()
-+            }
-         }
-     }
- }
-@@ -200,12 +211,9 @@ pub fn Machine.run_builtin(mut m: Machine, number: u64, input: [u8], gas: u64) -
-         }
-         4 => paid(gas, 15 + 3 * size, input)
-         5 => run_power(input, gas)
--        6 => run_point_sum(input, gas)
--        7 => run_point_multiple(input, gas)
-         8 => run_pairing(input, gas)
-         9 => run_blake2(input, gas)
--        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 => m.run_curve(number, input, gas)
--        0x100 => if gas < 6900 { failed() } else { paid(gas, 6900, run_p256(input)) }
-+        6 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 0x100 => m.run_curve(number, input, gas)
-         _ => {
-             m.missing |= 1 << number
-             failed()
---- a/curve.blood
-+++ b/curve.blood
-@@ -130,20 +130,9 @@ priv fn Curve.ratio(c: Curve, a: uint.U256, b: uint.U256) -> uint.U256 {
- 
- /// The address of who signed `hash`, where `is_odd` says which of two points with the x coordinate `r` it was
- pub fn recover(hash: uint.U256, is_odd: bool, r: uint.U256, s: uint.U256) -> Option<uint.U256> {
--    let c = secp256k1()
--    if !c.has_range(r, s) { return .None }
--    let x = c.f.enter(r)
--    let square = c.right_side(x)
--    // The prime is 3 modulo 4, so this is a root if there is one.
--    let y = c.f.power(square, c.f.p.shr(2).wrapping_add(ONE))
--    if !is_same(c.f.times(y, y), square) { return .None }
--    if c.f.leave(y).bit(0) != is_odd { y = c.f.minus(ZERO, y) }
--    let u = c.n.minus(ZERO, c.ratio(hash, r))
--    let v = c.ratio(s, r)
--    let key = c.base.times(u, c).add(Point { x, y, z: c.f.one }.times(v, c), c)
--    let .Some((key_x, key_y)) = key.coordinates(c) else { return .None }
--    let bytes = std.slice.to_vec(key_x.to_be_bytes())
--    bytes.append_copy(std.slice.to_vec(key_y.to_be_bytes()))
-+    let .Some((x, y)) = signer.recover(hash.limbs, r.limbs, s.limbs, is_odd) else { return .None }
-+    let bytes = std.slice.to_vec(uint.U256.from_limbs(x).to_be_bytes())
-+    bytes.append_copy(std.slice.to_vec(uint.U256.from_limbs(y).to_be_bytes()))
-     .Some(to_address(keccak(bytes)))
- }
- 
---- a/package.blood
-+++ b/package.blood
-@@ -4,5 +4,5 @@ Package {
-     version: "0.1.0"
-     caps: []
-     test_caps: [.Scheduler]
--    deps: [Dep { name: "bn254" }, Dep { name: "uint", source: .Blood }]
-+    deps: [Dep { name: "bn254" }, Dep { name: "signer" }, Dep { name: "uint", source: .Blood }]
- }
 --- a/world.blood
 +++ b/world.blood
 @@ -88,7 +88,7 @@ pub struct Slot {

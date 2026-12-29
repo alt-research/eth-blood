@@ -5,10 +5,10 @@
     contracts answer CONTRACT inputs > answers
     tools/curve-inputs.py 10 COUNT SEED answers > right-answers
 
-CONTRACT is 6, 7 or 8 (sums, multiples and the pairing on bn254), 10 (KZG point evaluation), 11 to 17 (BLS12-381) or 256
-(signatures on P-256). Each line is an input in hex. The same arguments always give the same lines. `contracts` is
+CONTRACT is 1 (who signed a hash, on secp256k1), 6, 7 or 8 (sums, multiples and the pairing on bn254), 10 (KZG point
+evaluation), 11 to 17 (BLS12-381) or 256 (signatures on P-256). Each line is an input in hex. The same arguments always give the same lines. `contracts` is
 `apps/contracts`, built. Another implementation has to give the same answers for the same lines, and so has the EVM's own
-plain code for 6, 7 and 256, which answers with `contracts plain`.
+plain code for 1, 6, 7 and 256, which answers with `contracts plain`.
 
 The inputs for contract 10 are proofs for polynomials up to degree 2, and what is wrong in many ways. How each was made says what the
 right answer is, so `answers` writes that, line by line, and nothing else is needed to check a program. With KZG_CASES, the folder of the
@@ -43,6 +43,14 @@ if contract == 256:
     G1 = (
         (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296, 0),
         (0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5, 0),
+    )
+elif contract == 1:
+    p = 2**256 - 2**32 - 977
+    r = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141
+    B1, width = 7, 32
+    G1 = (
+        (0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798, 0),
+        (0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8, 0),
     )
 elif contract < 10:
     p = 21888242871839275222246405745257275088696311157297823662689037894645226208583
@@ -248,6 +256,31 @@ def signature():
     return "%064x" % digest + "%064x" % one + "%064x" % two + first(Q)
 
 
+# What this times a point of secp256k1 is takes one product too.
+TURN = 0x5363ad4cc05c30e0a5261c028812645a122e22ea20816678df02967c1b23bd72
+
+
+def recovery():
+    """Hash, v and the signature's two numbers. The signer's key is (s*R - hash*G) / r, where R is the point with the x r."""
+    k, R = random.choice(IN_1[:-1])
+    one = R[0][0] % r
+    which = random.random()
+    digest, two = random.getrandbits(256), random.randrange(1, r)
+    if which < 0.4:
+        # The key is u*G + v*R, with factors that are hard to split.
+        parts = [0, 1, 2, 127, 128, 2**127, 2**128 - 1, 2**128, random.getrandbits(8), random.getrandbits(128)]
+        u, v = ((random.choice(parts) + random.choice(parts) * random.choice([0, 1, TURN, 2**128])) * random.choice([1, -1]) for _ in "uv")
+        digest, two = -u * one % r, v * one % r
+    elif which < 0.5:
+        # u*G and v*R are opposite points, so there is no key, or they are the same one.
+        two = digest * pow(k, -1, r) * random.choice([1, 1, -1]) % r
+    elif which < 0.6:
+        one, digest = random.randrange(1, r), random.choice(LIMITS) % 2**256
+    if digest + r < 2**256 and random.random() < 0.5:
+        digest += r
+    return "%064x" % digest + "%064x" % (27 + (R[1][0] & 1 if random.random() < 0.9 else random.getrandbits(1))) + "%064x" % one + "%064x" % two
+
+
 def pairing():
     pairs = [(random.choice(IN_1), random.choice(IN_2)) for _ in range(random.choice([0, 1, 1, 2, 2, 2, 3, 4]))]
     if pairs and random.random() < 0.5:
@@ -412,13 +445,14 @@ if contract == 10 and cases_at in (None, "answers"):
 
 cases = kzg_cases(cases_at) if contract == 10 else []
 makers = {
+    1: recovery,
     6: lambda: sum_of_two(IN_1, OUT_1, first), 7: point_and_factor, 256: signature,
     8: pairing, 10: lambda: evaluation(cases), 11: lambda: sum_of_two(IN_1, OUT_1, first),
     12: lambda: sum_of_many(IN_1, OUT_1, first), 13: lambda: sum_of_two(IN_2, OUT_2, second),
     14: lambda: sum_of_many(IN_2, OUT_2, second), 15: pairing, 16: lambda: field_elements(1), 17: lambda: field_elements(2),
 }
 if contract not in makers:
-    sys.exit("CONTRACT is 6, 7, 8, 10, 11 to 17, or 256")
+    sys.exit("CONTRACT is 1, 6, 7, 8, 10, 11 to 17, or 256")
 for _ in range(count):
     line = makers[contract]()
     print(damaged(line) if random.random() < 0.35 else line)
