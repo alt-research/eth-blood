@@ -480,7 +480,7 @@ def compare(ours, other, count, dice, most=400, slots=30):
     return {"at": at, "from": low, "same": dict(out), "faults": faults}
 
 
-BAD = re.compile(r"is invalid|isn't checked|can't be added|is wrong|has a fault|GUARD|the head can't|so all of it goes|broke the rules|panic|ERRO|CRIT")
+BAD = re.compile(r"is invalid|isn't checked|can't be added|is wrong|has a fault|GUARD|the head can't|so all of it goes|broke the rules|other nodes has ended|panic|ERRO|CRIT")
 
 
 class Watch:
