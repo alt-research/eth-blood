@@ -201,8 +201,8 @@ priv fn spoil(mut seed: u64, manner: Manner, id: u64, version: u64, body: Vec<u8
         }
         _ => {}
     }
-    // Where an answer is cut is up to the other node.
-    for k in 0..(if has_cut { a.items.len() } else { 0 }) {
+    // Where an answer is cut is up to the other node. After a gap nobody could tell to which block the first receipts belong.
+    for k in 0..(if has_cut && manner != .Gappy { a.items.len() } else { 0 }) {
         let l = wire.List.open(a.items[k])?
         let most: u64 = if manner == .Dripper { 1 } else { 3 }
         if l.count(1024)? <= most { continue }
@@ -280,14 +280,20 @@ priv fn play(s: Scene, chain: Chain, count: u64) -> (Loft, Tally) fails { wire.B
                         continue
                     }
                     let q = number_of(question)
-                    let right = net.serve(lane, q, net.encode_question(question, id, s.version))?.body
-                    let lists: Vec<u64> = if question is .OldAccesses(blocks) { blocks.map({ it => it.number }) } else { [] }
-                    let said = spoil(mut seed, manner, q, s.version, right, lists)?
+                    let asked = net.encode_question(question, id, s.version)
                     if manner == .Repeater && question is .OldReceipts { blocks, part } && part.count > 0 {
                         // The first receipts once more, as if they were the next ones
-                        let again = wire.GetByHash { id, first: 0, hashes: [blocks[0].hash] }
-                        said = net.serve(lane, q, again.encode(true))?.body
+                        asked = wire.GetByHash { id, first: 0, hashes: [blocks[0].hash] }.encode(true)
                     }
+                    let right = try { net.serve(lane, q, asked)?.body } catch { wire.Bad { why } => {
+                        // One that gave the receipts of another block can be asked for more than there are.
+                        if !manner.is_liar() { fail wire.Bad { why } }
+                        t.lies += 1
+                        others.retain { it => it.0.conn != conn }
+                        continue
+                    } }
+                    let lists: Vec<u64> = if question is .OldAccesses(blocks) { blocks.map({ it => it.number }) } else { [] }
+                    let said = spoil(mut seed, manner, q, s.version, right, lists)?
                     let reply: Option<net.Reply> = try { .Some(net.read_reply(question, s.version, said)?) } catch { wire.Bad { .. } => .None }
                     match move reply {
                         .Some(it) => {
@@ -515,9 +521,9 @@ test "a list that isn't there holds nothing else up, and nobody is asked for wha
     assert a == [49, 48, 47, 46] && b == [44, 43, 42, 41]
     p.take(orders[0].id, .OldAccesses([.Some([0xc1, 1])]), 1)?
     p.take(orders[1].id, .OldAccesses([.None, .None]), 1)?
-    // What the first answer lacked comes from there, and nothing from number 44 on down.
+    // What the first answer lacked comes from there, two at a time by now, and nothing from number 44 on down.
     let orders = only_lists(mut p, 1)?
-    assert orders.len() == 1 && numbers_of(orders[0].question) == [48, 47, 46]
+    assert orders.map({ it => numbers_of(it.question) }) == [[48, 47], [46]]
 }
 
 test "old blocks among nodes of all kinds, and with kills" {
@@ -681,6 +687,44 @@ test "the length of a block is guessed from its gas" {
     assert p.at() == 179 && p.give(128) is .None
     p.take(orders[1].id, .OldReceipts { lists: [.Some([0xc0])], part: .None }, 0)?
     assert p.give(128) is .Some(it) && it.number == 179 && p.at() == 178
+}
+
+/// Who is asked for bodies, from which block on, and of how many
+priv fn bodies(orders: Vec<Order>) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for it in orders { if it.question is .OldBodies(all) { out.push((it.conn, all[0].number, all.len())) } }
+    out
+}
+
+priv fn some_bodies(count: u64) -> net.Reply { .OldBodies(Vec.filled(count, .Some([0xc2, 0xc0, 0xc0]))) }
+
+test "after an answer that was cut short, others are asked for the rest" {
+    // The gas says nothing about these blocks. So the first node is asked for all bodies at once, and it has room for five.
+    let chain = some_chain(8, 100)?
+    let p = Past.new(100, chain.blocks[100].facts.parent, chain.blocks[0].facts.hash, Frame { places: 1, size: 512 })
+    p.know([Other { conn: 1, earliest: 0, latest: 100 }])
+    let headers: Vec<Vec<u8>> = []
+    for i in 0..99 { headers.push(chain.blocks[99 - i].header.clone()) }
+    p.take(p.ask(1, 0)[0].id, .Headers(move headers), 0)?
+    p.hands[0].pace.size = ANSWER_SIZE
+    for i in 0..p.stretches[0].steps.len() { p.stretches[0].steps[i].facts.gas = 0 }
+    let orders = p.ask(1, 0)
+    assert bodies(orders) == [(1, 99, 88)]
+    // A second one comes. It is asked for all that the first one had no room for, and has none either.
+    p.know([Other { conn: 1, earliest: 0, latest: 100 }, Other { conn: 2, earliest: 0, latest: 100 }])
+    assert bodies(p.ask(1, 0)).is_empty()
+    p.take(orders[0].id, some_bodies(5), 0)?
+    assert p.hands[0].most == [5, BLOCKS_AT_ONCE, BLOCKS_AT_ONCE]
+    let orders = p.ask(1, 0)
+    assert bodies(orders) == [(2, 93, 83)]
+    p.take(orders[0].id, some_bodies(5), 0)?
+    // From now on each has a few.
+    let orders = p.ask(1, 0)
+    assert bodies(orders).len() > 1 && bodies(orders).all({ it => it.2 == 5 }) && bodies(orders).any({ it => it.0 == 1 })
+    // After a whole answer it is asked for twice as much.
+    let i = orders.find_index({ it => it.conn == 1 && it.question is .OldBodies(_) }) ?? fail std.NotFound {}
+    p.take(orders[i].id, some_bodies(5), 0)?
+    assert p.hands[0].most == [10, BLOCKS_AT_ONCE, BLOCKS_AT_ONCE]
 }
 
 test "a new node begins with what the others have shown" {
