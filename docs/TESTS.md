@@ -805,8 +805,8 @@ With hive at 28abc34d and tests@v21.0.3, on 28 and 29 December 2026:
 | Simulator | Passed | Failed | Not covered |
 |---|---:|---:|---:|
 | `eels/consume-rlp`, where the client gets the blocks from files: all tests for Osaka, BPO1, BPO2 and Amsterdam, and the changes between them and after them | 44,932 | 0 | 0 |
-| `eels/consume-engine`: ENGINEALL | | | |
-| `eels/consume-enginex`, the same with clients that go on from test to test: Osaka, BPO1 and BPO2 | 17,911 | 0 | 0 |
+| `eels/consume-engine`, the tests of Osaka's EIPs | 1,464 | 0 | 0 |
+| `eels/consume-enginex`, with clients that go on from test to test: Osaka, BPO1 and BPO2 | 17,911 | 0 | 0 |
 | The same for Amsterdam and the changes to it and after it | 27,085 | 0 | 0 |
 | `eels/consume-reorg`, Osaka to Amsterdam | 169 | 0 | 0 |
 | `eels/consume-sync`, Osaka to Amsterdam, where one client gets the blocks from another | 18 | 0 | 0 |

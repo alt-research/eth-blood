@@ -106,7 +106,7 @@ ethblood --genesis genesis.json --folder data --jwt-secret jwt.hex \
 | `--listen ADDRESS:PORT` | Where other nodes can call. `[::]:30303` is for IPv4 and IPv6 | 127.0.0.1, at any free port: nobody outside this machine |
 | `--public ADDRESS` | The address that others hear, if it isn't the one of `--listen` | The one of `--listen` |
 | `--peers NODES` | Nodes to stay connected with | None |
-| `--bootnodes NODES` | Looks for nodes, beginning with these, which can be records as well. Discovery v5 can begin only with records | None |
+| `--bootnodes NODES` | Looks for nodes, beginning with these, which can be records as well. Discovery v5 can begin only with records. Each one with a port for connections is also called | None |
 | `--discovery on`, `v4` or `v5` | Looks for nodes with both protocols or with one, beginning with those that it knows from before | It looks for none |
 | `--sync snap` or `--sync blocks` | How a new folder gets to the head: with the state from others, or by running all blocks from the first one on. `snap/1` and `snap/2` instead of `snap` choose [how that state is put right](#with-lists-of-accesses-snap2) | `snap` if the network begins before Osaka, which this client can't run, and `blocks` otherwise |
 | `--admin on` | `admin_addPeer` names more nodes to stay connected with | It is refused, since everybody who reaches the port could let the client call any address |
