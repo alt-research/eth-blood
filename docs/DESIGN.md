@@ -326,7 +326,7 @@ To write what a block has changed took about a fifth of its time: in a block of 
 
 - **Nobody sees that something is late.** What waits is done by the next one who takes the lock of the database, before he looks or writes. As a rule that is the task that syncs the log, right after the answer.
 - **If the client ends before that**, the next start finds the row, takes the changes from the block's bytes and brings the state there. It compares the root like for any block. If the bytes aren't there, as after a loss of power, or don't fit, the row goes with the block's header and place, and the client starts one block earlier.
-- **If the late write fails**, others have heard already that the block is valid. So from then on every read and write of the database fails, `VALID` never comes again, and the client says why. After a new start the block's bytes are still there.
+- **If the late write fails**, others have heard already that the block is valid. So from then on every read and write of the database fails, `VALID` never comes again, and the client says why. It doesn't say then that blocks may be lost, as it does after a sync that failed. After a new start the block's bytes are still there.
 - **The choice of the head** comes right after the block, and used to be the first to wait for the state. It is a few bytes, so meanwhile it goes into a small file `choices` with a number and a checksum, and into the log after the state. A start takes from the file what the log doesn't have. Nobody syncs that file. Each choice names the newest block of its moment, and doesn't count if the log has lost that one. So a choice still is never there without the blocks before it.
 - The headers of the last four blocks are in memory for the questions that come at once.
 
@@ -342,6 +342,15 @@ To write what a block has changed took about a fifth of its time: in a block of 
 So it is 5 to 9 ms longer for the one in the middle, and no more blocks than before. With 200 ms between two, 278 of 294 choices were answered while they were only in the file `choices`. Nobody named a final block there: to check one, the client looks into the database, and so the choice waits until the state is written. The limit of 16 blocks is the old one: a block counts from its first batch on, and the next one can't begin before the state of the last one is in the log. A slower disk makes the time longer, and not the number: with syncs that take up to 3 s, 5 to 14 blocks waited at most, before and now, in chains with the same four seeds (`tools/torn-store.py cuts`).
 
 A client without somebody who syncs, such as `apps/replay`, writes all of it in one batch.
+
+**What was tried beside it and left out**, since it wins less than a millisecond, and the rounds overlap (the same 147 blocks in turns, mean of the block in ms):
+
+| | Without | With |
+|---|---:|---:|
+| The tries in memory get corrected and not made anew after a block, ten rounds | 27.6 | 26.5 |
+| The root of a payload's transactions is made once and not twice: 16 cores, ten rounds | 26.0 | 26.1 |
+| The same on 4 cores and on 1, five rounds each | 40.0, 85.1 | 39.4, 84.6 |
+| The safe and the final block aren't looked for again if a choice only goes on from the last one, five rounds | 27.3 | 28.0 |
 
 eth-rattle keeps the state of several blocks in memory and saves it now and then. Here it is only the last block's, so a start has one block to catch up with, and nobody has to look in two places.
 

@@ -8,7 +8,7 @@ KIND is ethblood or rattle. The first program builds the blocks and has to be et
 that a call costs, so 22,500 of them need 60 million gas. With --new the blocks are of Amsterdam, where it is 19,500, and come with their lists of
 accesses. Every account has a code of its own, or all have the same with --same. A program
 that keeps some in memory between two calls has them after the first block. With --cold the system forgets the program's files before each block (Linux). This prints for each block how long `newPayload` took, and how much
-memory the process had before it and at most while it ran. The first state is a file of 50 KB for each account."""
+memory the process had before it and at most while it ran, with the pages of files that it has mapped, and without them after it. The first state is a file of 50 KB for each account."""
 import argparse
 import glob
 import importlib.util
@@ -53,12 +53,12 @@ def write_genesis(path, accounts, size, is_same, is_new):
 
 
 def memory(pid):
-    """What the process has now and had at most, in MB"""
+    """What the process has now and had at most, in MB, with the pages of its files, and what is its own of that now"""
     if not os.path.exists("/proc/self/status"):
-        return [0, 0]
+        return [0, 0, 0]
     with open("/proc/%d/status" % pid) as f:
         all = dict(line.split(":", 1) for line in f)
-    return [int(all[name].split()[0]) / 1024 for name in ("VmRSS", "VmHWM")]
+    return [int(all[name].split()[0]) / 1024 for name in ("VmRSS", "VmHWM", "RssAnon")]
 
 
 def forget(folder):
@@ -152,7 +152,7 @@ def main():
                             f.write("5")
                     before = memory(client.process.pid)[0]
                     took = give(client, *block, s.new)[1]
-                    print("%-10s block %d: %7.1f ms, %6.0f MB before, %6.0f at most" % (name, number, took, before, memory(client.process.pid)[1]), flush=True)
+                    print("%-10s block %d: %7.1f ms, %6.0f MB before, %6.0f at most, %6.0f of its own now" % (name, number, took, before, *memory(client.process.pid)[1:]), flush=True)
                     time.sleep(1)
             finally:
                 client.end(signal.SIGKILL)
