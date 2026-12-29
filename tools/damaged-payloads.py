@@ -2,11 +2,14 @@
 """Gives ethblood right blocks with random damage, and looks whether it ever takes a wrong one.
 
     tools/damaged-payloads.py ETHBLOOD COUNT SEED FILE...      FILE is a chain of tools/chains
+    tools/damaged-payloads.py ETHBLOOD COUNT SEED blobs        COUNT transactions with blobs for the pool
 
 Before each right block of a chain come COUNT others made of it: other values in the payload, in the withdrawals, the requests, the blob hashes
 and the access list, and transactions of all kinds with other fields, bytes, order or number. Most of them get the hash that they have now, since
 nobody looks further at a block with a wrong one. The client has to answer each time, without an error of its own. It may call such a
 block valid only if all that follows from its transactions is as in the right one. After that the right block has to be valid.
+
+With `blobs`, a transaction with two blobs, its commitments and its proofs are damaged instead. The pool may take only the right one.
 """
 import importlib.util
 import json
@@ -20,6 +23,7 @@ from collections import Counter
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
+import drive  # noqa: E402
 from drive import hexed, rlp  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("random_chains", os.path.join(here, "random-chains.py"))
@@ -212,15 +216,52 @@ def play(program, count, seed, path, folder):
     return counts, None
 
 
+def play_blobs(program, count, seed, folder):
+    dice, counts = random.Random("blobs %d" % seed), Counter()
+    client = drive.Client(program, folder)
+    right = drive.with_blobs(0, 2)
+    data = raw(right)
+    parts = chains.parts_of(data[1:])
+    own = hexed(drive.keccak(b"\x03" + rlp(parts[0])))
+    sent = None
+    try:
+        for _ in range(count):
+            way = dice.randrange(10)
+            if way == 0:
+                sent = hexed(spoil_bytes(dice, data))
+            else:
+                i = 0 if way < 4 else dice.randrange(len(parts))
+                sent = hexed(b"\x03" + rlp([spoil_parts(dice, it) if i == k else it for k, it in enumerate(parts)]))
+            if sent == right:
+                continue
+            # The engine port reads it in the client itself.
+            out = client.engine.full("eth_sendRawTransaction", sent)
+            if "result" in out:
+                raise chains.Wrong("the pool has taken a damaged one, %s" % out["result"])
+            if out["error"]["code"] == -32603:
+                raise chains.Wrong(str(out)[:300])
+            counts[out["error"]["message"].split(":")[0][:50]] += 1
+        out = client.engine.full("eth_sendRawTransaction", right)
+        if out.get("result") != own:
+            raise chains.Wrong("the right one isn't taken after that: %s" % str(out)[:300])
+    except (chains.Wrong, OSError, ValueError, KeyError, drive.http.client.HTTPException) as why:
+        with open("damaged-%d.json" % seed, "w") as f:
+            json.dump(sent, f)
+        return counts, "%s: %s. The last one is in damaged-%d.json" % (type(why).__name__, why, seed)
+    finally:
+        client.kill()
+    return counts, None
+
+
 def main():
     if len(sys.argv) < 5:
         sys.exit(__doc__)
     program, count, seed, failed = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), 0
     for path in sys.argv[4:]:
         with tempfile.TemporaryDirectory() as folder:
-            counts, wrong = play(program, count, seed, path, folder)
+            counts, wrong = play_blobs(program, count, seed, folder) if path == "blobs" else play(program, count, seed, path, folder)
         failed += wrong is not None
-        print("%-7s %s: %d damaged blocks, %s%s" % ("FAILED" if wrong else "ok", os.path.basename(path), sum(counts.values()), dict(counts), "\n        " + wrong if wrong else ""), flush=True)
+        print("%-7s %s: %d damaged, %s%s" % ("FAILED" if wrong else "ok", os.path.basename(path), sum(counts.values()), dict(counts), "\n        " + wrong if wrong else ""), flush=True)
     sys.exit(failed > 0)
 
 
