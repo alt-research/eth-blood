@@ -5,7 +5,7 @@
 #   tools/snap_sync.sh FOLDER more COUNT                            puts so many blocks onto the chain
 #   tools/snap_sync.sh FOLDER run ETHBLOOD FROM KILLS PACE [CLIENT]     syncs from geth, from other (eth-rattle's CLIENT) or from both
 #   tools/snap_sync.sh FOLDER old ETHBLOOD FROM KILLS PACE [CLIENT] [LIAR]     the same with the blocks from before the state (old_blocks.py)
-#   tools/snap_sync.sh FOLDER long COUNT                            puts so many blocks as long as the main network's onto the chain
+#   tools/snap_sync.sh FOLDER long COUNT [EMPTY]                    puts so many blocks as long as the main network's onto the chain, and then empty ones
 set -euo pipefail
 [ $# -ge 2 ] || { sed -n '2,8p' "$0"; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd); work=$(mkdir -p "$1" && cd "$1" && pwd); what=$2; shift 2
@@ -26,7 +26,7 @@ docker run -d --name $geth --network none --cpus "${GETH_CPUS:-3}" -u "$me" -v "
     --miner.gaslimit 1000000000 --authrpc.jwtsecret /work/jwt.hex > /dev/null
 if [ "$what" = make ]; then python --network "container:$geth" -- make /work; exit; fi
 if [ "$what" = more ]; then python --network "container:$geth" -- more /work "$1"; exit; fi
-if [ "$what" = long ]; then tool=old_blocks; python --network "container:$geth" -- /work long "$1"; exit; fi
+if [ "$what" = long ]; then tool=old_blocks; python --network "container:$geth" -- /work long "$@"; exit; fi
 mkdir -p "$work/bin"; cp "$1" "$work/bin/ethblood"; from=$2 kills=$3 pace=$4
 more=()
 if [ $# -gt 4 ]; then cp "$5" "$work/bin/other"; more+=(/work/bin/other); fi

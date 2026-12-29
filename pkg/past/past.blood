@@ -38,9 +38,10 @@ priv const ASKED_OF_ALL: u64 = 32
 /// What one answer should have at most, in bytes, and how many blocks it can be about
 priv const ANSWER_SIZE: u64 = 0x10_0000
 /// What a new node is asked for, and the least. After an answer in less than QUICK milliseconds it is asked for twice as much the next time,
-/// after one that took longer than SLOW for half, and after none for a quarter. `net` waits for 15 seconds.
-priv const FIRST_SIZE: u64 = 0x4_0000
-priv const LEAST_SIZE: u64 = 0x8000
+/// after one that took longer than SLOW for half, and after none for a quarter. Only a node whose last answer was quick has two questions at
+/// once, since on a slow line the second one would wait behind the first. `net` waits for 15 seconds, and longer while an answer comes in.
+priv const FIRST_SIZE: u64 = 0x1_0000
+priv const LEAST_SIZE: u64 = 0x2000
 priv const QUICK: u64 = 2000
 priv const SLOW: u64 = 6000
 priv const BLOCKS_AT_ONCE: u64 = 128
@@ -56,8 +57,15 @@ priv const MOST_LACKED: u64 = 3
 priv const PATIENCE: u64 = 60_000
 /// In how many parts the receipts of one block may come. Others send 2 MiB or more at a time.
 priv const MOST_PARTS: u64 = 64
-/// How long a block is before any has come
-priv const FIRST_GUESS: u64 = 0x1_0000
+/// How many bytes each side of a block probably has, since no question says how many an answer may have: some for any block, and so many
+/// for a million gas. The second number is a guess before any block has come. After that it comes from the last blocks, but it stays within
+/// what is possible. The length of the last blocks alone would say nothing, for after many empty ones may come full ones.
+priv const EMPTY_SIZE: u64 = 512
+priv const FIRST_RATE: u64 = 0x8000
+priv const LEAST_RATE: u64 = 0x100
+priv const MOST_RATE: u64 = 200_000
+/// More gas than any block has
+priv const MOST_GAS: u64 = 1_000_000_000_000
 
 /// The roots of nothing at all, and the hash of an empty list
 priv const NO_TRIE: [u8; 32] = [
@@ -71,7 +79,7 @@ priv const NO_OMMERS: [u8; 32] = [
 
 /// A part of a block besides its header: its body, its receipts, or its list of accesses
 @derive(Copy, Eq)
-priv enum Side { Body, Receipts, Accesses }
+enum Side { Body, Receipts, Accesses }
 
 /// The number of the last of the three
 priv const LIST: u64 = 2
@@ -92,13 +100,31 @@ priv struct Stretch {
     is_closed: bool
 }
 
+/// How much a node is asked for: about so many bytes, and never about more blocks than this, since the guess of their length may be wrong
+@derive(Copy)
+priv struct Pace { size: u64, blocks: u64, is_quick: bool }
+
+/// `size` and `blocks` say what the question was about, for two questions of the same size count once.
+priv fn Pace.note(mut p: Pace, took: u64, size: u64, blocks: u64) {
+    p.is_quick = took < QUICK
+    if took < QUICK {
+        p.size = std.num.max(p.size, std.num.min(size * 2, ANSWER_SIZE))
+        p.blocks = std.num.max(p.blocks, std.num.min(blocks * 2, BLOCKS_AT_ONCE))
+    }
+    if took > SLOW { p.shrink(size / 2, blocks / 2) }
+}
+
+priv fn Pace.shrink(mut p: Pace, size: u64, blocks: u64) {
+    p.size = std.num.min(p.size, std.num.max(size, LEAST_SIZE))
+    p.blocks = std.num.min(p.blocks, std.num.max(blocks, 1))
+}
+
 priv struct Hand {
     other: Other
     asked: u64
     rests_until: u64
     lacked: u64
-    /// How many bytes it is asked for
-    size: u64
+    pace: Pace
     /// It has said that it lacks the list of accesses of this block, and then nobody asks it for older ones.
     lacks: u64
     /// Blocks of whose receipts this node has given only the first ones
@@ -108,10 +134,13 @@ priv struct Hand {
 /// The first receipts of the block with this number, and in how many answers they came
 priv struct Begun { number: u64, part: net.Part, answers: u64 }
 
-priv enum Asked { Headers, Side { side: Side, numbers: Vec<u64> } }
+enum Asked { Headers, Side { side: Side, numbers: Vec<u64> } }
 
 /// `answers` is how many have come before, if this is for the rest of a block's receipts. `size` is what the node was asked for, and `begun` when.
-priv struct Ticket { id: u64, conn: u64, asked: Asked, answers: u64, size: u64, begun: u64 }
+struct Ticket { id: u64, conn: u64, asked: Asked, answers: u64, size: u64, begun: u64 }
+
+/// How many blocks a question is about, as far as that says something about their length
+priv fn Ticket.blocks(t: Ticket) -> u64 { if t.asked is .Side { numbers, .. } { numbers.len() } else { BLOCKS_AT_ONCE } }
 
 /// How the blocks are kept: how many stretches may be under way, how many blocks each has, and how many bytes may be here or on the way
 @derive(Copy)
@@ -127,12 +156,14 @@ pub struct Past {
     frame: Frame
     stretches: Vec<Stretch>
     hands: Vec<Hand>
+    /// How a new node begins. If all of them share a slow line, the next one shouldn't have to find out again.
+    start: Pace
     tickets: Vec<Ticket>
     last_id: u64
     turn: u64
     held: u64
-    /// How long each side of a block mostly is
-    guess: [u64; 3]
+    /// How many bytes each side of a block has for a million gas
+    rates: [u64; 3]
     /// Nodes that say they have these blocks and don't give them
     useless: Vec<u64>
     /// Since when nobody here has the next list of accesses, and the block for whose list this has waited long enough. It doesn't wait again
@@ -147,16 +178,20 @@ priv fn index_of(s: Side) -> u64 { match s { .Body => 0, .Receipts => 1, .Access
 /// Begins with the block before the lowest one that is here. `first_block` is the hash of the chain's first block.
 pub fn Past.new(lowest: u64, parent: [u8; 32], first_block: [u8; 32], frame: Frame) -> Past requires frame.places > 0 && frame.size > 0 {
     Past {
-        next: if lowest <= 1 { .None } else { .Some((lowest - 1, parent)) }, first_block, frame, stretches: [], hands: [], tickets: [],
-        last_id: 0, turn: 0, held: 0, guess: [FIRST_GUESS; 3], useless: [], alone_since: .None, waited_for: 0, skipped: 0,
+        next: if lowest <= 1 { .None } else { .Some((lowest - 1, parent)) }, first_block, frame, stretches: [], hands: [],
+        start: Pace { size: FIRST_SIZE, blocks: BLOCKS_AT_ONCE, is_quick: false }, tickets: [],
+        last_id: 0, turn: 0, held: 0, rates: [FIRST_RATE; 3], useless: [], alone_since: .None, waited_for: 0, skipped: 0,
     }
 }
 
 /// Whether nothing is under way and nothing more is wanted. `wanted` is the oldest wanted block.
 pub fn Past.is_over(p: Past, wanted: u64) -> bool { p.stretches.is_empty() && !p.wants_headers(wanted) }
 
-/// The next header that is missing, for people
-pub fn Past.at(p: Past) -> u64 { if p.next is .Some(it) { it.0 } else { 0 } }
+/// The newest block that isn't whole yet, for people, or 0 if there is none
+pub fn Past.at(p: Past) -> u64 {
+    for s in p.stretches { if s.first + s.given <= s.last { return s.last - s.given } }
+    if p.next is .Some(it) { it.0 } else { 0 }
+}
 
 /// Bytes that are here and not written yet
 pub fn Past.held(p: Past) -> u64 { p.held }
@@ -191,7 +226,7 @@ pub fn Past.know(mut p: Past, others: Vec<Other>) {
         if p.hands.find_index({ h => h.other.conn == it.conn }) is .Some(i) {
             p.hands[i].other = it
         } else {
-            p.hands.push(Hand { other: it, asked: 0, rests_until: 0, lacked: 0, size: FIRST_SIZE, lacks: 0, begun: [] })
+            p.hands.push(Hand { other: it, asked: 0, rests_until: 0, lacked: 0, pace: p.start, lacks: 0, begun: [] })
         }
     }
     let gone: Vec<u64> = []
@@ -202,6 +237,7 @@ pub fn Past.know(mut p: Past, others: Vec<Other>) {
 /// What a node was asked for is free again.
 priv fn Past.leave(mut p: Past, conn: u64) {
     p.hands.retain { it => it.other.conn != conn }
+    for t in p.tickets { if t.conn == conn { p.start.shrink(t.size / 4, t.blocks() / 4) } }
     p.tickets.retain { it => it.conn != conn }
     for s in mut p.stretches {
         for i in s.given..s.steps.len() {
@@ -232,7 +268,7 @@ pub fn Past.ask(mut p: Past, wanted: u64, now: u64) -> Vec<Order> {
     if p.wants_headers(wanted) && !p.tickets.any({ it => it.asked is .Headers }) && p.next is .Some((number, hash)) {
         if p.choose(number, 0, now) is .Some(i) {
             let start = wire.Start.Hash(hash)
-            let most = std.num.min(HEADERS_AT_ONCE, p.hands[i].size / HEADER_SIZE)
+            let most = std.num.min(HEADERS_AT_ONCE, p.hands[i].pace.size / HEADER_SIZE)
             let limit = std.num.min(most, number + 1 - begin_of(number, p.frame.size))
             let question = net.Question.Headers(wire.GetHeaders { id: 0, start, limit, skip: 0, is_reverse: true })
             out.push(p.order(i, move question, Asked.Headers, 0, now))
@@ -296,13 +332,15 @@ priv fn Past.ask_side(mut p: Past, mut out: Vec<Order>, now: u64) -> bool {
             // Not everyone who has the block has its list, so the others can still be asked for something else.
             if found is .None && side == .Accesses { continue }
             let i = found ?? return false
-            let most = if is_full { 1 } else { std.num.clamp(p.hands[i].size / p.guess[k], 1, BLOCKS_AT_ONCE) }
+            let (most, expected) = (if is_full { 1 } else { p.hands[i].pace.blocks }, 0u64)
             let (numbers, blocks): (Vec<u64>, Vec<net.Facts>) = ([], [])
             let at = from
             while at < p.stretches[j].steps.len() && numbers.len() < most {
                 let number = p.stretches[j].last - at
                 if p.stretches[j].is_missing(at, k) {
                     if !p.hands[i].may_have(number, k) { break }
+                    expected += p.guess(p.stretches[j].steps[at].facts.gas, k)
+                    if expected > p.hands[i].pace.size && !numbers.is_empty() { break }
                     p.stretches[j].steps[at].asked[k] = p.hands[i].other.conn
                     numbers.push(number)
                     blocks.push(p.stretches[j].steps[at].facts)
@@ -322,6 +360,16 @@ priv fn Past.ask_side(mut p: Past, mut out: Vec<Order>, now: u64) -> bool {
     false
 }
 
+/// How long one side of a block with this gas probably is
+fn Past.guess(p: Past, gas: u64, k: u64) -> u64 { EMPTY_SIZE + std.num.min(gas, MOST_GAS) * p.rates[k] / 1_000_000 }
+
+/// Learns from blocks that have come. More than expected counts at once, and less only slowly.
+fn Past.learn(mut p: Past, k: u64, size: u64, gas: u64) {
+    if gas == 0 { return }
+    let rate = std.num.clamp(size * 1_000_000 / gas, LEAST_RATE, MOST_RATE)
+    p.rates[k] = std.num.max(rate, (3 * p.rates[k] + rate) / 4)
+}
+
 /// The side that is missing for the newest block, if there is any
 priv fn first_of(missing: [Option<u64>; 3]) -> Option<Side> {
     let best: Option<(u64, Side)> = .None
@@ -333,10 +381,10 @@ priv fn first_of(missing: [Option<u64>; 3]) -> Option<Side> {
     if best is .Some((_, side)) { .Some(side) } else { .None }
 }
 
-priv fn Past.order(mut p: Past, i: u64, move question: net.Question, move asked: Asked, answers: u64, now: u64) -> Order {
+fn Past.order(mut p: Past, i: u64, move question: net.Question, move asked: Asked, answers: u64, now: u64) -> Order {
     p.last_id += 1
     p.hands[i].asked += 1
-    let (conn, size) = (p.hands[i].other.conn, p.hands[i].size)
+    let (conn, size) = (p.hands[i].other.conn, p.hands[i].pace.size)
     p.tickets.push(Ticket { id: p.last_id, conn, asked: move asked, answers, size, begun: now })
     Order { conn, id: p.last_id, question: move question }
 }
@@ -348,7 +396,7 @@ priv fn Past.choose(mut p: Past, number: u64, side: u64, now: u64) -> Option<u64
         for k in 0..p.hands.len() {
             let i = (p.turn + k) % p.hands.len()
             let h: view Hand = p.hands[i]
-            if h.asked != asked || h.rests_until > now || !h.may_have(number, side) { continue }
+            if h.asked != asked || asked > 0 && !h.pace.is_quick || h.rests_until > now || !h.may_have(number, side) { continue }
             p.turn = i + 1
             return .Some(i)
         }
@@ -384,7 +432,9 @@ pub fn Past.miss(mut p: Past, id: u64, now: u64) {
     let .Some(t) = move p.end_ticket(id) else { return }
     if p.hands.find_index({ h => h.other.conn == t.conn }) is .Some(i) {
         p.hands[i].rests_until = now + REST_TIME
-        p.hands[i].size = std.num.min(p.hands[i].size, std.num.max(t.size / 4, LEAST_SIZE))
+        p.hands[i].pace.is_quick = false
+        p.hands[i].pace.shrink(t.size / 4, t.blocks() / 4)
+        p.start.shrink(t.size / 4, t.blocks() / 4)
     }
     p.free_all(t)
 }
@@ -447,9 +497,8 @@ pub fn Past.take(mut p: Past, id: u64, move reply: net.Reply, now: u64) fails { 
         if given > 0 {
             p.hands[i].lacked = 0
             let took = now - std.num.min(t.begun, now)
-            // Two answers to questions of the same size count once.
-            if took < QUICK { p.hands[i].size = std.num.max(p.hands[i].size, std.num.min(t.size * 2, ANSWER_SIZE)) }
-            if took > SLOW { p.hands[i].size = std.num.min(p.hands[i].size, std.num.max(t.size / 2, LEAST_SIZE)) }
+            p.hands[i].pace.note(took, t.size, t.blocks())
+            p.start = Pace { size: std.num.min(p.hands[i].pace.size, FIRST_SIZE), blocks: p.hands[i].pace.blocks, is_quick: false }
         } else {
             p.hands[i].lacked += 1
             p.hands[i].rests_until = now + REST_TIME
@@ -500,19 +549,20 @@ priv fn Past.take_header(mut p: Past, header: Vec<u8>) fails { NoAttic } {
 }
 
 /// Keeps what came of one side, and says for how many blocks.
-priv fn Past.take_sides(mut p: Past, t: Ticket, side: Side, all: Vec<Option<Vec<u8>>>) -> u64 {
+fn Past.take_sides(mut p: Past, t: Ticket, side: Side, all: Vec<Option<Vec<u8>>>) -> u64 {
     let .Side { side: wanted, numbers } = t.asked else { return 0 }
     if wanted != side { return 0 }
-    let (k, count, size) = (index_of(side), 0u64, 0u64)
+    let (k, count, size, gas) = (index_of(side), 0u64, 0u64, 0u64)
     for n in 0..std.num.min(all.len(), numbers.len()) {
         let .Some(bytes) = all[n] else { continue }
         count += 1
         size += bytes.len()
         let (j, i) = p.find(numbers[n]) ?? continue
+        gas += std.num.min(p.stretches[j].steps[i].facts.gas, MOST_GAS)
         p.held += bytes.len()
         p.stretches[j].steps[i].sides[k] = bytes.clone()
     }
-    if count > 0 { p.guess[k] = std.num.max((3 * p.guess[k] + size / count) / 4, 1) }
+    p.learn(k, size, gas)
     count
 }
 

@@ -208,7 +208,9 @@ After such a sync, the client has no block from before the pivot. A consensus cl
 
 **In stretches.** The blocks go in stretches of up to 2,048 numbers, each of which is one file of the store. A stretch is there as a whole or not at all, and only right below the lowest block that is here. So there is never a gap, and the lowest block moves only when a stretch is safe on the disk. Other nodes hear that number as the start of this node's range, and `earliest` means it in JSON-RPC. The Engine API gives null for a body from before it, as for any other that isn't here. Up to four are under way at once, each with a task that writes. After a kill only those begin anew.
 
-**Whom it asks.** Only nodes that say they have the block (EIP-7642), with two questions for each and 32 in all. The first ones are for about 256 KiB, by the length of the last blocks. After a quick answer it is twice as much the next time, up to 1 MiB, and after none a quarter, down to 32 KiB. At most 64 MiB are here or on the way. If the receipts of one block don't fit into an answer, the same node is asked for the rest (EIP-7975), for at most 64 parts. A node that gives nothing rests for 10 seconds, and after three times in a row the connection ends. One that lies has to go at once, as everywhere.
+**Whom it asks.** Only nodes that say they have the block (EIP-7642), with 32 questions in all. The first one is for about 64 KiB. After an answer in less than 2 seconds it is twice as much the next time, up to 1 MiB, after one that took more than 6 seconds half, and after none a quarter, down to 8 KiB. Only a node whose last answer was quick has two questions at once. A new node begins with what the last one has shown, so that all who share a slow line do not have to find out again. At most 64 MiB are here or on the way.
+
+No question can say how many bytes the answer may have, only which blocks it is about. So the client guesses how long each block is from the gas in its header, and learns from each answer how many bytes there are for a million gas. If the guess was far too low, the number of blocks in a question goes down as well, to one if need be. If the receipts of one block don't fit into an answer, the same node is asked for the rest (EIP-7975), for at most 64 parts. A node that gives nothing rests for 10 seconds, and after three times in a row the connection ends. One that lies has to go at once, as everywhere.
 
 **Lists that nobody has.** Nodes keep lists of accesses for 14,299 epochs, and some have none from before their own sync. So to lack one is no fault, and a node that lacks a list isn't asked for older ones. If other nodes have a block, but none of them its list, this waits a minute for one that does. Then the block goes to the store without, and so do those before it. `engine_getPayloadBodiesByHashV2` has null for such a list, as it may, and the log says at the end how many are missing. Nothing brings them later.
 
@@ -258,6 +260,7 @@ More rules that aren't numbers. Most are from faults that audits of eth-rattle h
 
 - The answer to a ping counts only from the address that the ping went to. Nobody gets more than a short answer before that, so this node can't be used to flood others.
 - A question of discovery brings at most 16 nodes, and a stranger never takes the place of a node that answers.
+- A node is silent if nothing comes from it for a minute, not even a part of a message. One message may take 3 minutes.
 - An answer has 15 seconds. On a slow line a large one takes longer, and the others wait behind it. So the time goes on while a long message is coming in, and each answer gives 15 more seconds to those behind it, but none has more than a minute. Questions that run out together count as one fault, and three in a row end the connection. Geth also waits up to a minute, by how long answers took lately, and never hangs up for that. Reth asks somebody else after 2 to 20 seconds, and hangs up after two minutes.
 - Whoever breaks a rule, or has another chain or version, isn't called again for half an hour. A node that was only too slow, or without what it was asked for, rests for 30 seconds, and twice as long each time after that. One that the user has named with `--peers` always rests for 30 seconds only. Otherwise a line that is bad for a minute could leave a node alone for half an hour.
 - This node believes its own address only if nodes in three different networks see it there.
@@ -377,6 +380,37 @@ All 401 checks of these eleven runs passed. With short blocks, a client that fet
 
 These runs found five faults that no test had seen. `earliest` meant block 0, though blocks after it were missing. A body from before the lowest block was an error for the Engine API, and so a range that began there gave nothing at all. And the store threw the network's first block away when the ones after it came. An answer with lists of accesses from Geth ended the connection, as this client held it for a message of a later version. And Geth had to go when it gave no accounts by [its fault](#a-state-from-others) at the very start of a sync. All five have tests now.
 
+### Over a slow line
+
+With `LINE=40`, `tools/snap_sync.sh` puts one line that brings 40 KB in a second between the clients and all others. `SCALE=20` makes the state 20 times smaller, about 4 MB. The client got it from Geth and eth-rattle, and had the right state in the end each time.
+
+| Line | | Whole after | Connections that this client ended |
+|---|---|---|---|
+| 40 KB/s, a block every 3 s | before | 153 s | at least 4 |
+| | now | 99 s | 0 |
+| 15 KB/s, a block every 12 s, 2 kills | now | 360 s | 0 |
+
+With 15 KB/s for two clients and a block every 3 seconds, neither came to an end in 20 minutes: each block changed more than the line could carry meanwhile.
+
+Before 29 December 2026 three faults held a client up on such a line, or kept it from the head for good. A network with a node behind 40 KB/s has shown the first two, and the third came up with 15 KB/s:
+
+- Each node was asked for 64 blocks at once, or for four parts of the state. After 15 seconds all questions ran out, with their answers half here. The smaller ones that followed waited behind the old answers and ran out as well, and that ended the connection. After the next one it began with 64 again.
+- If a newer head was wanted and nothing whole had come for 5 seconds, all began anew.
+- The 321 headers down from the head were thrown away if there was a newer head by the time that they came.
+
+In memory, `pkg/net` lets a node fetch 170 blocks from three others over one line, with a new head every 6 seconds. If the line needs 40, 80, 160 or 320 seconds for the whole chain, the node has all of it after 120 (when the last head is named), 120, about 186 and about 450. Before, all three connections ended from 80 seconds on.
+
+**Old blocks.** Their fetch had such faults as well, and one of its own: after 150 empty blocks it took all blocks for empty, and asked for 128 full ones at once. In a network, a client that shared 40 KB/s with its Lighthouse needed 19 minutes for 1,006 old blocks, and called eth-rattle silent once a minute, though the bytes of a long answer were coming all the time.
+
+In memory, 100 empty blocks and then 150 of about 20 KB each come from three nodes over one line:
+
+| Line | Before | Now |
+|---|---|---|
+| 10 KB/s | 337 s, 3 connections ended | 277 s, 0 ended |
+| 20 KB/s | 158 s, 1 ended | 138 s, 0 ended |
+| 40 KB/s | 69 s, 0 ended | 69 s, 0 ended |
+
+`tools/snap_sync.sh FOLDER long 40 200` puts 40 long blocks and then 200 empty ones onto the chain. Over 80 KB/s from Geth and eth-rattle, all old blocks were there 108 seconds after the state, both before and now, and all of them were Geth's.
 ### Beside eth-rattle and Geth
 
 `tools/net_beside_others.py` starts `apps/peer` and up to three other clients on 127.0.0.1, with the private chain that go-ethereum has for its own tests: 600 blocks with the rules from Shanghai to Amsterdam. Its beginning says how to use it. The first client has the chain, and is eth-rattle 0.3.0 or Geth 1.17.12. `--eth N` lets our node offer versions of `eth` only up to N. On 29 December 2026:
@@ -436,7 +470,7 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 - As many old blocks as the main network's window has, a million
 - Old blocks from before Prague. Headers, ommers and receipts of all forks can be read, but no run had any
 - `eth/72` with another client than Geth, and a Geth that keeps its blobs whole
-- Routers that change addresses, and slow or long connections
+- Routers that change addresses, long connections, and slow ones with blocks as large as the main network's
 - Speed, and how it holds up for hours
 
 ## Where the ideas are from

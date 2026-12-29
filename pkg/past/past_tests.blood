@@ -76,16 +76,21 @@ priv fn some_receipt(mut seed: u64, size: u64) -> Vec<u8> {
 
 /// Every seventh block has nothing in it, and the receipts of each twentieth one come in several answers, above all those of block 40. From
 /// number `amsterdam` on, all have a list of accesses, and that of every ninth block is empty.
-priv fn some_chain(seed: u64, count: u64, amsterdam: u64 = 100_000) -> Chain fails { wire.Bad } {
+/// `weight` is how many bytes the first transaction of a block has besides, and `price` how much gas each of them costs. If there is any, the
+/// blocks after the 150th are empty.
+priv fn some_chain(seed: u64, count: u64, amsterdam: u64 = 100_000, weight: u64 = 0, price: u64 = 40) -> Chain fails { wire.Bad } {
     let (s, parent) = (seed, [0u8; 32])
     let c = Chain { blocks: [] }
     for number in 0..count + 1 {
         let (inner, transactions, receipts, full): (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [], [], [])
         let logs: u64 = 0
-        for _ in 0..(if number % 7 == 0 { 0 } else if number == 40 { 80 } else if number % 20 == 0 { 12 } else { 1 + next(mut s) % 3 }) {
+        let is_empty = number % 7 == 0 || weight > 0 && number > 150
+        for _ in 0..(if is_empty { 0 } else if number == 40 { 80 } else if number % 20 == 0 { 12 } else { 1 + next(mut s) % 3 }) {
             let transaction: Vec<u8> = [2]
             let length = 1 + next(mut s) % 200
-            transaction.append_copy(wire.as_list(some_bytes(mut s, 1 + length % 50).map({ it => it & 0x7f })))
+            let fields = some_bytes(mut s, 1 + length % 50).map({ it => it & 0x7f })
+            if transactions.is_empty() && weight > 0 { wire.push_string(mut fields, some_bytes(mut s, weight)) }
+            transaction.append_copy(wire.as_list(fields))
             wire.push_transaction(mut inner, transaction)
             transactions.push(move transaction)
             let size = next(mut s) % 3 * 50
@@ -107,7 +112,7 @@ priv fn some_chain(seed: u64, count: u64, amsterdam: u64 = 100_000) -> Chain fai
         for it in [[9u8; 32], evm.ordered_root(transactions).to_be_bytes(), evm.ordered_root(full).to_be_bytes()] { wire.push_string(mut h, it) }
         let bloom: [u8; 256] = [0; 256]
         wire.push_string(mut h, bloom)
-        let gas = 21_000 * receipts.len() + 8 * logs
+        let gas = 21_000 * receipts.len() + 8 * logs + (if receipts.is_empty() { 0 } else { price * weight })
         for n in [0u64, number, 90_000_000, gas, 1_700_000_000 + 12 * number] { wire.push_number(mut h, n) }
         wire.push_string(mut h, std.bytes.of_str("past"))
         wire.push_string(mut h, [2; 32])
@@ -403,7 +408,7 @@ test "blocks of Amsterdam come with their lists of accesses" {
         assert t.stuck == "" && t.lies == 0 && t.useless.is_empty() && t.skipped == 0 && t.blocks == 179
         assert has_all(l, chain, 0, 180)? && without_list(l, chain).is_empty()
         // Nobody had to wait for a list.
-        assert t.seconds < 40
+        assert t.seconds < 60
     }
 }
 
@@ -502,6 +507,8 @@ test "a list that isn't there holds nothing else up, and nobody is asked for wha
     for it in p.stretches[0].steps { assert !it.sides[0].is_empty() && !it.sides[1].is_empty() }
     // Two questions for lists. The first answer is cut, and in the second one the first two lists are missing.
     p.know([old, new])
+    p.hands[1].pace.blocks = 4
+    p.hands[1].pace.is_quick = true
     let orders = only_lists(mut p, 1)?
     assert orders.len() == 2 && orders.all { it => it.conn == 2 }
     let (a, b) = (numbers_of(orders[0].question), numbers_of(orders[1].question))
@@ -566,7 +573,8 @@ test "receipts may come in many answers, but not in any number" {
     left.push(Order { conn: 7, id: orders[1].id, question: orders[1].question.clone() })
     while p.take_useless().is_empty() {
         left.append_move(p.ask(1, 0))
-        let i = left.find_index { it => it.question is .OldReceipts { .. } } ?? break
+        // Meanwhile the receipts of other blocks are asked for, too.
+        let i = left.find_index { it => it.question is .OldReceipts { part, .. } && part.count == answers } ?? break
         let order = left.remove(i)?
         let .OldReceipts { blocks, part } = order.question else { assert false }
         assert part.count == answers && (answers == 0 || blocks.len() == 1)
@@ -584,8 +592,9 @@ test "how much is asked for depends on the room" {
     for i in 0..180 { headers.push(chain.blocks[179 - i].header.clone()) }
     let others: Vec<Other> = []
     for i in 1..9u64 { others.push(Other { conn: i, earliest: 0, latest: 300 }) }
-    // The body and the receipts of the next block are always asked for.
-    for (room, questions, most) in [(0u64, 2u64, 1u64), (3 * ANSWER_SIZE, 3, 16), (MOST_HELD, 16, 16)] {
+    // The body and the receipts of the next block are always asked for. One node has answered already, and the others get one question each until
+    // they have. All blocks are short.
+    for (room, questions, most) in [(0u64, 2u64, 1u64), (3 * ANSWER_SIZE, 3, 80), (MOST_HELD, 9, 80)] {
         let p = Past.new(180, chain.blocks[180].facts.parent, chain.blocks[0].facts.hash, Frame { places: 1, size: 512, room })
         p.know(others)
         let first = p.ask(1, 0)
@@ -597,8 +606,8 @@ test "how much is asked for depends on the room" {
             let count = match it.question { .OldBodies(all) => all.len(), .OldReceipts { blocks, .. } => blocks.len(), _ => 0 }
             assert count > 0 && count <= most
         }
-        // Nobody has more than two questions, and those are for all that there is room for.
-        for conn in 1..9u64 { assert orders.count({ it => it.conn == conn }) <= 2 }
+        // Those are for all that there is room for.
+        for conn in 1..9u64 { assert orders.count({ it => it.conn == conn }) <= (if conn == first[0].conn { 2 } else { 1 }) }
         assert p.ask(1, 0).is_empty()
     }
 }
@@ -610,8 +619,8 @@ test "a slow node is asked for less, and a quick one for more" {
     let headers = p.ask(1, now)
     // How long an answer takes, if it comes, and how many headers the next question is for
     for (time, next) in [
-        (Option.Some(QUICK - 1), 512u64), (.Some(1), 512), (.Some(1), 512), (.None, 409), (.None, 102), (.None, 51), (.None, 51), (.Some(QUICK), 51),
-        (.Some(QUICK - 1), 102), (.Some(SLOW), 102), (.Some(SLOW + 1), 51), (.Some(SLOW + 1), 51), (.Some(1), 102), (.Some(1), 204), (.Some(1), 409),
+        (Option.Some(QUICK - 1), 204u64), (.Some(1), 409), (.Some(1), 512), (.Some(1), 512), (.None, 409), (.None, 102), (.None, 25), (.None, 12),
+        (.None, 12), (.Some(QUICK), 12), (.Some(QUICK - 1), 25), (.Some(SLOW), 25), (.Some(SLOW + 1), 12), (.Some(SLOW + 1), 12), (.Some(1), 25),
     ] {
         assert headers.len() == 1
         // `net` has checked what is in an answer. Here only the time counts.
@@ -625,19 +634,146 @@ test "a slow node is asked for less, and a quick one for more" {
         headers = p.ask(1, now)
         assert headers.len() == 1 && headers[0].question is .Headers(it) && it.limit == next
     }
-    // The two questions that a node may have begin with the same size, and what comes of both counts once.
+    // A quick node has two questions. They begin with the same size, and what comes of both counts once. After that it has one.
     let chain = some_chain(8, 200)?
     let all: Vec<Vec<u8>> = []
     for i in 0..180 { all.push(chain.blocks[179 - i].header.clone()) }
     let q = Past.new(180, chain.blocks[180].facts.parent, chain.blocks[0].facts.hash, Frame { places: 1, size: 512 })
     q.know([Other { conn: 7, earliest: 0, latest: 300 }])
-    q.take(q.ask(1, 0)[0].id, .Headers(all[0..179].to_vec()), QUICK)?
-    for size in [FIRST_SIZE, FIRST_SIZE / 4, LEAST_SIZE] {
+    q.take(q.ask(1, 0)[0].id, .Headers(all[0..179].to_vec()), QUICK - 1)?
+    for (size, questions) in [(2 * FIRST_SIZE, 2u64), (FIRST_SIZE / 2, 1), (LEAST_SIZE, 1), (LEAST_SIZE, 1)] {
         let orders = q.ask(1, 0)
-        assert orders.len() == 2 && q.hands[0].size == size
+        assert orders.len() == questions && q.hands[0].pace.size == size
         for it in orders { q.miss(it.id, 0) }
         q.hands[0].rests_until = 0
     }
+}
+
+test "the length of a block is guessed from its gas" {
+    let chain = some_chain(8, 200)?
+    let p = Past.new(180, chain.blocks[180].facts.parent, chain.blocks[0].facts.hash, Frame { places: 1, size: 64 })
+    assert p.guess(0, 1) == EMPTY_SIZE && p.guess(2_000_000, 1) == EMPTY_SIZE + 2 * FIRST_RATE
+    // Blocks without gas say nothing. Shorter ones than expected count for a quarter, and longer ones at once, within what is possible.
+    for (size, gas, rate) in [
+        (1000u64, 0u64, FIRST_RATE), (FIRST_RATE, 2_000_000, FIRST_RATE / 8 * 7), (100_000, 1_000_000, 100_000), (0, 1_000_000, 75_064),
+        (10_000_000, 1, MOST_RATE), (10_000_000, std.u64.MAX, 150_064),
+    ] {
+        p.learn(1, size, gas)
+        assert p.rates == [FIRST_RATE, rate, FIRST_RATE]
+    }
+    assert p.guess(std.u64.MAX, 1) == EMPTY_SIZE + 150_064 * 1_000_000
+
+    // The same with an answer, for blocks that say they have more gas than there can be
+    p.know([Other { conn: 7, earliest: 0, latest: 300 }])
+    assert p.at() == 179
+    let headers: Vec<Vec<u8>> = []
+    for i in 0..52 { headers.push(chain.blocks[179 - i].header.clone()) }
+    p.take(p.ask(1, 0)[0].id, .Headers(move headers), 0)?
+    for i in 0..52 { p.stretches[0].steps[i].facts.gas = std.u64.MAX }
+    let orders = p.ask(1, 0)
+    let .OldBodies(blocks) = orders[0].question else { assert false }
+    assert blocks.len() == 1
+    p.take(orders[0].id, .OldBodies([.Some([0xc2, 0xc0, 0xc0])]), 0)?
+    assert p.rates[0] == (3 * FIRST_RATE + LEAST_RATE) / 4
+    let ticket = Ticket { id: 0, conn: 7, asked: .Side { side: .Body, numbers: [177, 176, 175] }, answers: 0, size: 0, begun: 0 }
+    assert p.take_sides(ticket, .Body, Vec.filled(3, .Some([0xc2, 0xc0, 0xc0]))) == 3
+    // Until the receipts of the first block are here, it is the next one.
+    assert p.at() == 179 && p.give(128) is .None
+    p.take(orders[1].id, .OldReceipts { lists: [.Some([0xc0])], part: .None }, 0)?
+    assert p.give(128) is .Some(it) && it.number == 179 && p.at() == 178
+}
+
+test "a new node begins with what the others have shown" {
+    let p = Past.new(9000, [9; 32], [8; 32], Frame { places: 1, size: 8192 })
+    let conn: u64 = 0
+    // Each node has one answer after this time, if any, or else it goes away with its question. How much the next one is asked for
+    for (time, size, blocks) in [
+        (Option.Some(1u64), FIRST_SIZE, BLOCKS_AT_ONCE), (.None, FIRST_SIZE / 4, 1u64), (.Some(QUICK), FIRST_SIZE / 4, 1), (.Some(1), FIRST_SIZE / 2, 2),
+        (.Some(SLOW + 1), FIRST_SIZE / 4, 1), (.Some(1), FIRST_SIZE / 2, 2), (.Some(1), FIRST_SIZE, 4), (.Some(1), FIRST_SIZE, 8), (.None, FIRST_SIZE / 4, 1),
+    ] {
+        conn += 1
+        p.know([Other { conn, earliest: 0, latest: 9999 }])
+        assert !p.hands[0].pace.is_quick
+        let numbers: Vec<u64> = []
+        for i in 0..std.num.min(p.start.blocks, 4) { numbers.push(7000 - i) }
+        let order = p.order(0, net.Question.OldBodies([]), Asked.Side { side: .Body, numbers: move numbers }, 0, 0)
+        if time is .Some(it) { p.take(order.id, .OldBodies([.Some([0xc0])]), it)? }
+        p.know([])
+        assert p.start.size == size && p.start.blocks == blocks && !p.start.is_quick
+    }
+}
+
+/// An answer that is coming, how much of it, and since when it is waited for
+priv struct Parcel { order: Order, left: u64, since: u64, body: Vec<u8> }
+
+/// Fetches 100 empty blocks and then 150 of about 20 KB from three nodes, whose bytes all come over one line. Says how many seconds it took, how many
+/// bytes there were, how many questions had no answer after a minute, and how many connections ended, since not one whole message came in a minute.
+priv fn over_a_line(rate: u64, price: u64) -> (u64, u64, u64, u64) fails { wire.Bad, NoAttic, std.NotFound } {
+    let (count, chain) = (250u64, some_chain(31, 250, 100_000, 20_000, price)?)
+    let (parent, first_block) = (chain.blocks[count].facts.parent, chain.blocks[0].facts.hash)
+    let memory = net.Memory.new(1, net.MemoryBlock.new(chain.blocks[0].header, chain.blocks[0].body, [])?)
+    memory.blocks = (move chain).blocks
+    let world = std.sync.Shared.new_mutex<net.Memory>(move memory)
+    defer std.sync.Shared.release_mutex(move world)
+    let lane = wire.Lane { protocol: .Eth, version: 69, at: 16, count: 20 }
+    let p = Past.new(count, parent, first_block, Frame { places: 2, size: 64 })
+    let (conns, heard, lines): (Vec<u64>, Vec<u64>, Vec<Vec<Parcel>>) = ([1, 2, 3], [0, 0, 0], [[], [], []])
+    let (now, room, turn, total, missed, ended): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
+    provide { net.Chain.Memory(world.share()) } {
+        while !p.is_over(1) && now < 3_600_000 {
+            now += 50
+            room += rate / 20
+            let others: Vec<Other> = conns.map({ it => Other { conn: it, earliest: 0, latest: 300 } })
+            p.know(others)
+            for order in move p.ask(1, now) {
+                let k = conns.find_index({ it => it == order.conn }) ?? fail std.NotFound {}
+                let q = number_of(order.question)
+                let body = net.serve(lane, q, net.encode_question(order.question, order.id, 69))?.body
+                if lines[k].is_empty() { heard[k] = now }
+                lines[k].push(Parcel { order: move order, left: body.len(), since: now, body: move body })
+            }
+            let idle: u64 = 0
+            while idle < 3 && room >= 100 {
+                turn += 1
+                let k = turn % 3
+                if lines[k].is_empty() { idle += 1; continue }
+                let some = std.num.min(lines[k][0].left, 100)
+                room -= some
+                total += some
+                lines[k][0].left -= some
+                idle = 0
+                if lines[k][0].left > 0 { continue }
+                let Parcel { order, body, .. } = lines[k].remove(0)?
+                heard[k] = now
+                p.take(order.id, net.read_reply(order.question, 69, body)?, now)?
+            }
+            if room > rate { room = rate }
+            for k in 0..3 {
+                for it in lines[k] { if it.since + 60_000 == now { missed += 1; p.miss(it.order.id, now) } }
+                if lines[k].is_empty() || heard[k] + 60_000 >= now { continue }
+                ended += 1
+                conns[k] += 10
+                lines[k] = []
+            }
+            for first in p.stretches() {
+                while move p.give(first) is .Some(it) { p.wrote(it.size) }
+                if p.stretches()[0] == first && p.close() is .Some(_) { p.finished(first) }
+            }
+        }
+    }
+    (now / 1000, total, missed, ended)
+}
+
+test "over a slow line old blocks come without a break" {
+    for rate in [10_000u64, 20_000, 40_000, 400_000] {
+        let (time, total, missed, ended) = over_a_line(rate, 40)?
+        assert missed == 0 && ended == 0
+        // Nothing comes twice, and the line has little time without work.
+        assert total < 2_800_000 && time < 5 + total / rate * 5 / 4
+    }
+    // Here the gas says nothing about the length, so the first questions are far too large. It takes longer, but it gets on.
+    let (time, _, missed, ended) = over_a_line(10_000, 0)?
+    assert missed > 0 && missed < 8 && ended < 8 && time < 500
 }
 
 test "a node that gives nothing three times in a row is of no use" {

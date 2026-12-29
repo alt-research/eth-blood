@@ -2,7 +2,8 @@
 """Lets ethblood fetch the blocks from before its first state, while new ones come, and compares all of them with Geth's.
 
     tools/old_blocks.py FOLDER ETHBLOOD FROM KILLS PACE [CLIENT] [LIAR]     FROM is geth, other, both or liars, and CLIENT is eth-rattle's
-    tools/old_blocks.py FOLDER long COUNT                                   puts blocks as long as those of the main network onto the chain
+    tools/old_blocks.py FOLDER long COUNT [EMPTY]                           puts blocks as long as those of the main network onto the chain,
+                                                                            and then EMPTY ones with nothing in them
 
 `tools/snap_sync.sh FOLDER old ..` starts Geth and this in containers without a network, with the chain of `tools/snap_sync.py`. Once the
 state is here, the client is killed or stopped KILLS times at random moments. From then on there is a new block each PACE seconds, and how long the client
@@ -50,7 +51,7 @@ def long_one(job):
     return snap_sync.transaction(nonce, to, data, 16_000_000)
 
 
-def make_long(folder, count):
+def make_long(folder, count, empty):
     """Each block has two of them, so its body and its receipts have 120 KB each."""
     chain = snap_sync.Chain(snap_sync.Geth(folder), folder)
     place = snap_sync.contract(chain.nonce)
@@ -63,7 +64,9 @@ def make_long(folder, count):
             if i % 2:
                 _, used = chain.block(seconds=0.05)
                 assert used > 2 * 60_000 * 8, "the logs aren't there: %d" % used
-    print("%d blocks more, up to %d, in %d s" % (count, chain.number, time.time() - begun))
+    for _ in range(empty):
+        chain.block()
+    print("%d blocks more, up to %d, in %d s" % (count + empty, chain.number, time.time() - begun))
 
 
 def hashes(geth, numbers):
@@ -266,7 +269,7 @@ def run(folder, program, source, kills, pace, client=None, liar=None):
 if __name__ == "__main__":
     folder = os.path.abspath(sys.argv[1])
     if sys.argv[2] == "long":
-        make_long(folder, int(sys.argv[3]))
+        make_long(folder, int(sys.argv[3]), int((sys.argv + ["0"])[4]))
         sys.exit()
     run(folder, sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5]), *sys.argv[6:8])
     print(json.dumps({"failed": drive.failed}))
