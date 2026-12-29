@@ -14,7 +14,7 @@
 A NODE is EXECUTION/CONSENSUS/VALIDATORS, such as ethblood/lighthouse/32 or geth/teku/96, or with 0 for a node that only follows. The
 execution client is ethblood, geth or rattle (eth-rattle's client). Behind that can come how it gets to the head, `blocks` or `snap`, and how
 many KB in a second it gets from other nodes at most: ethblood/lighthouse/0/snap/20. Others don't know the address of such a slow node, so it
-connects to them, through a relay in its own box. The network begins 45 s after `make`, with Osaka and Fulu from its
+connects to them, through a relay in its own box. Its consensus client isn't slowed down. The network begins 45 s after `make`, with Osaka and Fulu from its
 first block, and two changes of the number of blobs in epochs 1 and 6. With --amsterdam, Amsterdam and Gloas come in that epoch, and the
 two changes are there from the first block. The genesis and the keys come from ethpandaops' tools, and the settings of the clients from
 their ethereum-package.
