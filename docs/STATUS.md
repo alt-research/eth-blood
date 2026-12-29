@@ -129,7 +129,9 @@ Lighthouse, Teku and Lodestar drive ethblood on private networks that begin with
 | Official tests of states and blocks, Osaka to Amsterdam, with every message watched as for a trace | 76,503 passed, 0 failed, 0 skipped, on the EVM alone and through the import, and on the EVM alone also without the steps, as for `eth_createAccessList`. With a fault put into the watcher on purpose, 2,545 failed |
 | The real program over its two ports (`tools/drive.py`), on macOS and Linux, before with 2 and 4 cores too | 250 checks passed, 0 failed: building blocks, branches, blobs, hostile requests, about 100,000 changed requests, reads while a large block runs, faults on purpose, filters, WebSockets, the page for Prometheus, 5 kills with SIGKILL, and a state that has lost its last blocks. These newest ones ran on Linux only |
 | Tests of the packages `rpc`, `rpc_server`, `apart`, `live`, `chain`, `store`, `peers`, `blob_proofs` and `evm` | 390 passed, 0 failed |
-| A fault in a request to the public port ([RPC.md](RPC.md#what-a-fault-in-one-request-ends)) | Ends only the process of that port, which is there again after 13 to 23 ms. Meanwhile 30 blocks took 5 to 10 ms at most. A fault in a request of the consensus client, in a block, or in what other nodes send still ends the client |
+| A fault in a request to the public port ([RPC.md](RPC.md#what-a-fault-in-one-request-ends)) | Ends only the process of that port, which is there again after 13 to 23 ms. Meanwhile 30 blocks took 5 to 10 ms at most. A fault in a request of the consensus client, in the import of a block, or in what the client itself reads for others still ends the client |
+| What other nodes send, in a process of its own that the client doesn't trust ([DESIGN.md](DESIGN.md#other-nodes-in-a-process-of-their-own)) | A fault there ends only that process, and the connections are back after about a second. Tried by killing it every few seconds during syncs from Geth and eth-rattle, over a day's worth of blocks, and by one that lies about everything: no wrong state, no wrong block `VALID`, no right one `INVALID` |
+| Right blocks, transactions with blobs and messages with random damage ([TESTS.md](TESTS.md#right-blocks-with-random-damage)) | RESULT |
 | Filters and subscriptions beside those of Geth 1.17.12, over 240 heads of which 207 were on another branch (`tools/news-beside-geth.py`) | 27,224 logs, removed logs, blocks, headers and waiting transactions: the same, and in the same order but for the transactions, which Geth takes in any order of accounts. If a head brings several blocks, ethblood names all of them, and Geth only the newest |
 | Blocks beside 90 WebSockets with 32 subscriptions each (`tools/listeners.py`) | `newPayload` at the median, for blocks of 2,857 transfers: 35.9 ms with nobody, 36.2 ms if all read, 35.0 ms if nobody reads. For blocks that write 2,200 slots 59.7, 60.4 and 61.8 ms |
 | ethblood behind Lighthouse 9.0.0 with all validators, alone on its network | It built every block. After SIGKILL it went on, and the chain was finalized |
@@ -151,9 +153,8 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 ### Next
 
-1. The consensus client's port and what other nodes send in processes of their own, so that a fault there doesn't end the client either
-2. Days on a private network, and then a public test network
-3. Prysm and Nimbus
+1. Days on a private network, and then a public test network
+2. Prysm and Nimbus
 
 ### Not tested
 

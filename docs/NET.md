@@ -2,7 +2,7 @@
 
 How eth-blood finds other nodes and what it exchanges with them: devp2p with RLPx, discovery v4 and v5, `eth/69` to `eth/72`, `snap/1` and `snap/2`.
 
-`apps/ethblood` uses it: [in the client](#in-the-client) says how, and with which options. `apps/peer` is a node with its chain in memory, to try all of it against other clients.
+`apps/ethblood` uses it: [in the client](#in-the-client) says how, and with which options. There all of this but the sync itself runs [in a process of its own](DESIGN.md#other-nodes-in-a-process-of-their-own), so that a fault caused by another node doesn't end the client. `apps/peer` is a node with its chain in memory, to try all of it against other clients.
 
 | Package | What it has |
 |---|---|
