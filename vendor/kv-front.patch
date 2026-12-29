@@ -1,0 +1,368 @@
+--- a/beside.blood
++++ b/beside.blood
+@@ -214,6 +214,8 @@
+         if move writer is .Some(w) { WalWriter.take_over(mut db.wal, move w) }
+         let full: std.sync.Shared<MemTable> = std.sync.Shared.new(std.mem.replace(mut db.mem, MemTable.new()))
+         if move std.mem.replace(mut db.aside, Option.Some { value: full }) is .Some(m) { std.sync.Shared.release(move m) }
++        let next: Option<std.sync.Shared<Fresh>> = if db.fresh is .Some(_) { Option.Some { value: std.sync.Shared.new(Fresh.new()) } } else { Option<std.sync.Shared<Fresh>>.None }
++        drop_fresh(std.mem.replace(mut db.fresh_aside, std.mem.replace(mut db.fresh, move next)))
+         db.aside_seq = db.manifest.next_seq - 1u64
+         db.sure_seq = std.num.max(db.sure_seq, old_seq)
+     } else if move writer is .Some(w) {
+@@ -546,7 +548,10 @@
+     db.refresh_level_index()
+     std.mem.swap(mut db.files, mut c.files)
+     db.files_version = if db.files is .Some(_) { db.manifest.version_id } else { 0u32 }
+-    if c.flush is .Some(_) { std.mem.swap(mut db.aside, mut c.mem) }
++    if c.flush is .Some(_) {
++        std.mem.swap(mut db.aside, mut c.mem)
++        drop_fresh(std.mem.replace(mut db.fresh_aside, Option<std.sync.Shared<Fresh>>.None))
++    }
+     c.is_done = true
+ }
+ 
+--- a/beside_tests.blood
++++ b/beside_tests.blood
+@@ -107,6 +107,26 @@
+     is_right && (next is .Some(_) || at == want.rows.len())
+ }
+ 
++/// A front, and what was there when it was taken
++priv linear struct BtFront { f: Front, want: ModelSnap }
++
++priv fn bt_take_front(mut db: KvDb, rows: [ModelRow]) -> BtFront fails { Error } {
++    let .Some(f) = db.front()? else { fail Error.Usage }
++    BtFront { f, want: m_snap(rows) }
++}
++
++/// Whether the front still sees what was there, whatever has happened to the database since
++priv fn bt_check_front(h: BtFront) -> bool needs { std.sys.Fs } fails { Error } {
++    let out: std.bytes.Bytes = std.bytes.Bytes.new()
++    for i: u64 in 0u64..BT_KEYS {
++        let key: Vec<u8> = ct_key(i)
++        if !bt_same(h.f.get(key.view_of(), mut out)?, out.view_of(), bt_want(h.want.rows.view_of(), key.view_of())) { return false }
++    }
++    true
++}
++
++priv fn bt_leave_front(move h: BtFront) needs { std.sys.Fs } { let BtFront { f, .. } = move h; Front.close(move f) }
++
+ /// Whether the snapshot still sees what was there when it was taken, in lookups and in a range
+ priv fn bt_check_held(mut db: KvDb, h: BtHeld) -> bool needs { std.sys.Fs } fails { Error } {
+     let out: std.bytes.Bytes = std.bytes.Bytes.new()
+@@ -185,6 +205,10 @@
+         let l: Look = db.look(key.view_of(), mut out)?
+         if !bt_same(Look.finish(move l, key.view_of(), mut out)?, out.view_of(), v) { return .Some("look") }
+     }
++    let h: BtFront = bt_take_front(mut db, rows)?
++    let sees: std.Result<bool, Error> = try bt_check_front(h)
++    bt_leave_front(move h)
++    match sees { .Ok(true) => (), .Ok(false) => return .Some("front"), .Err(error) => fail error }
+     // Ranges, three rows at a time
+     let from: Vec<u8> = Vec.new<u8>()
+     let at: u64 = 0u64
+@@ -245,13 +269,14 @@
+     let looks: Vec<BtLook> = Vec.new_linear<BtLook>()
+     let ranges: Vec<BtRows> = Vec.new_linear<BtRows>()
+     let held: Vec<BtHeld> = Vec.new_linear<BtHeld>()
++    let fronts: Vec<BtFront> = Vec.new_linear<BtFront>()
+     let is_turn_taken: bool = false
+     let is_over: bool = false
+     let is_async: bool = cfg.durability is .Async
+     let fault: Option<Error> = Option<Error>.None
+     for step: u64 in 0u64..steps {
+         if is_over || out.trouble != "" || t.draw_limit_hit() { break }
+-        let what: u64 = t.pick(26u64)
++        let what: u64 = t.pick(29u64)
+         let had_cut: bool = bt_has_cut()
+         let is_log_open: bool = db.wal.is_ahead()
+         let was_aside: bool = db.aside is .Some(_)
+@@ -333,6 +358,18 @@
+                 }
+             } else if what == 23u64 {
+                 if held.len_linear() < 3u64 { held.push_linear(BtHeld { snap: db.snapshot(), want: m_snap(model.view_of()) }) }
++            } else if what == 26u64 {
++                if fronts.len_linear() < 3u64 { fronts.push_linear(bt_take_front(mut db, model.view_of())?) }
++            } else if what == 27u64 {
++                for i: u64 in 0u64..fronts.len_linear() { if !bt_check_front(fronts[i])? { out.trouble = "a front" } }
++                if t.pick(3u64) == 0u64 { if fronts.try_pop() is .Some(h) { bt_leave_front(move h) } }
++            } else if what == 28u64 {
++                // A flush all at once, as a write does it that finds the table full. The set of files is made anew then.
++                if flush is .Idle && merge is .Idle {
++                    let _ = db.flush()?
++                    db.remap_tables()?
++                    if !bt_has_cut() { out.sure = out.history.len() - 1u64 }
++                }
+             } else if what > 23u64 {
+                 for i: u64 in 0u64..held.len_linear() { if !bt_check_held(mut db, held[i])? { out.trouble = "a snapshot" } }
+                 if what == 25u64 && t.pick(3u64) == 0u64 { bt_let_go(mut db, mut held) }
+@@ -369,6 +406,10 @@
+     }
+     bt_let_go(mut db, mut held)
+     for h in move held { let BtHeld { snap, .. } = move h; let _ = snapshot_unpin(move snap) }
++    for h in move fronts {
++        match (try bt_check_front(h)) { .Ok(true) => (), .Ok(false) => out.trouble = "the last fronts", .Err(_) => if !has_faults { out.trouble = "the last fronts failed" } }
++        bt_leave_front(move h)
++    }
+     // Everything that was begun comes to its end, also after a fault.
+     if !bt_has_cut() { out.is_log_open = db.wal.is_ahead() }
+     for h in move looks { match (try bt_end_look(move h)) { .Ok(true) => (), .Ok(false) => out.trouble = "the last lookups", .Err(_) => if !has_faults { out.trouble = "the last lookups failed" } } }
+--- a/db.blood
++++ b/db.blood
+@@ -96,6 +96,9 @@
+     priv aside: Option<std.sync.Shared<MemTable>>,
+     /// The last entry of `aside`
+     priv aside_seq: u64,
++    /// The same as `mem` and `aside` once more, for lookups without the database (see `front.blood`). None as long as nobody has asked.
++    priv fresh: Option<std.sync.Shared<Fresh>>,
++    priv fresh_aside: Option<std.sync.Shared<Fresh>>,
+     /// The last entry that was surely on the disk when somebody last knew
+     priv sure_seq: u64,
+     /// Whether a flush, a merge or a change of the list of files is under way beside the database (see `beside.blood`)
+@@ -400,7 +403,7 @@
+                 auto_compact_faults: 0u64,
+                 last_auto_compact_fault: Option<Error>.None,
+                 current_ambiguous: false,
+-                aside, aside_seq, sure_seq, is_flushing: false, is_merging: false, merging_to: .None, is_staged: false,
++                aside, aside_seq, sure_seq, fresh: .None, fresh_aside: .None, is_flushing: false, is_merging: false, merging_to: .None, is_staged: false,
+                 files: Option<std.sync.Shared<Files>>.None, files_version: 0u32, turn: 0u64, has_unread: opts.verify_on_open is VerifyMode.AtUse,
+             }
+             db.reindex_tables()
+@@ -691,7 +694,9 @@
+ 
+ priv fn close_parts(move db: KvDb) needs { std.sys.Fs } fails { Error } {
+     match db {
+-        KvDb { wal, tables, blobs, lock_fd, snap_life, aside, files, .. } => {
++        KvDb { wal, tables, blobs, lock_fd, snap_life, aside, files, fresh, fresh_aside, .. } => {
++            drop_fresh(move fresh)
++            drop_fresh(move fresh_aside)
+             if move aside is .Some(m) { std.sync.Shared.release(move m) }
+             if move files is .Some(f) { close_files(move f) }
+             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(snap_life, |word: std.sync.Atomic<u64>| {
+@@ -966,6 +971,7 @@
+         db.flush_if_full()?
+         wal_append_body_unchecked(mut db.wal, batch.view_of(), count, base_seq, dur)?
+         mem_apply_wal_body(mut db.mem, batch.view_of(), count, base_seq, 0u64)?
++        db.note_batch(batch.view_of(), count, base_seq)?
+     }
+     db.manifest.next_seq = base_seq + count.to_u64()
+     db.note_synced()
+@@ -1012,6 +1018,7 @@
+     db.flush_if_full()?
+     wal_append_one(mut db.wal, kind, key, val, seq, db.opts.durability)?
+     db.mem.put(key, seq, kind, val)
++    db.note_fresh(key, seq, kind, val)
+     db.manifest.next_seq = seq + 1u64
+     db.note_synced()
+ }
+@@ -1135,6 +1142,7 @@
+     db.sure_seq = db.manifest.flushed_seq
+     db.refresh_level_index()
+     db.mem.clear()
++    drop_fresh(std.mem.replace(mut db.fresh, Option<std.sync.Shared<Fresh>>.None))
+     if run_auto && db.opts.auto_compact {
+         db.run_auto_compact()
+     }
+--- a/front.blood
++++ b/front.blood
+@@ -0,0 +1,189 @@
++/// Lookups that don't need the database at all.
++///
++/// [[KvDb.look]] needs it for a moment: what was written last is in a table that changes, so it has to be searched with the lock of the
++/// database. With many tasks that read, most of their time goes into that lock. A [[Front]] is the state of the database at one moment, for as
++/// many tasks as like to read there, whatever is written meanwhile. It has the files as they were, and an index of its own for all that isn't
++/// in the files: a table of rows in many parts, each with a lock. A lookup takes the lock of one part and has it for a hash, a comparison and
++/// a copy.
++///
++/// The index has everything that the table in memory has, so the values are in memory twice. It is made when somebody asks for the first front,
++/// and then each write goes into both. If it is lost somewhere, the next front makes it anew from the table.
++namespace kv
++
++/// How many parts there are. Two of 16 tasks rarely need the same one.
++priv const FRESH_PARTS: u64 = 1024u64
++/// How many lists of rows a part has
++priv const FRESH_LISTS: u64 = 1024u64
++/// How often a lookup asks for a part before it goes to sleep
++priv const FRESH_TRIES: u64 = 400u64
++
++/// One version of a key. The key begins at `from`, and the value comes right behind it.
++@derive(Copy)
++priv struct FreshRow { hash: u64, seq: u64, from: u64, key_len: u32, len: u32, before: u32, kind: ValueKind }
++
++/// What was written since the last table went to the files, of the keys of one part. Nothing in it changes: new versions come to the end.
++priv struct FreshPart {
++    /// For each list the number of its last row, or 0. Each row has the number of the one before it.
++    priv lists: Vec<u32>,
++    priv rows: Vec<FreshRow>,
++    priv bytes: std.bytes.Bytes,
++}
++
++struct Fresh { priv parts: Vec<std.sync.Mutex<FreshPart>> }
++
++fn Fresh.new() -> Fresh {
++    let out: Fresh = Fresh { parts: Vec.new_linear<std.sync.Mutex<FreshPart>>() }
++    for _i: u64 in 0u64..FRESH_PARTS {
++        out.parts.push_linear(std.sync.Mutex.new(FreshPart { lists: Vec.new<u32>(), rows: Vec.new<FreshRow>(), bytes: std.bytes.Bytes.new() }))
++    }
++    out
++}
++
++priv fn close_fresh(move f: std.sync.Shared<Fresh>) {
++    std.sync.Shared.release_with(move f) { move it =>
++        let Fresh { parts } = move it
++        for p in move parts { let _ = std.sync.Mutex.into_inner(move p) }
++    }
++}
++
++/// Gives a share back, if there is one.
++fn drop_fresh(move f: Option<std.sync.Shared<Fresh>>) { if move f is .Some(it) { close_fresh(move it) } }
++
++/// The versions of a key have to come one after the other, the oldest first.
++fn Fresh.put(f: Fresh, key: [u8], seq: u64, kind: ValueKind, value: [u8]) {
++    let hash: u64 = key_hash(key)
++    std.sync.Mutex.with(f.parts[hash % FRESH_PARTS]) { mut p => p.put(key, hash, seq, kind, value) }
++}
++
++priv fn FreshPart.put(mut p: FreshPart, key: [u8], hash: u64, seq: u64, kind: ValueKind, value: [u8]) {
++    if p.lists.is_empty() { for _i: u64 in 0u64..FRESH_LISTS { p.lists.push(0u32) } }
++    let at: u64 = (hash >> 32u64) % FRESH_LISTS
++    p.rows.push(FreshRow { hash, seq, from: p.bytes.len(), key_len: key.len.to_u32(), len: value.len.to_u32(), before: p.lists[at], kind })
++    p.lists[at] = p.rows.len().to_u32()
++    p.bytes.push_bytes(key)
++    p.bytes.push_bytes(value)
++}
++
++/// The newest version that isn't newer than `seq`, as a kind of hit. Its value comes into `out`.
++fn Fresh.get(f: Fresh, key: [u8], hash: u64, seq: u64, mut out: std.bytes.Bytes) -> u64 {
++    let i: u64 = hash % FRESH_PARTS
++    for _i: u64 in 0u64..FRESH_TRIES {
++        if !f.parts[i].is_locked() { if std.sync.Mutex.try_with(f.parts[i], { mut p => p.get(key, hash, seq, mut out) }) is .Some(hit) { return hit } }
++        for j: u64 in 0u64..16u64 { let _ = std.u64.black_box(j) }
++    }
++    std.sync.Mutex.with(f.parts[i]) { mut p => p.get(key, hash, seq, mut out) }
++}
++
++priv fn FreshPart.get(p: FreshPart, key: [u8], hash: u64, seq: u64, mut out: std.bytes.Bytes) -> u64 {
++    if p.lists.is_empty() { return HIT_MISSING }
++    let at: u32 = p.lists[(hash >> 32u64) % FRESH_LISTS]
++    while at != 0u32 {
++        let r: FreshRow = p.rows[at.to_u64() - 1u64]
++        if r.hash == hash && r.seq <= seq {
++            let end: u64 = r.from + r.key_len.to_u64()
++            if std.bytes.eq(p.bytes.view_range(r.from, end), key) {
++                assign_bytes(mut out, p.bytes.view_range(end, end + r.len.to_u64()))
++                return value_kind_to_byte(r.kind).to_u64()
++            }
++        }
++        at = r.before
++    }
++    HIT_MISSING
++}
++
++/// All of a table in memory. That has the newest version of a key first.
++priv fn Fresh.fill(f: Fresh, t: MemTable) fails { Error } {
++    if t.is_empty() { return }
++    let it: MemIter = MemIter.new()
++    it.seek_first(t)?
++    let key: Vec<u8> = Vec.new<u8>()
++    let all: Vec<(u64, ValueKind, Vec<u8>)> = Vec.new<(u64, ValueKind, Vec<u8>)>()
++    while it.valid() {
++        if !std.bytes.eq(t.iter_key(it), key.view_of()) {
++            f.put_all(key.view_of(), mut all)
++            key = owned_vec(t.iter_key(it))
++        }
++        all.push((it.seq(), it.kind(), owned_vec(t.iter_val(it))))
++        it.next(t)?
++    }
++    f.put_all(key.view_of(), mut all)
++}
++
++priv fn Fresh.put_all(f: Fresh, key: [u8], mut all: Vec<(u64, ValueKind, Vec<u8>)>) {
++    loop { let (seq, kind, value) = all.pop() ?? break; f.put(key, seq, kind, value.view_of()) }
++}
++
++priv fn fresh_of(t: MemTable) -> Option<std.sync.Shared<Fresh>> fails { Error } {
++    let f: Fresh = Fresh.new()
++    let done: std.Result<(), Error> = try f.fill(t)
++    let shared: std.sync.Shared<Fresh> = std.sync.Shared.new(move f)
++    if done is .Err(error) { close_fresh(move shared); fail error }
++    Option.Some { value: move shared }
++}
++
++/// The database at one moment
++pub struct Front {
++    priv fresh: std.sync.Shared<Fresh>,
++    /// What a flush was writing then
++    priv aside: Option<std.sync.Shared<Fresh>>,
++    priv files: std.sync.Shared<Files>,
++    priv seq: u64,
++}
++
++/// The database as it is now. None if it has no set of files for lookups.
++pub fn KvDb.front(mut db: KvDb) -> Option<Front> fails { Error } {
++    if !db.has_files() { return Option<Front>.None }
++    if db.fresh is .None {
++        drop_fresh(std.mem.replace(mut db.fresh_aside, Option<std.sync.Shared<Fresh>>.None))
++        if db.aside is .Some(m) {
++            match move std.sync.Shared.with(m, { t => try fresh_of(t) }) { .Ok(f) => drop_fresh(std.mem.replace(mut db.fresh_aside, move f)), .Err(error) => fail error }
++        }
++        drop_fresh(std.mem.replace(mut db.fresh, fresh_of(db.mem)?))
++    }
++    let .Some(fresh) = db.fresh else { return Option<Front>.None }
++    let .Some(files) = db.files else { return Option<Front>.None }
++    let aside: Option<std.sync.Shared<Fresh>> = if db.fresh_aside is .Some(f) { Option.Some { value: std.sync.Shared.share(f) } } else { Option<std.sync.Shared<Fresh>>.None }
++    Option.Some { value: Front { fresh: std.sync.Shared.share(fresh), aside: move aside, files: std.sync.Shared.share(files), seq: db.manifest.next_seq - 1u64 } }
++}
++
++/// Notes a write that the table in memory has got.
++fn KvDb.note_fresh(db: KvDb, key: [u8], seq: u64, kind: ValueKind, value: [u8]) {
++    if db.fresh is .Some(f) { std.sync.Shared.with(f) { x => x.put(key, seq, kind, value) } }
++}
++
++/// Notes a whole batch, whose entries the table in memory has got.
++fn KvDb.note_batch(db: KvDb, body: [u8], count: u32, first: u64) fails { Error } {
++    let .Some(f) = db.fresh else { return }
++    let at: u64 = 0u64
++    for i: u64 in 0u64..count.to_u64() {
++        let kind: ValueKind = value_kind_from_byte(body[at])?
++        let key: u64 = at + WAL_OP_HDR_LEN
++        let value: u64 = key + std.bytes.load_u32_le(body, at + 1u64).to_u64()
++        at = value + std.bytes.load_u32_le(body, at + 5u64).to_u64()
++        std.sync.Shared.with(f) { x => x.put(body[key..value], first + i, kind, body[value..at]) }
++    }
++}
++
++/// The newest value of a key. It comes into `out`. False if there is none.
++pub fn Front.get(f: Front, key: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
++    let hash: u64 = key_hash(key)
++    let hit: u64 = std.sync.Shared.with(f.fresh) { x => x.get(key, hash, f.seq, mut out) }
++    if hit == HIT_MISSING && f.aside is .Some(m) { hit = std.sync.Shared.with(m) { x => x.get(key, hash, f.seq, mut out) } }
++    if hit == HIT_PUT { return true }
++    if hit == HIT_DELETED { out.clear(); return false }
++    let found: std.Result<bool, Error> = std.sync.Shared.with(f.files) { x =>
++        if hit == HIT_BLOB { let b: LookBuffers = LookBuffers.new(); try x.settle(hit, key, mut b, mut out) }
++        else { try x.get_once(key, f.seq, hash >> 48u64, mut out) }
++    }
++    match found {
++        .Ok(value) => value
++        .Err(error) => { out.clear(); fail error }
++    }
++}
++
++pub fn Front.close(move f: Front) needs { std.sys.Fs } {
++    let Front { fresh, aside, files, .. } = move f
++    close_fresh(move fresh)
++    drop_fresh(move aside)
++    close_files(move files)
++}
+--- a/look.blood
++++ b/look.blood
+@@ -483,7 +483,7 @@
+ }
+ 
+ /// Turns a hit into an answer: the value is in `out`, or there is none.
+-priv fn Files.settle(f: Files, kind: u64, key: [u8], mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
++fn Files.settle(f: Files, kind: u64, key: [u8], mut b: LookBuffers, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+     if kind == HIT_PUT { return true }
+     if kind == HIT_DELETED { out.clear(); return false }
+     let ptr: BlobPtr = BlobPtr.decode(out.view_of())?

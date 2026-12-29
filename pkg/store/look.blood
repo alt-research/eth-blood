@@ -89,70 +89,96 @@ pub fn Store.extent(s: Store) -> Extent {
     if s.is_whole { .Whole } else { .Parts { root: s.head.root } }
 }
 
-/// The state after the head of a store, of which this gets `states`, `ready_codes` and `extent`. The store mustn't change as long as
+/// Reads the state as it is now. No lookup needs the lock of the database, if there is a front.
+pub struct Reader { priv front: Option<kv.Front>, priv states: std.sync.Shared<std.sync.Mutex<Database>> }
+
+priv fn Reader.read(r: Reader, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Broken } {
+    let .Some(f) = r.front else { return read_any(r.states, key)? }
+    let out = std.bytes.Bytes.new()
+    let is_there = f.get(key, mut out) ?? fail Broken { what: .Disk }
+    if !is_there { return .None }
+    .Some(out.into_vec())
+}
+
+pub fn Store.reader(s: Store) -> std.sync.Shared<Reader> needs { std.sys.Fs } {
+    let states = s.states()
+    std.sync.Shared.new(Reader { front: front_of(states), states: move states })
+}
+
+priv fn close_reader(move r: std.sync.Shared<Reader>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move r) { move it =>
+        let Reader { front, states } = move it
+        if move front is .Some(f) { f.close() }
+        let_go_of(move states)
+    }
+}
+
+/// The state after the head of a store, of which this gets `reader`, `ready_codes` and `extent`. The store mustn't change as long as
 /// somebody reads here.
 ///
 /// If something is wrong with the database, this never says that there is nothing, but that it doesn't know. Then whoever runs the
 /// block asks the store itself, which says what is wrong.
 pub layer Now(
-    move states: std.sync.Shared<std.sync.Mutex<Database>>, move codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, extent: Extent,
+    move now: std.sync.Shared<Reader>, move codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, extent: Extent,
 ): state.Source needs { std.sys.Fs } {
-    defer let_go_of(move states)
+    defer close_reader(move now)
     defer drop_codes(move codes)
 
     fn look(want: evm.Want) -> state.Found {
-        try { find(states, codes, extent, want)? } catch { Broken { .. } | evm.NotRlp { } | mpt.BadNode { } => state.Found.Unknown }
+        std.sync.Shared.with(now) { r =>
+            try { find(r, codes, extent, want)? } catch { Broken { .. } | evm.NotRlp { } | mpt.BadNode { } => state.Found.Unknown }
+        }
     }
 
     fn give_back(move all: Vec<evm.Code>) { put_codes(codes, move all) }
 
     fn node(owner: Option<uint.U256>, what: mpt.Missing) -> Option<Vec<u8>> {
         if extent is .Nothing { return .None }
-        try { read_any(states, node_key(owner, what.place))? } catch { Broken { .. } => .None }
+        std.sync.Shared.with(now) { r => try { r.read(node_key(owner, what.place))? } catch { Broken { .. } => .None } }
     }
 }
 
 /// Whether a trie of this store surely doesn't have a key that isn't in the flat tables
 priv fn is_sure(
-    states: std.sync.Shared<std.sync.Mutex<Database>>, owner: Option<uint.U256>, root: uint.U256, key: uint.U256,
+    now: Reader, owner: Option<uint.U256>, root: uint.U256, key: uint.U256,
 ) -> bool needs { std.sys.Fs } fails { Broken, mpt.BadNode } {
     let is_there = is_in(root, key) { m =>
-        let bytes = read_any(states, node_key(owner, m.place))? ?? fail Broken { what: .Node }
+        let bytes = now.read(node_key(owner, m.place))? ?? fail Broken { what: .Node }
         if evm.keccak(bytes) != m.hash { fail Broken { what: .Node } }
         bytes
     }?
     !is_there
 }
 
-priv fn record_of(states: std.sync.Shared<std.sync.Mutex<Database>>, extent: Extent, key: uint.U256) -> Option<state.Record>
+priv fn record_of(now: Reader, extent: Extent, key: uint.U256) -> Option<state.Record>
     needs { std.sys.Fs } fails { Broken, evm.NotRlp, mpt.BadNode } {
-    if read_any(states, account_key(key))? is .Some(it) { return .Some(state.read_record(it)?) }
-    if extent is .Parts(root) && !is_sure(states, .None, root, key)? { fail Broken { what: .Account } }
+    if now.read(account_key(key))? is .Some(it) { return .Some(state.read_record(it)?) }
+    if extent is .Parts(root) && !is_sure(now, .None, root, key)? { fail Broken { what: .Account } }
     .None
 }
 
 priv fn find(
-    states: std.sync.Shared<std.sync.Mutex<Database>>, codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, extent: Extent, want: evm.Want,
+    now: Reader, codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, extent: Extent, want: evm.Want,
 ) -> state.Found needs { std.sys.Fs } fails { Broken, evm.NotRlp, mpt.BadNode } {
     if extent is .Nothing { return .Unknown }
     match want {
         .Account { address } => {
-            let record = record_of(states, extent, state.account_key(address))?
+            let record = record_of(now, extent, state.account_key(address))?
             .Account(if record is .Some(r) { .Some(r.for_evm()) } else { .None })
         }
         .Slot { address, key } => {
             let account = state.account_key(address)
             let slot = state.slot_key(key)
-            if read_any(states, slot_key(account, slot))? is .Some(it) { return .Slot(state.read_value(it)?) }
+            if now.read(slot_key(account, slot))? is .Some(it) { return .Slot(state.read_value(it)?) }
             if extent is .Parts(_) {
-                if record_of(states, extent, account)? is .Some(r) && !is_sure(states, .Some(account), r.root, slot)? { fail Broken { what: .Slot } }
+                if record_of(now, extent, account)? is .Some(r) && !is_sure(now, .Some(account), r.root, slot)? { fail Broken { what: .Slot } }
             }
             .Slot(uint.U256.ZERO)
         }
         .Code { hash, .. } => {
             if take_code(codes, hash) is .Some(code) { return .Code { is_modest: code.is_modest, code: move code } }
             if hash == state.NO_CODE { return .Unknown }
-            let code = ready_from(hash, read_any(states, code_key(hash))? ?? return .Unknown)?
+            let code = ready_from(hash, now.read(code_key(hash))? ?? return .Unknown)?
             .Code { is_modest: code.is_modest, code: move code }
         }
     }

@@ -107,6 +107,26 @@ priv fn bt_end_rows(move h: BtRows) -> bool needs { std.sys.Fs } fails { Error }
     is_right && (next is .Some(_) || at == want.rows.len())
 }
 
+/// A front, and what was there when it was taken
+priv linear struct BtFront { f: Front, want: ModelSnap }
+
+priv fn bt_take_front(mut db: KvDb, rows: [ModelRow]) -> BtFront fails { Error } {
+    let .Some(f) = db.front()? else { fail Error.Usage }
+    BtFront { f, want: m_snap(rows) }
+}
+
+/// Whether the front still sees what was there, whatever has happened to the database since
+priv fn bt_check_front(h: BtFront) -> bool needs { std.sys.Fs } fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i: u64 in 0u64..BT_KEYS {
+        let key: Vec<u8> = ct_key(i)
+        if !bt_same(h.f.get(key.view_of(), mut out)?, out.view_of(), bt_want(h.want.rows.view_of(), key.view_of())) { return false }
+    }
+    true
+}
+
+priv fn bt_leave_front(move h: BtFront) needs { std.sys.Fs } { let BtFront { f, .. } = move h; Front.close(move f) }
+
 /// Whether the snapshot still sees what was there when it was taken, in lookups and in a range
 priv fn bt_check_held(mut db: KvDb, h: BtHeld) -> bool needs { std.sys.Fs } fails { Error } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -185,6 +205,10 @@ priv fn bt_check(mut db: KvDb, rows: [ModelRow]) -> Option<str> needs { std.sys.
         let l: Look = db.look(key.view_of(), mut out)?
         if !bt_same(Look.finish(move l, key.view_of(), mut out)?, out.view_of(), v) { return .Some("look") }
     }
+    let h: BtFront = bt_take_front(mut db, rows)?
+    let sees: std.Result<bool, Error> = try bt_check_front(h)
+    bt_leave_front(move h)
+    match sees { .Ok(true) => (), .Ok(false) => return .Some("front"), .Err(error) => fail error }
     // Ranges, three rows at a time
     let from: Vec<u8> = Vec.new<u8>()
     let at: u64 = 0u64
@@ -245,13 +269,14 @@ priv fn bt_run(mut t: std.Tape, dir: str, cfg: Config, steps: u64, has_faults: b
     let looks: Vec<BtLook> = Vec.new_linear<BtLook>()
     let ranges: Vec<BtRows> = Vec.new_linear<BtRows>()
     let held: Vec<BtHeld> = Vec.new_linear<BtHeld>()
+    let fronts: Vec<BtFront> = Vec.new_linear<BtFront>()
     let is_turn_taken: bool = false
     let is_over: bool = false
     let is_async: bool = cfg.durability is .Async
     let fault: Option<Error> = Option<Error>.None
     for step: u64 in 0u64..steps {
         if is_over || out.trouble != "" || t.draw_limit_hit() { break }
-        let what: u64 = t.pick(26u64)
+        let what: u64 = t.pick(29u64)
         let had_cut: bool = bt_has_cut()
         let is_log_open: bool = db.wal.is_ahead()
         let was_aside: bool = db.aside is .Some(_)
@@ -333,6 +358,18 @@ priv fn bt_run(mut t: std.Tape, dir: str, cfg: Config, steps: u64, has_faults: b
                 }
             } else if what == 23u64 {
                 if held.len_linear() < 3u64 { held.push_linear(BtHeld { snap: db.snapshot(), want: m_snap(model.view_of()) }) }
+            } else if what == 26u64 {
+                if fronts.len_linear() < 3u64 { fronts.push_linear(bt_take_front(mut db, model.view_of())?) }
+            } else if what == 27u64 {
+                for i: u64 in 0u64..fronts.len_linear() { if !bt_check_front(fronts[i])? { out.trouble = "a front" } }
+                if t.pick(3u64) == 0u64 { if fronts.try_pop() is .Some(h) { bt_leave_front(move h) } }
+            } else if what == 28u64 {
+                // A flush all at once, as a write does it that finds the table full. The set of files is made anew then.
+                if flush is .Idle && merge is .Idle {
+                    let _ = db.flush()?
+                    db.remap_tables()?
+                    if !bt_has_cut() { out.sure = out.history.len() - 1u64 }
+                }
             } else if what > 23u64 {
                 for i: u64 in 0u64..held.len_linear() { if !bt_check_held(mut db, held[i])? { out.trouble = "a snapshot" } }
                 if what == 25u64 && t.pick(3u64) == 0u64 { bt_let_go(mut db, mut held) }
@@ -369,6 +406,10 @@ priv fn bt_run(mut t: std.Tape, dir: str, cfg: Config, steps: u64, has_faults: b
     }
     bt_let_go(mut db, mut held)
     for h in move held { let BtHeld { snap, .. } = move h; let _ = snapshot_unpin(move snap) }
+    for h in move fronts {
+        match (try bt_check_front(h)) { .Ok(true) => (), .Ok(false) => out.trouble = "the last fronts", .Err(_) => if !has_faults { out.trouble = "the last fronts failed" } }
+        bt_leave_front(move h)
+    }
     // Everything that was begun comes to its end, also after a fault.
     if !bt_has_cut() { out.is_log_open = db.wal.is_ahead() }
     for h in move looks { match (try bt_end_look(move h)) { .Ok(true) => (), .Ok(false) => out.trouble = "the last lookups", .Err(_) => if !has_faults { out.trouble = "the last lookups failed" } } }

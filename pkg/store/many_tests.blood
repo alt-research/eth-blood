@@ -25,7 +25,7 @@ priv struct Board {
     is_over: std.sync.Atomic<bool>
     /// The first thing that was wrong
     wrong: std.sync.Mutex<str>
-    /// Lookups, ranges, lookups in kept states, added files, cleared ranges
+    /// Lookups, ranges, lookups in kept states, added files, cleared ranges, lookups in fronts
     counts: Vec<std.sync.Atomic<u64>>
 }
 
@@ -34,7 +34,7 @@ priv fn Board.new() -> Board {
         begun: [], done: [], states: std.sync.Mutex.new([]), is_over: std.sync.Atomic.new(false), wrong: std.sync.Mutex.new(""), counts: [],
     }
     for _ in 0..OLD_ROWS + MAKERS * NEW_ROWS { b.begun.push(std.sync.Atomic.new(0)); b.done.push(std.sync.Atomic.new(0)) }
-    for _ in 0..5 { b.counts.push(std.sync.Atomic.new(0)) }
+    for _ in 0..6 { b.counts.push(std.sync.Atomic.new(0)) }
     b
 }
 
@@ -183,7 +183,30 @@ priv fn many_files(d: Disk, b: Board, maker: u64, first_seed: u64) needs { std.s
     }
 }
 
-/// Lookups, ranges and kept states, whatever comes
+/// Rows as they are at one moment, looked up again and again while everything goes on
+priv fn front_reads(d: Disk, b: Board, mut seed: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let rows = Vec.from_fn(50, { _: u64 => next(mut seed) % (OLD_ROWS + MAKERS * NEW_ROWS) })
+    let low = [b.done[row].load(.SeqCst) for row in rows]
+    let .Some(f) = front_of(d.inside) else { b.is_wrong("there is no front"); return }
+    defer f.close()
+    let high = [b.begun[row].load(.SeqCst) for row in rows]
+    let first: Vec<Vec<u8>> = []
+    let out = std.bytes.Bytes.new()
+    for round in 0..8 {
+        for i in 0..rows.len() {
+            let value = if f.get(row_key(rows[i]), mut out)? { std.slice.to_vec(out.view_of()) } else { [] }
+            if round > 0 {
+                if !std.slice.eq(value, first[i]) { b.is_wrong("row ${rows[i]} in a front is another one later") }
+                continue
+            }
+            b.look_at("a front", rows[i], value, low[i], high[i])
+            first.push(value)
+        }
+    }
+    b.count(5, 8 * rows.len())
+}
+
+/// Lookups, ranges, kept states and fronts, whatever comes
 priv fn many_reads(d: Disk, b: Board, first_seed: u64) needs { std.sys.Fs } fails { kv.Error } {
     let seed = first_seed
     let all = OLD_ROWS + MAKERS * NEW_ROWS
@@ -195,6 +218,7 @@ priv fn many_reads(d: Disk, b: Board, first_seed: u64) needs { std.sys.Fs } fail
             b.look_at("a lookup", row, got, low, b.begun[row].load(.SeqCst))
         }
         b.count(0, 50)
+        front_reads(d, b, mut seed)?
 
         let first = next(mut seed) % all
         let end = std.num.min(first + 1 + next(mut seed) % 400, if first < OLD_ROWS { OLD_ROWS } else { all })

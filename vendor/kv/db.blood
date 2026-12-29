@@ -96,6 +96,9 @@ pub linear struct KvDb {
     priv aside: Option<std.sync.Shared<MemTable>>,
     /// The last entry of `aside`
     priv aside_seq: u64,
+    /// The same as `mem` and `aside` once more, for lookups without the database (see `front.blood`). None as long as nobody has asked.
+    priv fresh: Option<std.sync.Shared<Fresh>>,
+    priv fresh_aside: Option<std.sync.Shared<Fresh>>,
     /// The last entry that was surely on the disk when somebody last knew
     priv sure_seq: u64,
     /// Whether a flush, a merge or a change of the list of files is under way beside the database (see `beside.blood`)
@@ -400,7 +403,7 @@ priv fn KvDb.open_locked(
                 auto_compact_faults: 0u64,
                 last_auto_compact_fault: Option<Error>.None,
                 current_ambiguous: false,
-                aside, aside_seq, sure_seq, is_flushing: false, is_merging: false, merging_to: .None, is_staged: false,
+                aside, aside_seq, sure_seq, fresh: .None, fresh_aside: .None, is_flushing: false, is_merging: false, merging_to: .None, is_staged: false,
                 files: Option<std.sync.Shared<Files>>.None, files_version: 0u32, turn: 0u64, has_unread: opts.verify_on_open is VerifyMode.AtUse,
             }
             db.reindex_tables()
@@ -691,7 +694,9 @@ pub fn KvDb.close_as_is(move db: KvDb) needs { std.sys.Fs } { let _ = (try close
 
 priv fn close_parts(move db: KvDb) needs { std.sys.Fs } fails { Error } {
     match db {
-        KvDb { wal, tables, blobs, lock_fd, snap_life, aside, files, .. } => {
+        KvDb { wal, tables, blobs, lock_fd, snap_life, aside, files, fresh, fresh_aside, .. } => {
+            drop_fresh(move fresh)
+            drop_fresh(move fresh_aside)
             if move aside is .Some(m) { std.sync.Shared.release(move m) }
             if move files is .Some(f) { close_files(move f) }
             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(snap_life, |word: std.sync.Atomic<u64>| {
@@ -966,6 +971,7 @@ pub fn KvDb.write_batch_with(mut db: KvDb, batch: WriteBatch, dur: Durability) n
         db.flush_if_full()?
         wal_append_body_unchecked(mut db.wal, batch.view_of(), count, base_seq, dur)?
         mem_apply_wal_body(mut db.mem, batch.view_of(), count, base_seq, 0u64)?
+        db.note_batch(batch.view_of(), count, base_seq)?
     }
     db.manifest.next_seq = base_seq + count.to_u64()
     db.note_synced()
@@ -1012,6 +1018,7 @@ priv fn KvDb.write_one(mut db: KvDb, kind: ValueKind, key: [u8], val: [u8]) need
     db.flush_if_full()?
     wal_append_one(mut db.wal, kind, key, val, seq, db.opts.durability)?
     db.mem.put(key, seq, kind, val)
+    db.note_fresh(key, seq, kind, val)
     db.manifest.next_seq = seq + 1u64
     db.note_synced()
 }
@@ -1135,6 +1142,7 @@ priv fn KvDb.flush_inner(mut db: KvDb, prefer_level: u8, run_auto: bool, allow_p
     db.sure_seq = db.manifest.flushed_seq
     db.refresh_level_index()
     db.mem.clear()
+    drop_fresh(std.mem.replace(mut db.fresh, Option<std.sync.Shared<Fresh>>.None))
     if run_auto && db.opts.auto_compact {
         db.run_auto_compact()
     }
