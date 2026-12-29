@@ -77,3 +77,82 @@ test "two questions with the same hash don't get each other's answer" {
     let Known { shelves, .. } = move known
     for it in move shelves { let _ = std.sync.Mutex.into_inner(move it) }
 }
+
+/// Contracts whose answer names all that it may depend on: the contract, as much of the input as it reads, and the time that `told` has
+/// first. The second number there says how often one was asked.
+priv layer Naming(told: std.sync.Shared<(std.sync.Atomic<u64>, std.sync.Atomic<u64>)>): evm.Curves {
+    fn run(number: u64, input: [u8]) -> evm.Answer {
+        let time = std.sync.Shared.with(told) { it =>
+            let _ = it.1.fetch_add(1, .Relaxed)
+            it.0.load(.Relaxed)
+        }
+        .Output { bytes: std.slice.to_vec(name_of(number, input, time).to_be_bytes()) }
+    }
+    fn is_stopped() -> bool { false }
+}
+
+priv fn name_of(number: u64, input: [u8], time: u64) -> uint.U256 {
+    let most = match number { 1 => 128u64, 7 => 96, _ => input.len }
+    let out = std.slice.to_vec(input[..std.num.min(input.len, most)])
+    for x in [number, std.num.min(input.len, most), time] { out.append_copy(std.slice.to_vec(word(x).to_be_bytes())) }
+    evm.keccak(out)
+}
+
+priv fn push(x: u64) -> Vec<u8> { [0x61, (x >> 8).to_u8(), (x & 0xff).to_u8()] }
+
+/// A call to a contract with so many bytes, all of them 0 but the one at `at`, and what it gives goes into a slot
+priv fn asks(number: u64, size: u64, at: u64, value: u8, slot: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_copy([0x60, value]); out.append_copy(push(at)); out.push(0x53)
+    for x in [32u64, 4096, size, 0, number] { out.append_copy(push(x)) }
+    out.append_copy([0x62, 0x07, 0xff, 0xff, 0xfa, 0x50])
+    out.append_copy(push(4096)); out.push(0x51); out.append_copy(push(slot)); out.push(0x55)
+    out.append_copy([0x5f]); out.append_copy(push(at)); out.push(0x53)
+    out
+}
+
+test "in a block, calls that differ in the last byte, the length, the contract or the fork each get their own answer" {
+    // The contract, the length, the byte that isn't 0, and its value
+    let cases: Vec<(u64, u64, u64, u8)> = [
+        (10, 192, 191, 1), (10, 192, 191, 2), (10, 192, 0, 1), (10, 191, 0, 1), (17, 128, 127, 1), (17, 128, 127, 2), (16, 64, 63, 1), (16, 64, 63, 2),
+        (12, 320, 319, 1), (12, 320, 319, 2), (12, 160, 159, 1), (14, 320, 319, 1), (15, 384, 383, 1), (15, 384, 383, 2), (15, 768, 383, 1),
+        (1, 128, 127, 1), (1, 128, 127, 2), (1, 127, 126, 1), (1, 128, 126, 1), (1, 129, 126, 1), (7, 96, 95, 1), (7, 96, 95, 2), (7, 95, 94, 1), (7, 96, 94, 1),
+        (0x100, 160, 159, 1), (0x100, 160, 159, 2), (0x100, 159, 158, 1), (0x100, 160, 158, 1),
+    ]
+    let code: Vec<u8> = []
+    // Each one twice, and the second time only when all have been asked once
+    for turn in 0u64..2 { for i in 0..cases.len() { let (n, size, at, value) = cases[i]; code.append_copy(asks(n, size, at, value, 1 + i + 100 * turn)) } }
+    let asker: u64 = 0xbb03
+    for helpers in [0u64, 4] {
+        let told = std.sync.Shared.new((std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)))
+        defer std.sync.Shared.release_with(move told) { move _t => }
+        provide { std.sys.MemFs, std.tasks.PoolTasks, Naming(told) } {
+            let s = store.Store.open("/known-$helpers", kv.Config { })?
+            defer s.close_quiet()
+            let (c, parent) = start_with(mut s, first_header(WIDE, 0, 0), [(asker, code.clone())])?
+            c.helpers = helpers
+            c.needs_worth = false
+            // The last block of Osaka and the first two of Amsterdam. Each time the contracts answer differently.
+            for (nonce, time) in [(0u64, STEP - 1), (2, STEP), (4, STEP + 12)] {
+                std.sync.Shared.with(told) { it => it.0.store(time, .Relaxed) }
+                // Nothing is kept while a block is built, so its root shows whether an answer was a wrong one.
+                let built = c.build_by(mut s, parent, wish(time, [], WIDE), [gift(nonce, asker, 14_000_000, 0), gift(nonce + 1, asker, 14_000_000, 0)], signer)?
+                assert built.left_out.is_empty() && built.outcome.receipts.len() == 2
+                let before = std.sync.Shared.with(told) { it => it.1.load(.Relaxed) }
+                assert verdict(mut c, mut s, built.block) == "valid"
+                let asked = std.sync.Shared.with(told) { it => it.1.load(.Relaxed) } - before
+                // Two are asked all four times, since their length is wrong. The longer one for contract 1 is the same as the one before.
+                if helpers == 0 { assert asked == 25 + 4 * 2 } else { assert asked >= 25 + 4 * 2 }
+                for turn in 0u64..2 {
+                    for i in 0..cases.len() {
+                        let (n, size, at, value) = cases[i]
+                        let input = Vec.zeroed_u8(size)
+                        input[at] = value
+                        assert s.slot(word(asker), word(1 + i + 100 * turn))? == name_of(n, input, time)
+                    }
+                }
+                parent = built.header.hash
+            }
+        }
+    }
+}
