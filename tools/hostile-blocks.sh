@@ -13,7 +13,7 @@
 # trapadd, trapmod, trapgrow (memory) and trapread (slots). Those without a jump fill a code of 24,576 bytes, or of SIZE.
 # With new in place of trap, as in newexp, each transaction creates a contract, and the steps are in the code that does it,
 # with 49,152 bytes or SIZE. The others are slot, balance, path, free, ether, sender, writes, slots, reads, last, accounts,
-# codes, count, makes and memory. The patch says what each does. The blocks in apps/reads/blocks are the traps with COUNT=30.
+# codes, window, count, makes and memory. The patch says what each does. The blocks in apps/reads/blocks are the traps with COUNT=30.
 #
 # Others are slow in themselves if the EVM does something before it is paid for. They have one transaction, or COUNT. callNN calls
 # the account whose address ends in NN again and again, with 2 MB of memory (or SIZE) that were paid for once: call99 one without
@@ -40,7 +40,7 @@ if [ $# = 0 ]; then
     for step in '' fine line exp code move log add mod grow read; do set -- "$@" "trap$step" 16000000; done
     for step in line exp code move log add mod grow read; do set -- "$@" "new$step" 16000000; done
     for kind in call99 return call01 call02 call03 call04 call05 call06 call08 call09 call0a poor01 poor02 poor03 poor04 poor05 poor06 poor08 poor09 poor0a; do set -- "$@" "$kind" 16000000; done
-    set -- "$@" slot 50000 count 50000 writes 1000000 slots 1000000 slots 15000000 codes 1700000 path 1000000 \
+    set -- "$@" slot 50000 count 50000 writes 1000000 slots 1000000 slots 15000000 codes 1700000 window 280000 path 1000000 \
         balance 30000 sender 30000 last 1000000 reads 1000000 accounts 1000000 makes 1000000 memory 1000000 free 100000 \
         ether 21000
 fi
