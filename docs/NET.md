@@ -1,6 +1,6 @@
 # Other nodes
 
-How eth-blood finds other nodes and what it exchanges with them: devp2p with RLPx, discovery v4 and v5, `eth/69` to `eth/72` and `snap/1`.
+How eth-blood finds other nodes and what it exchanges with them: devp2p with RLPx, discovery v4 and v5, `eth/69` to `eth/72`, `snap/1` and `snap/2`.
 
 `apps/ethblood` uses it: [in the client](#in-the-client) says how, and with which options. `apps/peer` is a node with its chain in memory, to try all of it against other clients.
 
@@ -45,6 +45,7 @@ provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, secp256k1.Native, curv
 - **RLPx** with the handshake of EIP-8, and with version 5 of the basic protocol, so with Snappy. An older handshake without EIP-8 is refused.
 - **`eth/69` to `eth/72`**, the highest that both know. Status, headers, bodies, receipts (from 70 on also in parts), announced and asked transactions with their blobs, and the range of blocks. From 69 on, blocks aren't announced any more. `eth/71` has the lists of accesses of Amsterdam's blocks (EIP-7928, EIP-8159), both ways, and an empty string for one that isn't here. With `eth/72`, [blobs go around in cells](#blobs-in-cells-eth72).
 - **`snap/1`**, all four questions, both ways. Each answer is checked against the root of the state with its proofs.
+- **`snap/2`** (EIP-8189), which has the lists of accesses of blocks in the place of the nodes of tries. Each list is checked against the hash in its block's header. Two nodes speak only the newest version that both have. So a client that still needs a state offers only the first version, since it heals the state node by node.
 - **Discovery v4** with node records (EIP-778, EIP-868). The records have the fork identifier (EIP-2124), so that nobody calls a node of another chain.
 - **Discovery v5.1**, at the same port and with the same record.
 

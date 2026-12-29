@@ -176,7 +176,7 @@ test "a header says which list of accesses belongs to its block" {
 
 /// What an answer with these lists says, one by one
 priv fn read_lists(q: Question, items: Vec<Vec<u8>>) -> Vec<Option<Vec<u8>>> fails { wire.Bad } {
-    let reply = read_reply(q, 71, wire.Answer { id: 1, is_cut: false, items: items.clone() }.encode(false))?
+    let reply = read_reply(q, if q is .Lists { .. } { 2 } else { 71 }, wire.Answer { id: 1, is_cut: false, items: items.clone() }.encode(false))?
     if move reply is .OldAccesses(all) { all } else { fail wire.Bad { why: "another kind of answer" } }
 }
 
@@ -191,12 +191,16 @@ test "old lists of accesses belong to their blocks, or are said to be missing" {
     }
     let q = Question.OldAccesses(blocks.clone())
     let none: Vec<u8> = [0x80]
+    // `snap/2` has the same answers.
+    let some = some_of(lists, [0, 1])
+    some.push(none.clone())
+    assert read_lists(.Lists { blocks: blocks.clone(), size: 9 }, some)? == read_lists(q, some)?
     let all = read_lists(q, some_of(lists, [0, 1, 2, 3]))?
     assert all.len() == 4
     for i in 0..4 { assert all[i] == .Some(lists[i].clone()) }
     // An empty string is one that isn't there, and an empty list is one that is.
-    let some = read_lists(q, [none.clone(), lists[1].clone(), none.clone(), lists[3].clone(), none.clone()])?
-    assert some == [.None, .Some(lists[1].clone()), .None, .Some(lists[3].clone()), .None]
+    let mixed = read_lists(q, [none.clone(), lists[1].clone(), none.clone(), lists[3].clone(), none.clone()])?
+    assert mixed == [.None, .Some(lists[1].clone()), .None, .Some(lists[3].clone()), .None]
     assert read_lists(q, [none.clone(), none.clone()])? == [.None, .None] && read_lists(q, [])?.is_empty()
     // Whoever leaves something out without a word lacks it, too.
     assert read_lists(q, some_of(lists, [2]))? == [.None, .None, .Some(lists[2].clone())]
@@ -224,9 +228,61 @@ test "lists of accesses are served to those who can ask for them" {
         let lane = wire.Lane { protocol: .Eth, version: 71, at: 16, count: 20 }
         assert is_question(lane, wire.GET_ACCESS_LISTS)
         assert !is_question(wire.Lane { protocol: .Eth, version: 70, at: 16, count: 18 }, wire.GET_ACCESS_LISTS)
-        let message = serve(lane, wire.GET_ACCESS_LISTS, wire.GetByHash { id: 5, first: 0, hashes: move hashes }.encode(false))?
+        let message = serve(lane, wire.GET_ACCESS_LISTS, wire.GetByHash { id: 5, first: 0, hashes: hashes.clone() }.encode(false))?
         assert message.id == wire.ACCESS_LISTS
         let answer = wire.Answer.decode(message.body, false, 4)?
         assert answer.id == 5 && answer.items == [some_accesses(1), [0x80], [0x80], [0xc0]]
+
+        // `snap/2` says how long the answer may get. At least one is always there, and none is left out before the end.
+        let lane = wire.Lane { protocol: .Snap, version: 2, at: 0, count: 10 }
+        let first = some_accesses(1).len()
+        for (size, count) in [(0u64, 1u64), (1, 1), (first, 1), (first + 1, 2), (first + 2, 3), (first + 3, 4), (std.u64.MAX, 4)] {
+            let message = serve(lane, wire.GET_LISTS, wire.GetCodes { id: 6, hashes: hashes.clone(), size }.encode())?
+            let answer = wire.Answer.decode(message.body, false, 4)?
+            assert message.id == wire.LISTS && answer.id == 6 && answer.items == some_of([some_accesses(1), [0x80], [0x80], [0xc0]], [0, 1, 2, 3])[..count]
+        }
+    }
+}
+
+test "nodes of tries belong to the first version of snap, and lists of accesses to the second one" {
+    provide { testcurve.Slow, std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let state = std.sync.Shared.new_mutex<Memory>(some_chain(50, 2, 1)?)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chain.Memory(state.share()) } {
+            // What this node speaks at most, what the other one speaks, and what both agree on
+            for (own, theirs, agreed) in [(2u64, [1u64, 2], 2u64), (2, [1, 1], 1), (1, [1, 2], 1), (2, [2, 2], 2), (1, [2, 2], 0)] {
+                let count: u64 = if agreed == 2 { 10 } else { 8 }
+                for id in 0..count {
+                    let n = some_node(1, 1000)?
+                    n.settings.most_snap = own
+                    let p = call_node(mut n, 1, 2, 1000)?
+                    let hello = p.hello([71])
+                    let _ = hello.capabilities.try_pop()
+                    for v in theirs { hello.capabilities.push(wire.Capability { name: std.slice.to_vec(std.bytes.of_str("snap")), version: v }) }
+                    p.start_after(mut n, hello, 71)?
+                    assert n.version_of(1, .Snap) == agreed && n.version_of(1, .Eth) == 71 && n.version_of(2, .Snap) == 0
+                    let nodes = Question.Nodes { root: [1; 32], paths: [[[0]]], hashes: [[2; 32]], size: 9 }
+                    assert n.ask(1, move nodes).is_some() == (agreed == 1)
+                    assert n.ask(1, Question.Lists { blocks: [], size: 9 }).is_some() == (agreed == 2)
+                    if agreed == 0 { break }
+                    // Anything with this number that isn't a message at all
+                    let lane = n.peers[0].lane(.Snap) ?? fail std.NotFound {}
+                    let is_there = wire.has_snap(agreed, id)
+                    assert is_there == (id < 6 || (id < 8) == (agreed == 1))
+                    p.got.clear()
+                    let body: Vec<u8> = [0xc0]
+                    if id == wire.GET_LISTS { body = wire.GetCodes { id: 3, hashes: [[7; 32]], size: 9 }.encode() }
+                    p.link.send(lane.at + id, body)?
+                    p.swap(mut n)?
+                    let why = "still there"
+                    for it in heard(mut n) { if it is .Gone { note, is_theirs: false, .. } { why = note.clone() } }
+                    assert (why == "a message that this version doesn't have") == !is_there && (why == "still there") == (id == wire.GET_LISTS)
+                    if id != wire.GET_LISTS { continue }
+                    let answers: Vec<Vec<u8>> = []
+                    for (number, body) in p.got { if number == lane.at + wire.LISTS { answers.push(body.clone()) } }
+                    assert answers == [wire.Answer { id: 3, is_cut: false, items: [[0x80]] }.encode(false)]
+                }
+            }
+        }
     }
 }
