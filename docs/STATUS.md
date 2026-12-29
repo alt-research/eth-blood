@@ -210,7 +210,7 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 | go-ethereum's own tests of devp2p, on a chain that begins with Osaka (`tools/devp2p.sh`) | With both kinds of discovery at one port, v4: 15 passed, v5: 10 passed. `eth`: 25 passed, 1 failed, which passes alone and [has a reason](NET.md#go-ethereums-own-tests). `snap/1`: 3 passed, 2 not possible because they have values of another chain in them; Geth 1.17.12 and eth-rattle 0.3.0 give the same answers there. `snap/2`: 3 passed. The last three also on a chain that begins with Amsterdam |
 | Lists of accesses (`eth/71`, EIP-8159) | Asks for them with old blocks, and gives them. After four of the runs above, the Engine API gave 14,631 lists, and all were Geth's |
 | Beside Geth 1.17 behind Lighthouse 9 on a private network (`tools/network.py`) | Comes back to the head from an empty folder in about 30 seconds, 101 blocks, with Geth as its only peer. 137 blocks compared afterwards: no difference |
-| Tests of the packages `keys`, `wire`, `net`, `curve`, `peers`, `past`, `snap` and `seek` | 233 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
+| Tests of the packages `keys`, `wire`, `net`, `curve`, `peers`, `past`, `snap` and `seek` | 234 passed, 0 failed, 0 skipped. With vectors of EIP-8, EIP-2481, EIP-778, FIPS 197, NIST and go-ethereum |
 | Hostile nodes | Tests for bad starts, floods, silence, false answers and random changes. All limits are in one file |
 | Secrets | libsecp256k1 does the work with the key. AES has no branches or places that depend on secrets in its source, nor [in the machine code of one build](NET.md#the-machine-code-of-aes). Nobody has measured times |
 
