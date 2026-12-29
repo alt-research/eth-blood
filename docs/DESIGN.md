@@ -57,7 +57,7 @@ evm-blood is a private repository, and the machines that build this one have no 
 - `evm-faults.patch`: why a message has failed, in Geth's words.
 - `evm-trace.patch`: somebody can watch a message, opcode by opcode.
 - `evm-messages.patch`: `Machine.run_on`, the part of `Machine.transact` after its checks, so that a call that nobody has signed runs by the same code, with prices and a gas limit of its own. And what a trace shows of creations and of the two kinds of gas in Amsterdam.
-- `evm-codes.patch`: a code is read 64 bytes at once when it is loaded, to find where jumps may go. Vectors say where a PUSH or a JUMPDEST could be, and then it goes from one PUSH to the next. Before, it went byte by byte. A new code of 131,072 bytes takes 0.01 to 0.3 ms now, by what is in it, and took 0.02 to 0.6 ms. The same look finds out whether the code depends on the balance of its account.
+- `evm-codes.patch`: a code is read 64 bytes at once when it is loaded, to find where jumps may go. Vectors say where a PUSH or a JUMPDEST could be, and then it goes from one PUSH to the next. Before, it went byte by byte. A new code of 131,072 bytes takes 0.01 to 0.3 ms now, by what is in it, and took 0.02 to 0.6 ms. The same look finds out whether the code depends on the balance of its account. And the first code of a contract goes when its creation ends. A block of 60 million gas can start almost 3,000 creations with 131,072 bytes each, and all of these codes stayed until the block had ended.
 
 A stopped run ends with the error `Halted`, and nobody can take it for a result. When it asks whether it has to, stands under "What a hostile block can do".
 

@@ -7,7 +7,7 @@
 #   vendor/evm-faults.patch  says why a message has failed, as Geth names it
 #   vendor/evm-trace.patch   lets somebody watch a message
 #   vendor/evm-messages.patch  runs a message that nobody has signed as a transaction, and names what a trace shows in Amsterdam
-#   vendor/evm-codes.patch   reads a code 64 bytes at once, and takes the hash of one that a database gives
+#   vendor/evm-codes.patch   reads a code 64 bytes at once, and lets the first code of a contract go when its creation ends
 #
 # evm-blood is a private repository, so this needs a clone of it.
 #
