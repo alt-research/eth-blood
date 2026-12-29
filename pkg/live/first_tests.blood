@@ -1,0 +1,40 @@
+/// Tests of the network's first block, which has no transactions, so nobody has to fetch it or keep more of it than its header
+namespace live
+
+/// Whether all of the first block is here, and what is missing of it otherwise
+priv fn missing_of_first(states: std.sync.Shared<std.sync.Mutex<store.Database>>, head: uint.U256, first: [u8]) -> str needs { std.sys.Fs } fails { rpc.Unavailable, evm.NotRlp } {
+    let hash = evm.keccak(first)
+    if number_before(states, head, 0)? != .Some(hash) { return "its hash" }
+    let .Some(block) = block_at(states, hash)? else { return "the block" }
+    if rpc.header_bytes(block)? != first { return "its header" }
+    let .Some(receipts) = receipts_at(states, hash)? else { return "its receipts" }
+    if receipts.is_empty() { "" } else { "a receipt too many" }
+}
+
+test "the first block of a network is here as a whole after a sync, also once its file has gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, BlobCheck = NoBlobs } {
+        let (network, first) = read_any_genesis(std.bytes.of_str(stop_genesis()), [7; 32])?
+        let options = Options { network: move network, secret: [7; 32], extra: [], test_history: .Some(TestHistory { blocks: 32, slack: 0, in_file: 16 }) }
+        let own = first.header.clone()
+        let (node, front, states) = Node.open("/first", move options, first)?.share()
+        let head = uint.U256.ZERO
+        let said = try {
+            begin_fill(node)?.close()?
+            let h = rpc.read_header(own)?
+            h.number = 1000
+            let bytes = h.encode()
+            head = evm.keccak(bytes)
+            let none: Vec<Vec<u8>> = []
+            let root = h.state_root
+            end_fill(node, rpc.Place { hash: head, number: 1000 }, root, [bytes.clone()], rpc.as_block(bytes, [], .Some(move none)))?
+            let before = missing_of_first(states, head, own)?
+            age_now(node)?
+            while store.rest_old(states, { _hash, _block => .Ok(store.Notes.new()) })? { }
+            "$before, ${missing_of_first(states, head, own)?}"
+        } catch { rpc.Unavailable { why } => why, evm.NotRlp { } => "not RLP", store.Broken { .. } => "the store is broken", _ => "another fault" }
+        std.sync.Shared.release_mutex_with(move node) { move n => n.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        std.r#test.assert_eq_str("missing", said, ", ")
+    }
+}
