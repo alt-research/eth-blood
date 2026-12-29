@@ -1,0 +1,144 @@
+--- a/apart.blood
++++ b/apart.blood
+@@ -30,6 +30,10 @@
+     priv slots: Vec<KeptSlot>
+     /// New codes
+     priv codes: Vec<Code>
++    /// Since Amsterdam, what the transaction notes for the block's access list, and for each account there its place in `accounts`, or NOT_HERE
++    /// if it was only marked
++    priv notes: access_list.Notes
++    priv noted: Vec<u64>
+     pub receipt: Receipt
+     pub logs: Vec<Log>
+ }
+@@ -60,11 +64,16 @@
+ priv struct KeptSlot { key: uint.U256, first: uint.U256, value: uint.U256, account: u64, is_guess: bool }
+ 
+ /// Takes out of a world what others need.
+-priv fn left_of(w: World, codes: Vec<Code>, move receipt: Receipt, move logs: Vec<Log>) -> Left {
++priv fn left_of(mut w: World, codes: Vec<Code>, move receipt: Receipt, move logs: Vec<Log>) -> Left {
+     let many = w.accounts.len()
+     let out = Left {
+         accounts: Vec.with_capacity(many), firsts: Vec.with_capacity(many), guesses: Vec.with_capacity(many), slots: Vec.with_capacity(w.slots.len()),
+-        codes: [], receipt: move receipt, logs: move logs,
++        codes: [], notes: access_list.Notes.new(), noted: [], receipt: move receipt, logs: move logs,
++    }
++    if w.takes_notes {
++        // `World.take` says which part of the block it was.
++        w.note(codes, 0)
++        out.notes = w.take_notes()
+     }
+     // Where each account is in `accounts`
+     let places: Vec<u64> = Vec.with_capacity(many)
+@@ -87,6 +96,7 @@
+         out.firsts.push(w.firsts[i])
+         out.guesses.push(start.guess)
+     }
++    for it in out.notes.accounts { out.noted.push(if w.account_at.get_cloned(Address { word: it.address }) is .Some(i) { places[i] } else { NOT_HERE }) }
+     for i in 0..w.slots.len() {
+         let it: view Slot = w.slots[i]
+         if it.is_here { out.slots.push(KeptSlot { key: it.key, first: it.first, value: it.value, account: places[it.account], is_guess: it.is_guess }) }
+@@ -155,6 +165,7 @@
+     let most = std.num.min(tx.gas, GAS_LIMIT)
+     w.is_apart = true
+     w.let_stop()
++    if env.fork != .Osaka { w.start_notes() }
+     let done = try {
+         let sender = w.get(mut codes, tx.sender, read)?
+         if w.accounts[sender].nonce != tx.nonce {
+@@ -173,7 +184,7 @@
+     m.gas_apart = receipt.gas_used
+     w.remember(NOT_HERE)
+     let logs = w.take_logs()
+-    .Some(left_of(w, codes, move receipt, move logs))
++    .Some(left_of(mut w, codes, move receipt, move logs))
+ }
+ 
+ /// Takes the codes that came from the state out of the last world, whether its transaction came to an end or not (`World.give_back`).
+@@ -408,9 +419,11 @@
+ 
+ pub fn Places.new() -> Places { Places { accounts: [], slots: [] } }
+ 
+-/// Takes what a transaction has left. `World.agrees` has just been true with the same `found`, and no transaction may be under way.
++/// Takes what a transaction has left. `World.agrees` has just been true with the same `found`, and no transaction may be under way. `part` is
++/// the transaction's number in the access list.
+ @overflow(wrap)
+-pub fn World.take(mut w: World, mut codes: Vec<Code>, mut left: Left, mut found: Places) {
++pub fn World.take(mut w: World, mut codes: Vec<Code>, mut left: Left, mut found: Places, part: u32) {
++    if w.takes_notes { w.take_notes_of(mut left, found, part) }
+     for i in 0..left.accounts.len() {
+         let it: view KeptAccount = left.accounts[i]
+         if found.accounts[i] == NOT_HERE {
+@@ -437,3 +450,20 @@
+     }
+     w.next_transaction()
+ }
++
++/// Takes the notes of a transaction that ran by itself. Nonces, codes and slots were the same there. What was in an account may have been
++/// more or less, which nobody has looked at then, and what the transaction has added to it or taken away is the same.
++@overflow(wrap)
++priv fn World.take_notes_of(mut w: World, mut left: Left, found: Places, part: u32) {
++    for i in 0..left.notes.accounts.len() {
++        left.notes.accounts[i].at = part
++        let own = left.noted[i]
++        if own == NOT_HERE || found.accounts[own] == NOT_HERE { continue }
++        let more = w.accounts[found.accounts[own]].balance.wrapping_sub(left.accounts[own].old_balance)
++        let it = left.notes.accounts[i]
++        left.notes.accounts[i].before.balance = it.before.balance.wrapping_add(more)
++        left.notes.accounts[i].after.balance = it.after.balance.wrapping_add(more)
++    }
++    for i in 0..left.notes.slots.len() { left.notes.slots[i].at = part }
++    w.notes.append(std.mem.replace(mut left.notes, access_list.Notes.new()))
++}
+--- a/gas.blood
++++ b/gas.blood
+@@ -43,7 +43,7 @@
+ // delegation for 23
+ 
+ const STATE_BYTE: u64 = 1530
+-const NEW_ACCOUNT_STATE: u64 = 183_600
++pub const NEW_ACCOUNT_STATE: u64 = 183_600
+ const NEW_SLOT_STATE: u64 = 97_920
+ const DELEGATION_STATE: u64 = 35_190
+ 
+--- a/tx.blood
++++ b/tx.blood
+@@ -151,6 +151,13 @@
+ }
+ 
+ priv fn blob_gas(tx: Transaction) -> u64 { if tx.blobs is .Some(blobs) { BLOB_GAS * blobs.hashes.len() } else { 0 } }
++
++/// Whether a block that already has other transactions has enough gas and blobs left for this one
++pub fn Used.has_room(used: Used, env: Env, tx: Transaction) -> bool {
++    // In Osaka, no gas is for new state, and `tx.gas` is below the limit.
++    let most_gas = if tx.gas < GAS_LIMIT { tx.gas } else { GAS_LIMIT }
++    used.gas + most_gas <= env.gas_limit && used.state_gas + tx.gas <= env.gas_limit && used.blob_gas + blob_gas(tx) <= BLOB_GAS * env.blob_limit
++}
+ 
+ /// Whether a transaction may be in the block, as far as the sender's signature doesn't matter
+ pub fn refusal(
+@@ -183,9 +190,8 @@
+         if tx.to is .None { return .Some(.AuthorizationsCreate) }
+         if list.is_empty() { return .Some(.NoAuthorizations) }
+     }
+-    // In Osaka, no gas is for new state, and `tx.gas` is below the limit.
+-    let most_gas = if tx.gas < GAS_LIMIT { tx.gas } else { GAS_LIMIT }
+-    if used.gas + most_gas > env.gas_limit || used.state_gas + tx.gas > env.gas_limit { return .Some(.BlockFull) }
++    // Blobs were counted above.
++    if !used.has_room(env, tx) { return .Some(.BlockFull) }
+ 
+     let sender = w.get(mut codes, tx.sender, read)?
+     let nonce = w.accounts[sender].nonce
+--- a/world.blood
++++ b/world.blood
+@@ -433,8 +433,8 @@
+ pub fn World.is_empty(mut w: World, at: u64) -> bool {
+     if w.found == at { w.found = NOT_HERE }
+     if w.accounts[at].nonce != 0 || w.accounts[at].code != 0 { return false }
+-    w.look_at(at)
+-    w.accounts[at].balance.is_zero()
++    // For one that has something, all that matters is that it still has.
++    !w.can_spend(at, ONE)
+ }
+ 
+ /// The same for somebody outside of transactions

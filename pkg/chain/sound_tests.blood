@@ -58,8 +58,8 @@ test "whether a guess about a slot still holds" {
 priv struct Seen { ran: Vec<Ran>, lost: u64, sound: u64, has_read_last: bool, is_sound: bool }
 
 /// The second of two transactions runs ahead, and the block comes to it while it reads the second of three slots. Before that, the first
-/// one turns out to have done `news`. The run needs 50 ms for the third slot.
-priv fn wait_while_it_runs(news: evm.Writes) -> Seen needs { evm.Curves, std.tasks.Tasks } {
+/// one turns out to have done `news`. The run needs 50 ms for the third slot. `listed` may have a list of accesses that came with the block.
+priv fn wait_while_it_runs(news: evm.Writes, listed: Vec<Listed> = []) -> Seen needs { evm.Curves, std.tasks.Tasks } {
     let tx = evm.Transaction {
         sender: far(GIVER), nonce: 0, gas: 200_000, to: .Some(far(SHOP)), value: word(0), input: [], max_fee: word(10), max_tip: word(3),
         chain_id: .Some(uint.U256.ONE), access_list: [], blobs: .None, authorizations: .None,
@@ -71,6 +71,7 @@ priv fn wait_while_it_runs(news: evm.Writes) -> Seen needs { evm.Curves, std.tas
     let turns = new_turns(2)
     defer drop_turns(move turns)
     let signals = Signals.new(2, Lines { before: [2, 2], after: [2, 2] }, [], [], .Little)
+    if !listed.is_empty() { signals.go_by_list() }
     let is_reading = std.sync.Semaphore.new(0)
     let never = std.sync.Semaphore.new(0)
     let has_read_last = std.sync.Atomic.new(false)
@@ -80,7 +81,7 @@ priv fn wait_while_it_runs(news: evm.Writes) -> Seen needs { evm.Curves, std.tas
             let m = evm.Machine.new()
             let shelf = Shelf { codes: std.SecureMap.with_key(key_of_town()), size: 0 }
             let own = town_env()
-            run_turn(all[1], guesses, signals, ends, 1, mut m, mut shelf, mut own, tx, 1, key_of_town(), 0) { want =>
+            run_turn(all[1], guesses, signals, ends, 1, mut m, mut shelf, mut own, tx, 1, key_of_town(), 0, { want =>
                 if want is .Slot { key, .. } && key == word(1) {
                     is_reading.release(1)
                     while signals.next.load(.SeqCst) < 2 { let _ = never.acquire_timeout(1, std.time.nanos(100_000)) }
@@ -90,7 +91,7 @@ priv fn wait_while_it_runs(news: evm.Writes) -> Seen needs { evm.Curves, std.tas
                     let _ = never.acquire_timeout(1, std.time.nanos(50_000_000))
                 }
                 state_of(want)
-            }
+            }, listed)
         }
         is_reading.acquire(1)
         show(guesses, 1, 1, evm.Writes { accounts: [], slots: [] }, news)
@@ -117,5 +118,69 @@ test "a block waits for a run whose guesses hold, for as long as that takes" {
         // If it may be right or not, it isn't sound.
         let paid = evm.AccountLeft { nonce: .None, more: word(5), has_code: false, has_slots: false }
         assert wait_while_it_runs(evm.Writes { accounts: [(far(SHOP), paid)], slots: [] }).sound == 0
+    }
+}
+
+/// A list that says what the first transaction writes into the shop's slots
+priv fn listing(slots: Vec<(u64, u64)>) -> Vec<Listed> {
+    let written: Vec<evm.access_list.Slot> = [evm.access_list.Slot { key: word(k), changes: [evm.access_list.Value { at: 1, value: word(v) }] } for (k, v) in slots]
+    [Listed.new(evm.access_list.AccessList { accounts: [evm.access_list.Account {
+        address: far(SHOP), written: move written, read: [], balances: [], nonces: [], codes: [],
+    }] })]
+}
+
+test "a run by the list of accesses begins with what the list says, and goes by what the others have left as soon as the block is there" {
+    provide { evm.NoCurves, std.tasks.PoolTasks } {
+        // The first slot is read before the first transaction has told anybody what it writes.
+        let news = evm.Writes { accounts: [], slots: [evm.SlotLeft { address: far(SHOP), key: word(0), value: word(100) }] }
+        let seen = wait_while_it_runs(news, listing([(0, 100)]))
+        assert seen.ran.len() == 1 && seen.ran[0].left.writes().slots[0].value == word(123) && seen.sound == 2 && seen.is_sound && seen.lost == 0
+        // The list is wrong, and the run has already read that: it ends as soon as the block comes to it.
+        let seen = wait_while_it_runs(news, listing([(0, 101)]))
+        assert seen.ran.is_empty() && seen.sound == 0 && !seen.has_read_last
+        let seen = wait_while_it_runs(evm.Writes { accounts: [], slots: [] }, listing([(0, 100)]))
+        assert seen.ran.is_empty() && seen.sound == 0 && !seen.has_read_last
+        // It is wrong about the last slot, which the run reads after that.
+        let seen = wait_while_it_runs(news, listing([(0, 100), (2, 77)]))
+        assert seen.ran.len() == 1 && seen.ran[0].left.writes().slots[0].value == word(123) && seen.sound == 2 && seen.has_read_last
+    }
+}
+
+test "what has run by the list isn't run again, unless the list is wrong" {
+    provide { evm.NoCurves } {
+        let tx = pay(GIVER, 0, SHOP, 0)
+        tx.input = [1]
+        tx.gas = 200_000
+        let ends = new_ends()
+        defer let_go(move ends)
+        let guesses = new_guesses(key_of_town())
+        defer drop_guesses(move guesses)
+        let turns = new_turns(3)
+        defer drop_turns(move turns)
+        // The one before is by the same sender, and nobody has run it. By the list this one can begin.
+        let signals = Signals.new(3, Lines { before: [3, 0, 1], after: [1, 2, 3] }, [], [], .Endless)
+        let all: [std.sync.Mutex<Place>] = turns.view_linear()
+        let m = evm.Machine.new()
+        let shelf = Shelf { codes: std.SecureMap.with_key(key_of_town()), size: 0 }
+        let env = town_env()
+        let listed = listing([(1, 60)])
+        assert !run_turn(all[2], guesses, signals, ends, 1, mut m, mut shelf, mut env, tx, 2, key_of_town(), 0, { want => state_of(want) }, listed)
+        signals.go_by_list()
+        let news = signals.changes.load(.SeqCst)
+        assert run_turn(all[2], guesses, signals, ends, 1, mut m, mut shelf, mut env, tx, 2, key_of_town(), 0, { want => state_of(want) }, listed)
+        assert signals.changes.load(.SeqCst) == news
+        // Others leave something else, but the list hasn't changed.
+        show(guesses, 1, 1, evm.Writes { accounts: [], slots: [] }, evm.Writes { accounts: [], slots: [evm.SlotLeft { address: far(SHOP), key: word(1), value: word(61) }] })
+        signals.tell(1)
+        assert !run_turn(all[2], guesses, signals, ends, 1, mut m, mut shelf, mut env, tx, 2, key_of_town(), 0, { want => state_of(want) }, listed)
+        assert all[2].with { mut it => it.ran[0].left.writes().slots[0].value } == word(10 + 60 + 12)
+        signals.was_misled()
+        assert signals.has_been_misled() && !signals.goes_by_list()
+        assert run_turn(all[2], guesses, signals, ends, 1, mut m, mut shelf, mut env, tx, 2, key_of_town(), 0, { want => state_of(want) }, listed)
+        assert all[2].with { mut it => it.ran[0].left.writes().slots[0].value } == word(10 + 61 + 12)
+        // Once is enough.
+        let news = signals.changes.load(.SeqCst)
+        signals.was_misled()
+        assert signals.changes.load(.SeqCst) == news
     }
 }

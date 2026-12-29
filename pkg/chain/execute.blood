@@ -134,8 +134,8 @@ pub fn Run.take(mut r: Run, codes: Vec<evm.Code>, mut w: evm.World, tx: evm.Tran
 /// Takes what a transaction has left that ran by itself on the state before the block, if it would do the same now. If not,
 /// this gives false, and the transaction has to run again.
 pub fn Run.take_early(mut r: Run, mut codes: Vec<evm.Code>, mut w: evm.World, tx: evm.Transaction, kind: u8, mut ran: Ran) -> bool {
-    if !r.has_room(tx) || !w.agrees(codes, ran.left, mut r.found) { return false }
-    w.take(mut codes, mut ran.left, mut r.found)
+    if !r.used.has_room(r.env, tx) || !w.agrees(codes, ran.left, mut r.found) { return false }
+    w.take(mut codes, mut ran.left, mut r.found, r.part())
     let receipt: view evm.Receipt = ran.left.receipt
     r.put_noted(kind, receipt.is_ok, receipt.gas_used, counted_of(receipt, tx), ran.note, std.mem.take(mut ran.left.logs))
     true
@@ -146,11 +146,6 @@ priv fn blobs_of(tx: evm.Transaction) -> u64 { if tx.blobs is .Some(it) { it.has
 /// What the block counts of a transaction
 priv fn counted_of(receipt: evm.Receipt, tx: evm.Transaction) -> evm.Used {
     evm.Used { gas: receipt.block_gas, blob_gas: BLOB_GAS * blobs_of(tx), state_gas: receipt.state_gas }
-}
-
-/// Whether a block that already has other transactions has room for this one. `Run.try_one` finds that out itself.
-fn Run.has_room(r: Run, tx: evm.Transaction) -> bool {
-    r.used.gas + tx.gas <= r.env.gas_limit && r.used.blob_gas + BLOB_GAS * blobs_of(tx) <= BLOB_GAS * r.env.blob_limit
 }
 
 /// Writes down what a transaction came to.
@@ -258,7 +253,7 @@ fn run_block(
 ) -> Uncompared needs { evm.Curves } fails { E, evm.NotGiven, evm.Halted, Invalid, NotChecked } {
     let header: view evm.Header = block.header
     let run = Run.begin(mut m, mut codes, mut w, rules, header, read)?
-    h.show(0, 0, w, codes, [])
+    h.show(0, 0, false, w, codes, [])
     count.steps.begin = count.steps.next()
     for i in 0..block.transactions.len() {
         let tx: view evm.Transaction = block.transactions[i]
@@ -276,11 +271,14 @@ fn run_block(
                 continue
             }
             h.signals.was_useless()
+            // If that went by the list of accesses, the list is wrong. Otherwise this changes nothing.
+            h.signals.was_misled()
             count.again += 1
         }
         let done = run.try_one(mut m, mut codes, mut w, block.transactions[i], read)?
         no_unknown(m)?
-        h.show(i + 1, if done is .Ok(it) { it.receipt.gas_used } else { 0 }, w, codes, ran)
+        let gas: u64 = if done is .Ok(it) { it.receipt.gas_used } else { 0 }
+        h.show(i + 1, gas, is_transfer(tx, gas, rules.schedule.fork), w, codes, ran)
         h.put_away(move ran)
         match move done {
             .Ok(it) => run.take(codes, mut w, block.transactions[i], kind_of(raw.transactions[i]), move it)
@@ -292,6 +290,7 @@ fn run_block(
     count.steps.end = count.steps.next()
     count.burnt = h.signals.gas_burnt()
     count.is_off = h.signals.has_given_up()
+    count.is_misled = h.signals.has_been_misled()
     Uncompared { out: move out }
 }
 

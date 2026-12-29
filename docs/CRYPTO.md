@@ -132,7 +132,7 @@ To find out who has signed a transaction takes about 50 µs, more than all else 
 - **Nobody waits for the table.** It has 32,768 pairs of places, a new entry takes the older one of its two, and a secret decides which pair a key has. Who finds a place that is being written finds the signer out itself. So a missing entry costs time, and never gives another answer.
 - **The precompiled contract 1 doesn't know of it.** Others choose its inputs.
 
-The EVM's functions that read a transaction take a function for that, `recovering`. That is part of evm-blood since its commit 4389610.
+The EVM's functions that read a transaction take a function for that, `recovering`. That is part of evm-blood since its commit 47a1c3c.
 
 Others do it in different ways. In Geth a transaction remembers its sender, but a block from the consensus client has new ones, and threads find their senders in advance. Reth has a table like this one, by the hash of the transaction, since 2026. Nethermind recovers on threads while the block already runs. eth-rattle takes senders from its pool for the blocks that it makes, and finds those of a block that it checks anew, on all cores.
 

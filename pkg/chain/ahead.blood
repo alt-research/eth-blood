@@ -9,7 +9,7 @@ namespace chain
 /// `burnt` is the gas of all runs ahead, and `is_off` says whether they ended before the block did. `drafted` is for how many accounts the
 /// trie of slots was ready.
 @derive(Copy, Eq, Show)
-pub struct Early { pub taken: u64 = 0, pub again: u64 = 0, pub late: u64 = 0, pub burnt: u64 = 0, pub is_off: bool = false, pub drafted: u64 = 0, pub steps: Steps = Steps { } }
+pub struct Early { pub taken: u64 = 0, pub again: u64 = 0, pub late: u64 = 0, pub burnt: u64 = 0, pub is_off: bool = false, pub is_misled: bool = false, pub drafted: u64 = 0, pub steps: Steps = Steps { } }
 
 /// How many nanoseconds the block's own task has spent on each step: what comes before the transactions, what it waited for transactions that
 /// run ahead, taking those over, running others itself, the end of the block, comparing (with what has changed), and the store
@@ -70,8 +70,6 @@ struct Ends {
     is_over: std.sync.Atomic<bool>
     /// One more than the last transaction for which the block didn't wait although somebody was running it
     left_alone: std.sync.Atomic<u64>
-    /// How often the block has asked for something that isn't in the list of accesses that came with it (`Helpers.notice`)
-    strange: std.sync.Atomic<u64>
 }
 
 /// Whether nobody needs this run of a transaction anymore. That stays so.
@@ -82,7 +80,7 @@ priv fn is_useless(ends: std.sync.Shared<Ends>, at: u64) -> bool {
 fn is_over(ends: std.sync.Shared<Ends>) -> bool { std.sync.Shared.with(ends) { e => e.is_over.load(.SeqCst) } }
 
 fn new_ends() -> std.sync.Shared<Ends> {
-    std.sync.Shared.new(Ends { is_over: std.sync.Atomic.new(false), left_alone: std.sync.Atomic.new(0u64), strange: std.sync.Atomic.new(0u64) })
+    std.sync.Shared.new(Ends { is_over: std.sync.Atomic.new(false), left_alone: std.sync.Atomic.new(0u64) })
 }
 
 /// Stops a transaction that runs ahead as soon as it is of no use. With a wrong guess, one can take much longer than it
@@ -150,6 +148,11 @@ struct Signals {
     next: std.sync.Atomic<u64>
     /// How often a guess has changed
     changes: std.sync.Atomic<u64>
+    /// Whether guesses come from the list of accesses that came with the block (`Told`). They don't depend on other runs then. As soon as one
+    /// of them is wrong, so is the list, and from then on guesses are what others have left, as before Amsterdam.
+    is_told: std.sync.Atomic<bool>
+    /// Whether they did, and the list is wrong
+    is_misled: std.sync.Atomic<bool>
     /// How many tasks have nothing to do. They wait for the bell.
     idle: std.sync.Atomic<u64>
     bell: std.sync.Semaphore
@@ -203,14 +206,15 @@ fn simple_ones(transactions: Vec<evm.Transaction>) -> Vec<u64> {
     out
 }
 
-/// How many tasks have enough to do with these transactions. No more than one can run those of the same sender, and if there is only one
-/// sender, the block had better do it alone.
-fn worth(transactions: Vec<evm.Transaction>, simple: Vec<u64>, lines: Lines) -> u64 {
-    if simple.is_empty() && lines.many <= 1 { return 0 }
+/// How many tasks have enough to do with these transactions. No more than one can run those of the same sender, unless there is a list of
+/// accesses (`by_list`), and if there is only one sender, the block had better do it alone.
+fn worth(transactions: Vec<evm.Transaction>, simple: Vec<u64>, lines: Lines, by_list: bool) -> u64 {
+    let apart = if by_list { transactions.len() - simple.len() } else { lines.many }
+    if simple.is_empty() && apart <= 1 { return 0 }
     let gas: u64 = 0
     for tx in transactions { gas = gas.saturating_add(tx.gas) }
     for i in simple { gas = gas.saturating_sub(transactions[i].gas) }
-    std.num.min((gas / GAS_FOR_ONE).saturating_add(1), lines.many) + (simple.len() + SIMPLE_FOR_ONE - 1) / SIMPLE_FOR_ONE
+    std.num.min((gas / GAS_FOR_ONE).saturating_add(1), apart) + (simple.len() + SIMPLE_FOR_ONE - 1) / SIMPLE_FOR_ONE
 }
 
 /// How much gas and how many simple transactions make it worth to call one more task. (The gas is eth-rattle's number.)
@@ -220,8 +224,12 @@ const SIMPLE_FOR_ONE: u64 = 64
 /// A transaction with this much gas may take long.
 const LARGE: u64 = 500_000
 
-/// The gas of a transaction that does nothing else than move ether
-const TRANSFER: u64 = 21_000
+/// Whether a transaction with this much gas has done nothing else than move ether, if it is a simple one. Since Amsterdam, it costs more for
+/// somebody new.
+fn is_transfer(tx: evm.Transaction, gas: u64, fork: evm.Fork) -> bool {
+    let (base, _) = evm.base_costs(tx, fork)
+    gas == base || fork != .Osaka && gas == base + evm.NEW_ACCOUNT_STATE
+}
 
 /// How many simple transactions a task looks at in one go
 const SIMPLE_AT_ONCE: u64 = 16
@@ -251,7 +259,7 @@ const MOST_LARGE: u64 = 32
 /// runs it once more, so they should begin early. (eth-rattle begins with the highest gas limits too.)
 fn large_ones(transactions: Vec<evm.Transaction>) -> Vec<u64> {
     let all: Vec<u64> = []
-    for i in 0..transactions.len() { if transactions[i].gas >= LARGE { all.push(i) } }
+    for i in 0..transactions.len() { if i > 0 && transactions[i].gas >= LARGE { all.push(i) } }
     all.sort_by { a, b => transactions[b].gas.cmp(transactions[a].gas) }
     all.truncate(MOST_LARGE)
     all
@@ -261,17 +269,18 @@ fn Signals.new(many: u64, move lines: Lines, move simple: Vec<u64>, move large: 
     let began: Vec<std.sync.Atomic<u64>> = []
     let seen: Vec<std.sync.Atomic<u64>> = []
     let runs: Vec<std.sync.Atomic<bool>> = []
-    for _ in 0..many {
+    for i in 0..many {
         began.push(std.sync.Atomic.new(0u64))
         seen.push(std.sync.Atomic.new(std.u64.MAX))
-        runs.push(std.sync.Atomic.new(true))
+        // The block does the first one itself. It is there before a task could be done with it, and would only wait.
+        runs.push(std.sync.Atomic.new(i > 0))
     }
     for i in simple { runs[i].store(false, .Relaxed) }
     let start = std.perf.now_ns()
     Signals {
         lines: move lines, furthest: std.sync.Atomic.new(0u64), simple: move simple, looked: std.sync.Atomic.new(0u64), runs: move runs,
         began: move began, seen: move seen, large: move large, begun: std.sync.Atomic.new(0u64), fresh: std.sync.Atomic.new(0u64), next: std.sync.Atomic.new(0u64),
-        changes: std.sync.Atomic.new(0u64), idle: std.sync.Atomic.new(0u64), bell: std.sync.Semaphore.new(0),
+        changes: std.sync.Atomic.new(0u64), is_told: std.sync.Atomic.new(false), is_misled: std.sync.Atomic.new(false), idle: std.sync.Atomic.new(0u64), bell: std.sync.Semaphore.new(0),
         wanted: std.sync.Atomic.new(0u64), sound: std.sync.Atomic.new(0u64), is_sound: std.sync.Atomic.new(true),
         ready: std.sync.Semaphore.new(0), is_off: std.sync.Atomic.new(false), patience, start,
         burnt: std.sync.Atomic.new(0u64), loaded: std.sync.Atomic.new(0u64), spent: std.sync.Atomic.new(0u64),
@@ -280,11 +289,11 @@ fn Signals.new(many: u64, move lines: Lines, move simple: Vec<u64>, move large: 
     }
 }
 
-/// Whether it is of use to run a transaction ahead that hasn't run yet. It isn't as long as another one of the same sender comes first. If the
-/// block has run that one itself just now, it is faster than whoever would begin now.
+/// Whether it is of use to run a transaction ahead that hasn't run yet. It isn't as long as another one of the same sender comes first, unless
+/// the list says what that one leaves. If the block has run that one itself just now, it is faster than whoever would begin now.
 fn Signals.may_begin(s: Signals, i: u64) -> bool {
     let before = s.lines.before[i]
-    before >= s.lines.before.len() || s.seen[before].load(.SeqCst) != std.u64.MAX || before + 1 < s.next.load(.Relaxed)
+    s.is_told.load(.Relaxed) || before >= s.lines.before.len() || s.seen[before].load(.SeqCst) != std.u64.MAX || before + 1 < s.next.load(.Relaxed)
 }
 
 /// Says that the block comes to a transaction now. If the sender of the one before has another one that nobody could begin so far, somebody
@@ -377,6 +386,22 @@ fn Signals.was_useless(s: Signals) {
     if s.sound.load(.SeqCst) == s.next.load(.Relaxed) { s.is_sound.store(false, .Relaxed) }
 }
 
+/// From now on guesses come from the list of accesses that came with the block, and whether they do
+fn Signals.go_by_list(s: Signals) { s.is_told.store(true, .SeqCst) }
+
+fn Signals.goes_by_list(s: Signals) -> bool { s.is_told.load(.SeqCst) }
+
+/// Says that the list of accesses is wrong. Then all that has run by it is looked at again, by what the others have left.
+fn Signals.was_misled(s: Signals) {
+    if !s.is_told.swap(false, .SeqCst) { return }
+    s.is_misled.store(true, .SeqCst)
+    let _ = s.changes.fetch_add(1, .SeqCst)
+    s.bell.release(s.idle.load(.SeqCst))
+}
+
+/// Whether the list has been found wrong
+fn Signals.has_been_misled(s: Signals) -> bool { s.is_misled.load(.SeqCst) }
+
 /// Says that the block has run a transaction itself since `take_turn`, with this gas, and that it has told the others
 /// from `then` on what that leaves.
 fn Signals.has_run(s: Signals, gas: u64, then: u64) {
@@ -387,9 +412,9 @@ fn Signals.has_run(s: Signals, gas: u64, then: u64) {
     let _ = s.lost.fetch_add(s.waited.load(.Relaxed) + std.perf.now_ns().saturating_sub(then), .Relaxed)
 }
 
-/// Whether a transaction that the block has run itself with this gas only moved ether. Then this counts its gas.
-fn Signals.has_moved_ether(s: Signals, i: u64, gas: u64) -> bool {
-    if gas != TRANSFER || s.runs[i].load(.Relaxed) { return false }
+/// Whether a transaction that the block has run itself with this gas only moved ether, and `is_transfer`. Then this counts its gas.
+fn Signals.has_moved_ether(s: Signals, i: u64, gas: u64, is_transfer: bool) -> bool {
+    if !is_transfer || s.runs[i].load(.Relaxed) { return false }
     let _ = s.spent.fetch_add(gas, .Relaxed)
     true
 }
@@ -463,22 +488,24 @@ priv fn lies(shake: u64, at: u64, name: uint.U256) -> bool {
 /// Runs transactions ahead, and those again that would read something else now, until the block has come to the last one.
 /// Several tasks may do this at the same time. `look` reads the state before the block. Without `env` the block can't be
 /// valid. One of them that `begins_large` takes the large ones first, and one that `begins_simple` looks at the simple ones. Whoever has
-/// nothing to run makes `drafts`.
+/// nothing to run does what `else_do` finds, which says whether there was something.
+///
+/// `listed` has the list of accesses that came with the block, or nothing. It counts as long as `s.is_told`.
 fn run_early(
     turns: Vec<std.sync.Mutex<Place>>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>,
     helpers: u64, begins_large: bool, begins_simple: bool, env: Option<evm.Env>, transactions: Vec<evm.Transaction>, secret: [u8; 16], shake: u64,
-    drafts: std.sync.Mutex<Drafts>,
+    listed: Vec<Listed>, else_do: || -> bool,
 ) needs { evm.Curves, state.Source } {
     let key = std.crypto.SipKey.from_bytes(secret)
     let shelf = Shelf { codes: std.SecureMap.with_key(key), size: 0 }
-    run_with(turns, parts, s, ends, helpers, begins_large, begins_simple, env, transactions, key, shake, drafts, mut shelf)
+    run_with(turns, parts, s, ends, helpers, begins_large, begins_simple, env, transactions, key, shake, listed, mut shelf, else_do)
     state.Source.give_back(shelf.empty())
 }
 
 priv fn run_with(
     turns: Vec<std.sync.Mutex<Place>>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>,
     helpers: u64, begins_large: bool, begins_simple: bool, env: Option<evm.Env>, transactions: Vec<evm.Transaction>, key: std.crypto.SipKey, shake: u64,
-    drafts: std.sync.Mutex<Drafts>, mut shelf: Shelf,
+    listed: Vec<Listed>, mut shelf: Shelf, else_do: || -> bool,
 ) needs { evm.Curves, state.Source } {
     let .Some(own) = env.clone() else { return }
     let m = evm.Machine.new()
@@ -492,7 +519,7 @@ priv fn run_with(
         for i in next..std.num.min(next + NEAR, std.num.min(s.fresh.load(.Relaxed), many)) {
             if is_over(ends) { return }
             if !s.runs[i].load(.Relaxed) { continue }
-            has_run = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake) || has_run
+            has_run = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake, listed) || has_run
         }
         if has_run { continue }
         if begins_simple && look_at_simple(parts, s, ends, transactions) { continue }
@@ -501,23 +528,23 @@ priv fn run_with(
             let k = s.begun.fetch_add(1, .Relaxed)
             if k < s.large.len() {
                 let i = s.large[k]
-                let _ = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake)
+                let _ = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake, listed)
             }
             continue
         }
         if s.fresh.load(.Relaxed) < many {
             let i = s.fresh.fetch_add(1, .Relaxed)
             while i < many && !s.runs[i].load(.Relaxed) { i = s.fresh.fetch_add(1, .Relaxed) }
-            if i < many { let _ = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake) }
+            if i < many { let _ = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake, listed) }
             continue
         }
         for i in next + NEAR..many {
             if is_over(ends) { return }
             if !s.runs[i].load(.Relaxed) { continue }
-            has_run = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake) || has_run
+            has_run = run_line(turns, parts, s, ends, helpers, mut m, mut shelf, mut own, transactions, i, key, shake, listed) || has_run
         }
         has_run = has_run || look_at_simple(parts, s, ends, transactions)
-        if has_run || !is_over(ends) && draft_one(drafts, parts, s, ends, helpers) { continue }
+        if has_run || !is_over(ends) && else_do() { continue }
         if is_over(ends) || s.next.load(.Relaxed) >= many { return }
         let _ = s.idle.fetch_add(1, .SeqCst)
         // Whatever changes from now on rings the bell.
@@ -557,15 +584,16 @@ priv fn look_at_simple(
 priv fn run_line(
     turns: Vec<std.sync.Mutex<Place>>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>, helpers: u64,
     mut m: evm.Machine, mut shelf: Shelf, mut env: evm.Env, transactions: Vec<evm.Transaction>, i: u64, key: std.crypto.SipKey, shake: u64,
+    listed: Vec<Listed> = [],
 ) -> bool needs { evm.Curves, state.Source } {
     let all: [std.sync.Mutex<Place>] = turns.view_linear()
     let at = i
-    let has_run = run_turn(all[at], parts, s, ends, helpers, mut m, mut shelf, mut env, transactions[at], at, key, shake) { want => state.Source.look(want) }
+    let has_run = run_turn(all[at], parts, s, ends, helpers, mut m, mut shelf, mut env, transactions[at], at, key, shake, { want => state.Source.look(want) }, listed)
     loop {
         if !has_run || is_over(ends) || s.seen[at].load(.SeqCst) == std.u64.MAX { return has_run }
         at = s.lines.after[at]
         if at >= transactions.len() || at < s.next.load(.Relaxed) || s.seen[at].load(.SeqCst) != std.u64.MAX { return true }
-        let goes_on = run_turn(all[at], parts, s, ends, helpers, mut m, mut shelf, mut env, transactions[at], at, key, shake) { want => state.Source.look(want) }
+        let goes_on = run_turn(all[at], parts, s, ends, helpers, mut m, mut shelf, mut env, transactions[at], at, key, shake, { want => state.Source.look(want) }, listed)
         if !goes_on { return true }
     }
 }
@@ -574,6 +602,7 @@ priv fn run_line(
 priv fn run_turn(
     place: std.sync.Mutex<Place>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>, helpers: u64,
     mut m: evm.Machine, mut shelf: Shelf, mut env: evm.Env, tx: evm.Transaction, i: u64, key: std.crypto.SipKey, shake: u64, look: |evm.Want| -> state.Found,
+    listed: Vec<Listed> = [],
 ) -> bool needs { evm.Curves } {
     let at = i + 1
     let seen = s.seen[i].load(.SeqCst)
@@ -582,9 +611,12 @@ priv fn run_turn(
         let now = s.changes.load(.SeqCst)
         let old = evm.Writes { accounts: [], slots: [] }
         let count = it.times
+        let by_list = s.goes_by_list() && !listed.is_empty()
         match it.turn {
             .Taken => return false
             .Waiting => { }
+            // Whatever others leave, the list says the same.
+            .Refused | .Done if by_list => { s.seen[i].store(now, .SeqCst); return false }
             .Refused => if count >= MOST_REFUSALS || i >= s.next.load(.Relaxed) + NEAR { return false }
             .Done => {
                 if count >= MOST_TIMES { return false }
@@ -604,16 +636,15 @@ priv fn run_turn(
         let asked = Asked { }
         let limit = env.gas_limit
         let left = provide { Until(move mine, at, most) } { {
-            let has_come = false
-            run_ahead(mut m, mut shelf, mut env, tx, parts, at, key, shake, mut asked, look) { mut asked =>
+            run_ahead(mut m, mut shelf, mut env, tx, parts, at, key, shake, mut asked, look, { mut asked =>
                 if !s.may_load(mut asked, limit) { return false }
                 // Until the block is here, more may change.
-                if has_come || s.next.load(.Relaxed) < at { return true }
-                has_come = true
+                if asked.is_here || s.next.load(.Relaxed) < at { return true }
+                asked.is_here = true
                 let now = asked.still_holds(parts, at, tx.sender)
                 if now == .Yes { s.sound.store(at, .SeqCst) }
                 now != .No
-            }
+            }, if by_list { .Some(listed[0].told) } else { .None })
         } }
         it.took = std.perf.now_ns().saturating_sub(start)
         s.has_burnt(ends, m.gas_apart, limit, helpers)
@@ -623,7 +654,8 @@ priv fn run_turn(
         // The block has run it in the meantime, and has shown what it really leaves.
         if is_useless(ends, at) { return true }
         let new = if left is .Some(own) { own.writes() } else { evm.Writes { accounts: [], slots: [] } }
-        if show(parts, at, count + 1, old, new) { s.tell(at) }
+        // Who goes by the list needn't know.
+        if show(parts, at, count + 1, old, new) && !by_list { s.tell(at) }
         it.ran = []
         it.turn = .Refused
         if move left is .Some(own) {
@@ -646,6 +678,8 @@ struct Asked {
     code: u64 = 0
     /// How many of these `Signals.may_load` has counted
     told: u64 = 0
+    /// Whether the block had come to the transaction at the last question. Then all that comes before it is known, and no list has to say it.
+    is_here: bool = false
 }
 
 /// Whether the guesses for a transaction are still the same. If only what was added to a balance is another one, that may not matter.
@@ -680,11 +714,12 @@ fn Asked.still_holds(a: Asked, parts: Vec<std.sync.Mutex<Part>>, at: u64, sender
 fn run_ahead(
     mut m: evm.Machine, mut shelf: Shelf, mut env: evm.Env, tx: evm.Transaction, parts: Vec<std.sync.Mutex<Part>>, at: u64,
     key: std.crypto.SipKey, shake: u64, mut asked: Asked, look: |evm.Want| -> state.Found, goes_on: |mut Asked| -> bool,
+    told: Option<view Told> = .None,
 ) -> Option<evm.Left> needs { evm.Curves } {
     let done = m.run_apart(mut env, tx, key) { mut w, mut codes, want =>
         // Without an answer the run ends, and gives nothing.
         if evm.Curves.is_stopped() || !goes_on(mut asked) { return }
-        put_guess(mut w, mut codes, mut shelf, want, parts, at, shake, mut asked, look)
+        put_guess(mut w, mut codes, mut shelf, want, parts, at, shake, mut asked, look, if asked.is_here { .None } else { told })
     }
     shelf.put(m.give_back())
     move done
@@ -746,14 +781,19 @@ priv fn wait_for(lock: std.sync.Mutex<Place>, s: Signals, at: u64, from: u64, en
 }
 
 /// Gives a world what it wants: what the state has, and on top of that what transactions before this one are likely to
-/// leave. If one of these gives an account another code, nobody guesses, and the transaction doesn't run ahead.
+/// leave, or what the list says. If one of these gives an account another code, nobody guesses, and the transaction doesn't run ahead.
 priv fn put_guess(
     mut w: evm.World, mut codes: Vec<evm.Code>, mut shelf: Shelf, want: evm.Want, parts: Vec<std.sync.Mutex<Part>>, at: u64,
-    shake: u64, mut asked: Asked, look: |evm.Want| -> state.Found,
+    shake: u64, mut asked: Asked, look: |evm.Want| -> state.Found, told: Option<view Told>,
 ) {
     match want {
         .Account { address } => {
-            let guess = guess_account(parts, address, at)
+            let guess: Option<evm.AccountLeft> = if told is .Some(list) {
+                let .Account(record) = find(parts, want, look) else { return }
+                list.guess_account(address, at, record) ?? return
+            } else {
+                guess_account(parts, address, at)
+            }
             if lies(shake, at, address) { guess = .Some(evm.AccountLeft { nonce: .None, more: uint.U256.ONE, has_code: false, has_slots: false }) }
             asked.accounts.push((address, guess))
             if guess is .Some(it) && it.has_code { return }
@@ -761,7 +801,13 @@ priv fn put_guess(
             if guess is .Some(it) { w.guess_account(address, it) }
         }
         .Slot { address, key } => {
-            let guess: Option<uint.U256> = if lies(shake, at, key) { .Some(uint.U256.ONE) } else { guess_slot(parts, address, key, at) }
+            let guess: Option<uint.U256> = if lies(shake, at, key) {
+                .Some(uint.U256.ONE)
+            } else if told is .Some(list) {
+                if list.slot_before(address, key, at) is .Now(it) { .Some(it) } else { .None }
+            } else {
+                guess_slot(parts, address, key, at)
+            }
             asked.slots.push((SlotName { address, key }, guess))
             if guess is .Some(value) { w.guess_slot(address, key, value) } else { put(mut w, mut codes, want, find(parts, want, look)) }
         }

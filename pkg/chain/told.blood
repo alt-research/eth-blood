@@ -1,0 +1,123 @@
+/// What the list of accesses that comes with a payload (EIP-7928) says of the state between two transactions, for those that run ahead.
+///
+/// With a right list, each of these guesses is right, so any transaction can run at once, whatever comes before it. Whether the list is right
+/// is known only when the block has made its own and compares them. So this is a guess like all others: the block takes what a transaction has
+/// left only if it would do the same now.
+///
+/// Parts of the block have the numbers that the list has: 0 comes before the transactions, and transaction `i` is `i + 1`. These are the
+/// places in `guesses.blood`, too.
+namespace chain
+
+struct Told {
+    list: evm.access_list.AccessList
+    /// For each account the first part of the block that changes one of its slots, or the largest number if none does
+    priv first_write: Vec<u32>
+}
+
+/// What the list says of an account or a slot before some part of the block
+@derive(Copy, Eq, Show)
+enum Says<T> {
+    /// The list doesn't have it, so the block will never ask for it if the list is right.
+    NotNamed
+    /// It is as in the state.
+    AsBefore
+    Now { it: T }
+}
+
+fn Told.new(move list: evm.access_list.AccessList) -> Told {
+    let first: Vec<u32> = Vec.with_capacity(list.accounts.len())
+    for i in 0..list.accounts.len() {
+        let it: view evm.access_list.Account = list.accounts[i]
+        let least = std.u32.MAX
+        for slot in it.written { if !slot.changes.is_empty() { least = std.num.min(least, slot.changes[0].at) } }
+        first.push(least)
+    }
+    Told { list: move list, first_write: move first }
+}
+
+/// Where the account is in the list, whose addresses rise
+fn Told.place(t: Told, address: uint.U256) -> Option<u64> {
+    let (from, to) = (0u64, t.list.accounts.len())
+    while from < to {
+        let half = (from + to) / 2
+        match t.list.accounts[half].address.cmp(address) { .Less => { from = half + 1 }, .Equal => return .Some(half), .Greater => { to = half } }
+    }
+    .None
+}
+
+/// The last value of those that some part before `at` has written
+priv fn value_before(changes: Vec<evm.access_list.Value>, at: u64) -> Option<uint.U256> {
+    let (from, to) = (0u64, changes.len())
+    while from < to {
+        let half = (from + to) / 2
+        if changes[half].at.to_u64() < at { from = half + 1 } else { to = half }
+    }
+    if from == 0 { .None } else { .Some(changes[from - 1].value) }
+}
+
+priv fn nonce_before(changes: Vec<evm.access_list.Nonce>, at: u64) -> Option<u64> {
+    let (from, to) = (0u64, changes.len())
+    while from < to {
+        let half = (from + to) / 2
+        if changes[half].at.to_u64() < at { from = half + 1 } else { to = half }
+    }
+    if from == 0 { .None } else { .Some(changes[from - 1].nonce) }
+}
+
+/// What the parts before `at` make of an account, of which the state has `record`
+fn Told.account_before(t: Told, address: uint.U256, at: u64, record: Option<evm.Record>) -> Says<evm.AccountLeft> {
+    let i = t.place(address) ?? return .NotNamed
+    let it: view evm.access_list.Account = t.list.accounts[i]
+    let has = if record is .Some(r) { r.balance } else { uint.U256.ZERO }
+    let had_slots = record is .Some(r) && r.root != evm.NO_SLOTS
+    let nonce = nonce_before(it.nonces, at)
+    let balance = value_before(it.balances, at)
+    let has_code = !it.codes.is_empty() && it.codes[0].at.to_u64() < at
+    let has_slots = !had_slots && t.first_write[i].to_u64() < at
+    if nonce is .None && balance is .None && !has_code && !has_slots { return .AsBefore }
+    .Now { it: evm.AccountLeft { nonce, more: (balance ?? has).wrapping_sub(has), has_code, has_slots } }
+}
+
+/// The same for a transaction that runs ahead, or nothing if it had better not run, because somebody gives the account another code.
+///
+/// Only an account with a nonce or a code can get slots. If a wrong list says that of another one, whoever runs ahead would believe that no
+/// contract can be created there, and `World.agrees` wouldn't notice.
+fn Told.guess_account(t: Told, address: uint.U256, at: u64, record: Option<evm.Record>) -> Option<Option<evm.AccountLeft>> {
+    let .Now(it) = t.account_before(address, at, record) else { return .Some(.None) }
+    let nonce = it.nonce ?? if record is .Some(r) { r.nonce } else { 0 }
+    let is_bare = nonce == 0 && (record is .None || record is .Some(r) && r.code == evm.NO_CODE)
+    if it.has_code || it.has_slots && is_bare { .None } else { .Some(.Some(it)) }
+}
+
+/// What a slot holds after the parts before `at`
+fn Told.slot_before(t: Told, address: uint.U256, key: uint.U256, at: u64) -> Says<uint.U256> {
+    let i = t.place(address) ?? return .NotNamed
+    let it: view evm.access_list.Account = t.list.accounts[i]
+    let (from, to) = (0u64, it.written.len())
+    while from < to {
+        let half = (from + to) / 2
+        match it.written[half].key.cmp(key) {
+            .Less => { from = half + 1 }
+            .Greater => { to = half }
+            .Equal => return if value_before(it.written[half].changes, at) is .Some(value) { .Now { it: value } } else { .AsBefore }
+        }
+    }
+    if is_among(it.read, key) { .AsBefore } else { .NotNamed }
+}
+
+priv fn is_among(keys: Vec<uint.U256>, key: uint.U256) -> bool {
+    let (from, to) = (0u64, keys.len())
+    while from < to {
+        let half = (from + to) / 2
+        match keys[half].cmp(key) { .Less => { from = half + 1 }, .Equal => return true, .Greater => { to = half } }
+    }
+    false
+}
+
+/// Whether the list has something at all, as an account or as one of its slots. Codes aren't in it.
+fn Told.names(t: Told, want: evm.Want) -> bool {
+    match want {
+        .Account { address } | .Code { address, .. } => t.place(address) is .Some(_)
+        .Slot { address, key } => t.slot_before(address, key, 0) != .NotNamed
+    }
+}

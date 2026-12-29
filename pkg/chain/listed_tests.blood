@@ -51,7 +51,7 @@ priv fn two(name: str, run: |mut Chain, mut store.Store, Built, Built| -> () fai
     needs { std.sys.Fs, evm.Curves, std.tasks.Tasks } fails { E, kv.Error, store.Broken, store.OtherRoot, evm.NotRlp, NotChecked, Invalid } {
     let s = store.Store.open(name, kv.Config { })?
     defer s.close_quiet()
-    let (c, first) = start(mut s, first_header(WIDE, 0, 0), [(KEEPER, [0x60, 0x20, 0x35, 0x60, 0, 0x35, 0x55, 0])])?
+    let (c, first) = start_with(mut s, first_header(WIDE, 0, 0), [(KEEPER, [0x60, 0x20, 0x35, 0x60, 0, 0x35, 0x55, 0])])?
     let one = c.build_by(mut s, first, wish(STEP, [], WIDE), [note(i, i, i + 1) for i in 0..40u64], signer)?
     assert verdict(mut c, mut s, one.block) == "valid"
     let changes: [(u64, u64); 6] = [(3, 77), (4, 0), (5, 6), (90, 9), (91, 0), (92, 1)]
@@ -92,7 +92,11 @@ test "the tasks read all that the list names, and make the trie of just the slot
             assert list.accounts.len() > 2
             let (unknown, drafts, _) = provide { store.Now(s.states(), s.ready_codes(), s.extent()) } {
                 with_helpers(c.team(rules, block, list_of(next))) { h =>
-                    h.read_listed(block.transactions.len())
+                    let listed = h.listed(block.transactions.len())
+                    let own: view Listed = listed[0]
+                    h.signals.go_by_list()
+                    h.read_listed(own, 0)
+                    while h.draft_one_listed(own) { }
                     let unknown: u64 = 0
                     for it in list.accounts {
                         if known(h.guesses, .Account { address: it.address }) is .None { unknown += 1 }
@@ -156,17 +160,18 @@ test "a list that names what the block never reads costs at most as much as the 
 
 test "nobody reads ahead anymore once the block has asked for much that the list doesn't name" {
     let account = evm.access_list.Account {
-        address: word(20), written: [evm.access_list.Slot { key: word(k), changes: [] } for k in [3u64, 5]], read: [word(1), word(4), word(9)],
+        address: word(20), written: [evm.access_list.Slot { key: word(k), changes: [evm.access_list.Value { at: 1, value: word(k) }] } for k in [3u64, 5]], read: [word(1), word(4), word(9)],
         balances: [], nonces: [], codes: [],
     }
     let other = evm.access_list.Account { address: word(10), written: [], read: [], balances: [], nonces: [], codes: [] }
     let list = evm.access_list.AccessList { accounts: [other, account] }
+    let told = Told.new(list.clone())
     for i in 0..12u64 {
-        assert names(list, .Slot { address: word(20), key: word(i) }) == (i == 1 || 3 <= i && i <= 5 || i == 9)
-        assert !names(list, .Slot { address: word(10), key: word(i) }) && !names(list, .Slot { address: word(15), key: word(i) })
+        assert told.names(.Slot { address: word(20), key: word(i) }) == (i == 1 || 3 <= i && i <= 5 || i == 9)
+        assert !told.names(.Slot { address: word(10), key: word(i) }) && !told.names(.Slot { address: word(15), key: word(i) })
     }
     for (n, want) in [(9u64, false), (10, true), (11, false), (20, true), (21, false)] {
-        assert names(list, .Account { address: word(n) }) == want && names(list, .Code { address: word(n), hash: uint.U256.ZERO }) == want
+        assert told.names(.Account { address: word(n) }) == want && told.names(.Code { address: word(n), hash: uint.U256.ZERO }) == want
     }
 
     let c = Chain.new(Network { chain_id: 1, blobs: [Blobs { from: 0, schedule: evm.AMSTERDAM }] }, [5; 32])
@@ -175,21 +180,45 @@ test "nobody reads ahead anymore once the block has asked for much that the list
     let bytes = encode_header(first_header(WIDE, 0, 0))
     bytes.append_copy([0xc0, 0xc0, 0xc0])
     let block = read_by(evm.as_list(bytes), signer)?.block
-    let (misled, _, _) = with_helpers(c.team(rules, block, [1])) { h =>
+    let (misled, _, _) = with_helpers(c.team(rules, block, list.encode())) { h =>
         // As long as nobody has read the list, it can't be wrong.
         for i in 0..100u64 { h.notice(.Account { address: word(1000 + i) }) }
-        let out: Vec<bool> = [h.is_misled()]
-        let own: Option<evm.access_list.AccessList> = .Some(list.clone())
-        h.told.with { mut t => t = std.mem.replace(mut own, .None) }
+        let listed = h.listed(1)
+        let own: view Listed = listed[0]
+        h.signals.go_by_list()
+        let out: Vec<bool> = [h.is_done(own)]
         for _ in 0..100u64 { h.notice(.Slot { address: word(20), key: word(9) }) }
-        out.push(h.is_misled())
+        out.push(h.is_done(own))
         for i in 0..64u64 { h.notice(.Account { address: word(1000 + i) }) }
-        out.push(h.is_misled())
+        out.push(h.is_done(own))
         h.notice(.Account { address: word(2000) })
-        out.push(h.is_misled())
+        out.push(h.is_done(own) && h.signals.has_been_misled() && !h.signals.goes_by_list())
         out
     }
     assert misled == [false, false, false, true]
+}
+
+test "a list that is too long for its block isn't read, and with a list a sender's transactions need no order" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, evm.NoCurves } {
+        two("/long") { mut c, mut s, _, next =>
+            c.helpers = 5
+            let block = read_by(next.block.clone(), signer)?.block
+            let rules = evm.Chain { chain_id: 1, schedule: evm.AMSTERDAM, hashes: [] }
+            for i in 0..block.transactions.len() { block.transactions[i].gas = LARGE - 1 }
+            // All by one sender
+            assert c.team(rules, block, list_of(next)).many == 3 && c.team(rules, block, []).many == 0
+            assert with_helpers(c.team(rules, block, list_of(next))) { h => h.listed(6).len() }.0 == 1
+            // One account with a long code: few things for its gas, and many bytes
+            let long = evm.access_list.AccessList { accounts: [evm.access_list.Account {
+                address: word(20), written: [], read: [], balances: [], nonces: [], codes: [evm.access_list.Code { at: 1, code: Vec.zeroed_u8(4000) }],
+            }] }.encode()
+            for (gas_limit, many) in [(20 * long.len(), 1u64), (20 * long.len() - 1, 0)] {
+                block.header.gas_limit = gas_limit
+                assert with_helpers(c.team(rules, block, long.clone())) { h => h.listed(6).len() }.0 == many
+                assert c.team(rules, block, long.clone()).many == 3 * many
+            }
+        }?
+    }
 }
 
 test "a longer list gets more tasks, and none gets any without a list" {

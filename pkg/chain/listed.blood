@@ -20,80 +20,92 @@ fn readers_for(helpers: u64, list: [u8], gas_limit: u64, needs_worth: bool) -> u
     if needs_worth { std.num.min(helpers, 1 + list.len / BYTES_FOR_ONE) } else { helpers }
 }
 
-/// So many things that the list doesn't name may be asked for before nobody reads ahead by it anymore. A right list doesn't name what the
-/// client reads for itself, or for an instruction that then can't pay for it.
-priv const MOST_STRANGE: u64 = 64
+/// So many things that the list doesn't name may be asked for before nobody goes by it anymore. A right list doesn't name what the client
+/// reads for itself, or for an instruction that then can't pay for it.
+const MOST_STRANGE: u64 = 64
 
-/// Whether the list says that the block looks at this. Accounts and slots rise, or `access_list.decode` wouldn't have taken the list.
-fn names(list: evm.access_list.AccessList, want: evm.Want) -> bool {
-    let address = match want { .Account { address } => address, .Slot { address, .. } => address, .Code { address, .. } => address }
-    let i = place_of(list.accounts.len(), address) { i => list.accounts[i].address } ?? return false
-    let .Slot { key, .. } = want else { return true }
-    let own: view evm.access_list.Account = list.accounts[i]
-    place_of(own.written.len(), key) { i => own.written[i].key } is .Some(_) || place_of(own.read.len(), key) { i => own.read[i] } is .Some(_)
+/// What a list has to do for its tasks
+struct Listed {
+    told: Told
+    /// The accounts and slots to read, and the accounts with changed slots, those with the most of them first, so that nobody is left with one at
+    /// the end
+    priv wants: Vec<evm.Want>
+    priv tries: Vec<u64>
+    /// How many of both somebody has begun
+    priv next: std.sync.Atomic<u64>
+    priv next_trie: std.sync.Atomic<u64>
+    /// How many bytes of codes they have loaded
+    priv loaded: std.sync.Atomic<u64>
+    /// How often the block has asked for something that the list doesn't name
+    priv strange: std.sync.Atomic<u64>
 }
 
-/// Where a number is among `many` that rise
-priv fn place_of(many: u64, what: uint.U256, at: |u64| -> uint.U256) -> Option<u64> {
-    let (from, to) = (0u64, many)
-    while from < to {
-        let half = (from + to) / 2
-        if at(half) < what { from = half + 1 } else { to = half }
-    }
-    if from < many && at(from) == what { .Some(from) } else { .None }
-}
-
-/// The block has asked for something that nobody has read ahead. If the list doesn't even name it, this may be a list that only costs time.
-fn Helpers.notice(h: Helpers, want: evm.Want) {
-    if h.is_misled() { return }
-    let is_strange = h.told.with { mut t => if t is .Some(list) { !names(list, want) } else { false } }
-    if is_strange { std.sync.Shared.with(h.ends) { e => let _ = e.strange.fetch_add(1, .Relaxed) } }
-}
-
-/// Whether the block has shown that its list is wrong
-fn Helpers.is_misled(h: Helpers) -> bool { std.sync.Shared.with(h.ends) { e => e.strange.load(.Relaxed) > MOST_STRANGE } }
-
-/// Whether nobody needs what the list names
-priv fn Helpers.is_done(h: Helpers) -> bool { is_over(h.ends) || h.is_misled() }
-
-/// The slots of an account that the list changes, and what they hold after the block
-priv struct Changed { address: uint.U256, slots: Vec<(uint.U256, uint.U256)> }
-
-/// Reads what the list names, and then makes the tries of the changed slots, unless the block is over before.
-fn Helpers.read_listed(h: Helpers, transactions: u64) needs { std.tasks.Tasks, state.Source } {
-    let list = access_list.decode(h.team.list, transactions, h.team.most_listed) ?? return
+/// The accounts and slots that a list names, and which accounts have changed slots
+priv fn named_in(list: evm.access_list.AccessList) -> (Vec<evm.Want>, Vec<u64>) {
     let wants: Vec<evm.Want> = []
-    let tries: Vec<Changed> = []
-    for it in list.accounts {
+    let tries: Vec<u64> = []
+    for i in 0..list.accounts.len() {
+        let it: view evm.access_list.Account = list.accounts[i]
         wants.push(.Account { address: it.address })
         for slot in it.written { wants.push(.Slot { address: it.address, key: slot.key }) }
         for key in it.read { wants.push(.Slot { address: it.address, key }) }
-        if it.written.is_empty() { continue }
-        tries.push(Changed { address: it.address, slots: [(slot.key, slot.changes[slot.changes.len() - 1].value) for slot in it.written] })
+        if !it.written.is_empty() { tries.push(i) }
     }
-    let own: Option<evm.access_list.AccessList> = .Some(move list)
-    h.told.with { mut t => t = std.mem.replace(mut own, .None) }
-    // The largest first, so that nobody is left with it at the end
-    tries.sort_by { a, b => b.slots.len().cmp(a.slots.len()) }
-    let (next, next_trie, loaded) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
-    let all: view Vec<evm.Want> = wants
-    let sorted: view Vec<Changed> = tries
-    std.tasks.parallel_for(h.team.readers) { k =>
-        while !h.is_done() {
-            let from = next.fetch_add(AT_ONCE, .Relaxed)
-            if from >= all.len() { break }
-            for i in from..std.num.min(from + AT_ONCE, all.len()) {
-                pause(h.team.shake, 16 * i + k)
-                if h.is_done() { return }
-                h.read_one_listed(all[i], loaded)
-            }
-        }
-        while !h.is_done() {
-            let i = next_trie.fetch_add(1, .Relaxed)
-            if i >= sorted.len() { break }
-            h.draft_listed(sorted[i])
+    tries.sort_by { a, b => list.accounts[b].written.len().cmp(list.accounts[a].written.len()) }
+    (move wants, move tries)
+}
+
+/// Reads the list. Gives it in a list of one, or nothing if there is none or it isn't one. The block says so in its own time.
+fn Helpers.listed(h: Helpers, transactions: u64) -> Vec<Listed> {
+    if h.team.readers == 0 { return [] }
+    let list = access_list.decode(h.team.list, transactions, h.team.most_listed) ?? return []
+    [Listed.new(move list)]
+}
+
+fn Listed.new(move list: evm.access_list.AccessList) -> Listed {
+    let (wants, tries) = named_in(list)
+    Listed {
+        told: Told.new(move list), wants: move wants, tries: move tries, next: std.sync.Atomic.new(0u64), next_trie: std.sync.Atomic.new(0u64),
+        loaded: std.sync.Atomic.new(0u64), strange: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// The block has asked for something that nobody has read ahead. If the list doesn't even name it, this may be a list that only costs time. The
+/// tasks look into that (`is_done`), so that the block doesn't have to.
+fn Helpers.notice(h: Helpers, want: evm.Want) {
+    if h.signals.goes_by_list() { h.asked.with { mut all => if all.len() <= MOST_STRANGE { all.push(want) } } }
+}
+
+/// Whether nobody needs what the list names: the block is over, or it has shown that its list is wrong.
+fn Helpers.is_done(h: Helpers, l: Listed) -> bool {
+    if is_over(h.ends) || !h.signals.goes_by_list() { return true }
+    let asked = h.asked.with { mut all => std.mem.take(mut all) }
+    let strange: u64 = 0
+    for want in asked { if !l.told.names(want) { strange += 1 } }
+    if strange == 0 || l.strange.fetch_add(strange, .Relaxed) + strange <= MOST_STRANGE { return false }
+    h.signals.was_misled()
+    true
+}
+
+/// Reads what the list names, together with other tasks, until there is nothing left or the block is over.
+fn Helpers.read_listed(h: Helpers, l: Listed, k: u64) needs { state.Source } {
+    while !h.is_done(l) {
+        let from = l.next.fetch_add(AT_ONCE, .Relaxed)
+        if from >= l.wants.len() { return }
+        for i in from..std.num.min(from + AT_ONCE, l.wants.len()) {
+            pause(h.team.shake, 16 * i + k)
+            if is_over(h.ends) { return }
+            h.read_one_listed(l.wants[i], l.loaded)
         }
     }
+}
+
+/// Makes one of the tries of the changed slots. Says whether there was one left.
+fn Helpers.draft_one_listed(h: Helpers, l: Listed) -> bool needs { state.Source } {
+    let i = l.next_trie.fetch_add(1, .Relaxed)
+    if i >= l.tries.len() || h.is_done(l) { return false }
+    h.draft_listed(l.told.list.accounts[l.tries[i]])
+    true
 }
 
 /// Reads one thing, and the code of an account with it. That stays in the store's memory, where the block finds it.
@@ -121,17 +133,18 @@ priv fn Helpers.root_of(h: Helpers, address: uint.U256) -> Option<uint.U256> nee
 }
 
 /// Makes the trie of an account's slots as it is after the block, if the list is right.
-priv fn Helpers.draft_listed(h: Helpers, account: Changed) needs { state.Source } {
+priv fn Helpers.draft_listed(h: Helpers, account: evm.access_list.Account) needs { state.Source } {
     let address = account.address
     let root = h.root_of(address) ?? return
     let slots: Vec<state.SlotChange> = []
-    for (key, after) in account.slots {
-        if h.is_done() { return }
-        let .Slot(value) = find(h.guesses, .Slot { address, key }) { want => state.Source.look(want) } else { return }
+    for it in account.written {
+        if is_over(h.ends) { return }
+        let .Slot(value) = find(h.guesses, .Slot { address, key: it.key }) { want => state.Source.look(want) } else { return }
+        let after = it.changes[it.changes.len() - 1].value
         // What gets its old value back isn't a change of the block.
-        if after != value { slots.push(state.SlotChange { key: state.slot_key(key), before: value, after }) }
+        if after != value { slots.push(state.SlotChange { key: state.slot_key(it.key), before: value, after }) }
     }
     if slots.is_empty() { return }
-    let made = state.draft(state.account_key(address), root, move slots) { !h.is_done() }
+    let made = state.draft(state.account_key(address), root, move slots) { !is_over(h.ends) }
     if made is .Some(_) { h.drafts.with { mut d => d.keep(0, address, mut made) } }
 }

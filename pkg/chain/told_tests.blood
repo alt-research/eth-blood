@@ -1,0 +1,52 @@
+/// Tests of what a list of accesses says of the state between two transactions
+namespace chain
+
+priv fn value(at: u32, x: u64) -> evm.access_list.Value { evm.access_list.Value { at, value: word(x) } }
+
+priv fn bare(n: u64) -> evm.access_list.Account {
+    evm.access_list.Account { address: word(n), written: [], read: [], balances: [], nonces: [], codes: [] }
+}
+
+priv fn left(nonce: Option<u64>, more: uint.U256) -> evm.AccountLeft { evm.AccountLeft { nonce, more, has_code: false, has_slots: false } }
+
+test "what a list says of accounts and slots between two parts of a block" {
+    let list = evm.access_list.AccessList { accounts: [
+        bare(3),
+        evm.access_list.Account {
+            written: [evm.access_list.Slot { key: word(5), changes: [value(4, 1), value(6, 0)] }, evm.access_list.Slot { key: word(8), changes: [value(3, 7)] }],
+            read: [word(1), word(6), word(9)], balances: [value(0, 100), value(2, 90), value(5, 200)], nonces: [evm.access_list.Nonce { at: 2, nonce: 12 }], codes: [], ..bare(7)
+        },
+        evm.access_list.Account { codes: [evm.access_list.Code { at: 2, code: [] }], ..bare(9) },
+    ] }
+    let t = Told.new(move list)
+    let old = evm.Record { nonce: 11, balance: word(100), root: uint.U256.ONE, code: evm.NO_CODE }
+    for n in [0u64, 4, 8, 10] { assert t.account_before(word(n), 9, .None) == .NotNamed && t.slot_before(word(n), word(5), 9) == .NotNamed }
+    assert t.account_before(word(3), 9, .None) == .AsBefore && t.slot_before(word(3), word(5), 9) == .NotNamed
+    // The very same as in the state, then less, then more
+    assert t.account_before(word(7), 0, .Some(old)) == .AsBefore && t.account_before(word(7), 2, .Some(old)) == .Now { it: left(.None, word(0)) }
+    assert t.account_before(word(7), 3, .Some(old)) == .Now { it: left(.Some(12), word(0).wrapping_sub(word(10))) }
+    assert t.account_before(word(7), 6, .Some(old)) == .Now { it: left(.Some(12), word(100)) }
+    // Of an account without slots, somebody has to ask for them once some part has written one.
+    assert t.account_before(word(7), 3, .None) == .Now { it: left(.Some(12), word(90)) }
+    assert t.account_before(word(7), 4, .None) == .Now { it: evm.AccountLeft { has_slots: true, ..left(.Some(12), word(90)) } }
+    assert t.account_before(word(9), 2, .None) == .AsBefore
+    // Only the nonce changes, and more than once.
+    let nonces: Vec<evm.access_list.Nonce> = [evm.access_list.Nonce { at: i, nonce: 12 + i.to_u64() } for i in 2u32..9]
+    let sends = Told.new(evm.access_list.AccessList { accounts: [evm.access_list.Account { nonces: move nonces, ..bare(7) }] })
+    for i in 3u64..9 { assert sends.account_before(word(7), i, .Some(old)) == .Now { it: left(.Some(11 + i), word(0)) } }
+    assert sends.account_before(word(7), 2, .Some(old)) == .AsBefore && sends.account_before(word(7), 99, .Some(old)) == .Now { it: left(.Some(20), word(0)) }
+    assert t.account_before(word(9), 3, .None) == .Now { it: evm.AccountLeft { has_code: true, ..left(.None, word(0)) } }
+    // A code that somebody changes, and slots of an account that can't have any
+    assert t.guess_account(word(9), 2, .None) == .Some(.None) && t.guess_account(word(9), 3, .None) is .None && t.guess_account(word(8), 3, .None) == .Some(.None)
+    assert t.guess_account(word(7), 3, .None) == .Some(.Some(left(.Some(12), word(90)))) && t.guess_account(word(7), 4, .None) is .Some(_)
+    let bare_slots = Told.new(evm.access_list.AccessList { accounts: [evm.access_list.Account { nonces: [], ..t.list.accounts[1].clone() }] })
+    assert bare_slots.guess_account(word(7), 3, .None) is .Some(_) && bare_slots.guess_account(word(7), 4, .None) is .None
+    assert bare_slots.guess_account(word(7), 4, .Some(evm.Record { root: evm.NO_SLOTS, ..old })) is .Some(_)
+    assert bare_slots.guess_account(word(7), 4, .Some(evm.Record { root: evm.NO_SLOTS, nonce: 0, ..old })) is .None
+    assert bare_slots.guess_account(word(7), 4, .Some(evm.Record { root: evm.NO_SLOTS, nonce: 0, code: word(4), ..old })) is .Some(_)
+    assert t.slot_before(word(7), word(5), 4) == .AsBefore && t.slot_before(word(7), word(5), 5) == .Now { it: word(1) } && t.slot_before(word(7), word(5), 7) == .Now { it: word(0) }
+    assert t.slot_before(word(7), word(8), 9) == .Now { it: word(7) } && t.slot_before(word(7), word(8), 3) == .AsBefore
+    for key in [1u64, 6, 9] { assert t.slot_before(word(7), word(key), 9) == .AsBefore }
+    for key in [0u64, 2, 7, 10] { assert t.slot_before(word(7), word(key), 9) == .NotNamed }
+    assert t.names(.Account { address: word(3) }) && !t.names(.Account { address: word(2) }) && t.names(.Slot { address: word(7), key: word(8) }) && !t.names(.Slot { address: word(7), key: word(7) })
+}

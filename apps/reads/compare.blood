@@ -59,6 +59,13 @@ struct Tally {
     /// How often runs ahead ended before the block did, and how many runs by themselves were stopped
     ended: u64
     stops: u64
+    /// How often a block was checked with its own list of accesses, the same two numbers for these, how often with a wrong list, and how many of
+    /// those were found out while the block ran
+    listed: u64
+    taken_listed: u64
+    again_listed: u64
+    wrong: u64
+    found_out: u64
     /// How often each opcode has waited
     waits: [u64; 256]
 }
@@ -128,10 +135,19 @@ priv fn verdict(
     }
 }
 
+/// Whether two runs of a block came to the same, with all that its access list says since Amsterdam
+priv fn is_same_outcome(a: chain.Outcome, b: chain.Outcome) -> bool {
+    let has_same_list = match a.accesses {
+        .Some(x) => b.accesses is .Some(y) && x.bytes == y.bytes && x.count == y.count
+        .None => b.accesses is .None
+    }
+    a.gas_used == b.gas_used && a.blob_gas_used == b.blob_gas_used && a.bloom == b.bloom && a.receipts == b.receipts && a.requests == b.requests && has_same_list
+}
+
 /// Runs the block's transactions one by one in both worlds. Gives the first difference.
 priv fn both(
     mut m: evm.Machine, mut from: Source, mut all_codes: Vec<evm.Code>, mut all: evm.World, rules: evm.Chain, block: evm.Block,
-    kinds: Vec<u8>, mut tally: Tally,
+    kinds: Vec<u8>, mut list: Vec<u8>, mut tally: Tally,
 ) -> Option<str> needs { evm.Curves } fails { evm.NotGiven, evm.Halted, chain.Invalid, chain.NotChecked } {
     let w = asking()
     let codes: Vec<evm.Code> = [evm.Code.empty()]
@@ -162,9 +178,8 @@ priv fn both(
     }
     let p = one.end(mut m, mut all_codes, mut all, block.withdrawals, evm.nobody)?
     let q = two.end(mut n, mut codes, mut w, block.withdrawals) { mut v, mut own, want => from.give(mut v, mut own, want) }?
-    if p.gas_used != q.gas_used || p.blob_gas_used != q.blob_gas_used || p.bloom != q.bloom || p.receipts != q.receipts || p.requests != q.requests {
-        return .Some("other gas, receipts, logs or requests")
-    }
+    if p.accesses is .Some(it) { list = it.bytes.clone() }
+    if !is_same_outcome(p, q) { return .Some("other gas, receipts, logs, requests or accesses") }
     for i in 0..256 { tally.waits[i] += n.waits[i] }
 
     // Once more, and here all transactions run ahead by themselves on the state before the block.
@@ -194,9 +209,7 @@ priv fn both(
         }
     }
     let r = three.end(mut m, mut u_codes, mut u, block.withdrawals) { mut v, mut own, want => from.give(mut v, mut own, want) }?
-    if p.gas_used != r.gas_used || p.blob_gas_used != r.blob_gas_used || p.bloom != r.bloom || p.receipts != r.receipts || p.requests != r.requests {
-        return .Some("transactions that ran ahead have other gas, receipts, logs or requests")
-    }
+    if !is_same_outcome(p, r) { return .Some("transactions that ran ahead have other gas, receipts, logs, requests or accesses") }
     if !is_same_change(in_order(w.changed(codes)), in_order(u.changed(u_codes))) { return .Some("transactions that ran ahead change other things") }
 
     // The changes, put into the state from before, make the state from after.
@@ -223,10 +236,11 @@ priv fn both(
     .None
 }
 
-/// Runs a block in all ways. Gives what is wrong. If the block is valid, `w` goes on to the state after it.
+/// Runs a block in all ways. Gives what is wrong. If the block is valid, `w` goes on to the state after it, and `list` is its list of accesses, if
+/// its fork has one.
 fn run_block(
     mut codes: Vec<evm.Code>, mut w: evm.World, rules: evm.Chain, parent: evm.Header, block: evm.Block, kinds: Vec<u8>,
-    mut is_valid: bool, mut tally: Tally,
+    mut is_valid: bool, mut list: Vec<u8>, mut tally: Tally,
 ) -> Option<str> needs { evm.Curves } {
     tally.blocks += 1
     let m = evm.Machine.new()
@@ -277,7 +291,7 @@ fn run_block(
         tally.broken += 1
     }
 
-    let problem = try { both(mut m, mut from, mut old_codes, mut old, rules, block, kinds, mut tally)? } catch {
+    let problem = try { both(mut m, mut from, mut old_codes, mut old, rules, block, kinds, mut list, mut tally)? } catch {
         // Both stop there only if the one on the whole world does, which comes first.
         chain.Invalid { why } => if says == "$why" { .None } else { .Some("one by one it is $why, not '$says'") }
         chain.NotChecked.Contracts { .. } => .None

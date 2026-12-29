@@ -17,10 +17,10 @@ priv fn witness_of(w: evm.World, codes: Vec<evm.Code>) -> chain.Witness {
 }
 
 /// What the client says of the block: "" if it is valid
-priv fn check(mut c: chain.Chain, raw: Vec<u8>, parent: evm.Header, hashes: Vec<uint.U256>, w: chain.Witness) -> str
+priv fn check(mut c: chain.Chain, raw: Vec<u8>, parent: evm.Header, hashes: Vec<uint.U256>, w: chain.Witness, list: Vec<u8> = []) -> str
     needs { evm.Curves, std.tasks.Tasks } {
     try {
-        let _ = c.check_alone(raw, parent, hashes, w.clone())?
+        let _ = c.check_ready(chain.read(raw.clone())?.with_list(list), parent, hashes, w.clone())?
         ""
     } catch {
         evm.TooLong { } => "too long"
@@ -58,9 +58,40 @@ priv fn has_burnt_too_much(burnt: u64, gas: u64, limit: u64, helpers: u64) -> bo
     burnt.saturating_sub((helpers + 1) * 0x100_0000) / chain.MOST_BURNT > gas.saturating_add(limit)
 }
 
+/// Checks a valid block with its list of accesses, and then with wrong ones. By the right list, the block can take each transaction that ran
+/// ahead to its end.
+priv fn check_with_list(
+    mut c: chain.Chain, raw: Vec<u8>, parent: evm.Header, hashes: Vec<uint.U256>, witness: chain.Witness, list: Vec<u8>, mut tally: Tally,
+) -> Option<str> needs { evm.Curves, std.tasks.Tasks } {
+    c.patience = .Endless
+    for helpers in [5u64, 2, 16] {
+        c.helpers = helpers
+        // The last time with pauses and stops by chance, and with lies on top of what the list says
+        c.shake = if helpers == 16 { tally.blocks * 16 + 11 } else { 0 }
+        let other = check(mut c, raw, parent, hashes, witness, list)
+        if !other.is_empty() { return .Some("'$other' with its list, $helpers tasks and shake ${c.shake}") }
+        if c.shake == 0 && c.early.is_misled { return .Some("$helpers tasks have run a transaction by the block's own list, and it couldn't be taken") }
+        tally.listed += 1
+        tally.taken_listed += c.early.taken
+        tally.again_listed += c.early.again
+    }
+    for i in 0..4 {
+        let (bytes, what) = wrong_list(list, tally.blocks * 31 + i)
+        if what.is_empty() { continue }
+        c.helpers = if i == 3 { 16 } else { 4 }
+        c.shake = if i == 3 { tally.blocks * 16 + 13 } else { 0 }
+        c.patience = if i == 2 { .Little } else { .Endless }
+        let other = check(mut c, raw, parent, hashes, witness, bytes)
+        if !other.is_empty() { return .Some("'$other' with a list $what, ${c.helpers} tasks and shake ${c.shake}") }
+        tally.wrong += 1
+        if c.early.is_misled { tally.found_out += 1 }
+    }
+    .None
+}
+
 fn check_together(
     raw: Vec<u8>, move network: chain.Network, parent: evm.Header, hashes: Vec<uint.U256>, w: evm.World, codes: Vec<evm.Code>,
-    is_valid: bool, gas: u64, limit: u64, mut tally: Tally,
+    is_valid: bool, list: Vec<u8>, header: evm.Header, mut tally: Tally,
 ) -> Option<str> needs { evm.Curves, std.tasks.Tasks } {
     let witness = witness_of(w, codes)
     let c = chain.Chain.new(move network, [5; 32])
@@ -72,13 +103,13 @@ fn check_together(
         c.patience = patience(i, tally.blocks * 7 + i)
         let other = check(mut c, raw, parent, hashes, witness)
         if other != says { return .Some("'$other' with ${HELPERS[i]} tasks that run ahead, '$says' with none (shake ${c.shake}, ${c.patience})") }
-        if says.is_empty() && (c.patience == .Little || c.patience == .ByGas) && has_burnt_too_much(c.early.burnt, gas, limit, HELPERS[i]) {
-            return .Some("${HELPERS[i]} tasks that run ahead have burnt ${c.early.burnt} gas in a block of $gas")
+        if says.is_empty() && (c.patience == .Little || c.patience == .ByGas) && has_burnt_too_much(c.early.burnt, header.gas_used, header.gas_limit, HELPERS[i]) {
+            return .Some("${HELPERS[i]} tasks that run ahead have burnt ${c.early.burnt} gas in a block of ${header.gas_used}")
         }
         if c.early.is_off { tally.ended += 1 }
         tally.helped += 1
         tally.taken_then += c.early.taken
         tally.again_then += c.early.again
     }
-    .None
+    if list.is_empty() || !says.is_empty() { .None } else { check_with_list(mut c, raw, parent, hashes, witness, list, mut tally) }
 }

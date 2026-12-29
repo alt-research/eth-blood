@@ -81,8 +81,9 @@ priv fn create(from: u64, nonce: u64, code: str) -> evm.Transaction {
     tx
 }
 
-priv fn block_env() -> evm.Env {
+priv fn block_env(fork: evm.Fork = .Osaka) -> evm.Env {
     evm.Env {
+        fork,
         chain_id: 1, coinbase: word(MINER), gas_limit: 60_000_000, number: 1, timestamp: 1000, random: word(9), base_fee: word(7),
         blob_base_fee: word(1), blob_limit: 9, block_hashes: [], blobs: [],
     }
@@ -96,16 +97,20 @@ priv fn receipt_text(receipt: evm.Receipt, logs: Vec<evm.Log>) -> str {
     "ok ${receipt.is_ok}, gas ${receipt.gas_used}, $lines"
 }
 
+/// What each transaction of a block writes, and the block's list of accesses since Amsterdam
+priv struct Shown { writes: Vec<evm.Writes> = [], lists: Vec<evm.access_list.AccessList> = [] }
+
 /// Runs transactions one after the other. `early` is what the last one has left ahead, and `taken` says whether it was
-/// taken. Gives all that anybody could see of the block. `seen` gets what each transaction writes.
+/// taken. Gives all that anybody could see of the block, and since Amsterdam its access list.
 priv fn play(
-    all: Vec<Held>, transactions: Vec<evm.Transaction>, move early: Option<evm.Left>, mut taken: bool, mut seen: Vec<evm.Writes>,
+    fork: evm.Fork, all: Vec<Held>, transactions: Vec<evm.Transaction>, move early: Option<evm.Left>, mut taken: bool, mut seen: Shown,
 ) -> str needs { evm.Curves } {
     let m = evm.Machine.new()
     let codes: Vec<evm.Code> = [evm.Code.empty()]
     let w = evm.World.new(key())
-    let env = block_env()
+    let env = block_env(fork)
     let lines: Vec<str> = []
+    if fork != .Osaka { w.start_notes() }
     for i in 0..transactions.len() {
         if i + 1 == transactions.len() && early is .Some(_) {
             let left = std.mem.take(mut early)
@@ -113,7 +118,7 @@ priv fn play(
                 let mine = move own
                 let found = evm.Places.new()
                 if w.agrees(codes, mine, mut found) {
-                    w.take(mut codes, mut mine, mut found)
+                    w.take(mut codes, mut mine, mut found, i.to_u32() + 1)
                     lines.push(receipt_text(mine.receipt, mine.logs))
                     taken = true
                     continue
@@ -132,11 +137,17 @@ priv fn play(
             .Ok(receipt) => lines.push(receipt_text(receipt, w.logs))
             .Err(why) => lines.push("refused: $why")
         }
-        seen.push(evm.writes_of(w.changed_by_transaction(codes)))
+        seen.writes.push(evm.writes_of(w.changed_by_transaction(codes)))
         let _ = w.take_logs()
+        w.note(codes, i.to_u32() + 1)
         w.next_transaction()
     }
     w.settle()
+    if fork != .Osaka {
+        let list = try { w.take_notes().list()? } catch { evm.access_list.BadNotes { } => return "bad notes" }
+        lines.push("$list")
+        seen.lists.push(move list)
+    }
     let changes: Vec<str> = []
     for it in w.changed(codes) {
         let slots: Vec<str> = []
@@ -161,57 +172,89 @@ priv enum Fate {
 
 /// Runs the second transaction ahead, as a task does.
 priv fn apart(
-    mut m: evm.Machine, mut shelf: Shelf, all: Vec<Held>, tx: evm.Transaction, guesses: Vec<std.sync.Mutex<Part>>,
+    fork: evm.Fork, mut m: evm.Machine, mut shelf: Shelf, all: Vec<Held>, tx: evm.Transaction, guesses: Vec<std.sync.Mutex<Part>>,
+    told: Option<view Told> = .None,
 ) -> Option<evm.Left> needs { evm.Curves } {
-    let env = block_env()
+    let env = block_env(fork)
     let asked = Asked { }
-    run_ahead(mut m, mut shelf, mut env, tx, guesses, 2, key(), 0, mut asked, { want => look(all, want) }) { _ => true }
+    run_ahead(mut m, mut shelf, mut env, tx, guesses, 2, key(), 0, mut asked, { want => look(all, want) }, { _ => true }, told)
 }
 
-/// Says what is wrong, or nothing.
-priv fn differs(all: Vec<Held>, first: evm.Transaction, second: evm.Transaction, fate: Fate) -> Option<str> {
+/// Says what is wrong, or nothing. By the rules of Amsterdam, each transaction gets more gas, since a new account or slot costs more there. That
+/// needs another `then` if what it depends on is another thing.
+priv fn differs(all: Vec<Held>, first: evm.Transaction, second: evm.Transaction, fate: Fate, then: Option<Fate> = .None) -> Option<str> {
+    if differs_in(.Osaka, all, first, second, fate) is .Some(why) { return .Some(why) }
+    let (one, two) = (first.clone(), second.clone())
+    one.gas += 1_000_000
+    two.gas += 1_000_000
+    if differs_in(.Amsterdam, all, one, two, then ?? fate) is .Some(why) { .Some("in Amsterdam: $why") } else { .None }
+}
+
+priv fn differs_in(fork: evm.Fork, all: Vec<Held>, first: evm.Transaction, second: evm.Transaction, fate: Fate) -> Option<str> {
     provide { evm.NoCurves } {
         let both: Vec<evm.Transaction> = [first.clone(), second.clone()]
         let alone: Vec<evm.Transaction> = [second.clone()]
         let none = false
-        let writes: Vec<evm.Writes> = []
-        let right = play(all, both, .None, mut none, mut writes)
-        let right_alone = play(all, alone, .None, mut none, mut [])
+        let seen = Shown { }
+        let seen_alone = Shown { }
+        let right = play(fork, all, both, .None, mut none, mut seen)
+        let right_alone = play(fork, all, alone, .None, mut none, mut seen_alone)
 
         let guesses = new_guesses(key())
         defer drop_guesses(move guesses)
         let m = evm.Machine.new()
         let shelf = Shelf { codes: std.SecureMap.with_key(key()), size: 0 }
-        let early = apart(mut m, mut shelf, all, second, guesses)
+        let early = apart(fork, mut m, mut shelf, all, second, guesses)
         if early is .Some(left) {
             if left.is_old({ x => guess_account(guesses, x, 2) }, { x, k => guess_slot(guesses, x, k, 2) }) { return .Some("old at once") }
-            let _ = show(guesses, 1, 1, evm.Writes { accounts: [], slots: [] }, writes[0])
+            let _ = show(guesses, 1, 1, evm.Writes { accounts: [], slots: [] }, seen.writes[0])
             let is_old = left.is_old({ x => guess_account(guesses, x, 2) }, { x, k => guess_slot(guesses, x, k, 2) })
             if fate != .Again && is_old != (fate == .Guessed) { return .Some("is_old is $is_old") }
         } else {
-            let _ = show(guesses, 1, 1, evm.Writes { accounts: [], slots: [] }, writes[0])
+            let _ = show(guesses, 1, 1, evm.Writes { accounts: [], slots: [] }, seen.writes[0])
         }
         let taken = false
-        let got = play(all, both, move early, mut taken, mut [])
+        let got = play(fork, all, both, move early, mut taken, mut Shown { })
         if got != right { return .Some("without a guess, taken: $taken\n$got\nand not\n$right") }
         if taken != (fate == .Same) { return .Some("without a guess, taken: $taken") }
 
         taken = false
-        got = play(all, both, apart(mut m, mut shelf, all, second, guesses), mut taken, mut [])
+        got = play(fork, all, both, apart(fork, mut m, mut shelf, all, second, guesses), mut taken, mut Shown { })
         if got != right { return .Some("with a guess, taken: $taken\n$got\nand not\n$right") }
         if taken != (fate != .Again) { return .Some("with a guess, taken: $taken") }
         // The first one isn't in the block after all.
         taken = false
-        got = play(all, alone, apart(mut m, mut shelf, all, second, guesses), mut taken, mut [])
+        got = play(fork, all, alone, apart(fork, mut m, mut shelf, all, second, guesses), mut taken, mut Shown { })
         if got != right_alone { return .Some("with a wrong guess, taken: $taken\n$got\nand not\n$right_alone") }
         // Another one is there instead, which reads HOME but has no gas to do anything.
         let other = call(ANN, 0, HOME, 0, "")
         other.gas = 21_000
         let instead: Vec<evm.Transaction> = [move other, second.clone()]
-        let right_instead = play(all, instead, .None, mut none, mut [])
+        let right_instead = play(fork, all, instead, .None, mut none, mut Shown { })
         taken = false
-        got = play(all, instead, apart(mut m, mut shelf, all, second, guesses), mut taken, mut [])
+        got = play(fork, all, instead, apart(fork, mut m, mut shelf, all, second, guesses), mut taken, mut Shown { })
         if got != right_instead { return .Some("with a guess about another one, taken: $taken\n$got\nand not\n$right_instead") }
+        if fork == .Osaka { return .None }
+
+        // Without a guess, but by the list of accesses. If it is right, the second one can always be taken, unless it needs a new code.
+        let unknown = new_guesses(key())
+        defer drop_guesses(move unknown)
+        let told = Told.new(seen.lists.pop() ?? evm.access_list.AccessList { accounts: [] })
+        taken = false
+        got = play(fork, all, both, apart(fork, mut m, mut shelf, all, second, unknown, .Some(told)), mut taken, mut Shown { })
+        if got != right { return .Some("by its list, taken: $taken\n$got\nand not\n$right") }
+        if fate != .Again && !taken { return .Some("by its list, but not taken") }
+        // By the list of a block that has only one of them, whether the other one is there or not
+        taken = false
+        got = play(fork, all, alone, apart(fork, mut m, mut shelf, all, second, unknown, .Some(told)), mut taken, mut Shown { })
+        if got != right_alone { return .Some("by a list with another one, taken: $taken\n$got\nand not\n$right_alone") }
+        let told_alone = Told.new(seen_alone.lists.pop() ?? evm.access_list.AccessList { accounts: [] })
+        for i in 0..2 {
+            let block: view Vec<evm.Transaction> = if i == 0 { both } else { instead }
+            taken = false
+            got = play(fork, all, block, apart(fork, mut m, mut shelf, all, second, unknown, .Some(told_alone)), mut taken, mut Shown { })
+            if got != (if i == 0 { right } else { right_instead }) { return .Some("by a list without the first one, taken: $taken\n$got") }
+        }
         .None
     }
 }
@@ -237,7 +280,7 @@ test "a run ahead that nobody needs is stopped, and nothing of it counts" {
             let ends = new_ends()
             defer let_go(move ends)
             let mine = std.sync.Shared.share(ends)
-            assert provide { Until(move mine, 2, most) } { apart(mut m, mut shelf, all, tx, guesses) } is .None
+            assert provide { Until(move mine, 2, most) } { apart(.Osaka, mut m, mut shelf, all, tx, guesses) } is .None
             assert m.gas_apart == 16_000_000
         }
         // The block doesn't wait for it, or it is over.
@@ -246,7 +289,7 @@ test "a run ahead that nobody needs is stopped, and nothing of it counts" {
             defer let_go(move ends)
             std.sync.Shared.with(ends) { e => if is_over { e.is_over.store(true, .SeqCst) } else { e.left_alone.store(2, .SeqCst) } }
             let mine = std.sync.Shared.share(ends)
-            assert provide { Until(move mine, 2, std.u64.MAX) } { apart(mut m, mut shelf, all, tx, guesses) } is .None
+            assert provide { Until(move mine, 2, std.u64.MAX) } { apart(.Osaka, mut m, mut shelf, all, tx, guesses) } is .None
         }
         // The same machine then runs it as if nothing had been. One that the block left alone before doesn't matter.
         assert show(guesses, 1, 2, wrong, none)
@@ -254,7 +297,7 @@ test "a run ahead that nobody needs is stopped, and nothing of it counts" {
         defer let_go(move ends)
         std.sync.Shared.with(ends) { e => e.left_alone.store(1, .SeqCst) }
         let mine = std.sync.Shared.share(ends)
-        let .Some(left) = provide { Until(move mine, 2, std.u64.MAX) } { apart(mut m, mut shelf, all, tx, guesses) } else { assert false; return }
+        let .Some(left) = provide { Until(move mine, 2, std.u64.MAX) } { apart(.Osaka, mut m, mut shelf, all, tx, guesses) } else { assert false; return }
         assert left.receipt.is_ok && left.receipt.gas_used == m.gas_apart && m.gas_apart < 50_000
         let writes = left.writes()
         assert writes.slots.len() == 1 && writes.slots[0].value == word(8)
@@ -276,7 +319,7 @@ priv fn questions(code: str) -> (u64, u64) {
             let ends = new_ends()
             defer let_go(move ends)
             let mine = std.sync.Shared.share(ends)
-            let left = provide { Until(move mine, 2, most) } { apart(mut m, mut shelf, all, tx, guesses) }
+            let left = provide { Until(move mine, 2, most) } { apart(.Osaka, mut m, mut shelf, all, tx, guesses) }
             if left is .Some(it) { return (if it.receipt.is_ok { most } else { 0 }, it.receipt.gas_used) }
         }
         (0, 0)
@@ -350,7 +393,7 @@ test "a precompiled contract that could take long doesn't run ahead" {
             defer drop_guesses(move guesses)
             let m = evm.Machine.new()
             let shelf = Shelf { codes: std.SecureMap.with_key(key()), size: 0 }
-            assert apart(mut m, mut shelf, all, tx, guesses) is .Some(_) == runs
+            assert apart(.Osaka, mut m, mut shelf, all, tx, guesses) is .Some(_) == runs
         }
     }
 }
@@ -393,8 +436,10 @@ priv fn input(x: u64) -> str {
 test "transactions that have nothing to do with each other" {
     let all: Vec<Held> = [ann(), bob()]
     assert differs(all, call(ANN, 0, PERSON, 5, ""), call(BOB, 0, NOBODY, 5, ""), .Same) == .None
-    // Both add to the same account, and both pay the same miner.
-    assert differs(all, call(ANN, 0, PERSON, 5, ""), call(BOB, 0, PERSON, 6, ""), .Same) == .None
+    // Both add to the same account, and both pay the same miner. Since Amsterdam, it costs more if nobody has been there.
+    assert differs(all, call(ANN, 0, PERSON, 5, ""), call(BOB, 0, PERSON, 6, ""), .Same, .Some(.Guessed)) == .None
+    let three: Vec<Held> = [ann(), bob(), Held { n: PERSON, nonce: 0, balance: 1, code: "", slots: [] }]
+    assert differs(three, call(ANN, 0, PERSON, 5, ""), call(BOB, 0, PERSON, 6, ""), .Same) == .None
     // Ether that is passed on
     assert differs(all, call(ANN, 0, BOB, 5, ""), call(BOB, 0, PERSON, 6, ""), .Same) == .None
     // One that changes slots and fails then
@@ -406,7 +451,7 @@ test "transactions that have nothing to do with each other" {
 
 test "the nonce of the sender" {
     let all: Vec<Held> = [ann(), bob()]
-    assert differs(all, call(ANN, 0, PERSON, 5, ""), call(ANN, 1, PERSON, 5, ""), .Same) == .None
+    assert differs(all, call(ANN, 0, PERSON, 5, ""), call(ANN, 1, NOBODY, 5, ""), .Same) == .None
     // Too high, and too low
     assert differs(all, call(BOB, 0, PERSON, 5, ""), call(ANN, 1, PERSON, 5, ""), .Again) == .None
     assert differs(all, call(ANN, 0, PERSON, 5, ""), call(ANN, 0, PERSON, 5, ""), .Again) == .None
@@ -414,14 +459,19 @@ test "the nonce of the sender" {
 
 test "whether the sender can pay" {
     let all: Vec<Held> = [ann(), bob()]
-    // The first one costs 21,000 gas at a price of 10, and the second one needs 200,000 at the start.
-    let rest = RICH - 210_000 - 2_000_000
-    assert differs(all, call(ANN, 0, PERSON, rest, ""), call(ANN, 1, PERSON, 0, ""), .Same) == .None
-    assert differs(all, call(ANN, 0, PERSON, rest + 1, ""), call(ANN, 1, PERSON, 0, ""), .Again) == .None
-    assert differs(all, call(ANN, 0, PERSON, rest, ""), call(ANN, 1, PERSON, 1, ""), .Again) == .None
+    // The first one costs 21,000 gas at a price of 10, and more for somebody new since Amsterdam. The second one needs 200,000 at the start.
+    for (fork, cost) in [(evm.Fork.Osaka, 21_000u64), (.Amsterdam, 21_000 + 183_600)] {
+        let sends = call(ANN, 0, PERSON, RICH - 10 * cost - 2_000_000, "")
+        sends.gas = 210_000
+        let too_much = sends.clone()
+        too_much.value = sends.value.wrapping_add(word(1))
+        assert differs_in(fork, all, sends, call(ANN, 1, NOBODY, 0, ""), .Same) == .None
+        assert differs_in(fork, all, too_much, call(ANN, 1, NOBODY, 0, ""), .Again) == .None
+        assert differs_in(fork, all, sends, call(ANN, 1, NOBODY, 1, ""), .Again) == .None
+    }
     // Only what the first one sends makes it enough.
     let poor: Vec<Held> = [ann(), Held { n: BOB, nonce: 0, balance: 1_999_999, code: "", slots: [] }]
-    assert differs(poor, call(ANN, 0, BOB, 1, ""), call(BOB, 0, PERSON, 0, ""), .Guessed) == .None
+    for fork in [evm.Fork.Osaka, .Amsterdam] { assert differs_in(fork, poor, call(ANN, 0, BOB, 1, ""), call(BOB, 0, PERSON, 0, ""), .Guessed) == .None }
 }
 
 test "a balance that a contract asks for" {
@@ -481,18 +531,22 @@ test "a transaction that has read something and then can't pay for it" {
     for code in ["61aa06315f5fa100", "61aa063f5f5fa100", "6001545f5fa100", "5f5f5f5f600161aa065af100"] {
         let place = input(5 + code.len() / 2)
         let all: Vec<Held> = [ann(), bob(), Held { slots: [(1, 3)], ..home("3660${place[62..64]}575b${code}5b$writes", 10) }]
-        let is_paid = false
-        for more in 0..400 {
-            let second = call(BOB, 0, HOME, 0, "")
-            second.gas = 21_000 + more * 97
-            for first in [call(ANN, 0, HOME, 0, input(9)), call(ANN, 0, PERSON, 5, "")] {
-                // Where it can't pay, it may count as depending on what it has read, but doesn't have to.
-                let same = differs(all, first, second, .Same)
-                if same is .Some(why) { assert differs(all, first, second, .Guessed) == .None && !why.contains("and not") }
-                is_paid = is_paid || same is .Some(_)
+        // What a call costs before any code runs
+        for (fork, base) in [(evm.Fork.Osaka, 21_000u64), (.Amsterdam, 15_000)] {
+            let is_paid = false
+            for more in 0..400 {
+                let second = call(BOB, 0, HOME, 0, "")
+                second.gas = base + more * 97
+                // This is enough for somebody new in Amsterdam, too.
+                for first in [evm.Transaction { gas: 400_000, ..call(ANN, 0, HOME, 0, input(9)) }, evm.Transaction { gas: 400_000, ..call(ANN, 0, PERSON, 5, "") }] {
+                    // Where it can't pay, it may count as depending on what it has read, but doesn't have to.
+                    let same = differs_in(fork, all, first, second, .Same)
+                    if same is .Some(why) { assert differs_in(fork, all, first, second, .Guessed) == .None && !why.contains("and not") }
+                    is_paid = is_paid || same is .Some(_)
+                }
             }
+            assert is_paid
         }
-        assert is_paid
     }
 }
 
@@ -574,14 +628,44 @@ test "all that a transaction leaves is taken" {
     assert differs(all, first, signs, .Same) == .None
 }
 
+test "what only the access list shows" {
+    // SLOAD of slots 1 and 2 and BALANCE of a person, and then all fails, once with REVERT and once with an opcode that there isn't
+    let first = call(ANN, 0, BOB, 5, "")
+    for end in ["5f5ffd", "fe"] {
+        let all = with("600154506002545061aa063150$end", 0)
+        all[2].slots = [(1, 3)]
+        assert differs(all, first, call(BOB, 0, HOME, 0, ""), .Same) == .None
+        // The first one has looked at the same, or the first one changes what the second one only looks at.
+        assert differs(all, call(ANN, 0, HOME, 0, ""), call(BOB, 0, HOME, 0, ""), .Same) == .None
+        assert differs(all, call(ANN, 0, PERSON, 5, ""), call(BOB, 0, HOME, 0, ""), .Guessed) == .None
+    }
+    // Slot 1 gets another value and then its old one, and so does the balance of whoever calls.
+    let back = with("600460015560036001555f5f5f5f34335af100", 0)
+    back[2].slots = [(1, 3)]
+    assert differs(back, first, call(BOB, 0, HOME, 7, ""), .Same) == .None
+    // The miner gets nothing, so nobody asks what he has.
+    let free = call(BOB, 0, PERSON, 0, "")
+    free.max_tip = word(0)
+    free.max_fee = word(7)
+    let all: Vec<Held> = [ann(), bob()]
+    assert differs(all, first, free, .Same) == .None
+    // Named in the transaction, but nobody comes there
+    let named = call(BOB, 0, PERSON, 0, "")
+    named.access_list = [evm.Access { address: word(NOBODY), keys: [word(1)] }, evm.Access { address: word(HOME), keys: [] }]
+    named.gas = 300_000
+    assert differs(all, first, named, .Same) == .None
+}
+
 /// Runs a transaction ahead and offers it to a block that has used some gas and blobs. Gives what the block wrote down if
 /// it took it.
-priv fn offer(all: Vec<Held>, tx: evm.Transaction, gas: u64, blobs: u64) -> Option<(Vec<Vec<u8>>, u64, u64, u64)> {
+priv fn offer(
+    all: Vec<Held>, tx: evm.Transaction, gas: u64, blobs: u64, state_gas: u64 = 0, fork: evm.Fork = .Osaka,
+) -> Option<(Vec<Vec<u8>>, u64, u64, u64)> {
     provide { evm.NoCurves } {
         let m = evm.Machine.new()
-        let env = block_env()
+        let env = block_env(fork)
         let .Some(left) = m.run_apart(mut env, tx, key()) { w, codes, want => put(mut w, mut codes, want, look(all, want)) } else { return .None }
-        let run = Run { env: move env, used: evm.Used { gas, blob_gas: blobs * BLOB_GAS }, paid: 0, receipts: [], logs: [], deposits: evm.DEPOSITS, bloom: Vec.zeroed_u8(256), found: evm.Places.new() }
+        let run = Run { env: move env, used: evm.Used { gas, blob_gas: blobs * BLOB_GAS, state_gas }, paid: 0, receipts: [], logs: [], deposits: evm.DEPOSITS, bloom: Vec.zeroed_u8(256), found: evm.Places.new() }
         let codes: Vec<evm.Code> = [evm.Code.empty()]
         let w = evm.World.new(key())
         let mine = Ran.new(move left)
@@ -594,6 +678,12 @@ test "the room that is left in the block" {
     let all = with("5f5f5fa100", 0)
     let tx = call(BOB, 0, HOME, 0, "")
     let limit = block_env().gas_limit
+    // Two sums since Amsterdam, and only so much of a transaction's gas counts for the first one. This one's log costs 756 there too.
+    assert offer(all, tx, limit - 200_000, 9, limit - 200_000, .Amsterdam) is .Some((_, _, gas, _)) && gas == limit - 200_000 + 15_000 + 756
+    assert offer(all, tx, limit - 199_999, 0, 0, .Amsterdam) is .None && offer(all, tx, 0, 0, limit - 199_999, .Amsterdam) is .None
+    let large = evm.Transaction { gas: 20_000_000, ..tx.clone() }
+    assert offer(all, large, limit - 0x100_0000, 0, limit - 20_000_000, .Amsterdam) is .Some(_)
+    assert offer(all, large, limit - 0xff_ffff, 0, 0, .Amsterdam) is .None && offer(all, large, 0, 0, limit - 19_999_999, .Amsterdam) is .None
     let full = offer(all, tx, limit - 200_000, 9)
     // The intrinsic gas, three PUSH0, and a log with one topic
     assert full is .Some((receipts, logs, gas, blobs)) && receipts.len() == 1 && logs == 1 && gas == limit - 200_000 + 21_000 + 6 + 750 && blobs == 9 * BLOB_GAS
