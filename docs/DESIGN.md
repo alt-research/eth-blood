@@ -56,6 +56,7 @@ evm-blood is a private repository, and the machines that build this one have no 
 - `evm-price.patch`: tests that no precompiled contract does anything before its gas is taken, since a call with 1 gas can hand over 2 MB that were paid for once.
 - `evm-faults.patch`: why a message has failed, in Geth's words.
 - `evm-trace.patch`: somebody can watch a message, opcode by opcode.
+- `evm-messages.patch`: `Machine.run_on`, the part of `Machine.transact` after its checks, so that a call that nobody has signed runs by the same code, with prices and a gas limit of its own. And what a trace shows of creations and of the two kinds of gas in Amsterdam.
 
 A stopped run ends with the error `Halted`, and nobody can take it for a result. When it asks whether it has to, stands under "What a hostile block can do".
 

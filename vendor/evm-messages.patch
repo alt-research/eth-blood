@@ -1,0 +1,244 @@
+--- a/calls.blood
++++ b/calls.blood
+@@ -105,8 +105,8 @@ pub fn Machine.execute(
+             if is_new_rule && !pay(mut gas, cost) { return m.not_run(message, w.accounts[caller].nonce, .OutOfGas) }
+             if !is_builtin(delegate) { w.get_with_code(mut codes, delegate, read)? }
+             w.touch(other)
++            // A precompiled contract stays one. Only who simulates can have put a delegation there.
+             code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
+-            builtin = 0
+         }
+         Ask {
+             op: 0xf1, gas, to: at, code, builtin, value: message.value, in_size: message.input.len(),
+--- a/fault.blood
++++ b/fault.blood
+@@ -181,6 +181,22 @@ priv fn why(codes: Vec<Code>, fork: Fork, w: World, f: Frame, s: Stack) -> Fault
+     }
+ }
+ 
++/// The contract that a failed creation would have made if there had been gas for its new account (EIP-8037). `f` is the frame as the
++/// opcode has left it. `None` if it didn't come that far.
++priv fn unpaid(op: u8, fork: Fork, w: World, f: Frame, s: Stack) -> Option<uint.U256> {
++    let sp = f.sp
++    if fork == .Osaka || f.is_static || op != 0xf0 && op != 0xf5 || sp < (if op == 0xf5 { 4 } else { 3 }) { return .None }
++    let at = s.w[(sp - 2) & TOP].to_u64_saturating()
++    let size = s.w[(sp - 3) & TOP].to_u64_saturating()
++    if size > fork.first_code_limit() || size != 0 && at.saturating_add(size) > f.memory.len() { return .None }
++    if f.gas < fork.creating() + (if op == 0xf5 { 8 } else { 2 }) * words(size) { return .None }
++    .Some(if op == 0xf5 {
++        salted_address(f.address, s.w[(sp - 4) & TOP], part(f.memory, at, size))
++    } else {
++        created_address(f.address, w.accounts[f.me].nonce)
++    })
++}
++
+ /// Whether the transaction has used the account that a word names
+ priv fn World.is_known(w: World, word: uint.U256) -> bool {
+     if w.account_at.get_cloned(Address { word: to_address(word) }) is .Some(at) { w.is_used(at) } else { false }
+--- a/reads_tests.blood
++++ b/reads_tests.blood
+@@ -783,10 +783,10 @@ test "a transaction that creates a contract where only slots are" {
+     }
+ }
+ 
+-/// What a transaction gives and changes, in a whole world and in one that asks. Both have to say the same.
++/// What a transaction gives and changes, in a whole world, in one that asks, and in one where somebody watches. All have to say the same.
+ priv fn transact_all(all: Vec<Held>, coinbase: uint.U256, tx: Transaction, fork: Fork = .Osaka) -> str {
+     let said: Vec<str> = []
+-    for way in [Way.Whole, Way.Asked] {
++    for (way, is_seen) in [(Way.Whole, false), (Way.Asked, false), (Way.Asked, true)] {
+         let codes: Vec<Code> = [Code.empty()]
+         let w = world_of(way, mut codes, all)
+         let env = bench_env()
+@@ -794,6 +794,7 @@ priv fn transact_all(all: Vec<Held>, coinbase: uint.U256, tx: Transaction, fork:
+         env.fork = fork
+         if fork != .Osaka { w.start_notes() }
+         let m = Machine.new()
++        if is_seen { m.trace = .Some(Trace.new(ALL_OF_IT)) }
+         said.push(try {
+             let result = provide { NoCurves } {
+                 m.transact(mut codes, mut env, Used { }, mut w, tx) { v, c, want => give(mut v, mut c, all, want) }?
+@@ -801,6 +802,8 @@ priv fn transact_all(all: Vec<Held>, coinbase: uint.U256, tx: Transaction, fork:
+             match result {
+                 .Ok(it) => {
+                     let ending = Ending { is_ok: it.is_ok, gas: it.gas_used, output: it.output.clone(), fault: it.fault }
++                    // Whatever became of it, its trace begins with its own call.
++                    if m.trace is .Some(t) { assert !t.calls.is_empty() && t.open.is_empty() && t.calls[0].fault == it.fault && t.fault == it.fault }
+                     let seen = all_seen(ending, w, codes)
+                     w.note(codes, 1)
+                     let list = try { w.take_notes().list()? } catch { access_list.BadNotes { } => access_list.AccessList { accounts: [] } }
+@@ -812,7 +815,9 @@ priv fn transact_all(all: Vec<Held>, coinbase: uint.U256, tx: Transaction, fork:
+             }
+         } catch { NotGiven { want } => "not given: $want", Halted { } => "halted" })
+     }
+-    if said[0] == said[1] { said[0].clone() } else { "whole\n${said[0]}\n---- and not\n${said[1]}" }
++    if said[0] != said[1] { return "whole\n${said[0]}\n---- and not\n${said[1]}" }
++    if said[1] != said[2] { return "alone\n${said[1]}\n---- and watched\n${said[2]}" }
++    said[0].clone()
+ }
+ 
+ test "whoever sends, signs or gets a fee is read" {
+--- a/run.blood
++++ b/run.blood
+@@ -1326,7 +1326,6 @@ priv fn ask_call(
+         let other = w.place(delegate)
+         if !w.look(other, mut gas, 0, cold) { return false }
+         code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
+-        builtin = 0
+     }
+     let is_new = op == 0xf1 && sends && w.is_empty(at)
+     if is_new && !if fork == .Osaka { pay(mut gas, 25000) } else { f.state.pay(mut gas, NEW_ACCOUNT_STATE) } { return false }
+--- a/trace.blood
++++ b/trace.blood
+@@ -63,9 +63,11 @@ pub struct Seen {
+     pub input: Vec<u8>
+     pub gas: u64
+     pub gas_left: u64 = 0
+-    /// The gas for new state that it had, and how much of that kind it used in the end, with all that it called
++    /// The gas for new state that it had, and how much of that kind it used in the end, with all that it called, whichever gas paid for
++    /// it. Below 0 if it gave more back. And how much gas it used for everything else.
+     pub state_gas: u64
+     pub state_used: i64 = 0
++    pub regular_used: u64 = 0
+     pub output: Vec<u8>
+     pub fault: Option<Fault> = .None
+ }
+@@ -146,6 +148,7 @@ priv fn Trace.leave(mut t: Trace, gas_left: u64, state: StateGas, output: [u8],
+     let .Some(at) = t.open.try_pop() else { return }
+     t.calls[at].gas_left = gas_left
+     t.calls[at].state_used = difference(state.given + state.spilled, state.left)
++    t.calls[at].regular_used = t.calls[at].gas.saturating_sub(gas_left).saturating_sub(state.spilled)
+     t.calls[at].fault = fault
+     if t.has_room(output.len()) { t.calls[at].output = std.slice.to_vec(output) }
+ }
+@@ -270,6 +273,7 @@ priv fn Machine.turn(
+     let is_over = exit == .Failed && m.frames[d].pc == pc
+     if t.look.places { t.name(op, me, sp, first, second, !is_over) }
+     if is_over {
++        if t.look.places && unpaid(op, env.fork, w, m.frames[d], m.stacks[d]) is .Some(at) { let _ = t.created.put(at, true) }
+         let fault = why(codes, env.fork, w, m.frames[d], m.stacks[d])
+         if is_seen && t.look.steps && !t.is_too_long { t.steps[t.steps.len() - 1].fault = .Some(fault) }
+         return .Ends { exit: .Failed, fault: .Some(fault) }
+@@ -409,6 +413,8 @@ priv fn Machine.start_seen(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w
+         salted_address(from, m.stacks[d].w[m.frames[d].sp & TOP], ask.input)
+     } else { created_address(from, w.accounts[me].nonce) }
+     if t.look.places && creates { let _ = t.created.put(to, true) }
++    // Since Amsterdam, a creation that can't start is no call any more.
++    if creates && ask.to == NOT_HERE && env.fork != .Osaka { return m.start(mut codes, env, mut w) }
+     let gas = if creates { m.frames[d].gas - m.frames[d].gas / 64 } else { ask.gas }
+     let given: [u8] = if creates { ask.input } else { part(m.frames[d].memory, in_at, in_size) }
+     t.enter(op, from, to, if op == 0xf4 { m.frames[d].value } else { ask.value }, given, gas, ask.state_gas)
+--- a/trace_tests.blood
++++ b/trace_tests.blood
+@@ -259,7 +259,30 @@ test "new state has a price of its own in each step, whichever gas pays for it"
+     assert writes[0].0 - writes[0].1 - (NEW_SLOT_STATE - 50_000) == writes[1].0 + 4
+     assert (last.gas, last.state_gas) == (writes[1].0 - writes[1].1 + (NEW_SLOT_STATE - 50_000), 50_000)
+     assert (t.calls[0].state_gas, t.calls[0].state_used) == (50_000, 0)
++    assert t.calls[0].regular_used == 200_000 - (last.gas - last.cost)
+     let (_, other) = watched(all, 200_000, .Some(ALL_OF_IT))
+     let .Some(osaka) = other else { assert false; return }
+     for it in osaka.steps { assert it.state_gas == 0 && it.state_cost == 0 }
+ }
++
++test "since Amsterdam, a creation that can't start is no call, and one without gas for its account is named" {
++    // Sends 2 wei to a new contract without code. Its account has 1.
++    let all = held("5f5f6002f000", 1)
++    for (fork, calls) in [(Fork.Osaka, 2u64), (.Amsterdam, 1)] {
++        let (said, trace) = watched(all, 100_000, .Some(ALL_OF_IT), fork)
++        let .Some(t) = trace else { assert false; return }
++        assert said.starts_with("ok true") && t.calls.len() == calls && t.created.contains(created_address(HOME, 1))
++    }
++    // The opcode itself takes little of what its account needs as gas for new state.
++    let plain = held("5f5f5ff000", 1)
++    let named = std.Map<bool, u64>.new()
++    for gas in [2000u64, 8000, 9000, 10_000, 12_000, 50_000, 100_000, 183_000, 200_000, 300_000] {
++        let (said, trace) = watched(plain, gas, .Some(ALL_OF_IT), .Amsterdam)
++        let .Some(t) = trace else { assert false; return }
++        let is_named = t.created.contains(created_address(HOME, 1))
++        // Whoever pays for the opcode itself is named, also if the account is too dear for him then.
++        assert is_named == (gas >= 6 + Fork.creating(.Amsterdam)) && (is_named || !said.starts_with("ok true"))
++        let _ = named.put(is_named && !said.starts_with("ok true"), gas)
++    }
++    assert named.len() == 2
++}
+--- a/tx.blood
++++ b/tx.blood
+@@ -78,6 +78,19 @@ pub struct Receipt {
+     pub state_gas: u64 = 0
+     /// Why it has failed, if it has
+     pub fault: Option<Fault> = .None
++    /// The most gas that it needed at once, before anything was given back, and how much was
++    pub most_gas: u64 = 0
++    pub refund: u64 = 0
++}
++
++/// How a message runs that may run
++@derive(Copy)
++pub struct Terms {
++    /// What each unit of gas costs, and how much of that goes to the coinbase
++    pub price: uint.U256
++    pub tip: uint.U256
++    /// How much gas it may use for anything but new state. A call that nobody has signed may have more than a transaction.
++    pub limit: u64 = GAS_LIMIT
+ }
+ 
+ /// How much gas a transaction may use at most (EIP-7825), since Amsterdam without that for new state
+@@ -269,10 +282,20 @@ pub fn Machine.transact(
+ ) -> Result<Receipt, Refusal> needs { Curves } fails { E, NotGiven, Halted } {
+     if w.must_end(halt) { fail Halted { } }
+     if refusal(mut codes, env, used, mut w, tx, read)? is .Some(why) { return .Err(why) }
+-    let (base, floor) = base_costs(tx, env.fork)
+     let room = tx.max_fee.wrapping_sub(env.base_fee)
+     let tip = if is_below(tx.max_tip, room) { tx.max_tip } else { room }
+-    let price = env.base_fee.wrapping_add(tip)
++    .Ok(m.run_on(mut codes, mut env, mut w, tx, Terms { price: env.base_fee.wrapping_add(tip), tip }, read, halt)?)
++}
++
++/// Runs a transaction that `refusal` has nothing against, or a message that nobody has signed. The sender's account has to be in the
++/// world, with enough for the gas, the blobs and the value, and `tx.gas` has to be enough for the base costs.
++pub fn Machine.run_on(
++    mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, tx: Transaction, terms: Terms,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
++) -> Receipt needs { Curves } fails { E, NotGiven, Halted } {
++    let (base, floor) = base_costs(tx, env.fork)
++    let price = terms.price
++    let tip = terms.tip
+     env.origin = tx.sender
+     env.gas_price = price
+     env.blobs = if tx.blobs is .Some(blobs) { blobs.hashes.clone() } else { [] }
+@@ -301,7 +324,7 @@ pub fn Machine.transact(
+     }
+     // What is over the limit for other gas is for new state. In Osaka, that is nothing.
+     let rest = tx.gas - base
+-    let gas_left = if rest < GAS_LIMIT - base { rest } else { GAS_LIMIT - base }
++    let gas_left = if rest < terms.limit - base { rest } else { terms.limit - base }
+     let given = rest - gas_left
+     let state = StateGas.of(given)
+     let start = w.mark()
+@@ -311,13 +334,10 @@ pub fn Machine.transact(
+         true
+     }
+     let spilled = state.spilled
+-    let ending = if is_paid {
+-        m.execute(mut codes, env, mut w, Message {
+-            caller: tx.sender, to: tx.to, value: tx.value, input: tx.input.clone(), gas: gas_left, state_gas: state.left,
+-        }, read, halt)?
+-    } else {
+-        Ending { is_ok: false, gas: 0, output: [], has_run: false, fault: .Some(.OutOfGas) }
++    let message = Message {
++        caller: tx.sender, to: tx.to, value: tx.value, input: tx.input.clone(), gas: gas_left, state_gas: state.left,
+     }
++    let ending = if is_paid { m.execute(mut codes, env, mut w, move message, read, halt)? } else { m.not_run(message, tx.nonce + 1, .OutOfGas) }
+     if ending.has_run {
+         spilled += ending.state.spilled
+     } else {
+@@ -347,5 +367,8 @@ pub fn Machine.transact(
+     } else {
+         before - state_gas
+     }
+-    .Ok(Receipt { is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault })
++    Receipt {
++        is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault,
++        most_gas: if before < floor { floor } else { before }, refund: back,
++    }
+ }

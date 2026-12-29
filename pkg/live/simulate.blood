@@ -13,17 +13,18 @@ priv fn Ground.all_changes(mut g: Ground, states: std.sync.Shared<std.sync.Mutex
         if !is_whole && !g.world.is_empty(at) { continue }
         let key = state.account_key(address)
         let it = g.world.accounts[at]
+        let is_gone = g.world.is_empty(at) && g.gone.get_cloned(address) == .Some(true)
         let slots: Vec<state.SlotChange> = []
-        for (slot, value) in g.world.filled_slots(at) { slots.push(state.SlotChange { key: state.slot_key(slot), before: uint.U256.ZERO, after: value }) }
+        // Whoever is gone takes his slots with him.
+        if !is_gone { for (slot, value) in g.world.filled_slots(at) { slots.push(state.SlotChange { key: state.slot_key(slot), before: uint.U256.ZERO, after: value }) } }
         let record = state.Record { nonce: it.nonce, balance: it.balance, root: evm.NO_SLOTS, code: g.codes[it.code].hash }
         // Its old record has no slots here, so that nobody looks for them.
         let before = store.account_in(states, v, address)?
-        if before is .Some(old) && is_whole {
+        if before is .Some(old) && (is_whole || is_gone) {
             let bare = old
             bare.root = evm.NO_SLOTS
             before = .Some(bare)
         }
-        let is_gone = g.world.is_empty(at) && g.gone.get_cloned(address) == .Some(true)
         let one = state.AccountChange { key, before, after: if is_gone { .None } else { .Some(record) }, slots: move slots }
         let kept: Vec<state.AccountChange> = []
         for i in 0..all.accounts.len() { if all.accounts[i].key != key { kept.push(all.accounts[i].clone()) } }
@@ -103,7 +104,9 @@ priv fn header_for(b: Basis, it: rpc.BlockChange, parent: rpc.Header, parent_has
         receipts_root: rpc.NO_TRIE, bloom: Vec.zeroed_u8(256), difficulty: zero, number: (it.number ?? zero).to_u64_saturating(),
         gas_limit: it.gas_limit ?? parent.gas_limit, gas_used: 0, timestamp: time, extra: [], random: it.random ?? zero, nonce: 0,
         base_fee: .Some(base_fee), withdrawals_root: .Some(rpc.NO_TRIE), blob_gas_used: .Some(0), excess_blob_gas: .Some(excess),
-        beacon_root: .Some(it.beacon_root ?? zero), requests_hash: .Some(evm.requests_hash([])), access_list_hash: .None, slot: .None,
+        beacon_root: .Some(it.beacon_root ?? zero), requests_hash: .Some(evm.requests_hash([])), access_list_hash: .None,
+        // Nobody knows the slot of a block after one without a number for it.
+        slot: if parent.slot is .Some(slot) { .Some(slot.saturating_add(1)) } else { .None },
     }
 }
 
@@ -138,7 +141,7 @@ fn simulate_at(states: std.sync.Shared<std.sync.Mutex<store.Database>>, b: Basis
                     fail rpc.Refused { why: "block ${it.change.number ?? uint.U256.ZERO}: difficulty override is not allowed after the merge", code: -32602 }
                 }
                 let h = header_for(b, it.change, parent, parent_hash, plan.is_strict)?
-                check_fork(b, h.timestamp)?
+                let _ = fork_at(b, h.timestamp)?
                 let tried = g.try_block(states, v, mut named, b, it, mut h, hashes, plan, mut left)?
                 parent = move h
                 parent_hash = evm.keccak(rpc.header_bytes(tried.block) ?? fail store.Broken { what: .Block })
@@ -173,16 +176,24 @@ priv fn Ground.try_block(
         let run = chain.Run.begin(mut g.machine, mut g.codes, mut g.world, rules, h.for_evm(uint.U256.ZERO)) { mut w, mut codes, want =>
             give_ground(states, v, named, mut w, mut codes, want)?
         }?
-        let room = h.gas_limit
+        // What the block has counted so far, for everything but new state, and for that
+        let (spent, spent_on_state): (u64, u64) = (0, 0)
         for c in it.calls {
             let nonce_now = {
                 let sender = g.world.get(mut g.codes, c.from) { mut w, mut codes, want => give_ground(states, v, named, mut w, mut codes, want)? }?
                 g.world.accounts[sender].nonce
             }
             let nonce = c.nonce ?? nonce_now
-            let most = if plan.is_strict { std.num.min(room, rpc.TRANSACTION_GAS) } else { room }
+            // Since Amsterdam, a transaction needs room in both sums, but of its gas only so much can go to the first one.
+            let room = h.gas_limit.saturating_sub(spent)
+            if g.env.fork != .Osaka {
+                let left_for_state = h.gas_limit.saturating_sub(spent_on_state)
+                room = if plan.is_strict && room >= rpc.TRANSACTION_GAS { left_for_state } else { std.num.min(room, left_for_state) }
+            }
+            let is_short = plan.is_strict && g.env.fork == .Osaka
+            let most = if is_short { std.num.min(room, rpc.TRANSACTION_GAS) } else { room }
             let gas = c.gas ?? most
-            if plan.is_strict && gas > rpc.TRANSACTION_GAS {
+            if is_short && gas > rpc.TRANSACTION_GAS {
                 fail rpc.Refused { why: "transaction gas limit too high (cap: ${rpc.TRANSACTION_GAS}, tx: $gas)", code: -32602 }
             }
             if room < gas { fail rpc.Refused { why: "block gas limit reached: remaining: $room, required: $gas", code: -38015 } }
@@ -194,29 +205,31 @@ priv fn Ground.try_block(
             if is_capped { gas = left }
             let bytes = rpc.unsigned(c, b.network.chain_id, nonce, gas)
             let kind: u8 = if bytes[0] >= 0xc0 { 0 } else { bytes[0] }
-            let how = rpc.Manner { is_strict: plan.is_strict, is_in_block: true }
+            let how = rpc.Manner { is_strict: plan.is_strict, is_in_block: true, is_limited: plan.is_strict }
             let has_empty = false
             for address in named.keys() { has_empty = has_empty || g.world.is_empty(g.world.find(address)) }
-            let (outcome, trace) = if plan.shows_transfers || has_empty {
-                g.message(states, v, named, c, gas, how, .Some(evm.Look { calls: true, most: MOST_TRANSFERS, turns: rpc.MOST_TURNS - g.watched }))?
-            } else { (g.plainly(states, v, named, c, gas, how)?, Option<evm.Trace>.None) }
+            // Since Amsterdam, each transfer leaves a log by itself.
+            let shows_transfers = plan.shows_transfers && g.env.fork == .Osaka
+            let look = if shows_transfers || has_empty { Option<evm.Look>.Some(evm.Look { calls: true, most: MOST_TRANSFERS, turns: rpc.MOST_TURNS - g.watched }) } else { Option<evm.Look>.None }
+            let (outcome, trace) = g.message(states, v, named, c, gas, how, look)?
             g.world.settle()
             let logs = g.world.take_logs()
             run.next(mut g.world, g.codes)
             if outcome.gas_used > left { fail rpc.Refused { why: "RPC gas cap exhausted: need ${outcome.gas_used}, remaining $left", code: -32000 } }
             left -= outcome.gas_used
-            room = room.saturating_sub(outcome.gas_used)
+            spent += outcome.block_gas
+            spent_on_state += outcome.state_gas
             let shown = logs.clone()
             if trace is .Some(t) {
                 g.watched += t.turns
                 if t.is_cut { fail cannot(rpc.TOO_MANY_TURNS.clone()) }
                 if t.is_too_long { fail cannot("the transfers of a call take more memory than ${MOST_TRANSFERS >> 20} MiB") }
-                if plan.shows_transfers { shown = logs_and_transfers(t) }
+                if shows_transfers { shown = logs_and_transfers(t) }
                 for address in touched_by(t) { let _ = g.gone.put(address, true) }
                 let fee = (c.gas_price ?? uint.U256.ZERO).max(c.max_fee ?? uint.U256.ZERO).max(c.max_tip ?? uint.U256.ZERO)
                 if plan.is_strict || !fee.is_zero() { let _ = g.gone.put(g.env.coinbase, true) }
             }
-            run.put(kind, outcome.is_ok, outcome.gas_used, evm.Used { gas: outcome.gas_used, blob_gas: if kind == 3 { 0x2_0000 * (c.blobs ?? []).len() } else { 0 } }, move logs)
+            run.put(kind, outcome.is_ok, outcome.gas_used, evm.Used { gas: outcome.block_gas, blob_gas: if kind == 3 { 0x2_0000 * (c.blobs ?? []).len() } else { 0 }, state_gas: outcome.state_gas }, move logs)
             calls.push(rpc.Tried { outcome: move outcome, logs: move shown, hash: evm.keccak(bytes), is_capped })
             senders.push(c.from)
             transactions.push(move bytes)
@@ -229,6 +242,7 @@ priv fn Ground.try_block(
         h.receipts_root = evm.ordered_root(out.receipts)
         h.bloom = out.bloom.clone()
         h.requests_hash = .Some(evm.requests_hash(out.requests))
+        if out.accesses is .Some(list) { h.access_list_hash = .Some(evm.keccak(list.bytes)) }
     } catch {
         evm.NotGiven { .. } => fail store.Broken { what: .Account }
         evm.Halted { } => fail unwanted()

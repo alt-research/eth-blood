@@ -20,7 +20,8 @@ priv fn undone_calls(t: evm.Trace) -> Vec<bool> {
     all
 }
 
-priv fn show_seen(mut w: std.json.Writer, it: evm.Seen, gas: u64, used: u64) {
+/// `outcome` is the transaction's own, if this is its first call.
+priv fn show_seen(mut w: std.json.Writer, it: evm.Seen, gas: u64, used: u64, has_state_gas: bool, outcome: Option<view Outcome>) {
     w.field_str("from", address(it.from))
     w.field_str("gas", number(gas))
     w.field_str("gasUsed", number(used))
@@ -35,6 +36,17 @@ priv fn show_seen(mut w: std.json.Writer, it: evm.Seen, gas: u64, used: u64) {
         }
     } else if !it.output.is_empty() { w.field_str("output", data(it.output)) }
     if it.op != 0xfa { w.field_str("value", quantity(it.value)) }
+    if has_state_gas {
+        if outcome is .Some(all) {
+            w.field_str("regularGasUsed", number(all.block_gas))
+            w.field_str("stateGasUsed", number(all.state_gas))
+            w.field_str("gasRefund", number(all.refund))
+        } else {
+            w.field_str("regularGasUsed", number(it.regular_used))
+            w.field_str("stateGasUsed", if it.state_used < 0 { "-${number((-it.state_used).to_u64())}" } else { number(it.state_used.to_u64()) })
+        }
+        w.field_str("stateGasReservoir", number(it.state_gas))
+    }
     w.field_str("type", name_of_call(it.op))
 }
 
@@ -68,7 +80,10 @@ fn show_calls(mut w: std.json.Writer, ran: Ran, gas: u64, is_top_only: bool, has
         }
         open.push(i)
         w.begin_object()
-        show_seen(mut w, it, if i == 0 { gas } else { it.gas }, if i == 0 { ran.outcome.gas_used } else { it.gas - it.gas_left })
+        show_seen(
+            mut w, it, if i == 0 { gas } else { it.gas }, if i == 0 { ran.outcome.gas_used } else { it.gas.saturating_sub(it.gas_left) },
+            ran.outcome.has_state_gas, if i == 0 { .Some(ran.outcome) } else { .None },
+        )
         if has_logs && !logs[i].is_empty() {
             w.key("logs")
             w.begin_array()
@@ -96,6 +111,7 @@ fn whole_trace(ran: Ran) -> view evm.Trace fails { jsonrpc.RpcError } {
     let .Some(t) = ran.trace else { fail plain("there is no trace") }
     if t.is_cut { fail plain(TOO_MANY_TURNS.clone()) }
     if t.is_too_long { fail plain("the trace takes more memory than ${MOST_KEPT >> 20} MiB") }
+    if t.look.calls && t.calls.is_empty() { fail plain("there is no call in the trace") }
     t
 }
 
@@ -199,9 +215,11 @@ fn show_steps(mut w: std.json.Writer, ran: Ran, has_slots: bool, limit: u64) fai
         commas = i
         w.begin_object()
         w.field_u64("pc", it.pc)
-        w.field_str("op", name_of_opcode(it.op))
+        w.field_str("op", if ran.outcome.has_state_gas { name_of_new_opcode(it.op) } else { name_of_opcode(it.op) })
         w.field_u64("gas", it.gas)
         w.field_u64("gasCost", it.cost)
+        if it.state_cost != 0 { w.field_i64("stateGasCost", it.state_cost) }
+        if it.state_gas != 0 { w.field_u64("stateGasReservoir", it.state_gas) }
         w.field_u64("depth", it.depth)
         if it.fault is .Some(fault) { w.field_str("error", text_of_fault(fault)) }
         if t.look.stack {
@@ -232,5 +250,10 @@ fn show_steps(mut w: std.json.Writer, ran: Ran, has_slots: bool, limit: u64) fai
         w.end_object()
     }
     w.end_array()
+    if ran.outcome.has_state_gas {
+        w.field_u64("regularGasUsed", ran.outcome.block_gas)
+        w.field_u64("stateGasUsed", ran.outcome.state_gas)
+        w.field_u64("gasRefund", ran.outcome.refund)
+    }
     w.end_object()
 }

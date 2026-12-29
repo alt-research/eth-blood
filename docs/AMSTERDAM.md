@@ -84,7 +84,6 @@ One rule makes this safe: **the list of a payload is only a claim until the bloc
 
 ## What is missing
 
-- **Messages** in blocks of Amsterdam: `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1` and the traces. They end with an error that says so. Blocks, receipts, logs, balances, codes, slots and proofs are there.
 - **Lists of older blocks.** Other nodes and the consensus client may ask for those of the last 14,299 epochs, about 64 days (`engine_getPayloadBodiesByHashV2`). The store doesn't keep them yet, so the answer has null in their place, which the specification allows for lists that a client no longer has.
 - **Several cores** for one block, see above.
 - **`eth/71` and `snap/2`** with lists between nodes ([NET.md](NET.md)).

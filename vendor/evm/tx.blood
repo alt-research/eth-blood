@@ -78,6 +78,19 @@ pub struct Receipt {
     pub state_gas: u64 = 0
     /// Why it has failed, if it has
     pub fault: Option<Fault> = .None
+    /// The most gas that it needed at once, before anything was given back, and how much was
+    pub most_gas: u64 = 0
+    pub refund: u64 = 0
+}
+
+/// How a message runs that may run
+@derive(Copy)
+pub struct Terms {
+    /// What each unit of gas costs, and how much of that goes to the coinbase
+    pub price: uint.U256
+    pub tip: uint.U256
+    /// How much gas it may use for anything but new state. A call that nobody has signed may have more than a transaction.
+    pub limit: u64 = GAS_LIMIT
 }
 
 /// How much gas a transaction may use at most (EIP-7825), since Amsterdam without that for new state
@@ -269,10 +282,20 @@ pub fn Machine.transact(
 ) -> Result<Receipt, Refusal> needs { Curves } fails { E, NotGiven, Halted } {
     if w.must_end(halt) { fail Halted { } }
     if refusal(mut codes, env, used, mut w, tx, read)? is .Some(why) { return .Err(why) }
-    let (base, floor) = base_costs(tx, env.fork)
     let room = tx.max_fee.wrapping_sub(env.base_fee)
     let tip = if is_below(tx.max_tip, room) { tx.max_tip } else { room }
-    let price = env.base_fee.wrapping_add(tip)
+    .Ok(m.run_on(mut codes, mut env, mut w, tx, Terms { price: env.base_fee.wrapping_add(tip), tip }, read, halt)?)
+}
+
+/// Runs a transaction that `refusal` has nothing against, or a message that nobody has signed. The sender's account has to be in the
+/// world, with enough for the gas, the blobs and the value, and `tx.gas` has to be enough for the base costs.
+pub fn Machine.run_on(
+    mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, tx: Transaction, terms: Terms,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
+) -> Receipt needs { Curves } fails { E, NotGiven, Halted } {
+    let (base, floor) = base_costs(tx, env.fork)
+    let price = terms.price
+    let tip = terms.tip
     env.origin = tx.sender
     env.gas_price = price
     env.blobs = if tx.blobs is .Some(blobs) { blobs.hashes.clone() } else { [] }
@@ -301,7 +324,7 @@ pub fn Machine.transact(
     }
     // What is over the limit for other gas is for new state. In Osaka, that is nothing.
     let rest = tx.gas - base
-    let gas_left = if rest < GAS_LIMIT - base { rest } else { GAS_LIMIT - base }
+    let gas_left = if rest < terms.limit - base { rest } else { terms.limit - base }
     let given = rest - gas_left
     let state = StateGas.of(given)
     let start = w.mark()
@@ -311,13 +334,10 @@ pub fn Machine.transact(
         true
     }
     let spilled = state.spilled
-    let ending = if is_paid {
-        m.execute(mut codes, env, mut w, Message {
-            caller: tx.sender, to: tx.to, value: tx.value, input: tx.input.clone(), gas: gas_left, state_gas: state.left,
-        }, read, halt)?
-    } else {
-        Ending { is_ok: false, gas: 0, output: [], has_run: false, fault: .Some(.OutOfGas) }
+    let message = Message {
+        caller: tx.sender, to: tx.to, value: tx.value, input: tx.input.clone(), gas: gas_left, state_gas: state.left,
     }
+    let ending = if is_paid { m.execute(mut codes, env, mut w, move message, read, halt)? } else { m.not_run(message, tx.nonce + 1, .OutOfGas) }
     if ending.has_run {
         spilled += ending.state.spilled
     } else {
@@ -347,5 +367,8 @@ pub fn Machine.transact(
     } else {
         before - state_gas
     }
-    .Ok(Receipt { is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault })
+    Receipt {
+        is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault,
+        most_gas: if before < floor { floor } else { before }, refund: back,
+    }
 }

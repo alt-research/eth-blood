@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Asks ethblood and Geth the same about the same random chain: traces, access lists, simulated blocks, calls.
 
-    tools/beside-geth.py ETHBLOOD [--seed 1] [--blocks 40] [--questions 400] [--examples FOLDER] [--folder FOLDER] [--name NAME]
+    tools/beside-geth.py ETHBLOOD [--amsterdam] [--seed 1] [--blocks 40] [--questions 400] [--examples FOLDER] [--folder FOLDER] [--name NAME]
 
 Geth runs in a container of its official image, in a network NAME of its own, with its ports on 127.0.0.1 only. ethblood builds a chain that both then have: random
 programs, the workers of `tools/random-chains.py`, and transactions of all types to them. The two answers have to be the same in every
 field, and errors in their numbers too. Where only the words of an error differ, that is counted apart.
 Both answers to each such question are in FOLDER/different.jsonl.
+
+With `--amsterdam` that fork comes after about a third of the blocks, so that the questions go to both sides of it. Messages have more gas then.
 
 `--examples` is the folder `tests` of execution-apis: its accounts are in the first block as well, and the requests of its examples go
 to both. Their own answers follow the rules of later forks, so only the two clients are compared.
@@ -32,6 +34,8 @@ spec.loader.exec_module(chains)
 
 IMAGE = "ethereum/client-go:v1.17.12"
 PROGRAMS = 48
+# How much gas transactions and calls have. In Amsterdam a new slot takes 100,000, and what is over 16,777,216 is for new state only.
+GAS, CALL_GAS = [100_000, 500_000, 2_000_000], [21_000, 30_000, 100_000, 1_000_000, 10_000_000]
 PROGRAM = 0xD00D000000000000000000000000000000000000
 CREATED = 0xC0DE
 
@@ -129,6 +133,10 @@ def piece(dice, deep):
         # Jumps over two bytes, mostly to the right place
         return b"\x58" + push(dice.choice([7, 7, 7, 6])) + b"\x01" + b"\x56\xfe\xfe\x5b" if dice.random() < 0.8 else b"\x5b\x5a\x50"
     if what < 98:
+        if dice.random() < 0.6:
+            # Those of Amsterdam, with something on the stack for them
+            op = dice.choice([0x4B, 0xE6, 0xE7, 0xE8])
+            return push(1) * dice.choice([3, 17, 20]) + bytes([op] + [dice.choice([0, 1, 0x80, 0x81, 0x5B, 0x8F, dice.randrange(256)])] * (op != 0x4B)) + b"\x50"
         return bytes([dice.choice([0x01, 0x50, 0x80, 0x90, 0x9F, 0x0C, 0x21, 0xEF, 0xFE, 0x5B, 0x4B])])
     if what < 99:
         return b"\x5a" * dice.choice([1, 16, 1025])
@@ -148,8 +156,14 @@ def first_code(dice, deep=0):
     return store + b"\x61" + size + b"\x80\x61" + (len(store) + 12).to_bytes(2, "big") + b"\x5f\x39\x5f\xf3" + run
 
 
-def genesis(dice, examples):
+def genesis(dice, examples, amsterdam):
     out = chains.genesis(dice)
+    if amsterdam:
+        with open(drive.NEWER) as f:
+            newer = json.load(f)
+        out["alloc"] = newer["alloc"] | out["alloc"]
+        out["config"]["blobSchedule"]["amsterdam"] = newer["config"]["blobSchedule"]["amsterdam"]
+        out["config"]["amsterdamTime"] = int(out["timestamp"], 16) + amsterdam
     out["config"] = {k: v for k, v in out["config"].items() if not k.startswith("bpo")}
     if examples:
         with open(examples + "/genesis.json") as f:
@@ -168,7 +182,7 @@ def transaction(dice, key, nonce, tried):
     to, data = (PROGRAM | dice.randrange(PROGRAMS)).to_bytes(20, "big"), dice.randbytes(dice.choice([0, 4, 32, 100]))
     if dice.random() < 0.15:
         to, data = b"", first_code(dice)
-    body = [CHAIN, nonce, 1, 10**11, dice.choice([100_000, 500_000, 2_000_000]), to, dice.choice([0, 0, 1, 10**17]), data, []]
+    body = [CHAIN, nonce, 1, 10**11, dice.choice(GAS), to, dice.choice([0, 0, 1, 10**17]), data, []]
     return chains.signed(2, body, key)
 
 
@@ -229,7 +243,7 @@ def grow(blood, geth, dice, many):
         built = blood.make(head, at, gifts if dice.random() < 0.5 else [])
         payload = built["executionPayload"]
         head = payload["blockHash"]
-        status = geth.engine("engine_newPayloadV4", payload, built["hashes"], built["root"], built["executionRequests"])
+        status = geth.engine("engine_newPayloadV5" if "slotNumber" in payload else "engine_newPayloadV4", payload, built["hashes"], built["root"], built["executionRequests"])
         assert status["status"] == "VALID", status
         out = geth.engine("engine_forkchoiceUpdatedV3", {"headBlockHash": head, "safeBlockHash": ZERO, "finalizedBlockHash": ZERO}, None)
         assert out["payloadStatus"]["status"] == "VALID", out
@@ -303,7 +317,10 @@ class Questions:
 
     def both(self, method, *params):
         """The answers of both, of what kind they are, and what is different"""
-        a = self.blood.public.full(method, *params)
+        try:
+            a = self.blood.public.full(method, *params)
+        except (OSError, drive.http.client.HTTPException):
+            raise SystemExit("ethblood hung up at %s %s" % (method, json.dumps(params)))
         if "still changes after" in a.get("error", {}).get("message", ""):
             # Geth goes on with such a one until its time is up. Two of them are enough to see that.
             self.endless += 1
@@ -413,7 +430,7 @@ def message(dice, block):
     if dice.random() < 0.4:
         out["value"] = hex(dice.choice([0, 1, 1, 10**17, 10**17, 10**17, 10**18, 10**30]))
     if dice.random() < 0.6:
-        out["gas"] = hex(dice.choice([21_000, 30_000, 100_000, 1_000_000, 10_000_000]))
+        out["gas"] = hex(dice.choice(CALL_GAS))
     if dice.random() < 0.3:
         good = [{"gasPrice": hex(10**10)}, {"maxFeePerGas": hex(10**11), "maxPriorityFeePerGas": "0x1"}, {"maxFeePerGas": hex(10**11)}]
         out |= dice.choice(good * 4 + [{"maxFeePerGas": "0x1"}, {"maxPriorityFeePerGas": hex(10**9)}])
@@ -559,6 +576,7 @@ def ask_examples(q, folder):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("ethblood")
+    p.add_argument("--amsterdam", action="store_true")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--blocks", type=int, default=40)
     p.add_argument("--questions", type=int, default=400)
@@ -568,10 +586,13 @@ def main():
     p.add_argument("--shown", type=int, default=3)
     a = p.parse_args()
     dice = random.Random(a.seed)
+    if a.amsterdam:
+        GAS.extend([5_000_000, 20_000_000])
+        CALL_GAS.extend([300_000, 17_000_000, 20_000_000, 45_000_000])
     folder = os.path.abspath(a.folder or tempfile.mkdtemp(prefix="beside-geth-"))
     os.makedirs(folder, exist_ok=True)
     with open(folder + "/genesis.json", "w") as f:
-        json.dump(genesis(dice, a.examples), f)
+        json.dump(genesis(dice, a.examples, 4 * a.blocks if a.amsterdam else 0), f)
     drive.GENESIS = folder + "/genesis.json"
     os.makedirs(folder + "/ethblood")
     blood = drive.Client(a.ethblood, folder + "/ethblood")

@@ -46,7 +46,7 @@ The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 - `engine_forkchoiceUpdatedV4` starts blocks for the slot and towards the gas limit that the consensus client names. It checks `custodyColumns`, and nothing uses them.
 - `engine_getPayloadV6` has the slot and the list.
 - `engine_getPayloadBodiesBy…V2` always has null as `blockAccessList`, since the store doesn't keep the lists yet.
-- What runs a message, such as `eth_call`, ends with an error in blocks of Amsterdam so far.
+- Calls, estimates, access lists, simulated blocks and traces follow the rules of the block that they name, see [Messages in Amsterdam](#messages-in-amsterdam).
 - `engine_getBlobsV4` works, also before Amsterdam. The pool has whole blobs only, so no single cell is ever missing. Cells 64 to 127 are computed when asked for, outside of the node's lock: 4 ms for a blob on the test machine, so 82 ms for the 21 of a full block and 0.5 s for the 128 that one call may ask for. The call has a limit of 1 s, and this is one thread's work.
 
 Not there: `eth_config`, `eth_capabilities`, filters and subscriptions, `txpool_*`, `testing_*`, WebSocket.
@@ -55,18 +55,16 @@ Not there: `eth_config`, `eth_capabilities`, filters and subscriptions, `txpool_
 
 `debug_traceCall`, `debug_traceTransaction` and `debug_traceBlock…` know three tracers: the plain log of steps (none named), `callTracer` and `prestateTracer`, with all of their settings. Others get an error, also those in JavaScript. `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `debug_traceCall` take changes of the state (`balance`, `nonce`, `code`, `state`, `stateDiff`, `movePrecompileToAddress`) and of the block.
 
-The specifications say little about these answers, so Geth 1.17.12 is the measure. `tools/beside-geth.py` starts it beside ethblood, gives both the same random blocks and asks both the same questions: it traces each block with 11 settings, then asks random calls, estimates, access lists, traced calls and simulations, with and without changes. It compares each field, and in errors also the words. What differs is made smaller until the cause shows. On 28 December 2026:
+The specifications say little about these answers, so Geth 1.17.12 is the measure. `tools/beside-geth.py` starts it beside ethblood, gives both the same random blocks and asks both the same questions: it traces each block with 11 settings, then asks random calls, estimates, access lists, traced calls and simulations, with and without changes. It compares each field, and in errors also the words. What differs is made smaller until the cause shows. With `--amsterdam` the chain goes through that fork after a third of its blocks. On 29 December 2026, 40 blocks for each seed:
 
-| Seed | Blocks | Transactions | Questions | Different | Errors in other words |
-|---:|---:|---:|---:|---:|---:|
-| 5 | 40 | 249 | 3,522 | 0 | 2 |
-| 6 | 40 | 227 | 3,520 | 0 | 2 |
-| 7 | 40 | 228 | 3,521 | 1 | 2 |
-| 8 | 40 | 222 | 3,525 | 0 | 2 |
+| Seeds | Rules | Transactions | Answers | Different | Errors in other words |
+|---|---|---:|---:|---:|---:|
+| 1 to 8 | Osaka, then Amsterdam | 1,865 | 35,240 | 0 | 14 |
+| 21 to 25 | Osaka | 1,167 | 22,018 | 2 | 11 |
 
-The one that differs is `BLOCKHASH`, see below. The errors in other words are access lists that never settle: Geth goes on until its 30 s are over, ethblood stops after 32 rounds. Not compared are Geth's entries in `diffMode` for accounts that exist neither before nor after, which have only `codeHash` 0. ethblood leaves them out.
+The two that differ are on purpose: `BLOCKHASH` in a block with a later number, and an account that Geth's `prestateTracer` lists though nothing changed there, see below. The errors in other words are access lists that never settle, but for one, which comes from that `BLOCKHASH`: Geth goes on until its 30 s are over, ethblood stops after 32 rounds. Not compared are Geth's entries in `diffMode` for accounts that exist neither before nor after, which have only `codeHash` 0. ethblood leaves them out.
 
-The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode, looks at what that did, and goes on, so the rules are the same code as without a watcher. All official tests give the same results with every message watched: 50,476 passed, 0 failed, 0 skipped. Of six deliberate faults in the watcher, its own tests find five. Only the comparison with Geth would find the sixth, a wrong reason for a SELFDESTRUCT that lacks gas. If nobody watches, the EVM looks once at the start of a message whether somebody does. The number of instructions in its main loop stays the same.
+The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode, looks at what that did, and goes on, so the rules are the same code as without a watcher. All official tests of states and blocks from Osaka to Amsterdam give the same results with every message watched: 76,503 passed, 0 failed, 0 skipped. Of six deliberate faults in the watcher, its own tests find five. Only the comparison with Geth would find the sixth, a wrong reason for a SELFDESTRUCT that lacks gas. If nobody watches, the EVM looks once at the start of a message whether somebody does. The number of instructions in its main loop stays the same.
 
 | | Limit |
 |---|---|
@@ -78,10 +76,22 @@ The EVM does the watching itself (`vendor/evm/trace.blood`). It runs one opcode,
 Deliberate differences and limits:
 
 - Transactions of a block can be traced if the state before it is here: the last 128 blocks. For `eth_simulateV1` the new state roots need the nodes of the tries, so it works on the last 3 blocks, or 128 with other nodes, and older ones get "missing trie node".
-- Traces need the rules of Osaka, as does all in this client.
 - If a call changes the number of its block to a later one, `BLOCKHASH` still gives the hash of the block that the call names. In Geth it is 0 then.
+- In `diffMode`, `prestateTracer` leaves out every account that the transaction didn't change. Geth keeps one in `pre` if a creation at its address failed and it ran SELFDESTRUCT after that.
 - If the changes replace a precompiled contract or move it, all methods follow that. In Geth, `eth_estimateGas` and `eth_createAccessList` ignore it, and `eth_call` doesn't.
 - For a point that isn't in the right subgroup of BLS12-381, the reason in the trace has the same words as for one that isn't on the curve.
+
+### Messages in Amsterdam
+
+Since Amsterdam gas has two parts, one for work and one for what a transaction adds to the state ([AMSTERDAM.md](AMSTERDAM.md)). A transaction may use 16,777,216 for work, and what its limit has beyond that is for the state only. The specifications don't say yet how this goes with a message that is no transaction, so here too the answers are Geth's:
+
+- `eth_call`, `debug_traceCall`, and `eth_simulateV1` without `validation` give all gas to work, however much it is. What the state costs is taken from the same gas.
+- `eth_estimateGas`, `eth_createAccessList`, and `eth_simulateV1` with `validation` hold to the limit, since their answer is for a transaction. If the start alone costs more than it, that is an error.
+- An estimate for a call without data to an account without code is what that call uses, so no longer always 21,000: 21,000 for ether to somebody, and 207,391 for ether to nobody.
+- `callTracer` adds `regularGasUsed`, `stateGasUsed` and `stateGasReservoir` to each call, and `gasRefund` to the first one. The log of steps adds `stateGasCost` and `stateGasReservoir` where they aren't 0. A creation that can't even start (too deep, too little ether) is no call in a trace anymore.
+- A simulated block has the slot after its parent's and the hash of its access list. Transfers of ether are logs by the rules of the fork itself, so `traceTransfers` adds none.
+
+If the time of a block is changed, for a call or a simulated block, the rules are those of that time.
 
 ## What the client says about a block
 
@@ -252,7 +262,6 @@ What one call takes at its peak beside what the client has anyway, on a server (
 
 ## Known gaps
 
-- A call that fails without a revert says why only if that happens within its first 50,000 opcodes. To find out, its beginning runs a second time, watched, which takes 10 ms at most on a server, also for all calls of an `eth_simulateV1` together. After that the error is "execution failed: it broke a rule or ran out of gas". So a loop that uses up its gas has other words than in Geth, and `eth_estimateGas` for it too. The EVM is to name the reason itself later, without a second run.
 - Old proofs beside many callers. Two are made at once, and they rest while blocks are at work. With 24 callers who never stop and a block every 0.2 s, 18 of 44 proofs of a state 120 blocks back ran into the limit of 20 s, where nearly each of these blocks changes 2,200 slots of the same contract. One alone takes 2 s. With a block every 12 s, as on the main network, the blocks aren't the reason anymore, but the two places are: the client makes 0.4 to 0.5 of these proofs a second, however many ask. With one caller all 72 came in time, with 4 callers 110 of 111, with 8 111 of 139, and with 24 114 of 345. Since then only four wait, and whoever comes when they do hears at once that there are too many. Then all 119 that were taken had their answer in time beside 24 callers, and 164 were told to come again. `newPayload` took 98 to 109 ms at the median beside them, and 94 to 100 without them.
 - A block still waits when more than 16 of them, or 64 MB, aren't on the disk yet. The client says so once on stderr. With syncs of 3 s and a block every 50 ms the longest answer took 3.0 s.
 - 13 ms of a block that writes 2,200 new slots go into the database's table in memory (6,314 entries, 1 MB), and nobody can read there meanwhile. Making the batch takes 0.7 ms, and the write to the log 0.8 ms. The sync after the answer takes 7 ms (`bigstate writes`, on a server).
