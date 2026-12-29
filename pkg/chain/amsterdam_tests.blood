@@ -27,13 +27,18 @@ priv fn gift(nonce: u64, to: u64, gas: u64, value: u64) -> Vec<u8> {
 
 /// Puts a payer into an empty store, and the contracts that a block has to find, none of which does anything. Gives a chain that can go
 /// on from there, and the hash of the first block.
-priv fn start(mut s: store.Store, first: evm.Header) -> (Chain, uint.U256)
+priv fn start(mut s: store.Store, first: evm.Header, more: Vec<(u64, Vec<u8>)> = []) -> (Chain, uint.U256)
     needs { std.sys.Fs } fails { kv.Error, store.Broken, store.OtherRoot, evm.NotRlp, NotChecked } {
     let w = evm.World.whole(std.crypto.SipKey.from_bytes([9; 16]))
     let codes: Vec<evm.Code> = [evm.Code.empty(), evm.Code.new([0])]
     for queue in [WITHDRAWAL_QUEUE, CONSOLIDATION_QUEUE, BUILDER_DEPOSITS, BUILDER_EXITS] {
         w.give_account(mut codes, queue, .Some(evm.Record { nonce: 1, balance: uint.U256.ZERO, root: evm.NO_SLOTS, code: codes[1].hash }))
         w.give_code(mut codes, queue, evm.Code.new([0]))
+    }
+    for (address, bytes) in more {
+        let code = evm.Code.new(bytes.clone())
+        w.give_account(mut codes, word(address), .Some(evm.Record { nonce: 1, balance: uint.U256.ZERO, root: evm.NO_SLOTS, code: code.hash }))
+        w.give_code(mut codes, word(address), move code)
     }
     w.give_account(mut codes, word(PAYER), .Some(evm.Record { nonce: 0, balance: word(std.u64.MAX), root: evm.NO_SLOTS, code: evm.NO_CODE }))
     let header = first.clone()
@@ -169,6 +174,57 @@ test "a new block takes transactions as long as the cheapest one has room" {
             let built = c.build_by(mut s, first, wish(STEP, [], limit), [gift(i, PAYER, 12_000, 0) for i in 0..6u64], signer)?
             assert built.outcome.receipts.len() == want && built.header.gas_used == want * 12_000
             assert verdict(mut c, mut s, built.block) == "valid"
+        }
+    }
+}
+
+/// Code that puts numbers into memory and ends with a log of so many bytes that has one topic
+priv fn telling(words: Vec<(u64, uint.U256)>, size: u64, topic: uint.U256) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (at, value) in words {
+        out.push(0x7f)
+        out.append_copy(std.slice.to_vec(value.to_be_bytes()))
+        out.append_copy([0x61, (at >> 8).to_u8(), (at & 0xff).to_u8(), 0x52])
+    }
+    out.push(0x7f)
+    out.append_copy(std.slice.to_vec(topic.to_be_bytes()))
+    out.append_copy([0x61, (size >> 8).to_u8(), (size & 0xff).to_u8(), 0x5f, 0xa1, 0])
+    out
+}
+
+test "deposits come from the contract that the network names" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, evm.NoCurves } {
+        let other: u64 = 0xbb03
+        let third: u64 = 0xbb04
+        let topic = evm.keccak(std.bytes.of_str("DepositEvent(bytes,bytes,bytes,bytes,bytes)"))
+        // Where the five parts begin, how long each one is, and the last byte of the amount
+        let words: Vec<(u64, uint.U256)> = [
+            (0, word(160)), (32, word(256)), (64, word(320)), (96, word(384)), (128, word(512)), (160, word(48)), (256, word(32)),
+            (320, word(8)), (384, word(96)), (512, word(8)),
+        ]
+        let good = telling(words, 576, topic)
+        // The third contract's log has the same topic, but isn't a deposit.
+        let bad = telling([], 32, topic)
+        for (named, count, is_right) in [(evm.DEPOSITS, 0u64, true), (word(other), 1, true), (word(third), 0, false)] {
+            let s = store.Store.open("/deposits-$named", kv.Config { })?
+            defer s.close_quiet()
+            let (c, first) = start(mut s, first_header(WIDE, 0, 0), [(other, good.clone()), (third, bad.clone())])?
+            c.network.deposits = named
+            for time in [STEP - 1, STEP] {
+                let got = try {
+                    let built = c.build_by(mut s, first, wish(time, [], WIDE), [gift(0, other, 200_000, 0), gift(1, third, 200_000, 0)], signer)?
+                    assert built.left_out.is_empty() && built.outcome.requests[0].len() == count * 192
+                    assert verdict(mut c, mut s, built.block) == "valid"
+                    true
+                } catch {
+                    Invalid { why } => {
+                        assert why is .DepositLayout
+                        false
+                    }
+                    it => fail it
+                }
+                assert got == is_right
+            }
         }
     }
 }

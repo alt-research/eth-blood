@@ -8,13 +8,14 @@
 #   vendor/evm-trace.patch   lets somebody watch a message
 #   vendor/evm-messages.patch  runs a message that nobody has signed as a transaction, and names what a trace shows in Amsterdam
 #   vendor/evm-codes.patch   reads a code 64 bytes at once, and lets the first code of a contract go when its creation ends
+#   vendor/evm-deposits.patch  a network can name another deposit contract, and the client can ask for the contracts of the protocol
 #
 # evm-blood is a private repository, so this needs a clone of it.
 #
 #   tools/evm.sh check CLONE            says whether vendor/evm is just that
 #   tools/evm.sh update CLONE [COMMIT]  makes vendor/evm anew, at another commit if one is given
 set -eu
-[ $# -ge 2 ] || { sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 2; }
 clone=$(cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 commit=${3:-$(cat "$root/vendor/evm.commit")}
@@ -24,7 +25,7 @@ trap 'rm -rf "$new"' EXIT
 git -C "$clone" archive "$commit" evm LICENSE > "$new/evm.tar"
 tar -xf "$new/evm.tar" -C "$new"
 mv "$new/LICENSE" "$new/evm/LICENSE"
-for part in evm evm-ahead evm-price evm-faults evm-trace evm-messages evm-codes; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
+for part in evm evm-ahead evm-price evm-faults evm-trace evm-messages evm-codes evm-deposits; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
 case $1 in
 check)
     diff -r "$new/evm" "$root/vendor/evm" && echo "vendor/evm is evm-blood at $commit with its patches"
