@@ -575,15 +575,16 @@ They talk over a Unix socket in the data folder that only this user can open, an
 - A packet of discovery that causes a fault has no connection, so nobody is left alone for it.
 - Somebody who comes with a new key each time can end the process again and again. Each time all connections are gone for about half a second or longer. The client itself goes on with the blocks of its consensus client.
 
-**What it costs.** The numbers in this table are of a sketch: a socket and the second check between two tasks, not two processes with everything in between. The real two aren't measured yet.
+**What it costs.** Measured on 29 December 2026 with the program before and after, in turns on a server with 32 cores where nothing else ran. All nodes were on that machine, so there was no network delay in it.
 
-| | Extra |
-|---|---|
-| A trip over the socket and back | 24 to 31 µs, 50 to 64 with 120 KB, 0.2 ms with 800 KB, 2 ms with 10 MB |
-| A block of the main network | 0.06 ms, of about 26 for its import |
-| A full block to others, and a transaction with six blobs | 0.06 and 0.2 ms. A blob's second half takes 4 ms, and the other process computes it |
-| A state with 10 million values (`apps/syncspeed`), in turns on a quiet machine, 6 runs each, median | 41.2 s against 40.2 s, and 124.0 s of processor time against 119.1: 2.5 and 4 percent more. In one of the runs without the border, others took 2.4 cores for a moment. The median without it is the same |
-| An old block with 120 KB of transactions and 128 KB of receipts | 1.3 and 4.8 ms for the second check, beside the import and never before it |
+| Median | One process | Two |
+|---|---|---|
+| Sync of a state with 5 million values, 9 runs each | 25.8 s, 77.8 s of processor time | 30.3 s, 86.6 s: 17 and 11 percent more. In the first 6 runs of each it was 20 percent, in the other 3 16 |
+| `newPayload` for a block with 120 KB of transactions, 200 blocks each, twice | 5.11 and 4.74 ms | 5.01 and 4.79 ms |
+| `engine_getBlobsV2` for six blobs, 160 calls each | 6.0 ms | 6.1 ms |
+| Until six blobs from another node are here, 40 times each | 201 ms | 204 ms |
+
+Most of the longer sync is the second check of each proof. With the proof of only one answer in eight it was 3 percent, on a busy machine. Four tasks for these checks instead of two weren't faster.
 
 **How it was tried.** With Geth and eth-rattle as the other nodes, each time with the same answers as Geth to 701 questions afterwards, the whole state read again, and no right block called invalid:
 
