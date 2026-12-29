@@ -280,7 +280,7 @@ This client has the rules of Osaka and Amsterdam only. What that means in a netw
 
 ### Joining a network that runs
 
-`tools/join.py` starts this client beside Lighthouse in containers, as a plain node without validators or keys. Lighthouse begins with the last final state of a checkpoint server, after a second server has named the same block. `networks/hoodi` has what Hoodi needs, from its official lists: the file with the first block, the first nodes and the checkpoint servers.
+`tools/join.py` starts this client beside Lighthouse in containers, as a plain node without validators or keys. Lighthouse begins with the last final state of a checkpoint server, after a second server has named the same block. With `--witness URL`, a JSON-RPC node of somebody else takes the place of the second one: a block names the consensus block before it, so its chain shows whether that one is part of it. `networks/hoodi` has what Hoodi needs, from its official lists: the file with the first block, the first nodes and the checkpoint servers.
 
 ```sh
 tools/join.py make FOLDER --network hoodi --ethblood PROGRAM --public ADDRESS
@@ -288,7 +288,7 @@ tools/join.py start FOLDER --go-public
 tools/join.py watch FOLDER --other URL --seconds 86400
 ```
 
-**Nobody has joined a public network with it yet.** Without `--go-public`, `start` only says what it would do. It was tried on private networks, [see below](#a-network-that-begins-with-cancun).
+Without `--go-public`, `start` only says what it would do. It was tried on private networks first, [see below](#a-network-that-begins-with-cancun), and then on [Hoodi](#hoodi).
 
 - *Memory*: 15.5 GB for everything, which the system enforces: 6 for this client, 9 for Lighthouse and the rest for two helpers.
 - *Disk*: a guard in the container of each client looks at the disk every 5 seconds, and at the folder every 20. With less than 150 GB left on the disk, or more than 250 GB in the folder, it stops the client in good order, and the other guard stops the other client. If a guard can't read these numbers, it stops the client too. `start` refuses until there is room.
@@ -296,9 +296,25 @@ tools/join.py watch FOLDER --other URL --seconds 86400
 - *What `watch` looks at*, each minute: the head and its hash against another node, how old the head is, blocks called invalid, connected nodes, memory, disk, and how long `newPayload` took. Every ten minutes it compares accounts and slots with another node, with proofs if that one gives any. They are those that random blocks have touched. With `--strangers` for a server of somebody else, that is 25 accounts every half hour and the head every 5 minutes, and nothing any more once the server has said that it is too much.
 - *At the end*, `examine` reads all of the state and makes its tries anew. That finds faults in places that no block has touched since.
 
-What Hoodi would take is an estimate, from eth-rattle's sync of it and our own numbers for each value: 341 million accounts and slots have about 53 GB, and take 20 to 60 minutes if others give them fast enough.
-
 The first nodes of public networks only help to find others. Their names have port 0 for connections, as in `enode://KEY@ADDRESS:0?discport=30503`. `--bootnodes` takes these, and `--peers` doesn't. This client reads no lists of nodes from DNS (EIP-1459).
+
+### Hoodi
+
+The first public network, on 29 December 2026, with one machine that others can't call, beside Lighthouse 9.0.0. The disk was empty at the start.
+
+| | From (UTC) | Took |
+|---|---|---|
+| The state for the first time: about 58 million accounts, 284 million slots and 5.1 million codes, 155,000 accounts and slots a second | 13:46 | 36 min 40 s |
+| The changes of 196 blocks put in with their lists of accesses, and all of the state read once more | 14:23 | 8 min |
+| The 120 blocks since then. After that it was at the head | 14:31 | Less than 30 s |
+| 459,000 older blocks with their receipts, while it followed the head | 14:31 | 11 min 26 s |
+
+All of it has 65 GB on the disk, of which 3.8 GB are old blocks. The client's own memory was 1.6 GB at most. While old blocks came in, `newPayload` took 28 to 37 ms at the median of each minute, and 94 ms at most.
+
+- *Other nodes are the limit.* 2 to 9 were connected, all of them Geth. Of 891 connections that ended in the first 21 minutes, 504 did with "too many peers", and at 157 addresses nobody answered. Some nodes that still take calls are stuck at an old block themselves, and have nearly nothing to give.
+- *It stood still at first.* The way down from a new head was asked for in several questions, from each node in turn, and one answer with nothing threw away all that had come. With a head that was 84 blocks further and one such node among three, it never got there. Now only as many empty answers in a row as there are nodes mean that nobody has it.
+- *Counters of nodes* (`enrscout`) close each connection once they have seen a status. This node called them every 30 seconds, since each visit counted as a success. Now it waits twice as long each time that a node goes soon.
+- *One of the official checkpoint servers was two weeks behind*, from about the time of Amsterdam. So `join.py` took none of the two, until another node confirmed the block of the first one.
 
 ## Everything from outside is hostile
 
@@ -602,7 +618,7 @@ Reading Geth's code for the comparison showed one more: the answer for nodes of 
 
 ### Not tested
 
-- Any public network, and any client but eth-rattle and Geth
+- Public networks but [Hoodi](#hoodi), and any client but eth-rattle and Geth
 - As many old blocks as the main network's window has, a million
 - Old blocks from before Cancun. Headers, ommers and receipts of all forks can be read, but no run had any
 - `eth/72` with another client than Geth, and a Geth that keeps its blobs whole
