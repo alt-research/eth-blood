@@ -1,0 +1,334 @@
+/// The checksums of a table's pages: which pages there are, and that no lookup and no scan ever goes by a page that isn't as it was written.
+namespace kv
+
+/// The pages that the bytes lie on, one byte after the other
+priv fn pt_count(from: u64, to: u64) -> u64 {
+    let count: u64 = 0u64
+    for at: u64 in from..to { if at == from || at % PAGE_BYTES == 0u64 { count += 1u64 } }
+    count
+}
+
+test "the list has a checksum for each page of the file that the filter and the index lie on" {
+    for from: u64 in [0u64, 64u64, 2048u64, 4032u64, 4096u64, 4160u64, 81_920u64] {
+        for len: u64 in [0u64, 1u64, 63u64, 64u64, 65u64, 2048u64, 4031u64, 4032u64, 4033u64, 4095u64, 4096u64, 4097u64, 8191u64, 8192u64, 8193u64, 20_000u64] {
+            assert pages_of(from, from + len) == pt_count(from, from + len)
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_bytes(b"before")
+            for i: u64 in 0u64..len { out.push_byte((i * 7u64 & 255u64).to_u8()) }
+            let (crc, count) = push_sums(mut out, 6u64, from)
+            assert count == pt_count(from, from + len) && out.len() == 6u64 + len + 8u64 * count
+            assert crc == xxh64(out.view_range(6u64 + len, out.len()))
+            // The checksum of page i is over the bytes that lie on it, and not over those before the filter.
+            for i: u64 in 0u64..count {
+                let first: u64 = if i == 0u64 { from } else { (from / PAGE_BYTES + i) * PAGE_BYTES }
+                let last: u64 = std.num.min((from / PAGE_BYTES + i + 1u64) * PAGE_BYTES, from + len)
+                assert std.bytes.load_u64_le(out.view_of(), 6u64 + len + 8u64 * i) == xxh64(out.view_range(6u64 + first - from, 6u64 + last - from))
+            }
+        }
+    }
+}
+
+priv const PT_CONFIG: Config = Config {
+    memtable_bytes: 1u64 << 24u64, block_size: 128u64, cold_block_size: 128u64, target_file_bytes: 200_000u64, auto_compact: false,
+    verify_on_open: VerifyMode.AtUse,
+}
+priv const PT_KEYS: u64 = 10_000u64
+
+/// Keys of which some share their first eight bytes and some don't. Every third one isn't in the database.
+priv fn pt_key(i: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if i % 2u64 == 0u64 { out.push_bytes(b"shared by many ") }
+    out.push_hex(key_hash([(i & 255u64).to_u8(), (i >> 8u64).to_u8()]), 16u64, std.enc.Case.Lower)
+    out
+}
+
+priv fn pt_value(i: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for j: u64 in 0u64..20u64 + i % 90u64 { out.push_byte(((i * 31u64 + j) & 255u64).to_u8()) }
+    out
+}
+
+/// A database with files in level 0 and in level 1, and some rows only in the log. Many versions of one key go over the ends of blocks.
+priv fn pt_make(dir: str) needs { std.sys.Fs } fails { Error } {
+    let db: KvDb = KvDb.open_with(dir, PT_CONFIG)?
+    let made: std.Result<(), Error> = try {
+        for part: u64 in 0u64..3u64 {
+            for i: u64 in 0u64..PT_KEYS {
+                if i % 3u64 == 0u64 || i / 7u64 % 3u64 != part { continue }
+                db.put(pt_key(i).view_of(), pt_value(i).view_of())?
+            }
+            if part == 0u64 { db.flush()?; db.compact()? }
+            if part == 1u64 { db.flush()? }
+        }
+    }
+    match made { .Ok(()) => db.close()?, .Err(error) => { db.close_quiet(); fail error } }
+}
+
+/// What reading everything says: how many lookups were right, how many answers were wrong, and how many failed since something isn't as it was
+struct PtSeen { right: u64 = 0u64, wrong: u64 = 0u64, refused: u64 = 0u64, is_scan_right: bool = false, is_scan_refused: bool = false }
+
+priv fn pt_rows(mut db: KvDb) -> bool needs { std.sys.Fs } fails { Error } {
+    let count: u64 = 0u64
+    let sum: u64 = 0u64
+    let last: Vec<u8> = Vec.new<u8>()
+    let is_sorted: bool = true
+    let from: Vec<u8> = Vec.new<u8>()
+    loop {
+        let .Some(r) = db.rows(from.view_of(), b"\xff\xff")? else { return false }
+        let next: Option<Vec<u8>> = r.each { key, value =>
+            if count > 0u64 && !(std.bytes.cmp(last.view_of(), key) is .Less) { is_sorted = false }
+            last = owned_vec(key)
+            count += 1u64
+            sum = sum ^ xxh64(key).wrapping_mul(3u64) ^ xxh64(value)
+            true
+        }?
+        // With many rows in memory, a range ends early.
+        from = next ?? break
+    }
+    let want: u64 = 0u64
+    let many: u64 = 0u64
+    for i: u64 in 0u64..PT_KEYS {
+        if i % 3u64 == 0u64 { continue }
+        many += 1u64
+        want = want ^ xxh64(pt_key(i).view_of()).wrapping_mul(3u64) ^ xxh64(pt_value(i).view_of())
+    }
+    is_sorted && count == many && sum == want
+}
+
+priv fn pt_read(mut db: KvDb, step: u64) -> PtSeen needs { std.sys.Fs } {
+    let seen: PtSeen = PtSeen { }
+    let i: u64 = 0u64
+    while i < PT_KEYS {
+        match (try db.get(pt_key(i).view_of())) {
+            .Ok(.Some(value)) => if i % 3u64 != 0u64 && std.bytes.eq(value.view_of(), pt_value(i).view_of()) { seen.right += 1u64 } else { seen.wrong += 1u64 }
+            .Ok(.None) => if i % 3u64 == 0u64 { seen.right += 1u64 } else { seen.wrong += 1u64 }
+            .Err(error) => if error is .Corrupt { seen.refused += 1u64 } else { seen.wrong += 1u64 }
+        }
+        i += step
+    }
+    match (try pt_rows(mut db)) {
+        .Ok(is_right) => seen.is_scan_right = is_right
+        .Err(error) => seen.is_scan_refused = error is .Corrupt
+    }
+    seen
+}
+
+priv fn pt_tables(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = Vec.new<str>()
+    for it in std.sys.Fs.list(dir)? { if it.name.ends_with(".sst") { out.push("$dir/${it.name}") } }
+    out
+}
+
+/// Which of its pages a table's lookups have compared since the opening
+priv fn pt_compared(db: KvDb) -> (u64, u64) {
+    let (seen, all): (u64, u64) = (0u64, 0u64)
+    if db.files is .Some(f) {
+        std.sync.Shared.with(f) { x =>
+            for i: u64 in 0u64..x.tables.len_linear() {
+                std.sync.Shared.with(x.tables[i]) { t =>
+                    all += t.meta.sums
+                    for j: u64 in 0u64..t.seen.len() { seen += t.seen[j].load(.Relaxed).popcount() }
+                }
+            }
+        }
+    }
+    (seen, all)
+}
+
+test "a database that was opened without its filters and indices finds everything, and compares each page that it needs" {
+    provide { std.sys.MemFs } {
+        pt_make("/pt")?
+        assert pt_tables("/pt")?.len() >= 3u64
+        let db: KvDb = KvDb.open_mapped("/pt", PT_CONFIG)?
+        defer db.close_quiet()
+        let (none, all) = pt_compared(db)
+        assert none == 0u64 && all > 20u64
+        // One key needs few pages: of each table that may have it, that of the filter, and in one of them those on the way to the block.
+        assert std.bytes.eq((db.get(pt_key(1u64).view_of())? ?? fail Error.NotFound).view_of(), pt_value(1u64).view_of())
+        let (few, _) = pt_compared(db)
+        assert few > 0u64 && few < 12u64
+        let seen: PtSeen = pt_read(mut db, 1u64)
+        assert seen.right == PT_KEYS && seen.wrong == 0u64 && seen.refused == 0u64 && seen.is_scan_right
+        let (at_last, _) = pt_compared(db)
+        assert at_last > all / 2u64 && at_last <= all
+        assert db.check_ends()? > 0u64
+        // The ways that go by the tables themselves
+        assert db.count()? == PT_KEYS - (PT_KEYS + 2u64) / 3u64
+        db.compact()?
+        assert !db.has_unread
+        db.remap_tables()?
+        let seen: PtSeen = pt_read(mut db, 7u64)
+        assert seen.wrong == 0u64 && seen.refused == 0u64 && seen.is_scan_right
+    }
+}
+
+/// Changes one bit of a file, opens the database and reads everything. The answer is none if all is well.
+priv fn pt_spoil(dir: str, path: str, bytes: Vec<u8>, at: u64, bit: u64, where: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed: Vec<u8> = owned_vec(bytes.view_of())
+    changed[at] = changed[at] ^ (1u64 << bit).to_u8()
+    std.sys.Fs.write(path, changed)?
+    defer { let _ = (try std.sys.Fs.write(path, owned_vec(bytes.view_of()))).ok() }
+    let is_at_end: bool = where == "list" || where == "footer"
+    match move (try KvDb.open_mapped(dir, PT_CONFIG)) {
+        .Err(error) => return if is_at_end && error is .Corrupt { .None } else { .Some("$where $at: doesn't open: $error") }
+        .Ok(db) => {
+            defer db.close_quiet()
+            if is_at_end { return .Some("$where $at: opens") }
+            let seen: PtSeen = pt_read(mut db, 1u64)
+            if seen.wrong > 0u64 { return .Some("$where $at: ${seen.wrong} wrong answers") }
+            // Only a tie between two first bytes needs a whole key of the index, so most of the pages with these keys may stay unread.
+            if where != "keys" && seen.refused == 0u64 { return .Some("$where $at: nobody noticed") }
+            if !seen.is_scan_right && !seen.is_scan_refused || where == "rows" && seen.is_scan_right { return .Some("$where $at: the scan") }
+            if !((try db.check_ends()) is .Err(.Corrupt)) { return .Some("$where $at: the check of all") }
+            if !((try db.count()) is .Err(.Corrupt)) { return .Some("$where $at: the count") }
+            if !((try db.compact()) is .Err(.Corrupt)) { return .Some("$where $at: the merge") }
+        }
+    }
+    .None
+}
+
+/// Some number from `from` on and before `to`
+priv fn pt_between(mut turn: u64, from: u64, to: u64) -> u64 {
+    turn += 1u64
+    from + xxh64([(turn & 255u64).to_u8(), (turn >> 8u64 & 255u64).to_u8()]) % (to - from)
+}
+
+test "one changed bit in a filter, an index or the list of checksums is noticed at its first use, and no answer is ever wrong" {
+    let turn: u64 = 20_261_229u64
+    let trouble: str = ""
+    provide { std.sys.MemFs } {
+        pt_make("/pt")?
+        for path in pt_tables("/pt")? {
+            let bytes: Vec<u8> = std.sys.Fs.read(path)?
+            let len: u64 = bytes.len()
+            let meta: TableMeta = sst_parse_footer_slice(bytes.view_of()[len - SST_FOOTER_LEN..len], len)?
+            let rows: u64 = meta.index_off + FANOUT_BYTES
+            let fences: u64 = rows + meta.block_count.to_u64() * BLOCK_INDEX_ROW_LEN
+            for (where, from, to) in [
+                ("filter", meta.filter_off, meta.index_off), ("fanout", meta.index_off, rows), ("rows", rows, fences),
+                ("keys", fences, sums_at(meta)), ("list", sums_at(meta), len - SST_FOOTER_LEN), ("footer", len - SST_FOOTER_LEN, len - SST_SEAL_LEN),
+            ] {
+                // The first and the last byte, and some between them. Of the 256 places of the fanout most don't matter here, so these are
+                // the ones where the keys with `7`, `a` and `s` end.
+                let places: [u64; 4] = if where == "fanout" {
+                    [from + 0x37u64 * 4u64, from + 0x61u64 * 4u64, from + 0x73u64 * 4u64, from + 0x72u64 * 4u64 + 1u64]
+                } else {
+                    [from, to - 1u64, pt_between(mut turn, from, to), pt_between(mut turn, from, to)]
+                }
+                for at: u64 in places {
+                    if pt_spoil("/pt", path, bytes, at, pt_between(mut turn, 0u64, 8u64), where)? is .Some(what) { trouble = "$trouble\n$path: $what" }
+                }
+            }
+        }
+        assert trouble == ""
+        // After all of that, the files are as they were.
+        let db: KvDb = KvDb.open_mapped("/pt", PT_CONFIG)?
+        defer db.close_quiet()
+        assert pt_read(mut db, 1u64).right == PT_KEYS
+    }
+}
+
+/// A table in memory as lookups see it, with nothing compared yet
+priv fn pt_table(keys: Vec<Vec<u8>>, split_every: u64) -> (std.sync.Shared<LookTable>, Vec<u8>, Ends) needs { std.sys.Fs } fails { Error } {
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?
+    for i: u64 in 0u64..keys.len() {
+        // Every so often, a key has so many versions that they go over several blocks.
+        let versions: u64 = if split_every > 0u64 && i % split_every == 0u64 { 5u64 } else { 1u64 }
+        for v: u64 in 0u64..versions { sb.add(keys[i].view_of(), 9u64 - v, ValueKind.Put, Vec.filled<u8>(90u64, 7u8).view_of())? }
+    }
+    let raw: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let meta: TableMeta = sst_validate_slice(raw.view_of(), VerifyMode.Full)?
+    std.sys.Fs.write("/table", owned_vec(raw.view_of())) ?? fail Error.Io
+    let ends: Ends = Ends { min_be: key_prefix_be(keys[0u64].view_of()), max_be: key_prefix_be(keys[keys.len() - 1u64].view_of()) }
+    let t: OpenTable = OpenTable { id: 1u32, backing: open_pread_backing("/table")?, meta, bit_off: 0u64, is_unread: true }
+    let maps: Vec<TableBacking> = Vec.new_linear<TableBacking>()
+    match move (try backing_map_same_fd(t.backing)) {
+        .Ok(map) => maps.push_linear(move map)
+        .Err(error) => { let OpenTable { backing, .. } = move t; let _ = (try backing_close(move backing)).ok(); close_maps(move maps); fail error }
+    }
+    (std.sync.Shared.new(LookTable.new(move t, meta, move maps)), raw, ends)
+}
+
+test "the search from a guess finds the same block as one that halves, however the keys are spread" {
+    let trouble: str = ""
+    let kinds: u64 = 0u64
+    provide { std.sys.MemFs } {
+        for kind: u64 in 0u64..6u64 {
+            let keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+            for i: u64 in 0u64..3_000u64 {
+                let key: std.bytes.Bytes = std.bytes.Bytes.new()
+                let hash: u64 = key_hash([(i & 255u64).to_u8(), (i >> 8u64).to_u8()])
+                match kind {
+                    // As the state has them: one table of hashes, several tables in a file, and the slots of few accounts
+                    0u64 => { key.push_byte(97u8); key.push_u64_be(hash); key.push_u64_be(i) }
+                    1u64 => { key.push_byte([65u8, 83u8, 97u8, 115u8][i % 4u64]); key.push_u64_be(hash) }
+                    2u64 => { key.push_byte(115u8); key.push_u64_be(key_hash([(i % 5u64).to_u8()])); key.push_u64_be(hash) }
+                    // Numbers, which lie at one end
+                    3u64 => { key.push_byte(104u8); key.push_u64_be(i * i * i) }
+                    // Nearly all in one place, and few far away from it
+                    4u64 => { key.push_u64_be(if i % 300u64 == 0u64 { hash } else { 0x4242_4242_0000_0000u64 + i }) }
+                    // Keys of all lengths
+                    _ => { key.push_bytes(b"abcdefghijklmnopqrstuvwxyz"[0u64..hash % 9u64]); key.push_hex(i, 4u64, std.enc.Case.Lower) }
+                }
+                keys.push(owned_vec(key.view_of()))
+            }
+            keys.sort_by({ a, b => std.bytes.cmp(a.view_of(), b.view_of()) })
+            for split_every: u64 in [0u64, 11u64] {
+                let (t, raw, ends) = pt_table(keys, split_every)?
+                let found: Option<str> = std.sync.Shared.with(t) { x =>
+                    let s: [u8] = raw.view_of()
+                    let out: Option<str> = .None
+                    for i: u64 in 0u64..keys.len() {
+                        for change: u64 in 0u64..3u64 {
+                            let key: Vec<u8> = keys[i].clone()
+                            // The key, one before it and one after it
+                            if change == 1u64 { key.truncate(key.len() - 1u64) }
+                            if change == 2u64 { key.push(0u8) }
+                            let be: u64 = key_prefix_be(key.view_of())
+                            let want: Option<(u32, bool)> = (try find_lower_slice(s, x.meta, key.view_of(), be)).ok()
+                            let is: Option<(u64, bool)> = (try x.first_block(s, ends, key.view_of(), be)).ok()
+                            let is_same: bool = match (want, is) { (.Some((a, b)), .Some((c, d))) => a.to_u64() == c && b == d, _ => false }
+                            if !is_same { out = .Some("kind $kind, key $i, change $change") }
+                        }
+                    }
+                    out
+                }
+                if found is .Some(what) { trouble = "$trouble\n$what" }
+                std.sync.Shared.release_with(move t) { move it => LookTable.close(move it) }
+                kinds += 1u64
+            }
+        }
+    }
+    assert trouble == "" && kinds == 12u64
+}
+
+test "on the way to a block, a lookup reads few pages if the keys begin with hashes" {
+    provide { std.sys.MemFs } {
+        let keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        for i: u64 in 0u64..20_000u64 {
+            let key: std.bytes.Bytes = std.bytes.Bytes.new()
+            key.push_byte(97u8); key.push_u64_be(key_hash([(i & 255u64).to_u8(), (i >> 8u64).to_u8()])); key.push_u64_be(i)
+            keys.push(owned_vec(key.view_of()))
+        }
+        keys.sort_by({ a, b => std.bytes.cmp(a.view_of(), b.view_of()) })
+        let (total, most, rows): (u64, u64, u64) = (0u64, 0u64, 0u64)
+        let count: u64 = 0u64
+        let (t, raw, ends) = pt_table(keys, 0u64)?
+        std.sync.Shared.with(t) { x =>
+            rows = x.meta.block_count.to_u64() * BLOCK_INDEX_ROW_LEN / PAGE_BYTES
+            for i: u64 in 0u64..500u64 {
+                for w: u64 in 0u64..x.seen.len() { x.seen[w].store(0u64, .Relaxed) }
+                let key: [u8] = keys[i * 39u64].view_of()
+                if (try x.first_block(raw.view_of(), ends, key, key_prefix_be(key))).is_ok() { count += 1u64 }
+                let pages: u64 = 0u64
+                for w: u64 in 0u64..x.seen.len() { pages += x.seen[w].load(.Relaxed).popcount() }
+                total += pages
+                most = std.num.max(most, pages)
+            }
+        }
+        std.sync.Shared.release_with(move t) { move it => LookTable.close(move it) }
+        // Halving would read seven pages of these for each key.
+        assert count == 500u64 && rows > 50u64
+        assert total < 500u64 * 3u64 && most <= 5u64
+    }
+}

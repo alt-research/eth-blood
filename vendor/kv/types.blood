@@ -3,14 +3,14 @@ namespace kv;
 
 /// 8-byte footer magic `"B2SST01\0"` stored little-endian.
 priv const SST_MAGIC: u64 = 0x0031_3054_5353_3242u64
-priv const SST_VERSION: u32 = 3u32
+priv const SST_VERSION: u32 = 4u32
 priv const SST_SEAL_LEN: u64 = 32u64
 priv const SST_SEAL_DOMAIN: str = "blood.kv.sst.v1"
 priv const SST_BLOCK_DOMAIN: str = "blood.kv.blk.v1"
 
 /// The one `SstFooter` byte layout: `sst_footer_encode_body` and `sst_footer_decode` both place every
 /// field at these offsets, so the writer cannot drift from the reader. The footer is
-/// `[fields 0..64][u64 f_crc][32-byte seal]`; `SST_FOOTER_CRC_SPAN` names the bytes `f_crc` covers.
+/// `[fields 0..80][u64 f_crc][32-byte seal]`; `SST_FOOTER_CRC_SPAN` names the bytes `f_crc` covers.
 priv const SST_FOOTER_MAGIC_AT: u64 = 0u64
 priv const SST_FOOTER_VERSION_AT: u64 = 8u64
 pub const kv.internal.SST_FOOTER_FLAGS_AT: u64 = 12u64
@@ -22,9 +22,14 @@ priv const SST_FOOTER_MAX_SEQ_AT: u64 = 40u64
 priv const SST_FOOTER_FILTER_BLOCKS_AT: u64 = 48u64
 priv const SST_FOOTER_BLOCK_COUNT_AT: u64 = 52u64
 priv const SST_FOOTER_META_CRC_AT: u64 = 56u64
-pub const kv.internal.SST_FOOTER_CRC_AT: u64 = 64u64
+/// The checksum of the list with one checksum for each page of the filter and the index, and how many are in it
+pub const kv.internal.SST_FOOTER_SUMS_CRC_AT: u64 = 64u64
+priv const SST_FOOTER_SUMS_CRC_AT: u64 = kv.internal.SST_FOOTER_SUMS_CRC_AT
+pub const kv.internal.SST_FOOTER_SUMS_AT: u64 = 72u64
+priv const SST_FOOTER_SUMS_AT: u64 = kv.internal.SST_FOOTER_SUMS_AT
+pub const kv.internal.SST_FOOTER_CRC_AT: u64 = 80u64
 priv const SST_FOOTER_CRC_AT: u64 = kv.internal.SST_FOOTER_CRC_AT
-priv const SST_FOOTER_SEAL_AT: u64 = 72u64
+priv const SST_FOOTER_SEAL_AT: u64 = 88u64
 pub const kv.internal.SST_FOOTER_CRC_SPAN: u64 = kv.internal.SST_FOOTER_CRC_AT
 priv const SST_FOOTER_CRC_SPAN: u64 = kv.internal.SST_FOOTER_CRC_SPAN
 pub const kv.internal.SST_FOOTER_LEN: u64 = SST_FOOTER_SEAL_AT + SST_SEAL_LEN
@@ -61,7 +66,12 @@ pub enum CompressionKind { None, Zstd }
 pub enum ValueKind { Put, Delete, BlobRef }
 
 @derive(std.Eq, std.Show, Copy)
-pub enum VerifyMode { Fast, Full }
+pub enum VerifyMode {
+    /// Of the filter and the index only the list with the checksums of their pages. Whoever uses a page first compares it.
+    AtUse,
+    Fast,
+    Full,
+}
 
 @derive(std.Eq, std.Show, Copy)
 pub enum Error {
@@ -111,9 +121,12 @@ pub struct TableMeta {
     pub has_split_key: bool,
     pub meta_crc: u64,
     pub seal: [u8; 32],
+    /// How many pages the filter and the index lie on, and the checksum of the list of their checksums
+    pub sums: u64 = 0u64,
+    pub sums_crc: u64 = 0u64,
 }
 
-/// The 64-byte `SstFooter` body a table's last `SST_FOOTER_LEN` bytes carry ahead of its `f_crc`
+/// The 80-byte `SstFooter` body a table's last `SST_FOOTER_LEN` bytes carry ahead of its `f_crc`
 /// and seal. Field placement is owned by the `SST_FOOTER_*_AT` offsets, not by declaration order.
 @derive(Copy)
 priv struct SstFooter {
@@ -127,9 +140,11 @@ priv struct SstFooter {
     priv filter_blocks: u32,
     priv block_count: u32,
     priv meta_crc: u64,
+    priv sums_crc: u64 = 0u64,
+    priv sums: u64 = 0u64,
 }
 
-/// Appends the 64-byte footer body at the `SST_FOOTER_*_AT` offsets `sst_footer_decode` reads.
+/// Appends the 80-byte footer body at the `SST_FOOTER_*_AT` offsets `sst_footer_decode` reads.
 /// Writing straight into a warm output buffer avoids a heap copy per sealed table.
 priv fn sst_footer_encode_body_into(f: SstFooter, mut out: std.bytes.Bytes) {
     let start: u64 = out.len()
@@ -145,9 +160,11 @@ priv fn sst_footer_encode_body_into(f: SstFooter, mut out: std.bytes.Bytes) {
     std.bytes.store_u32_le_slice(mut dst, SST_FOOTER_FILTER_BLOCKS_AT, f.filter_blocks)
     std.bytes.store_u32_le_slice(mut dst, SST_FOOTER_BLOCK_COUNT_AT, f.block_count)
     std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_META_CRC_AT, f.meta_crc)
+    std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_SUMS_CRC_AT, f.sums_crc)
+    std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_SUMS_AT, f.sums)
 }
 
-/// Encodes the 64-byte footer body at the `SST_FOOTER_*_AT` offsets `sst_footer_decode` reads.
+/// Encodes the 80-byte footer body at the `SST_FOOTER_*_AT` offsets `sst_footer_decode` reads.
 priv fn sst_footer_encode_body(f: SstFooter) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SST_FOOTER_CRC_SPAN)
     sst_footer_encode_body_into(f, mut out)
@@ -168,6 +185,8 @@ priv fn sst_footer_decode(src: [u8]) -> SstFooter fails { Error } {
         filter_blocks: std.bytes.load_u32_le(src, SST_FOOTER_FILTER_BLOCKS_AT),
         block_count: std.bytes.load_u32_le(src, SST_FOOTER_BLOCK_COUNT_AT),
         meta_crc: std.bytes.load_u64_le(src, SST_FOOTER_META_CRC_AT),
+        sums_crc: std.bytes.load_u64_le(src, SST_FOOTER_SUMS_CRC_AT),
+        sums: std.bytes.load_u64_le(src, SST_FOOTER_SUMS_AT),
     }
 }
 

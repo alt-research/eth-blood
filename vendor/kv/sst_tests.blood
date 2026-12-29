@@ -613,8 +613,8 @@ test "adversarial SST footer entries, seq bounds, oversized delta key, and bloom
     let bad_ent: Vec<u8> = dup_vec(base)
     let f_start: u64 = bad_ent.len() - SST_FOOTER_LEN
     std.bytes.store_u64_le(mut bad_ent.items, f_start + 24u64, 0xffff_ffff_ffff_ffffu64)
-    let crc1: u64 = xxh64(bad_ent.items.slice_u8(f_start, f_start + 64u64))
-    std.bytes.store_u64_le(mut bad_ent.items, f_start + 64u64, crc1)
+    let crc1: u64 = xxh64(bad_ent.items.slice_u8(f_start, f_start + SST_FOOTER_CRC_SPAN))
+    std.bytes.store_u64_le(mut bad_ent.items, f_start + SST_FOOTER_CRC_AT, crc1)
     let seal1: [u8; 32] = blake3_seal_slice(bad_ent.items.slice_u8(0u64, bad_ent.len() - SST_SEAL_LEN))
     for i in 0u64..32u64 { bad_ent[bad_ent.len() - SST_SEAL_LEN + i] = seal1[i] }
     assert_corrupt_open(move bad_ent, VerifyMode.Full)
@@ -622,8 +622,8 @@ test "adversarial SST footer entries, seq bounds, oversized delta key, and bloom
     let bad_seq: Vec<u8> = dup_vec(base)
     std.bytes.store_u64_le(mut bad_seq.items, f_start + 32u64, 99u64)
     std.bytes.store_u64_le(mut bad_seq.items, f_start + 40u64, 5u64)
-    let crc2: u64 = xxh64(bad_seq.items.slice_u8(f_start, f_start + 64u64))
-    std.bytes.store_u64_le(mut bad_seq.items, f_start + 64u64, crc2)
+    let crc2: u64 = xxh64(bad_seq.items.slice_u8(f_start, f_start + SST_FOOTER_CRC_SPAN))
+    std.bytes.store_u64_le(mut bad_seq.items, f_start + SST_FOOTER_CRC_AT, crc2)
     let seal2: [u8; 32] = blake3_seal_slice(bad_seq.items.slice_u8(0u64, bad_seq.len() - SST_SEAL_LEN))
     for i in 0u64..32u64 { bad_seq[bad_seq.len() - SST_SEAL_LEN + i] = seal2[i] }
     assert_corrupt_open(move bad_seq, VerifyMode.Full)
@@ -667,8 +667,9 @@ test "SST rejects huge bits_per_key, padded empty footer, mismatched slice lengt
     std.bytes.store_u32_le(mut padded.items, 72u64, SST_VERSION)
     std.bytes.store_u64_le(mut padded.items, 80u64, 64u64)
     std.bytes.store_u64_le(mut padded.items, 120u64, xxh64(b""))
-    let fcrc: u64 = xxh64(padded.items.slice_u8(64u64, 128u64))
-    std.bytes.store_u64_le(mut padded.items, 128u64, fcrc)
+    std.bytes.store_u64_le(mut padded.items, 64u64 + SST_FOOTER_SUMS_CRC_AT, xxh64(b""))
+    let fcrc: u64 = xxh64(padded.items.slice_u8(64u64, 64u64 + SST_FOOTER_CRC_SPAN))
+    std.bytes.store_u64_le(mut padded.items, 64u64 + SST_FOOTER_CRC_AT, fcrc)
     assert_corrupt_open(move padded, VerifyMode.Fast)
 
     // Exhaustive truncation sweep across a real multi-block SST.
@@ -1298,14 +1299,14 @@ test "columnar v3 rejects corrupt headers, bad offsets, bad plain tags, and SST_
     } catch { e => Result.Err { error: e } }
     assert (zres is Result.Err { error: Error.Corrupt }) && !bit_test(bits.view_of(), 0u64)
 
-    // SST_VERSION == 2 is rejected as Corrupt even with a matching footer CRC.
+    // An older version is rejected as Corrupt even with a matching footer CRC.
     let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
     sb.add(b"k", 1u64, ValueKind.Put, b"v")?
     let v2: Vec<u8> = SstBuilder.finish_vec(move sb)
     let foff: u64 = v2.len() - SST_FOOTER_LEN
     std.bytes.store_u32_le(mut v2.items, foff + 8u64, 2u32)
-    let fcrc: u64 = xxh64(v2.items.slice_u8(foff, foff + 64u64))
-    std.bytes.store_u64_le(mut v2.items, foff + 64u64, fcrc)
+    let fcrc: u64 = xxh64(v2.items.slice_u8(foff, foff + SST_FOOTER_CRC_SPAN))
+    std.bytes.store_u64_le(mut v2.items, foff + SST_FOOTER_CRC_AT, fcrc)
     assert_corrupt_open(move v2, VerifyMode.Fast)
 }
 
@@ -1501,9 +1502,19 @@ test "streaming scan bounds, >256B keys/prefixes, small cache eviction, and 12k-
     }
 }
 
+/// Makes a changed table one that a writer could have written. The old list of checksums stays where it is, as bytes after the index that
+/// nobody reads, and a new one comes after it.
 priv fn reseal_sst(mut v: Vec<u8>) {
-    let f_start: u64 = v.len() - SST_FOOTER_LEN
-    let filter_off: u64 = std.bytes.load_u64_le(v.view_of(), f_start + SST_FOOTER_FILTER_OFF_AT)
+    let old_start: u64 = v.len() - SST_FOOTER_LEN
+    let filter_off: u64 = std.bytes.load_u64_le(v.view_of(), old_start + SST_FOOTER_FILTER_OFF_AT)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.len() + v.len() / 256u64 + 64u64)
+    out.push_bytes(v.view_of()[0u64..old_start])
+    let (sums_crc, sums) = push_sums(mut out, filter_off, filter_off)
+    let f_start: u64 = out.len()
+    out.push_bytes(v.view_of()[old_start..v.len()])
+    v = Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+    std.bytes.store_u64_le(mut v.items, f_start + SST_FOOTER_SUMS_CRC_AT, sums_crc)
+    std.bytes.store_u64_le(mut v.items, f_start + SST_FOOTER_SUMS_AT, sums)
     let mcrc: u64 = xxh64(v.view_of()[filter_off..f_start])
     std.bytes.store_u64_le(mut v.items, f_start + SST_FOOTER_META_CRC_AT, mcrc)
     let fcrc: u64 = xxh64(v.view_of()[f_start..f_start + SST_FOOTER_CRC_SPAN])
@@ -1567,14 +1578,13 @@ test "Zstd table with plain-fallback block over MAX_DECOMPRESS_BYTES reopens whi
     std.bytes.store_u64_le(mut mix.items, mix_rows + BLOCK_INDEX_ROW_LEN + 8u64, BLOCK_TRAILER_LEN + BLK_HDR_LEN)
     std.bytes.store_u32_le(mut mix.items, mix_rows + BLOCK_INDEX_ROW_LEN + 16u64, min_span)
     let mix_f_at: u64 = mix_foff + mix_meta_len
-    let mcrc_mix: u64 = xxh64(mix.view_of()[mix_foff..mix_f_at])
     let body: Vec<u8> = sst_footer_encode_body(SstFooter {
         magic: SST_MAGIC, version: SST_VERSION, flags: FLAG_COMP_ZSTD | FLAG_SPLIT_KEY, filter_off: mix_foff,
-        entries: mix_cap, min_seq: 1u64, max_seq: mix_cap, filter_blocks: 0u32, block_count: 2u32, meta_crc: mcrc_mix,
+        entries: mix_cap, min_seq: 1u64, max_seq: mix_cap, filter_blocks: 0u32, block_count: 2u32, meta_crc: 0u64,
     })
     for i in 0u64..SST_FOOTER_CRC_SPAN { mix[mix_f_at + i] = body[i] }
-    let mix_crc: u64 = xxh64(body.view_of())
-    std.bytes.store_u64_le(mut mix.items, mix_f_at + SST_FOOTER_CRC_AT, mix_crc)
+    reseal_sst(mut mix)
+    let mix_f_at: u64 = mix.len() - SST_FOOTER_LEN
     let r_mix: SstReader = SstReader.open_mem(move dup_vec(mix), VerifyMode.Fast)?
     assert r_mix.meta().entries == mix_cap && r_mix.meta().block_count == 2u32
     close_mem(move r_mix)

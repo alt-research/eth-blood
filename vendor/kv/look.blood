@@ -4,24 +4,30 @@
 /// [[Look.finish]] searches these without the database, for as many tasks at once as like to. [[KvDb.rows]] and [[Rows.each]] do the
 /// same for a range. A file that a share names stays open until the share is gone, also if a merge has removed it meanwhile.
 ///
-/// Of each file the filter and the index are mapped, and a value takes one read from the open file. Only a database whose files are
-/// mapped has such a set. For others, `look` does all of the work at once.
+/// Of each file the filter and the index are mapped, and a value takes one read from the open file. The program has nothing of an index in
+/// memory of its own: that saved no time that anybody could measure, and would take more than a gigabyte for a state of 350 GB. So the
+/// system decides which pages stay in memory, and which go if there is too little.
+///
+/// Only a database whose files are mapped has such a set. For others, `look` does all of the work at once.
 namespace kv
 
 /// Where a file's keys begin and end. The keys themselves are in [[Files.keys]].
 @derive(Copy)
 struct FileRow { priv min_be: u64, priv max_be: u64, priv slot: u32, priv at: u32, priv min_len: u32, priv max_len: u32 }
 
-/// A file as lookups need it. What tasks can share is outside of the locks: the open file, and the index in memory. A map isn't, and a
-/// lookup holds one for the filter and the index, but not while it reads from the disk. All lookups pass the few files of the first
+@inline
+priv fn FileRow.ends(r: FileRow) -> Ends { Ends { min_be: r.min_be, max_be: r.max_be } }
+
+/// A file as lookups need it. What tasks can share is outside of the locks, such as the open file. A map isn't, and a
+/// lookup holds one for the filter and the index, but not while it reads the block with the value. All lookups pass the few files of the first
 /// levels, so there are more maps of these.
 struct LookTable {
     priv id: u32,
     priv maps: Vec<std.sync.Mutex<TableBacking>>,
     priv fd: Option<std.os.Fd>,
     priv meta: TableMeta,
-    priv prefixes: Vec<u64>,
-    priv prefix: std.bytes.Bytes,
+    /// A bit for each page of the filter and the index that has been compared with its checksum. None at all if all were, at the opening.
+    priv seen: Vec<std.sync.Atomic<u64>>,
 }
 
 /// A file of large values. Who reads one holds the lock, since such values are rare.
@@ -107,16 +113,16 @@ priv const ZSTD_HAS_CHECKSUM: u8 = 4u8
 /// A lookup that has begun
 pub linear struct Look { priv files: Option<std.sync.Shared<Files>>, priv seq: u64, priv turn: u64, priv is_here: bool }
 
-/// The file `t`, which is open, with this map. `bytes` are the same ones in a map that somebody has read already, so that this one here
-/// doesn't have to be read for the index in memory.
-fn LookTable.new(move t: OpenTable, meta: TableMeta, bytes: [u8], move maps: Vec<TableBacking>) -> LookTable needs { std.sys.Fs } {
-    let OpenTable { id, backing, idx_prefixes: _p, idx_pfx: _x, .. } = move t
+/// The file `t`, which is open, with these maps
+fn LookTable.new(move t: OpenTable, meta: TableMeta, move maps: Vec<TableBacking>) -> LookTable needs { std.sys.Fs } {
+    let OpenTable { id, backing, idx_prefixes: _p, idx_pfx: _x, is_unread, .. } = move t
     let TableBacking { map: none, fd, .. } = move backing
     let _ = (try none.close()).ok()
-    let (prefix, prefixes) = build_index_from_slice(bytes, meta)
+    let seen: Vec<std.sync.Atomic<u64>> = Vec.new<std.sync.Atomic<u64>>()
+    if is_unread { for _i: u64 in 0u64..(meta.sums + 63u64) / 64u64 { seen.push(std.sync.Atomic.new(0u64)) } }
     let locks: Vec<std.sync.Mutex<TableBacking>> = Vec.new_linear<std.sync.Mutex<TableBacking>>()
     for map in move maps { locks.push_linear(std.sync.Mutex.new(move map)) }
-    LookTable { id, maps: move locks, fd: move fd, meta, prefixes, prefix }
+    LookTable { id, maps: move locks, fd: move fd, meta, seen }
 }
 
 /// How many maps a file of this level has for lookups. With 5,000 files in the last level, the system couldn't give each of them more.
@@ -140,7 +146,7 @@ fn LookTable.with_map<R>(t: LookTable, turn: u64, run: |mut TableBacking| -> R) 
     std.sync.Mutex.with(all[at], run)
 }
 
-priv fn LookTable.close(move t: LookTable) needs { std.sys.Fs } {
+fn LookTable.close(move t: LookTable) needs { std.sys.Fs } {
     let LookTable { maps, fd, .. } = move t
     for m in move maps { let _ = (try backing_close(std.sync.Mutex.into_inner(move m))).ok() }
     kv_fd_close_quiet(move fd)
@@ -151,33 +157,178 @@ priv fn LookBlob.close(move b: LookBlob) needs { std.sys.Fs } {
     let _ = (try backing_close(std.sync.Mutex.into_inner(move file))).ok()
 }
 
+/// Compares the pages with these bytes of the file with their checksums, unless somebody has done that since the file was opened. The bytes
+/// have to lie in the filter or the index. Two tasks may both compare a page, and then both find the same.
+@inline
+@overflow(wrap)
+priv fn LookTable.compare(t: LookTable, s: [u8], at: u64, len: u64) fails { Error } {
+    if t.seen.len() == 0u64 { return }
+    if at < t.meta.filter_off || at + len > sums_at(t.meta) { fail Error.Corrupt }
+    let first: u64 = t.meta.filter_off / PAGE_BYTES
+    let last: u64 = (at + len - 1u64) / PAGE_BYTES - first
+    let i: u64 = at / PAGE_BYTES - first
+    while i <= last {
+        if t.seen[i >> 6u64].load(.Relaxed) & (1u64 << (i & 63u64)) == 0u64 { t.compare_page(s, i)? }
+        i += 1u64
+    }
+}
+
+@cold
+priv fn LookTable.compare_page(t: LookTable, s: [u8], i: u64) fails { Error } {
+    check_page(s, t.meta, i)?
+    let _ = t.seen[i >> 6u64].fetch_or(1u64 << (i & 63u64), .Relaxed)
+}
+
+/// Whether the filter says that the key may be here
+@overflow(wrap)
+priv fn LookTable.may_have(t: LookTable, s: [u8], hash: u64) -> bool fails { Error } {
+    let blocks: u64 = t.meta.filter_blocks.to_u64()
+    if blocks > 0u64 { t.compare(s, t.meta.filter_off + bloom_select_block(hash, blocks) * BLOOM_BLOCK_BYTES, BLOOM_BLOCK_BYTES)? }
+    bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, hash)?
+}
+
+/// Where the row of block `bi` lies in the file, once its page has been compared. There is such a block.
+@inline
+@overflow(wrap)
+priv fn LookTable.row_at(t: LookTable, s: [u8], bi: u64) -> u64 fails { Error } {
+    let at: u64 = t.meta.index_off + FANOUT_BYTES + bi * BLOCK_INDEX_ROW_LEN
+    t.compare(s, at, BLOCK_INDEX_ROW_LEN)?
+    at
+}
+
+/// How the first key of the block with the row at `at` compares with `key`
+@overflow(wrap)
+priv fn LookTable.order_at(t: LookTable, s: [u8], at: u64, key: [u8], key_be: u64) -> std.Ordering fails { Error } {
+    let be: u64 = std.bytes.load_u64_le(s, at)
+    if be != key_be { return if be < key_be { std.Ordering.Less } else { std.Ordering.Greater } }
+    let from: u64 = t.meta.index_off + FANOUT_BYTES + t.meta.block_count.to_u64() * BLOCK_INDEX_ROW_LEN + std.bytes.load_u32_le(s, at + 20u64).to_u64()
+    t.compare(s, from, 4u64)?
+    let len: u64 = std.bytes.load_u32_le(s, from).to_u64()
+    if len > 0u64 { t.compare(s, from + 4u64, len)? }
+    std.bytes.cmp(s[from + 4u64..from + 4u64 + len], key)
+}
+
+/// How the first bytes of a file's keys spread between two of them
+@derive(Copy)
+struct Ends { priv min_be: u64, priv max_be: u64 }
+
+/// How many rows a search goes away from its guess at first. A page has 170, so this mostly stays on the page of the guess.
+priv const FIRST_STEP: u64 = 32u64
+
+/// Which of the blocks from `lo` on and before `hi` probably has a key, if the first bytes of all keys were evenly spread between the ends
+@inline
+@overflow(wrap)
+priv fn guess(lo: u64, hi: u64, e: Ends, key_be: u64) -> u64 requires lo < hi {
+    if key_be <= e.min_be { return lo }
+    if key_be >= e.max_be { return hi - 1u64 }
+    // Of both distances only the upper 32 bits, so that the product fits
+    let all: u64 = e.max_be - e.min_be
+    let shift: u64 = 32u64.saturating_sub(all.leading_zeros())
+    std.num.min(lo + ((key_be - e.min_be) >> shift) * (hi - lo) / ((all >> shift) + 1u64), hi - 1u64)
+}
+
+/// The first block whose first key isn't smaller than `key`, and whether it is `key`.
+///
+/// The index isn't in memory of the program, and maybe not in the system's either, so this should look at few of its pages. Nearly all keys
+/// begin with a hash or a part of one. So where a key lies between the ends of the file says within a page or two where its row is. From
+/// there the search goes away in longer and longer steps, until the row is between two of them. If the keys are spread in another way, that
+/// only takes some steps more.
+@overflow(wrap)
+fn LookTable.first_block(t: LookTable, s: [u8], ends: Ends, key: [u8], key_be: u64) -> (u64, bool) fails { Error } {
+    let e: Ends = ends
+    let (lo, hi): (u64, u64) = (0u64, t.meta.block_count.to_u64())
+    // If the keys begin with different bytes, they belong to different tables of the store, and the file says where each begins.
+    if e.min_be >> 56u64 != e.max_be >> 56u64 {
+        let first: u64 = first_byte(key)
+        let at: u64 = t.meta.index_off + first * 4u64
+        t.compare(s, at, 4u64)?
+        hi = std.bytes.load_u32_le(s, at).to_u64()
+        if first > 0u64 {
+            t.compare(s, at - 4u64, 4u64)?
+            lo = std.bytes.load_u32_le(s, at - 4u64).to_u64()
+        }
+        if lo > hi || hi > t.meta.block_count.to_u64() { fail Error.Corrupt }
+        e = Ends { min_be: std.num.max(e.min_be, first << 56u64), max_be: std.num.min(e.max_be, first << 56u64 | 0x00ff_ffff_ffff_ffffu64) }
+    }
+    if lo == hi { return (lo, false) }
+    let is_there: bool = false
+    let mid: u64 = guess(lo, hi, e, key_be)
+    let step: u64 = FIRST_STEP
+    // Which way the search goes from the guess, once the first look has said so
+    let way: std.Ordering = std.Ordering.Equal
+    while lo < hi {
+        let order: std.Ordering = t.order_at(s, t.row_at(s, mid)?, key, key_be)?
+        if order is .Less { lo = mid + 1u64 } else { hi = mid; is_there = order is .Equal || is_there }
+        let to: std.Ordering = if order is .Less { std.Ordering.Greater } else { std.Ordering.Less }
+        // Between two steps now, or no farther away from an end than the next step: from here on in halves
+        if step > 0u64 && (!(way is .Equal) && way != to || hi - lo <= step) { step = 0u64 }
+        way = to
+        if step == 0u64 {
+            mid = lo + (hi - lo) / 2u64
+        } else {
+            mid = if to is .Greater { lo + step } else { hi - 1u64 - step }
+            step *= 4u64
+        }
+    }
+    (lo, is_there)
+}
+
+/// Where block `bi` lies in the file
+priv fn LookTable.span(t: LookTable, s: [u8], bi: u64) -> (u64, u64) fails { Error } {
+    let row: BlockIndexRow = decode_row_at(s, t.row_at(s, bi)?, t.meta.filter_off)?
+    (row.block_off, row.block_len.to_u64())
+}
+
 /// Where the first block is that may have the key, and whether a block begins with the key. None if the file doesn't have it.
 @overflow(wrap)
-priv fn LookTable.find(t: LookTable, s: [u8], key: [u8], hash: u64) -> Option<(u64, bool, u64, u64)> fails { Error } {
-    let bc: u64 = t.meta.block_count.to_u64()
+priv fn LookTable.find(t: LookTable, s: [u8], e: Ends, key: [u8], hash: u64) -> Option<(u64, bool, u64, u64)> fails { Error } {
     if s.len != t.meta.file_len { fail Error.Corrupt }
-    if !bloom_may_contain_slice_hashed(s, t.meta.filter_off, t.meta.filter_blocks, hash)? { return .None }
-    let idx: [u64] = t.prefixes.view_of()
-    let (p, p_eq) = find_lower_table_slice(s, t.meta, t.prefix.view_of(), idx, bc, key, key_prefix_be(key))?
-    if p == 0u32 && !p_eq { return .None }
+    if !t.may_have(s, hash)? { return .None }
+    let (p, p_eq) = t.first_block(s, e, key, key_prefix_be(key))?
+    if p == 0u64 && !p_eq { return .None }
     // The newest versions may be at the end of the block before the first one that begins with this key.
-    let bi: u64 = if p_eq && (p == 0u32 || !t.meta.has_split_key) { p.to_u64() } else { (p - 1u32).to_u64() }
-    let (off, len) = idx_block_span(s, t.meta, idx, bc, bi)?
+    let bi: u64 = if p_eq && (p == 0u64 || !t.meta.has_split_key) { p } else { p - 1u64 }
+    let (off, len) = t.span(s, bi)?
     .Some((bi, p_eq, off, len))
 }
 
 /// The place of the block after `bi`, if that one begins with the key too
-priv fn LookTable.find_next(t: LookTable, b: TableBacking, bi: u64, key: [u8], mut scratch: std.bytes.Bytes) -> Option<(u64, u64)>
-    needs { std.sys.Fs } fails { Error } {
-    if !has_next_split(b, t.meta, bi.to_u32(), key, key_prefix_be(key), mut scratch)? { return .None }
-    .Some(idx_block_span(b.map.view_of(), t.meta, t.prefixes.view_of(), t.meta.block_count.to_u64(), bi + 1u64)?)
+priv fn LookTable.find_next(t: LookTable, s: [u8], bi: u64, key: [u8]) -> Option<(u64, u64)> fails { Error } {
+    if s.len != t.meta.file_len { fail Error.Corrupt }
+    if bi + 1u64 >= t.meta.block_count.to_u64() { return .None }
+    if !(t.order_at(s, t.row_at(s, bi + 1u64)?, key, key_prefix_be(key))? is .Equal) { return .None }
+    .Some(t.span(s, bi + 1u64)?)
+}
+
+/// Goes to the first row from `from` on.
+priv fn LookTable.seek(t: LookTable, mut it: TableIter, m: TableBacking, e: Ends, from: [u8]) needs { std.sys.Fs } fails { Error } {
+    it.valid = false
+    let bc: u64 = t.meta.block_count.to_u64()
+    if bc == 0u64 { return }
+    let s: [u8] = m.map.view_of()
+    if s.len != t.meta.file_len { fail Error.Corrupt }
+    let (p, p_eq) = t.first_block(s, e, from, key_prefix_be(from))?
+    // It begins in the block before, and that one may have no such row. No block is empty.
+    for bi: u64 in p.saturating_sub(1u64)..std.num.min(p + 1u64, bc) { let _ = t.row_at(s, bi)? }
+    table_iter_seek_from(mut it, m, t.meta, from, p.to_u32(), p_eq)?
+}
+
+/// Goes to the next row.
+priv fn LookTable.next(t: LookTable, mut it: TableIter, m: TableBacking) needs { std.sys.Fs } fails { Error } {
+    let after: u64 = it.block_idx.to_u64() + 1u64
+    if after < t.meta.block_count.to_u64() {
+        let s: [u8] = m.map.view_of()
+        if s.len != t.meta.file_len { fail Error.Corrupt }
+        let _ = t.row_at(s, after)?
+    }
+    table_iter_next_parts(mut it, m, t.meta)?
 }
 
 /// A lookup, which takes one read from the file. Only if versions of a key go over the end of a block, it may take more.
-priv fn LookTable.get(t: LookTable, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
+priv fn LookTable.get(t: LookTable, e: Ends, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
     needs { std.sys.Fs } fails { Error } {
     if t.meta.block_count == 0u32 { return HIT_MISSING }
-    let found: std.Result<Option<(u64, bool, u64, u64)>, Error> = t.with_map(turn) { mut m => try t.find(m.map.view_of(), key, hash) }
+    let found: std.Result<Option<(u64, bool, u64, u64)>, Error> = t.with_map(turn) { mut m => try t.find(m.map.view_of(), e, key, hash) }
     let place: Option<(u64, bool, u64, u64)> = match found { .Ok(value) => value, .Err(error) => fail error }
     let .Some((bi, begins, off, len)) = place else { return HIT_MISSING }
     let .Some(fd) = t.fd else { fail Error.Io }
@@ -192,7 +343,7 @@ priv fn LookTable.get(t: LookTable, key: [u8], hash: u64, seq: u64, turn: u64, m
             block_get_packed_into(b.block.view_range(0u64, n), key, seq, mut out)?
         }
         if hit != HIT_MISSING || !begins || !t.meta.has_split_key { return hit }
-        let next: std.Result<Option<(u64, u64)>, Error> = t.with_map(turn) { mut m => try t.find_next(m, bi, key, mut b.block) }
+        let next: std.Result<Option<(u64, u64)>, Error> = t.with_map(turn) { mut m => try t.find_next(m.map.view_of(), bi, key) }
         match next {
             .Ok(.Some((o, l))) => { bi += 1u64; off = o; len = l }
             .Ok(.None) => return HIT_MISSING
@@ -316,7 +467,7 @@ fn Files.ends_before(f: Files, r: FileRow, key: [u8], key_be: u64) -> bool {
 priv fn Files.probe(f: Files, r: FileRow, key: [u8], hash: u64, seq: u64, turn: u64, mut b: LookBuffers, mut out: std.bytes.Bytes) -> u64
     needs { std.sys.Fs } fails { Error } {
     let hit: std.Result<u64, Error> = std.sync.Shared.with(f.tables[r.slot.to_u64()]) { t =>
-        try t.get(key, hash, seq, turn, mut b, mut out)
+        try t.get(r.ends(), key, hash, seq, turn, mut b, mut out)
     }
     match hit {
         .Ok(value) => value
@@ -458,7 +609,7 @@ priv fn Files.start(f: Files, mut c: RowCursor, from: [u8], to: [u8]) needs { st
         let r: FileRow = f.rows[c.row]
         if !f.begins_before(r, to, to_be) { return }
         let sought: std.Result<(), Error> = std.sync.Shared.with(f.tables[r.slot.to_u64()]) { t =>
-            t.with_map(0u64) { mut m => try table_iter_seek_parts(mut c.it, m, t.meta, from) }
+            t.with_map(0u64) { mut m => try t.seek(mut c.it, m, r.ends(), from) }
         }
         if sought is .Err(error) { fail error }
         if c.it.valid() { return }
@@ -469,7 +620,7 @@ priv fn Files.start(f: Files, mut c: RowCursor, from: [u8], to: [u8]) needs { st
 priv fn Files.next_row(f: Files, mut c: RowCursor, from: [u8], to: [u8]) needs { std.sys.Fs } fails { Error } {
     let slot: u64 = f.rows[c.row].slot.to_u64()
     let gone: std.Result<(), Error> = std.sync.Shared.with(f.tables[slot]) { t =>
-        t.with_map(0u64) { mut m => try table_iter_next_parts(mut c.it, m, t.meta) }
+        t.with_map(0u64) { mut m => try t.next(mut c.it, m) }
     }
     if gone is .Err(error) { fail error }
     if c.it.valid() { return }

@@ -1,0 +1,61 @@
+/// A checksum for each page of a table's filter and index.
+///
+/// A lookup reads a few bytes of the filter and of the index. One checksum over all of both, which are megabytes, would have to be compared
+/// before the first lookup, so for all tables when the database is opened. With a checksum for each page of the file, a lookup compares
+/// just the pages that it reads. After the index comes the list of these checksums, and the footer has the checksum of the list.
+namespace kv
+
+/// A page is what the system reads at least, and starts where a multiple of this lies in the file.
+priv const PAGE_BYTES: u64 = 4096u64
+priv const SUM_BYTES: u64 = 8u64
+
+/// How many pages the bytes from `from` on and before `to` lie on
+@inline
+priv fn pages_of(from: u64, to: u64) -> u64 requires from <= to {
+    if from == to { return 0u64 }
+    (to - 1u64) / PAGE_BYTES - from / PAGE_BYTES + 1u64
+}
+
+/// Appends the checksums of the pages that `out` has from `tail_at` on, which is at `filter_off` in the file. Gives the checksum of this
+/// list, and how many are in it.
+priv fn push_sums(mut out: std.bytes.Bytes, tail_at: u64, filter_off: u64) -> (u64, u64) requires tail_at <= out.len() {
+    let list_at: u64 = out.len()
+    let end: u64 = filter_off + (list_at - tail_at)
+    let count: u64 = pages_of(filter_off, end)
+    out.reserve(count * SUM_BYTES)
+    let at: u64 = filter_off
+    while at < end {
+        let next: u64 = std.num.min((at / PAGE_BYTES + 1u64) * PAGE_BYTES, end)
+        out.push_u64_le(xxh64(out.view_range(tail_at + (at - filter_off), tail_at + (next - filter_off))))
+        at = next
+    }
+    (xxh64(out.view_range(list_at, out.len())), count)
+}
+
+/// Where the list of checksums begins, and with it the end of the index. The footer has been parsed, so there is room for it.
+@inline
+@overflow(wrap)
+priv fn sums_at(meta: TableMeta) -> u64 { meta.file_len - SST_FOOTER_LEN - meta.sums * SUM_BYTES }
+
+/// Compares the list with its checksum. `list` is all of it.
+priv fn check_sums(list: [u8], meta: TableMeta) fails { Error } {
+    if list.len != meta.sums * SUM_BYTES || xxh64(list) != meta.sums_crc { fail Error.Corrupt }
+}
+
+/// Compares page `i` of the filter and the index with its checksum. `s` is the whole file, and its list is right.
+priv fn check_page(s: [u8], meta: TableMeta, i: u64) fails { Error } {
+    if s.len != meta.file_len || i >= meta.sums { fail Error.Corrupt }
+    let list_at: u64 = sums_at(meta)
+    let first: u64 = meta.filter_off / PAGE_BYTES + i
+    let from: u64 = std.num.max(first * PAGE_BYTES, meta.filter_off)
+    let to: u64 = std.num.min((first + 1u64) * PAGE_BYTES, list_at)
+    if from >= to || xxh64(s[from..to]) != std.bytes.load_u64_le(s, list_at + i * SUM_BYTES) { fail Error.Corrupt }
+}
+
+/// Compares the list and all pages.
+priv fn check_all_pages(s: [u8], meta: TableMeta) fails { Error } {
+    if s.len != meta.file_len { fail Error.Corrupt }
+    let list_at: u64 = sums_at(meta)
+    check_sums(s[list_at..list_at + meta.sums * SUM_BYTES], meta)?
+    for i: u64 in 0u64..meta.sums { check_page(s, meta, i)? }
+}
