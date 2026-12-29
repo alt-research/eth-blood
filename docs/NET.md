@@ -405,7 +405,7 @@ Before 29 December 2026 three faults held a client up on such a line, or kept it
 
 In memory, `pkg/net` lets a node fetch 170 blocks from three others over one line, with a new head every 6 seconds. If the line needs 40, 80, 160 or 320 seconds for the whole chain, the node has all of it after 120 (when the last head is named), 120, about 186 and about 450. Before, all three connections ended from 80 seconds on.
 
-**Old blocks.** Their fetch had such faults as well, and one of its own: after 150 empty blocks it took all blocks for empty, and asked for 128 full ones at once. In a network, a client that shared 40 KB/s with its Lighthouse needed 19 minutes for 1,006 old blocks, and called eth-rattle silent once a minute, though the bytes of a long answer were coming all the time.
+**Old blocks.** Their fetch had such faults as well, and one of its own: after 150 empty blocks it took all blocks for empty, and asked for 128 full ones at once. In a network, a client behind 40 KB/s needed 19 minutes for 1,006 old blocks, and called eth-rattle silent once a minute, though the bytes of a long answer were coming all the time.
 
 In memory, 100 empty blocks and then 150 of about 20 KB each come from three nodes over one line:
 

@@ -428,7 +428,7 @@ No client called a block invalid. Four things from these runs that aren't ethblo
 - **A Lighthouse that starts before the first slot never looks for its execution client again.** It starts the task for that only if the clock is past genesis (`beacon_node/client/src/builder.rs`, version 9.0.0). If such a node has no validators, one lost connection is enough: it stays "execution engine offline" for good, until Lighthouse starts again. So `long-run.py` starts those Lighthouses once more after the first slot.
 - **A slow line.** Over 40 KB/s node 4 took 18 minutes to come back, with help: its own limits for an answer ended the connection to each peer after half a minute. Since `df458e5` it comes back by itself: in the same network two hours later, with a state of about 124,000 slots, it was at the head after 517 s, and no connection ended. The 1,006 blocks from before the state took another 19 minutes, and each connection ended once a minute meanwhile, since the questions for them are still too large for such a line. Then all of them were there with their lists, and Lighthouse got the payloads of all 1,088 final slots with a block from this node, too. With 200 KB/s they were there within a minute ([NET.md](NET.md)). Then it got faster in three steps, with one run for each:
 
-  | Over 40 KB/s, shared with its Lighthouse | `f1aab16`, on a machine with too much to do | `93c1bd5` | With the three corrections below, which aren't on main yet |
+  | Over 40 KB/s, shared with its Lighthouse | `f1aab16`, on a machine with too much to do | `93c1bd5` | With the three corrections below |
   |---|---:|---:|---:|
   | The state is whole after | 574 s | 427 s | 227 s |
   | From there to the head | 354 s | 26 s | 2 s |
