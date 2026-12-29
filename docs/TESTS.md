@@ -477,6 +477,8 @@ The blocks of a chain go to a client below which the disk fails at some moment: 
 
 With seed 67, 600 more cases ran on the client that has a note of how far its log goes. In 100 of them a write of that note failed: all blocks came through, and the next start didn't call anything lost. None of the 600 was wrong, and in 150 the disk lacked bytes before the new start.
 
+With format 6, where the state after a block is written after its answer, 2,400 cases with seeds 201 to 203 and 205 to 207 were right. They have a seventh kind of fault, a write of the file `choices` that fails, which may change nothing either.
+
 The version before this test still called a block valid after the fault if it had been valid before and was among the last ones, and it said nothing on stderr. A version that doesn't write anything again at its start is wrong in 15 of 100 cases: a loss of power after the new start took up to three blocks that it had gone on from, and one folder didn't open anymore.
 
 `pkg/store/sync_tests.blood` has the same with simulated disks, at each write and sync in turn, at each size of a disk and with each write cut in half, and `pkg/live/fault_tests.blood` with the whole node.
@@ -491,7 +493,7 @@ Each client gets a disk of its own that gets full at some moment: when a file wi
 
 No answer may be `VALID` from then on, although some room may come back, and the client has to say once why, and that the disk is full. In half of the cases it starts again while there is hardly any room: it may refuse if it says that the disk is full, or go on as far as it can. Once there is room, it has to start, go on from the last block that it chose, call nothing lost, take all the other blocks and stand `--examine on`.
 
-29 December 2026, 840 cases with seeds 3 and 4, 0 wrong. In 17 the chain ended before the disk was full. 210 more with seed 8 were right too.
+29 December 2026, 840 cases with seeds 3 and 4, 0 wrong. In 17 the chain ended before the disk was full. 210 more with seed 8 were right too, and so were 900 with format 6 (seeds 204, 207 and 211). A first version of format 6 was wrong in 1 of 200 and in 2 of 200 cases with seed 204, not always the same ones: it said that the last blocks may be lost, although only the late state had found no room, which loses nothing.
 
 | The first write that had no room | Cases |
 |---|---:|
@@ -667,6 +669,8 @@ tools/big-chain.py ETHBLOOD FOLDER BLOCKS ACCOUNTS SLOTS --every 150 --kills 4 -
 | None at all | 297, 338, 359 MB | 34 to 35 ms |
 
 With 800 MB for the client and 1,050 blocks, it read 68 MB for each block instead of 74, and its own memory was 513 MB at the end instead of 606. The tables above are from before.
+
+**With format 6** and the lower limit, on a state of the same size made anew: 1,500 blocks with 12 SIGKILLs and two readers. All blocks were right with their lists, 200 of 200 accounts with their proofs, and `--examine on` found nothing wrong. Nothing that had been chosen was gone after a kill, and the client was ready again after 0.28 to 1.09 s. Its own memory was 413 MB at most at the ends of the ten parts. The load from others was 90 to 260 on 32 threads, so its times say nothing about format 6.
 
 ### A look at everything
 
