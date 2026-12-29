@@ -125,7 +125,18 @@ priv fn hashes_of(blocks: Vec<Facts>) -> Vec<[u8; 32]> {
 }
 
 /// Reads and checks an answer to a question.
-pub fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.Bad } {
+pub fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.Bad } { read(q, version, body, .None)? }
+
+/// The same without the proofs of accounts and slots, which take longest, for whoever has something else that shows a wrong state in the end.
+/// `has_more` is what somebody says who has seen the proof. The keys still have to rise, and all else is checked as always.
+pub fn read_unproved(q: Question, version: u64, body: [u8], has_more: bool) -> Reply fails { wire.Bad } { read(q, version, body, .Some(has_more))? }
+
+priv fn check_order(from: [u8; 32], leaves: [wire.Leaf]) fails { wire.Bad } {
+    for i in 1..leaves.len() { if !is_before(leaves[i - 1].key, leaves[i].key) { fail wire.Bad { why: "keys that don't rise" } } }
+    if leaves.len() > 0 && is_before(leaves[0].key, from) { fail wire.Bad { why: "leaves before the first key" } }
+}
+
+priv fn read(q: Question, version: u64, body: [u8], said: Option<bool>) -> Reply fails { wire.Bad } {
     match q {
         .Headers(g) => {
             let answer = wire.Answer.decode(body, false, g.limit)?
@@ -172,7 +183,7 @@ pub fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.B
             let leaves: Vec<wire.Leaf> = []
             for it in answer.leaves { leaves.push(wire.Leaf { key: it.key, value: lengthen(it.value)? }) }
             if leaves.is_empty() { return Reply.Accounts { leaves: [], has_more: false, is_torn: !is_end(root, from, answer.proof) } }
-            let has_more = verify_range(root, from, leaves, answer.proof)?
+            let has_more = if said is .Some(it) { check_order(from, leaves)?; it && !answer.proof.is_empty() } else { verify_range(root, from, leaves, answer.proof)? }
             Reply.Accounts { leaves: move leaves, has_more, is_torn: false }
         },
         .Slots { accounts, roots, from, .. } => {
@@ -187,14 +198,16 @@ pub fn read_reply(q: Question, version: u64, body: [u8]) -> Reply fails { wire.B
             }
             for i in 0..count {
                 if i == count - 1 && !answer.proof.is_empty() { break }
-                if root_of(answer.accounts[i]) != roots[i] {
+                if said is .Some(_) { check_order([0; 32], answer.accounts[i])? } else if root_of(answer.accounts[i]) != roots[i] {
                     answer.accounts.truncate(i)
                     return Reply.Slots { accounts: answer.accounts, has_more: false, is_torn: true }
                 }
             }
             if answer.proof.is_empty() { return Reply.Slots { accounts: answer.accounts, has_more: false, is_torn: false } }
             let first: [u8; 32] = if count == 1 { from } else { [0; 32] }
-            let has_more = verify_range(roots[count - 1], first, answer.accounts[count - 1], answer.proof)?
+            let has_more = if said is .Some(it) { check_order(first, answer.accounts[count - 1])?; it } else {
+                verify_range(roots[count - 1], first, answer.accounts[count - 1], answer.proof)?
+            }
             Reply.Slots { accounts: answer.accounts, has_more, is_torn: false }
         },
         .Codes { hashes, .. } => {

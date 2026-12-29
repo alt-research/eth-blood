@@ -63,6 +63,8 @@ struct Settings {
     test_history: Option<live.TestHistory> = .None
     /// Whether requests may hit a fault on purpose
     has_faults: bool = false
+    /// For tests: a program that stands between the client and the process with the other nodes
+    others_by: str = ""
     /// The port for WebSockets, or 0 for none, and which pages in a browser may use it
     socket_port: u16 = 0
     origins: str = "http://localhost"
@@ -73,7 +75,7 @@ struct Settings {
 /// The client can't start.
 struct NoStart { why: str }
 
-const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--ws-port N] [--ws-origins ORIGIN,..] [--metrics-port N] [--metrics-address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|snap/1|snap/2|blocks] [--history BLOCKS|all] [--examine on] [--test-tables BYTES] [--test-history BLOCKS,SLACK,IN_FILE] [--test-faults on]"
+const USAGE: str = "usage: ethblood --genesis FILE --folder FOLDER --jwt-secret FILE [--engine-port N] [--port N] [--gas-limit N] [--import FILE,..] [--address A.B.C.D] [--ws-port N] [--ws-origins ORIGIN,..] [--metrics-port N] [--metrics-address A.B.C.D] [--listen ADDRESS:PORT] [--public ADDRESS] [--peers NODE,..] [--bootnodes NODE,..] [--discovery on|v4|v5] [--admin on] [--sync snap|snap/1|snap/2|blocks] [--history BLOCKS|all] [--examine on] [--test-tables BYTES] [--test-history BLOCKS,SLACK,IN_FILE] [--test-faults on] [--test-others PROGRAM]"
 
 priv fn number_of(name: str, text: str, most: u64) -> u64 fails { NoStart } {
     let n = std.num.parse_u64(text) ?? fail NoStart { why: "$name isn't a number: $text" }
@@ -175,6 +177,7 @@ fn read_settings(args: Vec<str>) -> Settings fails { NoStart } {
                 s.sync = "$value"
             }
             "--examine" => s.is_examining = switch_of(name, value)?
+            "--test-others" => s.others_by = "$value"
             "--test-tables" => s.test_tables = number_of(name, value, 0x1000_0000)?
             "--history" => s.history = if value == "all" { .All } else { .Blocks(number_of(name, value, std.u64.MAX)?) }
             "--test-history" => s.test_history = .Some(test_history_of(name, value)?)
@@ -201,9 +204,6 @@ priv fn load_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fai
     if !peers.write_secret(path, rpc.data(key)) { fail NoStart { why: "$path can't be written" } }
     out
 }
-
-/// How many tasks work for other nodes
-const WORKERS: u64 = 3
 
 /// Answers requests at both ports: the consensus client's here, and everybody else's in a process of its own (public.blood). What the
 /// consensus client says here reaches other nodes through the office.
@@ -277,7 +277,7 @@ priv fn fetch(shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.sy
 /// Runs everything until something fails. Says what.
 priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<std.sync.Mutex<live.Node>>, states: std.sync.Shared<std.sync.Mutex<store.Database>>, is_early: bool, board: std.sync.Shared<rpc.Board>)
     needs {
-        rpc.Chain, rpc.Runner, peers.States, net.Callers, net.Seeker, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        rpc.Chain, rpc.Runner, peers.States, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
         std.tasks.Tasks, live.BlobCheck, live.Views, std.sys.Process, std.os.Libc,
     } fails { NoStart } {
     let (has, oldest) = std.sync.Shared.with_mutex(shared) { mut n => (n.has_state(), n.oldest()) }
@@ -291,16 +291,15 @@ priv fn run(s: Settings, key: [u8; 32], seed: [u8; 16], shared: std.sync.Shared<
         folder: s.folder.clone(), listen: s.listen, outside: s.outside, named: s.peers.clone(), first: s.bootnodes.clone(),
         first_records: s.records.clone(), is_finding: s.is_finding, uses_v4: s.uses_v4, uses_v5: s.uses_v5, is_open: s.is_open,
         // The first block after a sync has no receipts.
-        is_bare: has != .All, way: if has == .All { .Nodes } else { way_of(s, has, shared)? }, oldest: if oldest > 0 { oldest + 1 } else { 0 }, client: rpc.CLIENT,
+        has_faults: s.has_faults, is_bare: has != .All, way: if has == .All { .Nodes } else { way_of(s, has, shared)? }, oldest: if oldest > 0 { oldest + 1 } else { 0 }, client: rpc.CLIENT,
     }
     let office = peers.Office.open(seed) ?? fail NoStart { why: "the chain can't be read" }
     defer peers.Office.close(move office)
-    let host = try { office.open_host(plan)? } catch { peers.NoStart { why } => fail NoStart { why } }
-    // A task can take something with it only out of such a box.
-    let box = std.sync.Shared.new_mutex<Option<net.Host>>(.Some(move host))
-    defer std.sync.Shared.release_mutex(move box)
+    office.begin(plan)
+    let door = others_door(s.folder)
+    let program = others_program(s, door) ?? fail NoStart { why: "the program can't be found" }
     let failed = try {
-        let _ = all { answer(s, key, office, board)?, office.run(plan, box, WORKERS)?, fetch(shared, states, office)? }
+        let _ = all { answer(s, key, office, board)?, office.keep_outpost(program, door, plan)?, fetch(shared, states, office)? }
         ""
     } catch {
         std.sys.IoError { path, kind } => "a port can't be used: $path $kind"
@@ -365,7 +364,7 @@ priv fn ask_for_files(folder: str) needs { std.sys.Fs, std.sys.Stdio, open_files
 priv fn start(args: Vec<str>)
     needs {
         std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck,
-        net.Callers, net.Seeker, keys.Curve, open_files.Limits, disk_room.Disks, read_ahead.Asks, std.sys.Process, std.os.Libc, heap.Idle,
+        open_files.Limits, disk_room.Disks, read_ahead.Asks, std.sys.Process, std.os.Libc, heap.Idle,
     } fails { NoStart } {
     let s = read_settings(args)?
     ask_for_files(s.folder)?
@@ -381,7 +380,7 @@ priv fn start(args: Vec<str>)
 priv fn go(s: Settings)
     needs {
         std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, evm.Curves, live.BlobCheck,
-        net.Callers, net.Seeker, keys.Curve, disk_room.Disks, std.sys.Process, std.os.Libc, heap.Idle,
+        disk_room.Disks, std.sys.Process, std.os.Libc, heap.Idle,
     } fails { NoStart } {
     let key = load_key(s.secret)?
     let random = std.sys.Random.bytes(48) ?? fail NoStart { why: "no random numbers" }
@@ -454,17 +453,18 @@ pub fn main() -> u8 {
     // Before anything starts a thread
     let args = provide { std.sys.Host } { std.os.args() }
     let is_apart = !args.is_empty() && args[0] == APART
-    let keeps_less = provide { heap.Settings } { heap.keep_less(is_apart) }
-    let ends = provide { ending.Signals } { ending.end_when_asked(!is_apart) }
+    let is_others = !args.is_empty() && args[0] == OTHERS
+    let keeps_less = provide { heap.Settings } { heap.keep_less(is_apart || is_others) }
+    let ends = provide { ending.Signals } { ending.end_when_asked(!is_apart && !is_others) }
     let search = seek.Seek.new()
     provide {
         std.sys.Host, std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native(), blob_proofs.Ckzg(), std.os.Libc,
-        secp256k1.Native, curve.Native, seek.Fifth(search), net.Callers.Live, open_files.Limits, disk_room.Disks, read_ahead.Asks, heap.Idle,
+        secp256k1.Native, curve.Native, seek.Fifth(search), net.Callers.Live, FirstLook, open_files.Limits, disk_room.Disks, read_ahead.Asks, heap.Idle,
     } {
         defer seek.Seek.close(move search)
         if !keeps_less { std.sys.Stdio.eprintln("ethblood: the C library doesn't let its heaps be limited, so more memory may stay in use") }
         if !ends { std.sys.Stdio.eprintln("ethblood: the system doesn't let this program handle SIGTERM, so only SIGKILL ends it") }
-        try { if is_apart { answer_apart(args)? } else { start(args)? }; 0 } catch {
+        try { if is_apart { answer_apart(args)? } else if is_others { answer_others(args)? } else { start(args)? }; 0 } catch {
             NoStart { why } => {
                 std.sys.Stdio.eprintln("ethblood: $why")
                 1

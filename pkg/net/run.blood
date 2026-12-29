@@ -5,10 +5,13 @@ namespace net
 priv const WAITING_JOBS: u64 = 4
 
 /// Does what comes until the channel is closed.
-priv fn do_jobs(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { Chain } {
+priv fn do_jobs(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker, place: u64) needs { Chain, Witness } {
     loop {
         let job = jobs.recv() ?? break
-        if done.send(move job.run()) is .Err(_) { break }
+        Witness.reads(place, job.about())
+        let result = job.run()
+        Witness.reads(place, 0)
+        if done.send(move result) is .Err(_) { break }
         waker.wake()
     }
 }
@@ -22,7 +25,7 @@ pub service Guide {
 /// Runs a node with so many tasks beside this one, until the guide says no.
 pub fn Host.run(mut h: Host, workers: u64)
     needs {
-        Guide, Chain, Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+        Guide, Chain, Callers, Witness, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks
     } fails { NoStart } requires workers > 0
 {
     let waker = try { std.sys.Poller.waker(mut h.poll, std.sys.Token { raw: WAKER })? } catch {
@@ -32,8 +35,8 @@ pub fn Host.run(mut h: Host, workers: u64)
     let done = std.sync.Channel.unbounded<Done>()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..workers {
-            let task: std.tasks.Task<(), std.tasks.NoError> = fork { do_jobs(jobs, done, waker) }
+        for i in 0..workers {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { do_jobs(jobs, done, waker, i + 1) }
             tasks.push_linear(move task)
         }
         h.go_round(jobs, done, workers * WAITING_JOBS)
@@ -46,11 +49,16 @@ pub fn Host.run(mut h: Host, workers: u64)
 }
 
 priv fn Host.go_round(mut h: Host, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, most: u64)
-    needs { Guide, Chain, Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    needs { Guide, Chain, Callers, Witness, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
 {
     while Guide.go_on(mut h) {
         h.step(TICK)
-        while move done.try_recv() is .Ok(it) { h.node.finish(move it) }
+        while move done.try_recv() is .Ok(it) {
+            // This also reads what the node has sent meanwhile.
+            Witness.reads(0, it.about())
+            h.node.finish(move it)
+            Witness.reads(0, 0)
+        }
         while !h.node.jobs.is_empty() && jobs.len() < most {
             let .Some(job) = move take_at(mut h.node.jobs, 0) else { break }
             // Nobody else puts anything there, so there is room.

@@ -1,0 +1,44 @@
+/// The process that talks to other nodes. A fault that their bytes hit there ends that process and not the client: see docs/DESIGN.md.
+namespace ethblood
+
+/// The first argument of that process. Only the client itself starts it, with what `others_program` says.
+const OTHERS: str = "--others"
+
+/// How many tasks work for other nodes
+const WORKERS: u64 = 3
+
+/// The socket on which the client waits for that process
+priv fn others_door(folder: str) -> str needs { std.sys.Process } {
+    let path = "$folder/others.sock"
+    if path.len() < 100 { path } else { "/tmp/ethblood-others-${std.sys.Process.pid()}.sock" }
+}
+
+priv fn others_program(s: Settings, path: str) -> apart.Program needs { std.sys.Process } fails { std.sys.IoError } {
+    // Only for tests: a program that stands between the two and changes what they say
+    if s.others_by != "" { return apart.Program { path: s.others_by.clone(), args: [OTHERS, path.clone()] } }
+    apart.Program { path: own_program()?, args: [OTHERS, path.clone()] }
+}
+
+/// The first look at what another node has sent. The client does the same with these bytes and all else after it. Here nobody pays for signatures
+/// of a block: whatever comes of them is right for this.
+layer FirstLook: peers.Examiner needs { std.sys.Clock } {
+    fn transaction(bytes: [u8], rules: rpc.Network) { let _ = try live.look_through(bytes, rules, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()) }
+    fn block(bytes: [u8]) { let _: Option<chain.Ready> = try chain.read_by(std.slice.to_vec(bytes)) { _, _, _, _ => .Some(uint.U256.ZERO) } }
+}
+
+/// Talks to other nodes until the client is gone.
+fn answer_others(args: Vec<str>)
+    needs {
+        std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, net.Callers, net.Seeker, keys.Curve,
+        peers.Examiner,
+    } fails { NoStart }
+{
+    if args.len() != 2 { fail NoStart { why: USAGE } }
+    // If memory gets short, the system ends this process and not the client.
+    let _ = try std.sys.Fs.write("/proc/self/oom_score_adj", std.bytes.of_str("500"))
+    try {
+        let p = peers.Outpost.open(args[1])?
+        defer peers.Outpost.close(move p)
+        provide { peers.Beyond(p), peers.Noted(p) } { p.man(WORKERS)? }
+    } catch { peers.NoStart { why } => fail NoStart { why } }
+}

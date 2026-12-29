@@ -1,11 +1,8 @@
-/// What the client wants of its node: the blocks that are missing, its own transactions told, and to know who is there
+/// What the client wants of its node, and what it hears from there
 namespace peers
 
-/// How often others can see new numbers, how often the nodes are written down, and how often a line says how things are. In
-/// milliseconds
-priv const SHOW_TIME: u64 = 500
-priv const SAVE_TIME: u64 = 30_000
-priv const SAY_TIME: u64 = 10_000
+/// How often a line says how things are, in milliseconds
+const SAY_TIME: u64 = 10_000
 
 /// Where the client listens, whom it calls, and what it remembers
 pub struct Plan {
@@ -33,141 +30,25 @@ pub struct Plan {
     /// The oldest block that others can get here with all that belongs to it
     pub oldest: u64 = 0
     pub client: str
+    /// For tests: a transaction of another node can end the process that reads it.
+    pub has_faults: bool = false
 }
 
-/// Whom a node talks to that listens at an address
-priv fn reach_of(p: Plan) -> net.Reach {
-    if net.is_own_machine(p.listen.ip()) { return .Machine }
-    let ip = p.outside ?? p.listen.ip()
-    if net.is_public(ip) { .Public } else { .Private }
-}
-
-/// Opens the node, which listens from now on. Its name is on standard error, and anybody can ask for it.
-pub fn Office.open_host(o: Office, p: Plan) -> net.Host
-    needs {
-        rpc.Chain, States, net.Seeker, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, keys.Curve
-    } fails { NoStart }
-{
-    o.at_desk { d =>
-        d.is_open = p.is_open
-        d.mail.is_on = p.is_bare
-        d.way = p.way
-        d.oldest = p.oldest
-    }
-    let own = own_key("${p.folder}/node.key")?
-    let known = read_nodes("${p.folder}/nodes.txt")
-    let settings = net.Settings.new(reach_of(p))
-    settings.name = p.client.clone()
-    // Healing takes nodes of tries, which only the first version has.
-    if p.is_bare && p.way == .Nodes { settings.most_snap = 1 }
-    let first = p.first.clone()
-    if p.is_finding { first.append_copy(known) }
-    let records: Vec<Vec<u8>> = []
-    for text in p.first_records {
-        let record = try { wire.Record.parse(text)? } catch { wire.Bad { why } => fail NoStart { why: "$text: $why" } }
-        if record.endpoint() is .Some(at) { first.push(wire.Neighbor { at, public: record.public }) }
-        records.push(record.encode())
-    }
-    let callable = first.clone()
-    let plan = net.Plan {
-        settings: move settings, listen: p.listen, outside: p.outside, is_finding: p.is_finding, is_quiet: !p.uses_v4, first: move first,
-        named: p.named.clone(),
-    }
-    let h = try { net.Host.open(own, move plan)? } catch { net.NoStart { why } => fail NoStart { why } }
-    for it in known { if it.has_door() { h.node.know_contact(it.public, std.sys.SocketAddr.from_ip(it.at.ip, it.at.tcp)) } }
-    // One that speaks only discovery v5 can't be asked there without its record. But it can be called.
-    for it in callable { if it.has_door() { h.node.add_contact(it.public, std.sys.SocketAddr.from_ip(it.at.ip, it.at.tcp), false) } }
-    std.sys.Stdio.eprintln("other nodes find this one at ${name_of(h, p)}")
-    if p.is_finding && p.uses_v5 {
-        let is_there = provide { Served(o) } { h.start_seeking(records) }
-        if !is_there { fail NoStart { why: "discovery v5 can't start" } }
-        std.sys.Stdio.eprintln("and with discovery v5 at ${h.table.name()}")
-    }
-    o.show(h, p)
-    h
-}
-
-/// The name by which others can call this node
-priv fn name_of(h: net.Host, p: Plan) -> str {
-    let port = h.port()
-    let at = wire.Endpoint { ip: p.outside ?? p.listen.ip(), udp: if p.is_finding { port } else { 0 }, tcp: port }
-    wire.Neighbor { at, public: h.node.public() }.text()
-}
-
-/// What the guide remembers from round to round
-priv struct Diary { shown: u64, saved: u64, said: u64, count: u64, at: u64, file: str }
-
-priv layer Guided(o: Office, p: Plan, move diary: std.sync.Shared<std.sync.Mutex<Diary>>): net.Guide
-    needs { net.Seeker, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, keys.Curve }
-{
-    fn go_on(mut h: net.Host) -> bool {
-        let now = std.sys.Clock.now() / 1_000_000
-        h.seek()
-        o.pass_wishes(mut h, now)
-        let news = std.mem.take(mut h.node.news)
-        for it in move news {
-            if it is .Connected { conn, .. } {
-                let can = snap.Skill { eth: h.node.version_of(conn, .Eth), snap: h.node.version_of(conn, .Snap) }
-                o.at_desk { d =>
-                    d.connections.push((conn, can))
-                    d.tally.came(conn)
-                    if d.mail.is_on { d.mail.letters.push(.Came { conn, can }) }
-                }
-            }
-            o.hear(move it, now)
-        }
-        o.pass_mail(mut h)
-        o.pass_old_mail(mut h)
-        let it = diary.with_mutex { m => std.mem.replace(mut m, Diary { shown: 0, saved: 0, said: 0, count: 0, at: 0, file: "" }) }
-        if it.shown + SHOW_TIME <= now {
-            it.shown = now
-            o.show(h, p)
-        }
-        if it.said + SAY_TIME <= now {
-            it.said = now
-            o.say(mut it)
-            o.say_tally(h, now)
-        }
-        if it.saved + SAVE_TIME <= now {
-            it.saved = now
-            let nodes = h.node.known_contacts()
-            let file = ""
-            for one in nodes { file.push(one.text()) }
-            if file != it.file && write_nodes("${p.folder}/nodes.txt", nodes) { it.file = move file }
-        }
-        diary.with_mutex { m => m = move it }
-        !std.tasks.scope_cancelled()
-    }
-}
-
-/// Tells the node what the client wants of it now.
-priv fn Office.pass_wishes(o: Office, mut h: net.Host, now: u64) {
-    let (want, fresh): (Option<([u8; 32], Option<u64>)>, Vec<wire.Announced>) = o.at_desk { d =>
-        d.now = now
-        if d.again is .Some(time) && time <= now {
-            d.again = .None
-            d.is_new_want = d.want is .Some(_)
-        }
-        // Without a state there is nothing to run blocks on.
-        if d.mail.is_on { return (.None, std.mem.take(mut d.fresh)) }
-        let is_new = std.mem.replace(mut d.is_new_want, false)
-        (if is_new && d.want is .Some(hash) { .Some((hash, d.want_number)) } else { .None }, std.mem.take(mut d.fresh))
-    }
-    if want is .Some((hash, number)) { h.node.want_block(hash, number) }
-    let named = o.at_desk { d => std.mem.take(mut d.named) }
-    for it in named {
-        h.node.add_contact(it.public, std.sys.SocketAddr.from_ip(it.at.ip, it.at.tcp), true)
-    }
-    if !fresh.is_empty() { h.node.tell(fresh) }
-}
+/// What the client has said last about its nodes
+struct Diary { said: u64, count: u64, at: u64 }
 
 fn Office.hear(o: Office, move it: net.News, now: u64) needs { std.sys.Stdio } {
     match move it {
         .Fetched(hash) => {
-            o.at_desk { d => if d.want == .Some(hash) { d.has_come = true } }
+            o.at_desk { d =>
+                if d.want != .Some(hash) { return }
+                d.has_come = true
+                // If it isn't here after all
+                d.again = .Some(now + WANT_AGAIN)
+            }
             o.ring()
         }
-        .NotFetched { hash, why } => {
+        .NotFetched { hash, why, .. } => {
             let is_hopeless = why == .TooFar || why == .OtherChain
             o.at_desk { d =>
                 if why == .Bad { d.condemn(hash, d.last_bad) }
@@ -188,7 +69,7 @@ fn Office.hear(o: Office, move it: net.News, now: u64) needs { std.sys.Stdio } {
             if line is .Some(it) { std.sys.Stdio.eprintln(it) }
             o.ring_mail()
         }
-        .Answer { conn, id, reply } => {
+        .Answer { conn, id, reply, .. } => {
             o.desk.with_mutex { d => d.took(conn, id, .Some(move reply)) }
             o.ring_mail()
         }
@@ -202,30 +83,8 @@ fn Office.hear(o: Office, move it: net.News, now: u64) needs { std.sys.Stdio } {
 
 fn Office.ring_mail(o: Office) { o.mail_bell.with { s => s.release(1) } }
 
-/// Puts what a user may want to know where everybody can read it.
-priv fn Office.show(o: Office, h: net.Host, p: Plan) needs { keys.Curve } {
-    let port = h.port()
-    let own = rpc.OwnNode {
-        public: std.slice.to_vec(h.node.public()), name: name_of(h, p), record: if p.is_finding { h.table.name() } else { "" },
-        ip: "${p.outside ?? p.listen.ip()}", port, discovery: if p.is_finding { port } else { 0 },
-    }
-    let nodes = rpc.Nodes { own: .Some(move own), others: [] }
-    for it in h.node.others() {
-        let at = wire.Endpoint { ip: it.at.ip(), udp: it.at.port(), tcp: it.at.port() }
-        nodes.others.push(rpc.OtherNode {
-            public: std.slice.to_vec(it.public), client: it.client.clone(), name: wire.Neighbor { at, public: it.public }.text(),
-            address: "${it.at}", protocols: it.protocols.clone(), is_inbound: !it.is_called, is_static: it.is_named,
-        })
-    }
-    let number = h.node.fetched_number() ?? 0
-    o.desk.with_mutex { d =>
-        d.nodes = move nodes
-        if d.goal is .Some(_) { d.goal_number = std.num.max(d.goal_number, number) }
-    }
-}
-
 /// Says how many nodes there are, and how far the chain is while blocks are missing. Nobody else can make this say more.
-priv fn Office.say(o: Office, mut it: Diary) needs { std.sys.Stdio } {
+fn Office.say(o: Office, mut it: Diary) needs { std.sys.Stdio } {
     let (count, progress) = o.at_desk { d => (d.nodes.others.len(), d.progress()) }
     if count != it.count { std.sys.Stdio.eprintln("connected with $count ${if count == 1 { "node" } else { "nodes" }}") }
     it.count = count
@@ -234,19 +93,3 @@ priv fn Office.say(o: Office, mut it: Diary) needs { std.sys.Stdio } {
     it.at = p.at
 }
 
-/// Runs the node in the box with so many tasks for its work, until the tasks around it are cancelled. Then it says goodbye. This has
-/// to see the chain itself, not the one of `Among`.
-pub fn Office.run(o: Office, p: Plan, box: std.sync.Shared<std.sync.Mutex<Option<net.Host>>>, workers: u64)
-    needs {
-        rpc.Chain, States, net.Callers, net.Seeker, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio,
-        std.tasks.Tasks,
-    } fails { NoStart } requires workers > 0
-{
-    let .Some(h) = move box.with_mutex { m => std.mem.replace(mut m, Option<net.Host>.None) } else { return }
-    let diary = std.sync.Shared.new_mutex<Diary>(Diary { shown: 0, saved: 0, said: 0, count: 0, at: 0, file: "" })
-    defer std.sync.Shared.release_mutex(move diary)
-    provide { Served(o), Guided(o, p, diary.share()) } {
-        try { h.run(workers)? } catch { net.NoStart { why } => fail NoStart { why } }
-        h.close()
-    }
-}

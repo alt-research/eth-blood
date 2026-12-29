@@ -35,12 +35,13 @@ pub enum News {
     /// `is_theirs` says that the other node ended it. `client` is empty if it hasn't said what it is. `from` is its address, with its key if
     /// that is known.
     Gone { conn: u64, why: wire.Reason, note: str, is_theirs: bool, client: str, from: str },
-    /// The answer to a question from `Node.ask`
-    Answer { conn: u64, id: u64, reply: Reply },
+    /// The answer to a question from `Node.ask`, also as it came
+    Answer { conn: u64, id: u64, reply: Reply, raw: Vec<u8> },
     Unanswered { conn: u64, id: u64 },
     /// Everything up to this block is in the chain.
     Fetched([u8; 32]),
-    NotFetched { hash: [u8; 32], why: Fault },
+    /// If it is bad, `headers` lead from the block that breaks a rule to the wanted one.
+    NotFetched { hash: [u8; 32], why: Fault, headers: Vec<Vec<u8>> },
 }
 
 pub struct Node {
@@ -57,6 +58,8 @@ pub struct Node {
     /// When an address last called
     priv callers: std.SecureMap<Vec<u8>, u64>
     priv contacts: Vec<Contact>
+    /// Nodes to leave alone, and until when
+    priv shunned: Vec<([u8; 64], u64)>
     priv wants: std.SecureMap<Id, Want>
     priv walk: Walk
     /// The number of this node's own head
@@ -80,7 +83,7 @@ pub fn Node.new(move own: keys.Key, move settings: Settings, now: u64) -> Option
     let map_key = std.crypto.SipKey.from_bytes(secret)
     .Some(Node {
         own: move own, settings: move settings, now, map_key, dice: dice | 1, last_id: 0, peers: [], jobs: [], news: [],
-        callers: std.SecureMap.with_key(map_key), contacts: [], wants: std.SecureMap.with_key(map_key), walk: Walk.new(now), head: 0,
+        callers: std.SecureMap.with_key(map_key), contacts: [], shunned: [], wants: std.SecureMap.with_key(map_key), walk: Walk.new(now), head: 0,
         told: .None, is_leaving: false,
     })
 }
@@ -121,16 +124,20 @@ pub struct Other {
     pub is_named: bool
 }
 
-pub fn Node.others(n: Node) -> Vec<Other> {
-    let out: Vec<Other> = []
+/// The key of whoever is at the other side, as soon as that is certain
+pub fn Node.key_of(n: Node, conn: u64) -> Option<[u8; 64]> { if n.find(conn) is .Some(i) { n.peers[i].link.other } else { .None } }
+
+/// Each with its connection
+pub fn Node.others(n: Node) -> Vec<(u64, Other)> {
+    let out: Vec<(u64, Other)> = []
     for it in n.peers {
         if !it.is_ready() { continue }
         let protocols: Vec<str> = []
         for lane in it.lanes { protocols.push("${lane.protocol.name()}/${lane.version}") }
-        out.push(Other {
+        out.push((it.conn, Other {
             public: it.public ?? [0; 64], client: it.client.clone(), at: it.at, protocols: move protocols,
             is_called: it.is_called, is_named: it.is_named,
-        })
+        }))
     }
     out
 }
@@ -316,6 +323,7 @@ priv fn Node.handle(mut n: Node, i: u64, move event: wire.Event) needs { Chain }
 priv fn Node.greet(mut n: Node, i: u64) {
     n.peers[i].public = n.peers[i].link.other
     n.peers[i].stage = .Greeting
+    if n.peers[i].public is .Some(public) && n.is_shunned(public) { return n.end(i, .TooMany, "a node that has to rest", false) }
     let capabilities: Vec<wire.Capability> = []
     for it in n.settings.offers() {
         let name = std.slice.to_vec(std.bytes.of_str(it.protocol.name()))
@@ -508,14 +516,14 @@ pub fn Node.finish(mut n: Node, move done: Done) needs { Chain, keys.Curve, std.
                 n.serve_next(i)
             }
         },
-        .Checked { asked, reply, base } => {
+        .Checked { asked, reply, base, raw } => {
             let has_torn_too_often = if n.find(conn) is .Some(i) {
                 n.peers[i].trouble = 0
                 n.peers[i].judge_state(reply)
             } else { false }
             let Asked { id, question, purpose, .. } = asked
             match purpose {
-                .Outside => n.news.push(News.Answer { conn, id, reply: move reply }),
+                .Outside => n.news.push(News.Answer { conn, id, reply: move reply, raw: move raw }),
                 .Pool => { if question is .Cells(_) { n.take_cells(conn, move question, move reply) } else { n.take_pooled(conn, question, move reply) } },
                 .Walk => n.walk_answered(conn, question, move reply, base),
             }

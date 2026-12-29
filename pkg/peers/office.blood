@@ -14,6 +14,8 @@ pub struct Office {
     priv bell: std.sync.Shared<std.sync.Semaphore>
     /// Wakes up the task of `gather`, and later that of `dig`.
     priv mail_bell: std.sync.Shared<std.sync.Semaphore>
+    /// Wakes up the task that tells the other process what the client wants.
+    priv out_bell: std.sync.Shared<std.sync.Semaphore>
     /// Nobody ever gives this one free, so it only makes a task wait.
     priv never: std.sync.Shared<std.sync.Semaphore>
 }
@@ -38,18 +40,19 @@ pub fn Office.open(secret: [u8; 16]) -> Office needs { rpc.Chain } fails { NoSta
         desk: std.sync.Shared.new_mutex(move desk), turn: std.sync.Shared.new_mutex<u64>(0),
         quiet: std.sync.Shared.new_mutex<u64>(0), urgent: std.sync.Shared.new_atomic<u64>(0),
         bell: std.sync.Shared.new(std.sync.Semaphore.new(0)),
-        mail_bell: std.sync.Shared.new(std.sync.Semaphore.new(0)), never: std.sync.Shared.new(std.sync.Semaphore.new(0)),
+        mail_bell: std.sync.Shared.new(std.sync.Semaphore.new(0)), out_bell: std.sync.Shared.new(std.sync.Semaphore.new(0)), never: std.sync.Shared.new(std.sync.Semaphore.new(0)),
     }
 }
 
 pub fn Office.close(move o: Office) {
-    let Office { desk, turn, quiet, urgent, bell, mail_bell, never } = move o
+    let Office { desk, turn, quiet, urgent, bell, mail_bell, out_bell, never } = move o
     std.sync.Shared.release_mutex(move desk)
     std.sync.Shared.release_mutex(move turn)
     std.sync.Shared.release_mutex(move quiet)
     std.sync.Shared.release_atomic(move urgent)
     std.sync.Shared.release(move bell)
     std.sync.Shared.release(move mail_bell)
+    std.sync.Shared.release(move out_bell)
     std.sync.Shared.release(move never)
 }
 
@@ -75,6 +78,9 @@ fn Office.give_way(o: Office) {
 fn Office.rest(o: Office, time: std.time.Duration) { o.never.with { s => { let _ = s.acquire_timeout(1, time) } } }
 
 fn Office.ring(o: Office) { o.bell.with { s => s.release(1) } }
+
+/// There is something for the other process.
+fn Office.ring_out(o: Office) { o.out_bell.with { s => s.release(1) } }
 
 /// Reads something from the chain for another node: one at a time, and never before the consensus client.
 fn Office.read<T>(o: Office, look: |mut u64| -> T fails E) -> T fails E {
@@ -141,6 +147,7 @@ fn Office.seek(o: Office, named: rpc.Named) -> bool needs { rpc.Chain } fails { 
     if (o.at_desk { d => d.bad_of(hash).is_some() }) { return true }
     if !(rpc.Chain.known(named.head)? is .Unknown) { return true }
     o.at_desk { d => d.aim(named) }
+    o.ring_out()
     false
 }
 
@@ -318,7 +325,9 @@ fn Office.refresh(o: Office) needs { rpc.Chain } fails { rpc.Unavailable } {
             d.pool.insert(net.Id { bytes: hash }, wire.Announced { kind: it.kind, size: it.size, short, hash })
         }
         for id in gone { if !d.pool.contains(id) { d.forgo(id.bytes) } }
+        d.pool_changes += 1
     }
+    o.ring_out()
 }
 
 /// Follows the consensus client's choices whose blocks had to come from other nodes first, until the tasks around it are

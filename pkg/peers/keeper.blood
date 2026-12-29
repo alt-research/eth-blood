@@ -1,0 +1,205 @@
+/// Keeps the process that talks to other nodes alive, and has its questions answered. Whenever it ends, or says something that can't be, or nothing
+/// at all, the client goes on without other nodes, and a new one begins.
+namespace peers
+
+/// A connection of that process, and which one it is
+priv struct Caller { life: u64, fd: std.os.Fd }
+
+/// How long the first start may take, until it listens
+priv const FIRST_TIME: u64 = 15_000
+/// How often the client looks whether that process is still there, in milliseconds
+priv const LOOK_TIME: u64 = 100
+/// How long the task that tells waits for something new. In milliseconds
+priv const TELL_TIME: i64 = 50
+
+priv fn now_there() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Lets that process in until it says that it listens. Then the door closes. Says how it has ended if it has.
+priv fn Office.let_in(o: Office, mut child: std.sys.IoChild, path: str, came: std.sync.Channel<Caller>, door: std.os.Fd, life: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, door.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let (begun, count) = (now_there(), 0u64)
+    while !std.tasks.scope_cancelled() && !(o.at_desk { d => d.frontier.is_ready }) {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))? > 0 {
+            let fd = std.os.unix_accept(door) ?? fail std.sys.io(.Denied, path)
+            count += 1
+            if count > WAYS {
+                std.sys.Net.close_quiet(move fd)
+                return .Some("too many connections")
+            }
+            match came.try_send(Caller { life, fd: move fd }) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let Caller { fd: left, .. } = move item
+                    std.sys.Net.close_quiet(move left)
+                }
+            }
+        }
+        match (try child.wait_within(0)) {
+            .Ok(.Some(how)) => return .Some("$how")
+            .Ok(.None) => {}
+            .Err(why) => return .Some("$why")
+        }
+        if now_there() - begun > FIRST_TIME { return .Some("not ready in time") }
+    }
+    .None
+}
+
+/// One life of that process. Says how it has ended, and whether it had listened, or nothing if the tasks around this were cancelled.
+priv fn Office.live_once(o: Office, p: apart.Program, path: str, came: std.sync.Channel<Caller>) -> Option<(str, bool)>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let life = o.end_life()
+    let notes = noted_at(path)
+    let _ = try std.sys.Fs.remove(notes)
+    if !write_secret(notes, "") { fail std.sys.io(.Denied, notes) }
+    defer { let _ = try std.sys.Fs.remove(notes) }
+    let ended: Option<str> = .None
+    let child = {
+        let door = apart.open_door(path)?
+        defer std.sys.Net.close_quiet(move door)
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let child = apart.start(p)?
+        errdefer child.abort()
+        ended = o.let_in(mut child, path, came, door, life)?
+        child
+    }
+    let was_ready = o.at_desk { d => d.frontier.is_ready }
+    // Rounds without a word, and not time, since a machine that sleeps is no fault of that process.
+    let (heard, still) = (0u64, 0u64)
+    while ended is .None && !std.tasks.scope_cancelled() {
+        match (try child.wait_within(LOOK_TIME * 1_000_000)) {
+            .Ok(.Some(how)) => ended = .Some("$how")
+            .Ok(.None) => {}
+            .Err(why) => ended = .Some("$why")
+        }
+        let (last, lies): (u64, Option<str>) = o.at_desk { d => (d.frontier.heard, d.frontier.lies.clone()) }
+        still = if last == heard { still + 1 } else { 0 }
+        heard = last
+        if ended is .None && lies is .Some(what) { ended = .Some("the client has ended it, since it has said something that can't be: $what") }
+        if ended is .None && still * LOOK_TIME > LONGEST_SILENCE { ended = .Some("the client has ended it, since it has said nothing for ${LONGEST_SILENCE / 1000} seconds") }
+    }
+    child.abort()
+    let .Some(how) = ended else { return .None }
+    let _ = o.end_life()
+    let nodes = noted_nodes(std.sys.Fs.read(notes) ?? [])
+    o.blame(nodes, now_there())
+    let rest = if nodes.is_empty() { "" } else { ". It was reading what ${nodes.len()} ${if nodes.len() == 1 { "node" } else { "nodes" }} had sent, which will be left alone for a while" }
+    .Some(("$how$rest", was_ready))
+}
+
+/// Starts it, and again whenever it has ended, until the tasks around this are cancelled. This fails only if the first one ends before it listens.
+priv fn Office.keep_alive(o: Office, p: apart.Program, path: str, came: std.sync.Channel<Caller>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { NoStart } {
+    defer std.sync.Channel.close(came)
+    let (is_first, pause): (bool, u64) = (true, 0)
+    while !std.tasks.scope_cancelled() {
+        let begun = now_there()
+        match (try o.live_once(p, path, came)) {
+            .Ok(.None) => return
+            .Ok(.Some((how, was_ready))) => {
+                if is_first && !was_ready { fail NoStart { why: "the process that talks to other nodes can't start ($how)" } }
+                std.sys.Stdio.eprintln("ethblood: the process that talks to other nodes has ended ($how). It starts again. The chain and both ports go on")
+            }
+            .Err(why) => {
+                if is_first { fail NoStart { why: "the process for other nodes can't be started: $why" } }
+                std.sys.Stdio.eprintln("ethblood: the process for other nodes can't be started: $why")
+            }
+        }
+        is_first = false
+        pause = apart.pause_after(pause, now_there() - begun)
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+    }
+}
+
+/// Answers on one connection after the other.
+priv fn Office.answer_some(o: Office, came: std.sync.Channel<Caller>, p: Plan)
+    needs { rpc.Chain, net.Chain, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    loop {
+        let it = came.recv() ?? return
+        let Caller { life, fd } = move it
+        let line = apart.Line.new(move fd)
+        line.most = MOST_FROM_THERE
+        // It has ended, or this client does, or what it says makes no sense.
+        let _ = try o.answer_line(mut line, p, life)
+        line.close()
+    }
+}
+
+priv fn Office.answer_line(o: Office, mut line: apart.Line, p: Plan, life: u64)
+    needs { rpc.Chain, net.Chain, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { apart.Lost } {
+    loop {
+        line.receive()?
+        let (what, bytes) = line.message()
+        if what == Q_FOLLOW { return o.tell(line, life)? }
+        let out = o.serve_there(what, bytes, p, life) ?? {
+            if (o.at_desk { d => d.frontier.life == life }) { o.catch_lie("a message that doesn't exist") }
+            fail apart.Lost { }
+        }
+        line.send(mut out)?
+        line.trim()
+    }
+}
+
+/// Tells that process what the client wants, as soon as there is something.
+priv fn Office.tell(o: Office, line: apart.Line, life: u64) needs { std.sys.Clock, std.sys.Net } fails { apart.Lost } {
+    while !std.tasks.scope_cancelled() {
+        let news: Option<Tidings> = o.at_desk { d => if d.frontier.life == life { d.tidings(now_there()) } else { fail_now() } }
+        if !(o.at_desk { d => d.frontier.life == life }) { fail apart.Lost { } }
+        if news is .Some(it) { line.send(mut said(it))? }
+        let _ = o.out_bell.with { s => s.acquire_timeout(1, std.time.millis(TELL_TIME)) }
+        while (o.out_bell.with { s => s.try_acquire_one() }) {}
+    }
+}
+
+priv fn fail_now() -> Option<Tidings> { .None }
+
+/// Says now and then how things are.
+priv fn Office.report(o: Office) needs { std.sys.Clock, std.sys.Stdio } {
+    let it = Diary { said: 0, count: 0, at: 0 }
+    while !std.tasks.scope_cancelled() {
+        let now = now_there()
+        if it.said + SAY_TIME <= now {
+            it.said = now
+            o.say(mut it)
+            o.say_tally(now)
+        }
+        o.rest(std.time.millis(200))
+    }
+}
+
+/// What the plan says about this side. This comes before the tasks of the office begin.
+pub fn Office.begin(o: Office, p: Plan) {
+    o.at_desk { d =>
+        d.is_open = p.is_open
+        d.mail.is_on = p.is_bare
+        d.way = p.way
+        d.oldest = p.oldest
+    }
+}
+
+/// Has the process `program` talk to other nodes for this client, until the tasks around this are cancelled. It meets the client at the socket `path`.
+/// This has to see the chain itself, not the one of `Among`.
+pub fn Office.keep_outpost(o: Office, program: apart.Program, path: str, p: Plan)
+    needs {
+        rpc.Chain, States, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks,
+    } fails { NoStart }
+{
+    let random = std.sys.Random.bytes(8) ?? fail NoStart { why: "no random numbers" }
+    o.at_desk { d =>
+        d.frontier.dice = std.bytes.load_u64_le(random, 0) | 1
+    }
+    let came: std.sync.Channel<Caller> = std.sync.Channel.new(WAYS)
+    let failed = provide { Served(o) } {
+        try {
+            let _ = all {
+                o.keep_alive(program, path, came)?, std.tasks.for_n_bounded(WAYS, WAYS) { i => { o.answer_some(came, p); i } }, o.report(),
+            }
+            Option<str>.None
+        } catch { NoStart { why } => .Some(why.clone()) }
+    }
+    std.sync.Channel.close_drain(move came) { move it => { let Caller { fd, .. } = move it; std.sys.Net.close_quiet(move fd) } }
+    if failed is .Some(why) { fail NoStart { why } }
+}

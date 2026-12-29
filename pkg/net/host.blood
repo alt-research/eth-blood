@@ -13,7 +13,7 @@ priv const READS_AT_ONCE: u64 = 4
 priv const ACCEPTED_AT_ONCE: u64 = 16
 priv const PACKETS_AT_ONCE: u64 = 64
 
-priv struct Sock { conn: u64, fd: i32, is_connecting: bool, watched: std.sys.Interest }
+priv struct Sock { conn: u64, fd: i32, is_connecting: bool, watched: std.sys.Interest, is_named: bool }
 
 pub struct Host {
     pub node: Node
@@ -144,7 +144,7 @@ priv fn close_fd(raw: i32) needs { std.sys.Net } {
 
 /// Waits until something happens, at most so many milliseconds, and handles it.
 pub fn Host.step(mut h: Host, wait: u64)
-    needs { Chain, Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    needs { Chain, Callers, Witness, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
 {
     h.events.clear()
     try {
@@ -187,7 +187,8 @@ priv fn Host.accept(mut h: Host) needs { Callers, keys.Curve, std.sys.Random, st
 priv fn Host.keep(mut h: Host, fd: i32, is_connecting: bool) needs { std.sys.Net, std.sys.Poll } {
     let watched = std.sys.Interest.of(.Readable).with(.Writable)
     if h.watch(fd, h.last_conn, watched) {
-        h.socks.push(Sock { conn: h.last_conn, fd, is_connecting, watched })
+        // Whoever is called has a key that is known from the start.
+        h.socks.push(Sock { conn: h.last_conn, fd, is_connecting, watched, is_named: is_connecting })
         return
     }
     close_fd(fd)
@@ -195,7 +196,7 @@ priv fn Host.keep(mut h: Host, fd: i32, is_connecting: bool) needs { std.sys.Net
 }
 
 /// Calls nodes that the node wants to call.
-priv fn Host.call(mut h: Host) needs { keys.Curve, std.sys.Random, std.sys.Net, std.sys.Poll } {
+priv fn Host.call(mut h: Host) needs { Witness, keys.Curve, std.sys.Random, std.sys.Net, std.sys.Poll } {
     for it in h.node.calls() {
         let raw = try {
             match std.sys.Net.connect_start(it.at)? {
@@ -204,11 +205,14 @@ priv fn Host.call(mut h: Host) needs { keys.Curve, std.sys.Random, std.sys.Net, 
             }
         } catch { std.sys.IoError { .. } => continue }
         h.last_conn += 1
-        if h.node.open(h.last_conn, it.at, .Some(it)) { h.keep(raw, true) } else { close_fd(raw) }
+        if h.node.open(h.last_conn, it.at, .Some(it)) {
+            Witness.knows(h.last_conn, it.public)
+            h.keep(raw, true)
+        } else { close_fd(raw) }
     }
 }
 
-priv fn Host.handle(mut h: Host, e: std.sys.PollEvent) needs { Chain, keys.Curve, std.sys.Random, std.sys.Net, std.sys.Poll } {
+priv fn Host.handle(mut h: Host, e: std.sys.PollEvent) needs { Chain, Witness, keys.Curve, std.sys.Random, std.sys.Net, std.sys.Poll } {
     let .Some(i) = h.socks.find_index({ it => it.conn == e.token.raw }) else { return }
     if h.socks[i].is_connecting {
         let is_there = with_fd(h.socks[i].fd) { fd =>
@@ -233,7 +237,13 @@ priv fn Host.handle(mut h: Host, e: std.sys.PollEvent) needs { Chain, keys.Curve
         }
         let .Some(count) = got else { return }
         if count == 0 { return h.drop(i) }
+        Witness.reads(0, conn)
         h.node.feed(conn, h.buffer.view_of())
+        Witness.reads(0, 0)
+        if !h.socks[i].is_named && h.node.key_of(conn) is .Some(public) {
+            h.socks[i].is_named = true
+            Witness.knows(conn, public)
+        }
     }
 }
 
@@ -249,7 +259,7 @@ priv fn Host.drop(mut h: Host, i: u64) needs { std.sys.Net, std.sys.Poll } {
 fn Host.flush(mut h: Host) needs { std.sys.Net, std.sys.Poll } {
     let i: u64 = 0
     while i < h.socks.len() {
-        let Sock { conn, fd, is_connecting, watched } = h.socks[i]
+        let Sock { conn, fd, is_connecting, watched, .. } = h.socks[i]
         let is_broken = false
         while !is_connecting && !h.node.unsent(conn).is_empty() {
             let count = with_fd(fd) { it =>
@@ -316,7 +326,7 @@ pub fn Host.work(mut h: Host) needs { Chain, keys.Curve, std.sys.Random } {
 }
 
 /// Says goodbye, waits a little until that is out, and closes everything.
-pub fn Host.close(mut h: Host) needs { Chain, Callers, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Host.close(mut h: Host) needs { Chain, Callers, Witness, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     h.node.leave()
     for _ in 0..10 { if !h.socks.is_empty() { h.step(20) } }
     while !h.socks.is_empty() { h.drop(0) }

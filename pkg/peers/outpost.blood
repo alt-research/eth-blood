@@ -1,0 +1,582 @@
+/// The process that talks to other nodes. It has the sockets, the search for others and this node's key, and it reads all that they send. It
+/// has no chain and no database: whatever it needs of these it asks the client for, over a socket. A fault that somebody's bytes hit
+/// here ends only this process, and the client starts it again (`frontier.blood`).
+namespace peers
+
+/// Connections with the client: one for each task that works for other nodes, three for what goes to the client, one for what comes from there,
+/// and a few more so that nobody has to wait
+const WAYS: u64 = 10
+/// How often others can see new numbers, and how often the nodes are written down. In milliseconds
+priv const SHOW_TIME: u64 = 500
+priv const SAVE_TIME: u64 = 30_000
+/// How many tasks bring answers to the client
+priv const CARRIERS: u64 = 2
+
+// What this process asks. The numbers of the first ones are those of what `net.Chain` has.
+const Q_HASH_AT: u8 = 1
+const Q_HEADER: u8 = 2
+const Q_BODY: u8 = 3
+const Q_RECEIPTS: u8 = 4
+const Q_ACCESSES: u8 = 5
+const Q_ADD: u8 = 6
+const Q_HAS: u8 = 7
+const Q_POOLED: u8 = 8
+const Q_OFFER: u8 = 9
+const Q_ROW: u8 = 10
+const Q_WAY: u8 = 11
+const Q_NODE: u8 = 12
+const Q_CODE: u8 = 13
+// What it tells
+const Q_OUTSET: u8 = 20
+const Q_READY: u8 = 21
+const Q_CAME: u8 = 22
+const Q_GONE: u8 = 23
+const Q_ANSWER: u8 = 24
+const Q_NO_ANSWER: u8 = 25
+const Q_FETCHED: u8 = 26
+const Q_NOT_FETCHED: u8 = 27
+const Q_BAD_WAY: u8 = 28
+const Q_SIGHT: u8 = 29
+/// From here on, only what the client has to say comes on this connection.
+const Q_FOLLOW: u8 = 30
+
+/// How many headers of the way from a bad block go into one message
+const HEADERS_AT_ONCE: u64 = 1024
+
+/// A first look at what came from others, before it goes to the client. It does what the client will do with the bytes, so that a fault
+/// there ends this process first.
+pub shareable service Examiner {
+    fn transaction(bytes: [u8], rules: rpc.Network)
+    fn block(bytes: [u8])
+}
+
+pub layer Examiner.Nobody: Examiner {
+    fn transaction(_bytes: [u8], _rules: rpc.Network) { }
+    fn block(_bytes: [u8]) { }
+}
+
+/// What the task with the sockets has to know at once, as the client has said it last
+priv struct Copy {
+    status: wire.Status
+    number: u64
+    time: u64
+    forks: wire.Forks
+    is_deaf: bool
+    pool: std.SecureMap<net.Id, wire.Announced>
+    seen: std.SecureMap<net.Id, u64>
+    now: u64
+}
+
+priv fn Copy.take(mut c: Copy, t: Tidings) {
+    c.status = t.status
+    c.number = t.number
+    c.time = t.time
+    c.is_deaf = t.is_deaf
+    for hash in t.gone {
+        let id = net.Id { bytes: hash }
+        if c.pool.contains(id) {
+            c.pool.remove(id)
+            c.forgo(hash)
+        }
+    }
+    for it in t.added { c.pool.insert(net.Id { bytes: it.hash }, it) }
+}
+
+/// Does without a transaction for a while.
+priv fn Copy.forgo(mut c: Copy, hash: [u8; 32]) {
+    if c.seen.len() >= MOST_SEEN {
+        let now = c.now
+        c.seen.retain { _, until => until > now }
+        if c.seen.len() >= MOST_SEEN { c.seen.clear() }
+    }
+    c.seen.insert(net.Id { bytes: hash }, c.now + SEEN_TIME)
+}
+
+priv fn Copy.lacks(c: Copy, hash: [u8; 32]) -> bool {
+    let id = net.Id { bytes: hash }
+    !c.is_deaf && !c.pool.contains(id) && (c.seen.get_cloned(id) ?? 0) <= c.now
+}
+
+/// What the client wants, until the task with the sockets has time for it
+priv struct Inbox { fresh: Vec<wire.Announced>, wish: Option<Wish>, named: Vec<wire.Neighbor>, questions: Vec<Sent>, useless: Vec<u64> }
+
+priv fn Inbox.new() -> Inbox { Inbox { fresh: [], wish: .None, named: [], questions: [], useless: [] } }
+
+pub struct Outpost {
+    priv lines: std.sync.Shared<apart.Lines>
+    priv plan: Outset
+    /// The file for `Noted`
+    priv notes: i32
+    priv copy: std.sync.Shared<std.sync.Mutex<Copy>>
+    priv inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
+    /// Short messages in the order in which things have happened, and answers, whose order doesn't matter
+    priv news: std.sync.Channel<Vec<u8>>
+    priv answers: std.sync.Channel<Vec<u8>>
+    /// The client is gone. The node says goodbye then.
+    priv over: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// How long the goodbye may take, in milliseconds
+priv const GOODBYE: i64 = 1000
+
+priv fn Outpost.with_copy<T>(p: Outpost, use: (mut Copy) -> T from { use }) -> T { p.copy.with_mutex(use) }
+
+priv fn message<T: apart.Goes>(kind: u8, x: T) -> Vec<u8> {
+    let m = apart.begin(kind)
+    x.put(mut m)
+    m
+}
+
+priv fn bytes_in(move it: Option<apart.Raw>) -> Option<Vec<u8>> { if move it is .Some(raw) { .Some(raw.bytes) } else { .None } }
+
+/// The client's chain, seen from here. If the client is gone, there is nothing, and this process ends.
+pub layer Beyond(p: Outpost): net.Chain needs { std.sys.Net, std.os.Libc, std.sys.Poll, Examiner } {
+    fn status() -> wire.Status { p.with_copy { c => c.status } }
+    fn accepts(fork: wire.ForkId) -> bool { p.with_copy { c => c.forks.accepts(c.number, c.time, fork) } }
+    fn pending(most: u64) -> Vec<wire.Announced> {
+        p.with_copy { c =>
+            let out: Vec<wire.Announced> = []
+            for it in c.pool.values_view() { if out.len() < most { out.push(it) } }
+            out
+        }
+    }
+    fn lacks(it: wire.Announced) -> bool { p.with_copy { c => c.lacks(it.hash) } }
+
+    fn hash_at(number: u64) -> Option<[u8; 32]> { apart.hear_or(p.lines, message(Q_HASH_AT, number), Option<[u8; 32]>.None) }
+    fn header(hash: [u8; 32]) -> Option<Vec<u8>> { bytes_in(apart.hear_or(p.lines, message(Q_HEADER, hash), Option<apart.Raw>.None)) }
+    fn body(hash: [u8; 32]) -> Option<Vec<u8>> { bytes_in(apart.hear_or(p.lines, message(Q_BODY, hash), Option<apart.Raw>.None)) }
+    fn receipts(hash: [u8; 32]) -> Option<Vec<Vec<u8>>> {
+        if apart.hear_or(p.lines, message(Q_RECEIPTS, hash), Option<apart.Raws>.None) is .Some(it) { .Some(it.all) } else { .None }
+    }
+    fn accesses(hash: [u8; 32]) -> Option<Vec<u8>> { bytes_in(apart.hear_or(p.lines, message(Q_ACCESSES, hash), Option<apart.Raw>.None)) }
+    fn add_block(block: Vec<u8>) -> net.Added {
+        Examiner.block(block)
+        let said = apart.hear_or(p.lines, message(Q_ADD, apart.Raw { bytes: block.clone() }), 2u8)
+        match said { 0 => .Fine, 1 => .Bad, _ => .NotChecked }
+    }
+    fn has(hash: [u8; 32]) -> bool { apart.hear_or(p.lines, message(Q_HAS, hash), false) }
+    fn pooled(hash: [u8; 32]) -> Option<Vec<u8>> {
+        if !(p.with_copy { c => c.pool.contains(net.Id { bytes: hash }) }) { return .None }
+        bytes_in(apart.hear_or(p.lines, message(Q_POOLED, hash), Option<apart.Raw>.None))
+    }
+    fn second_half(blob: [u8]) -> Vec<u8> { rpc.second_half(blob) }
+    fn offer(transaction: Vec<u8>) -> net.Offered {
+        let .Some(it) = net.announce(transaction) else { return .Bad }
+        let id = net.Id { bytes: it.hash }
+        let (is_here, is_wanted) = p.with_copy { c => (c.pool.contains(id), c.lacks(it.hash)) }
+        if is_here { return .Known }
+        if !is_wanted { return .Refused }
+        if p.plan.has_faults && is_bait(transaction) { fault_at(transaction, transaction.len()) }
+        Examiner.transaction(transaction, p.plan.rules)
+        let said = offered_of(apart.hear_or(p.lines, message(Q_OFFER, apart.Raw { bytes: transaction.clone() }), 2u8))
+        p.with_copy { c =>
+            if said == .New { c.pool.insert(id, it) }
+            if said == .Refused || said == .Bad { c.forgo(it.hash) }
+        }
+        said
+    }
+
+    fn row(root: [u8; 32], account: Option<[u8; 32]>, from: [u8; 32], to: [u8; 32], most: u64) -> Option<net.Row> {
+        let m = message(Q_ROW, root)
+        account.put(mut m)
+        from.put(mut m)
+        to.put(mut m)
+        most.put(mut m)
+        apart.hear_or(p.lines, move m, Found { row: .None }).row
+    }
+    fn way(root: [u8; 32], account: Option<[u8; 32]>, key: [u8; 32]) -> Vec<Vec<u8>> {
+        let m = message(Q_WAY, root)
+        account.put(mut m)
+        key.put(mut m)
+        apart.hear_or(p.lines, move m, apart.Raws { all: [] }).all
+    }
+    fn node(root: [u8; 32], account: Option<[u8; 32]>, way: [u8]) -> Option<Vec<u8>> {
+        if way.len() > 64 { return .None }
+        let m = message(Q_NODE, root)
+        account.put(mut m)
+        apart.put_bytes(way, mut m)
+        bytes_in(apart.hear_or(p.lines, move m, Option<apart.Raw>.None))
+    }
+    fn code(hash: [u8; 32]) -> Option<Vec<u8>> { bytes_in(apart.hear_or(p.lines, message(Q_CODE, hash), Option<apart.Raw>.None)) }
+}
+
+/// Whether a transaction is one that ends this process in a test: its last bytes are all the same.
+priv fn is_bait(transaction: [u8]) -> bool { transaction.len() > 32 && !transaction[transaction.len() - 32..].any({ it => it != 0xfa }) }
+
+/// A read behind the end, as a real fault would be
+priv fn fault_at(bytes: [u8], at: u64) { if bytes[at] == 0 { return } }
+
+fn number_of_offered(it: net.Offered) -> u8 { match it { .New => 0, .Known => 1, .Refused => 2, .Bad => 3, .WrongBlobs => 4 } }
+
+priv fn offered_of(n: u8) -> net.Offered { match n { 0 => .New, 1 => .Known, 3 => .Bad, 4 => .WrongBlobs, _ => .Refused } }
+
+fn number_of_added(it: net.Added) -> u8 { match it { .Fine => 0, .Bad => 1, .NotChecked => 2 } }
+
+fn number_of_fault(it: net.Fault) -> u8 { match it { .Missing => 0, .TooFar => 1, .OtherChain => 2, .Bad => 3, .NotChecked => 4 } }
+
+fn fault_of(n: u8) -> Option<net.Fault> { match n { 0 => .Some(.Missing), 1 => .Some(.TooFar), 2 => .Some(.OtherChain), 3 => .Some(.Bad), 4 => .Some(.NotChecked), _ => .None } }
+
+/// The file has so many places for tasks, with 8 bytes each, and then so many for keys, with the connection's number before each.
+const TASK_PLACES: u64 = 8
+const KEY_PLACES: u64 = 1024
+const KEYS_AT: u64 = 8 * TASK_PLACES
+const NOTE_SIZE: u64 = KEYS_AT + 72 * KEY_PLACES
+
+/// Notes in a file whose bytes are being read, so that the client can still see it when this process has ended. Nobody waits for the disk: the
+/// file only has to outlive this process.
+pub layer Noted(p: Outpost): net.Witness needs { std.os.Libc } {
+    fn reads(place: u64, conn: u64) {
+        let bytes: [u8; 8] = [0; 8]
+        std.bytes.store_u64_le_slice(mut bytes, 0, conn)
+        if place < TASK_PLACES { note(p.notes, bytes, 8 * place) }
+    }
+    fn knows(conn: u64, public: [u8; 64]) {
+        let bytes: [u8; 72] = [0; 72]
+        std.bytes.store_u64_le_slice(mut bytes, 0, conn)
+        for i in 0..64 { bytes[8 + i] = public[i] }
+        note(p.notes, bytes, KEYS_AT + 72 * (conn % KEY_PLACES))
+    }
+}
+
+priv fn note(file: i32, bytes: [u8], at: u64) needs { std.os.Libc } {
+    let fd = std.os.from_raw(file)
+    let _ = try fd.borrow().pwrite(bytes, at)
+    let _ = std.os.into_raw(move fd)
+}
+
+/// The nodes whose bytes were being read when the notes ended
+fn noted_nodes(notes: [u8]) -> Vec<[u8; 64]> {
+    let out: Vec<[u8; 64]> = []
+    if notes.len() != NOTE_SIZE { return out }
+    for place in 0..TASK_PLACES {
+        let conn = std.bytes.load_u64_le(notes, 8 * place)
+        let at = KEYS_AT + 72 * (conn % KEY_PLACES)
+        if conn == 0 || std.bytes.load_u64_le(notes, at) != conn { continue }
+        let public: [u8; 64] = [0; 64]
+        for i in 0..64 { public[i] = notes[at + 8 + i] }
+        if !out.any({ it => it == public }) { out.push(public) }
+    }
+    out
+}
+
+/// A question that the client has asked, and the number that the node gave it
+priv struct Known { conn: u64, id: u64, number: u64 }
+
+priv struct Log { shown: u64, saved: u64, file: str, questions: Vec<Known>, givers: Vec<(u64, [u8; 64])>, given: Vec<([u8; 64], u64)> }
+
+/// How many nodes are remembered for having given something
+priv const MOST_GIVERS: u64 = 1000
+
+priv fn Log.took(mut l: Log, conn: u64, id: u64) -> Option<u64> {
+    let i = l.questions.find_index({ it => it.conn == conn && it.id == id }) ?? return .None
+    let it = l.questions.remove(i) ?? return .None
+    .Some(it.number)
+}
+
+/// Remembers that a node has given something.
+priv fn Log.gave(mut l: Log, conn: u64) {
+    let i = l.givers.find_index({ it => it.0 == conn }) ?? return
+    let public = l.givers[i].1
+    if l.given.find_index({ it => it.0 == public }) is .Some(k) { l.given[k].1 += 1 } else if l.given.len() < MOST_GIVERS { l.given.push((public, 1)) }
+}
+
+/// The nodes for the next start, those first that have given the most
+priv fn Log.sorted(l: Log, all: Vec<wire.Neighbor>) -> Vec<wire.Neighbor> {
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        let public = all[i].public
+        let count = if l.given.find_index({ it => it.0 == public }) is .Some(k) { l.given[k].1 } else { 0 }
+        ranked.push((std.u64.MAX - count, i))
+    }
+    ranked.sort()
+    [all[it.1] for it in ranked]
+}
+
+/// What the answer needs beside its bytes: whether there is more, and whether only the whole check shows what is missing
+priv fn marks_of(reply: net.Reply) -> (bool, bool) {
+    match reply {
+        .Accounts { has_more, is_torn, .. } => (has_more, is_torn)
+        .Slots { has_more, is_torn, .. } => (has_more, is_torn)
+        _ => (false, false)
+    }
+}
+
+priv fn is_something(reply: net.Reply) -> bool {
+    match reply {
+        .NoState => false, .Headers(all) => !all.is_empty(), .Bodies { bodies, .. } => !bodies.is_empty(), .Codes(all) => !all.is_empty(), .Nodes(all) => !all.is_empty(),
+        _ => true,
+    }
+}
+
+priv layer Posted(p: Outpost, move log: std.sync.Shared<std.sync.Mutex<Log>>): net.Guide
+    needs { net.Seeker, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, keys.Curve }
+{
+    fn go_on(mut h: net.Host) -> bool {
+        let now = std.sys.Clock.now() / 1_000_000
+        p.with_copy { c => c.now = now }
+        h.seek()
+        let l = log.with_mutex { m => std.mem.replace(mut m, Log.new()) }
+        p.do_wishes(mut h, mut l)
+        let news = std.mem.take(mut h.node.news)
+        for it in move news { p.pass(h, mut l, move it) }
+        if l.shown + SHOW_TIME <= now {
+            l.shown = now
+            // If nobody takes them, more of them are of no use.
+            if p.news.len() < 1000 { p.say_news(message(Q_SIGHT, sight_of(h, p.plan))) }
+        }
+        if l.saved + SAVE_TIME <= now {
+            l.saved = now
+            let nodes = l.sorted(h.node.known_contacts())
+            let file = ""
+            for one in nodes { file.push(one.text()) }
+            if file != l.file && write_nodes("${p.plan.folder}/nodes.txt", nodes) { l.file = move file }
+        }
+        log.with_mutex { m => m = move l }
+        !std.tasks.scope_cancelled() && !(p.over.with { a => a.load(.Acquire) })
+    }
+}
+
+priv fn Log.new() -> Log { Log { shown: 0, saved: 0, file: "", questions: [], givers: [], given: [] } }
+
+priv fn Outpost.say_news(p: Outpost, move m: Vec<u8>) { let _ = p.news.send(move m) }
+
+/// Does what the client has asked for since the last time.
+priv fn Outpost.do_wishes(p: Outpost, mut h: net.Host, mut l: Log) {
+    let wants = p.inbox.with_mutex { i => std.mem.replace(mut i, Inbox.new()) }
+    let Inbox { fresh, wish, named, questions, useless } = move wants
+    if wish is .Some(it) { h.node.want_block(it.hash, it.number) }
+    for it in named { h.node.add_contact(it.public, std.sys.SocketAddr.from_ip(it.at.ip, it.at.tcp), true) }
+    if !fresh.is_empty() { h.node.tell(fresh) }
+    for conn in useless { h.node.dismiss(conn, "it doesn't give the old blocks that it says it has") }
+    for it in move questions {
+        let Sent { conn, number, question } = move it
+        if h.node.ask(conn, move question) is .Some(id) { l.questions.push(Known { conn, id, number }) } else { p.say_news(message(Q_NO_ANSWER, number)) }
+    }
+}
+
+/// Tells the client what has happened.
+priv fn Outpost.pass(p: Outpost, h: net.Host, mut l: Log, move it: net.News) {
+    match move it {
+        .Connected { conn, public, .. } => {
+            l.givers.push((conn, public))
+            let m = message(Q_CAME, conn)
+            public.put(mut m)
+            h.node.version_of(conn, .Eth).put(mut m)
+            h.node.version_of(conn, .Snap).put(mut m)
+            p.say_news(move m)
+        }
+        .Gone { conn, why, note, is_theirs, client } => {
+            l.givers.retain { it => it.0 != conn }
+            let m = message(Q_GONE, conn)
+            why.number().put(mut m)
+            note.put(mut m)
+            is_theirs.put(mut m)
+            client.put(mut m)
+            p.say_news(move m)
+        }
+        .Answer { conn, id, reply, raw } => {
+            let number = l.took(conn, id) ?? return
+            if is_something(reply) { l.gave(conn) }
+            let (has_more, is_torn) = marks_of(reply)
+            let m = message(Q_ANSWER, number)
+            has_more.put(mut m)
+            is_torn.put(mut m)
+            m.append_move(move raw)
+            let _ = p.answers.send(move m)
+        }
+        .Unanswered { conn, id } => if l.took(conn, id) is .Some(number) { p.say_news(message(Q_NO_ANSWER, number)) }
+        .Fetched(hash) => p.say_news(message(Q_FETCHED, hash))
+        .NotFetched { hash, why, headers } => {
+            for from in 0..(headers.len() + HEADERS_AT_ONCE - 1) / HEADERS_AT_ONCE {
+                let m = message(Q_BAD_WAY, hash)
+                (from == 0).put(mut m)
+                let some: Vec<Vec<u8>> = []
+                for i in from * HEADERS_AT_ONCE..std.num.min(headers.len(), (from + 1) * HEADERS_AT_ONCE) { some.push(headers[i].clone()) }
+                apart.put_list(some, mut m)
+                p.say_news(move m)
+            }
+            let m = message(Q_NOT_FETCHED, hash)
+            number_of_fault(why).put(mut m)
+            p.say_news(move m)
+        }
+    }
+}
+
+/// The name by which others can call this node
+priv fn name_of(h: net.Host, p: Outset) -> str {
+    let port = h.port()
+    let at = wire.Endpoint { ip: p.address(), udp: if p.is_finding { port } else { 0 }, tcp: port }
+    wire.Neighbor { at, public: h.node.public() }.text()
+}
+
+/// The address at which others find this node
+priv fn Outset.address(p: Outset) -> std.sys.IpAddr {
+    let listens = (std.sys.SocketAddr.parse(p.listen) ?? std.sys.SocketAddr.localhost(0)).ip()
+    if p.outside is .Some(it) { std.sys.IpAddr.parse(it) ?? listens } else { listens }
+}
+
+priv fn sight_of(h: net.Host, p: Outset) -> Sight needs { keys.Curve } {
+    let port = h.port()
+    let own = rpc.OwnNode {
+        public: std.slice.to_vec(h.node.public()), name: name_of(h, p), record: if p.is_finding { h.table.name() } else { "" },
+        ip: "${p.address()}", port, discovery: if p.is_finding { port } else { 0 },
+    }
+    let others: Vec<Seen> = []
+    for (conn, it) in h.node.others() {
+        let at = wire.Endpoint { ip: it.at.ip(), udp: it.at.port(), tcp: it.at.port() }
+        let node = rpc.OtherNode {
+            public: std.slice.to_vec(it.public), client: it.client.clone(), name: wire.Neighbor { at, public: it.public }.text(),
+            address: "${it.at}", protocols: it.protocols.clone(), is_inbound: !it.is_called, is_static: it.is_named,
+        }
+        others.push(Seen { conn, node: move node, range: h.node.range_of(conn) ?? wire.Range { earliest: 0, latest: 0, hash: [0; 32] } })
+    }
+    Sight { own: move own, others: move others, callable: h.node.contact_count(), number: h.node.fetched_number() ?? 0 }
+}
+
+/// Whom a node talks to that listens at an address
+priv fn reach_of(listens: std.sys.IpAddr, outside: std.sys.IpAddr) -> net.Reach {
+    if net.is_own_machine(listens) { return .Machine }
+    if net.is_public(outside) { .Public } else { .Private }
+}
+
+/// Opens the node, which listens from now on. Its name is on standard error, and anybody can ask the client for it.
+priv fn open_node(p: Outset) -> net.Host
+    needs { net.Chain, net.Seeker, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, keys.Curve } fails { NoStart }
+{
+    let own = own_key("${p.folder}/node.key")?
+    let known = read_nodes("${p.folder}/nodes.txt")
+    let listen = std.sys.SocketAddr.parse(p.listen) ?? fail NoStart { why: "${p.listen} isn't an address" }
+    let settings = net.Settings.new(reach_of(listen.ip(), p.address()))
+    settings.name = p.client.clone()
+    if p.needs_nodes { settings.most_snap = 1 }
+    let first = p.first.clone()
+    if p.is_finding { first.append_copy(known) }
+    let records: Vec<Vec<u8>> = []
+    for text in p.first_records {
+        let record = try { wire.Record.parse(text)? } catch { wire.Bad { why } => fail NoStart { why: "$text: $why" } }
+        if record.endpoint() is .Some(at) { first.push(wire.Neighbor { at, public: record.public }) }
+        records.push(record.encode())
+    }
+    let callable = first.clone()
+    let outside: Option<std.sys.IpAddr> = if p.outside is .Some(_) { .Some(p.address()) } else { .None }
+    let plan = net.Plan {
+        settings: move settings, listen, outside, is_finding: p.is_finding, is_quiet: !p.uses_v4, first: move first, named: p.named.clone(),
+    }
+    let h = try { net.Host.open(own, move plan)? } catch { net.NoStart { why } => fail NoStart { why } }
+    for it in known { if it.has_door() { h.node.know_contact(it.public, std.sys.SocketAddr.from_ip(it.at.ip, it.at.tcp)) } }
+    // One that speaks only discovery v5 can't be asked there without its record. But it can be called.
+    for it in callable { if it.has_door() { h.node.add_contact(it.public, std.sys.SocketAddr.from_ip(it.at.ip, it.at.tcp), false) } }
+    for it in p.resting { h.node.shun(it.public, it.time) }
+    std.sys.Stdio.eprintln("other nodes find this one at ${name_of(h, p)}")
+    if p.is_finding && p.uses_v5 {
+        if !h.start_seeking(records) { fail NoStart { why: "discovery v5 can't start" } }
+        std.sys.Stdio.eprintln("and with discovery v5 at ${h.table.name()}")
+    }
+    h
+}
+
+/// Hears what the client says, until it is gone. Then this process ends, as soon as the other nodes have heard it or a second later.
+priv fn Outpost.follow(p: Outpost) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if apart.Lines.take_last(p.lines) is .Some(line) {
+        if (try line.send(mut apart.begin(Q_FOLLOW))) is .Ok(_) {
+            while !apart.Lines.are_broken(p.lines) {
+                if (try line.receive()) is .Err(_) { break }
+                let (_, bytes) = line.message()
+                let it: Tidings = apart.take_all(bytes) ?? break
+                p.with_copy { c => c.take(it) }
+                let Tidings { fresh, wish, named, questions, useless, .. } = move it
+                p.inbox.with_mutex { i =>
+                    i.fresh.append_copy(fresh)
+                    if wish is .Some(_) { i.wish = wish }
+                    i.named.append_copy(named)
+                    i.questions.append_move(move questions)
+                    i.useless.append_copy(useless)
+                }
+                line.trim()
+            }
+        }
+        line.close()
+    }
+    p.over.with { a => a.store(true, .Release) }
+    std.sys.Clock.sleep(std.time.millis(GOODBYE))
+    std.os.exit(0)
+}
+
+/// Brings messages to the client, one after the other.
+priv fn Outpost.carry(p: Outpost, from: std.sync.Channel<Vec<u8>>) needs { std.sys.Net, std.os.Libc, std.sys.Poll } {
+    loop {
+        let m = from.recv() ?? return
+        let _ = apart.hear_or(p.lines, move m, apart.Silence { })
+    }
+}
+
+/// Meets the client at the socket `path`. Beside it is the file for `Noted`.
+pub fn Outpost.open(path: str) -> Outpost
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } fails { NoStart }
+{
+    let lines = apart.Lines.new(path, WAYS) ?? fail NoStart { why: "there is no client at $path" }
+    errdefer apart.Lines.close(move lines)
+    let plan: Outset = apart.hear(lines, apart.begin(Q_OUTSET)) ?? fail NoStart { why: "there is no client at $path" }
+    let random = std.sys.Random.bytes(16) ?? fail NoStart { why: "no random numbers" }
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..16 { secret[i] = random[i] }
+    let key = std.crypto.SipKey.from_bytes(secret)
+    let file = std.sys.Fs.open(noted_at(path), .ReadWrite) ?? fail NoStart { why: "${noted_at(path)} can't be opened" }
+    let notes = std.os.into_raw(move file)
+    let copy = Copy {
+        status: plan.told.status, number: plan.told.number, time: plan.told.time, is_deaf: plan.told.is_deaf,
+        forks: wire.Forks.new(plan.told.status.first_block, plan.first_time, plan.old_forks, plan.times), pool: std.SecureMap.with_key(key),
+        seen: std.SecureMap.with_key(key), now: std.sys.Clock.now() / 1_000_000,
+    }
+    copy.take(plan.told)
+    Outpost {
+        lines: move lines, plan: move plan, notes, copy: std.sync.Shared.new_mutex<Copy>(move copy), inbox: std.sync.Shared.new_mutex<Inbox>(Inbox.new()),
+        news: std.sync.Channel.unbounded<Vec<u8>>(), answers: std.sync.Channel.unbounded<Vec<u8>>(), over: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+/// Runs the node until the client is gone. The chain has to be `Beyond`.
+pub fn Outpost.man(p: Outpost, workers: u64)
+    needs {
+        net.Chain, net.Callers, net.Witness, net.Seeker, keys.Curve, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc,
+        std.tasks.Tasks,
+    } fails { NoStart } requires workers > 0
+{
+    let log = std.sync.Shared.new_mutex<Log>(Log.new())
+    defer std.sync.Shared.release_mutex(move log)
+    let h = open_node(p.plan)?
+    let box = std.sync.Shared.new_mutex<Option<net.Host>>(.Some(move h))
+    defer std.sync.Shared.release_mutex(move box)
+    apart.hear_or(p.lines, apart.begin(Q_READY), apart.Silence { })
+    provide { Posted(p, log.share()) } {
+        let _ = all {
+            p.follow(), p.carry(p.news), std.tasks.for_n_bounded(CARRIERS, CARRIERS) { i => { p.carry(p.answers); i } }, run_node(box, workers)?,
+        }
+    }
+}
+
+priv fn run_node(box: std.sync.Shared<std.sync.Mutex<Option<net.Host>>>, workers: u64)
+    needs {
+        net.Guide, net.Chain, net.Callers, net.Witness, keys.Curve, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks,
+    } fails { NoStart } requires workers > 0
+{
+    let .Some(h) = move box.with_mutex { m => std.mem.replace(mut m, Option<net.Host>.None) } else { return }
+    try { h.run(workers)? } catch { net.NoStart { why } => fail NoStart { why } }
+    h.close()
+    std.os.exit(0)
+}
+
+pub fn Outpost.close(move p: Outpost) needs { std.sys.Net } {
+    let Outpost { lines, copy, inbox, news, answers, over, .. } = move p
+    std.sync.Shared.release_mutex(move copy)
+    std.sync.Shared.release_mutex(move inbox)
+    std.sync.Shared.release_atomic(move over)
+    news.close()
+    answers.close()
+    news.release()
+    answers.release()
+    apart.Lines.close(move lines)
+}
+
+/// Where the other process notes whose bytes it reads
+fn noted_at(path: str) -> str { "$path.reads" }

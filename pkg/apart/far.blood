@@ -18,13 +18,13 @@ pub struct Lines {
     priv oldest: std.sync.Atomic<u64>
 }
 
-pub fn Lines.new(path: str) -> std.sync.Shared<Lines> needs { std.sys.Net, std.os.Libc } fails { Lost } {
+pub fn Lines.new(path: str, count: u64 = LINES) -> std.sync.Shared<Lines> needs { std.sys.Net, std.os.Libc } fails { Lost } requires count > 1 {
     let all: Vec<Line> = Vec.new_linear()
     errdefer std.Vec.drain_with(move all) { move it => it.close() }
-    for _ in 0..LINES - 1 { all.push(dial(path)?) }
+    for _ in 0..count - 1 { all.push(dial(path)?) }
     let last = dial(path)?
     std.sync.Shared.new(Lines {
-        free: std.sync.Mutex.new(move all), room: std.sync.Semaphore.new(LINES - 1), last: std.sync.Mutex.new(.Some(move last)), is_broken: std.sync.Atomic.new(false),
+        free: std.sync.Mutex.new(move all), room: std.sync.Semaphore.new(count - 1), last: std.sync.Mutex.new(.Some(move last)), is_broken: std.sync.Atomic.new(false),
         never: std.sync.Semaphore.new(0), oldest: std.sync.Atomic.new(0u64),
     })
 }
@@ -55,6 +55,12 @@ priv fn Lines.give_up(all: std.sync.Shared<Lines>) {
         let _ = l.never.acquire_timeout(1, std.time.seconds(10))
     }
 }
+
+/// The connection for notices. It is there once.
+pub fn Lines.take_last(all: std.sync.Shared<Lines>) -> Option<Line> { std.sync.Shared.with(all) { l => l.last.with { mut last => std.mem.replace(mut last, .None) } } }
+
+/// Whether this process can't go on
+pub fn Lines.are_broken(all: std.sync.Shared<Lines>) -> bool { std.sync.Shared.with(all) { l => l.is_broken.load(.Acquire) } }
 
 /// The next one gets this connection.
 priv fn Lines.put(all: std.sync.Shared<Lines>, move line: Line) needs { std.sys.Net } {
@@ -134,7 +140,7 @@ fn put_ticket(who: rpc.Ticket, mut out: Vec<u8>) {
 priv fn gone() -> rpc.Unavailable { rpc.Unavailable { why: "the client has ended" } }
 
 /// The answer to a question that can only fail if the client can't say it
-priv fn hear<T: Goes>(all: std.sync.Shared<Lines>, move message: Vec<u8>) -> T needs { std.sys.Net, std.os.Libc, std.sys.Poll } fails { rpc.Unavailable } {
+pub fn hear<T: Goes>(all: std.sync.Shared<Lines>, move message: Vec<u8>) -> T needs { std.sys.Net, std.os.Libc, std.sys.Poll } fails { rpc.Unavailable } {
     match (ask<T>(all, move message) ?? fail gone()) {
         .Fine(it) => it
         .Unavailable(it) => fail it
@@ -167,7 +173,7 @@ fn about(what: u8, hash: uint.U256) -> Vec<u8> {
 }
 
 /// The answer to a question of a kind that never fails. If the client is gone, it is as if it had nothing.
-priv fn hear_or<T: Goes>(all: std.sync.Shared<Lines>, move message: Vec<u8>, move other: T) -> T needs { std.sys.Net, std.os.Libc, std.sys.Poll } {
+pub fn hear_or<T: Goes>(all: std.sync.Shared<Lines>, move message: Vec<u8>, move other: T) -> T needs { std.sys.Net, std.os.Libc, std.sys.Poll } {
     hear(all, move message) ?? other
 }
 
@@ -421,12 +427,11 @@ pub fn Latest.close(move l: std.sync.Shared<Latest>) {
 /// Hears from the client whenever a block begins or ends, or a transaction has come. This returns only once the client is gone, or if
 /// something is wrong with the connections to it. Then this process ends.
 pub fn follow(all: std.sync.Shared<Lines>, board: std.sync.Shared<rpc.Board>, latest: std.sync.Shared<Latest>) needs { std.sys.Net, std.os.Libc } fails { Lost } {
-    let found = std.sync.Shared.with(all) { l => l.last.with { mut last => std.mem.replace(mut last, .None) } }
-    let .Some(line) = move found else { fail Lost { } }
+    let .Some(line) = Lines.take_last(all) else { fail Lost { } }
     defer line.close()
     line.send(mut begin(FOLLOW))?
     let was_busy = false
-    while !std.sync.Shared.with(all, { l => l.is_broken.load(.Acquire) }) {
+    while !Lines.are_broken(all) {
         if (try line.receive()) is .Err(_) { break }
         let (_, bytes) = line.message()
         let now: Notice = take_all(bytes) ?? fail Lost { }
