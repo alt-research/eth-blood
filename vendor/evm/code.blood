@@ -12,37 +12,66 @@ pub struct Code {
     /// A bit for each byte of the code: whether it is a JUMPDEST
     priv jumps: Vec<u64>
     pub hash: uint.U256
+    /// Whether no opcode depends on the balance of the account that it runs for: neither SELFBALANCE nor SELFDESTRUCT
+    pub is_modest: bool
 }
 
 pub fn Code.empty() -> Code { Code.new([]) }
 
 /// Stands for a code of which only the hash is known.
-fn Code.stub(hash: uint.U256) -> Code { Code { bytes: [], len: 0, jumps: [], hash } }
+fn Code.stub(hash: uint.U256) -> Code { Code { bytes: [], len: 0, jumps: [], hash, is_modest: false } }
 
 pub fn Code.new(move bytes: Vec<u8>) -> Code {
     let hash = keccak(bytes)
     Code.of(move bytes, hash)
 }
 
-/// The same for code whose hash is known, or that nobody asks for
+/// The bytes that `x` stands for in a vector of 16, a bit for each
+@inline(always)
+priv fn equal(v: simd<u8, 16>, x: u8) -> u64 { (v == std.simd.u8x16.splat(x)).bitmask().to_u64() }
+
+/// The same for code whose hash is known, or that nobody asks for. Nobody compares it here.
 @overflow(wrap)
-fn Code.of(move bytes: Vec<u8>, hash: uint.U256) -> Code {
+pub fn Code.of(move bytes: Vec<u8>, hash: uint.U256) -> Code {
     let len = bytes.len()
-    bytes.resize_u8(len + PADDING, 0)
+    // So many that the last 64 bytes are whole
+    bytes.resize_u8((len | 63) + 1 + PADDING, 0)
     let jumps: Vec<u64> = Vec.filled(len / 64 + 1, 0)
-    let at: u64 = 0
-    while at < len {
-        let op = bytes[at]
-        // Two ways, so that the processor can guess where the next opcode is and needn't wait for this one. For the bit it
-        // needn't guess.
-        if op >= 0x60 && op <= 0x7f {
-            at += op.to_u64() - 0x5e
-        } else {
-            jumps[at >> 6] |= (if op == 0x5b { 1u64 } else { 0u64 }) << (at & 63)
-            at += 1
+    let is_modest = true
+    // How many of the next bytes belong to a PUSH of the 64 before
+    let taken: u64 = 0
+    for i in 0..len / 64 + 1 {
+        let block: [u8] = bytes[64 * i..64 * i + 64]
+        let pushes: u64 = 0
+        let targets: u64 = 0
+        let looks: u64 = 0
+        for j in 0..4u64 {
+            let v = std.simd.u8x16.load(block, 16 * j)
+            pushes |= equal(v & std.simd.u8x16.splat(0xe0), 0x60) << 16 * j
+            targets |= equal(v, 0x5b) << 16 * j
+            looks |= (equal(v, 0x47) | equal(v, 0xff)) << 16 * j
         }
+        // The bytes that may be opcodes. Each PUSH takes some away behind it.
+        let free = ~0u64 << taken
+        taken = 0
+        pushes &= free
+        while pushes != 0 {
+            let at = pushes.trailing_zeros()
+            let next = at + block[at].to_u64() - 0x5e
+            let before = (2u64 << at) - 1
+            if next >= 64 {
+                free &= before
+                taken = next - 64
+                break
+            }
+            let behind = ~0u64 << next
+            free &= before | behind
+            pushes &= behind
+        }
+        jumps[i] = targets & free
+        is_modest = is_modest && looks & free == 0
     }
-    Code { bytes: move bytes, len, jumps: move jumps, hash }
+    Code { bytes: move bytes, len, jumps: move jumps, hash, is_modest }
 }
 
 pub fn Code.view(c: Code) -> [u8] { c.bytes.view_of()[0..c.len] }

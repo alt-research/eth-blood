@@ -1,0 +1,170 @@
+--- a/apart.blood
++++ b/apart.blood
+@@ -115,25 +115,14 @@
+     true
+ }
+ 
+-/// Whether a code has an opcode that depends on the balance of the account that it runs for: SELFBALANCE or SELFDESTRUCT
+-pub fn looks_at_itself(code: [u8]) -> bool {
+-    let at: u64 = 0
+-    while at < code.len {
+-        let op = code[at]
+-        if op == 0x47 || op == 0xff { return true }
+-        at += if op >= 0x60 && op <= 0x7f { op.to_u64() - 0x5e } else { 1 }
+-    }
+-    false
+-}
+-
+-/// Whether it is known of a code that it never does that, as of the empty one, which is the first in the list. Otherwise
++/// Whether it is known of a code that it is modest (`Code.is_modest`), as of the empty one, which is the first in the list. Otherwise
+ /// whoever runs it counts as having looked.
+ @inline
+ fn World.is_modest(w: World, code: u64) -> bool {
+     code == 0 || code < w.modest.len() && w.modest[code]
+ }
+ 
+-/// Says that `looks_at_itself` is false for the code of an account, which has been given.
++/// Says that the code of an account, which has been given, is modest.
+ pub fn World.know_modest(mut w: World, address: uint.U256) {
+     let at = w.seek(address)
+     if at == NOT_HERE { return }
+--- a/code.blood
++++ b/code.blood
+@@ -12,37 +12,66 @@
+     /// A bit for each byte of the code: whether it is a JUMPDEST
+     priv jumps: Vec<u64>
+     pub hash: uint.U256
++    /// Whether no opcode depends on the balance of the account that it runs for: neither SELFBALANCE nor SELFDESTRUCT
++    pub is_modest: bool
+ }
+ 
+ pub fn Code.empty() -> Code { Code.new([]) }
+ 
+ /// Stands for a code of which only the hash is known.
+-fn Code.stub(hash: uint.U256) -> Code { Code { bytes: [], len: 0, jumps: [], hash } }
++fn Code.stub(hash: uint.U256) -> Code { Code { bytes: [], len: 0, jumps: [], hash, is_modest: false } }
+ 
+ pub fn Code.new(move bytes: Vec<u8>) -> Code {
+     let hash = keccak(bytes)
+     Code.of(move bytes, hash)
+ }
+ 
+-/// The same for code whose hash is known, or that nobody asks for
++/// The bytes that `x` stands for in a vector of 16, a bit for each
++@inline(always)
++priv fn equal(v: simd<u8, 16>, x: u8) -> u64 { (v == std.simd.u8x16.splat(x)).bitmask().to_u64() }
++
++/// The same for code whose hash is known, or that nobody asks for. Nobody compares it here.
+ @overflow(wrap)
+-fn Code.of(move bytes: Vec<u8>, hash: uint.U256) -> Code {
++pub fn Code.of(move bytes: Vec<u8>, hash: uint.U256) -> Code {
+     let len = bytes.len()
+-    bytes.resize_u8(len + PADDING, 0)
++    // So many that the last 64 bytes are whole
++    bytes.resize_u8((len | 63) + 1 + PADDING, 0)
+     let jumps: Vec<u64> = Vec.filled(len / 64 + 1, 0)
+-    let at: u64 = 0
+-    while at < len {
+-        let op = bytes[at]
+-        // Two ways, so that the processor can guess where the next opcode is and needn't wait for this one. For the bit it
+-        // needn't guess.
+-        if op >= 0x60 && op <= 0x7f {
+-            at += op.to_u64() - 0x5e
+-        } else {
+-            jumps[at >> 6] |= (if op == 0x5b { 1u64 } else { 0u64 }) << (at & 63)
+-            at += 1
++    let is_modest = true
++    // How many of the next bytes belong to a PUSH of the 64 before
++    let taken: u64 = 0
++    for i in 0..len / 64 + 1 {
++        let block: [u8] = bytes[64 * i..64 * i + 64]
++        let pushes: u64 = 0
++        let targets: u64 = 0
++        let looks: u64 = 0
++        for j in 0..4u64 {
++            let v = std.simd.u8x16.load(block, 16 * j)
++            pushes |= equal(v & std.simd.u8x16.splat(0xe0), 0x60) << 16 * j
++            targets |= equal(v, 0x5b) << 16 * j
++            looks |= (equal(v, 0x47) | equal(v, 0xff)) << 16 * j
+         }
++        // The bytes that may be opcodes. Each PUSH takes some away behind it.
++        let free = ~0u64 << taken
++        taken = 0
++        pushes &= free
++        while pushes != 0 {
++            let at = pushes.trailing_zeros()
++            let next = at + block[at].to_u64() - 0x5e
++            let before = (2u64 << at) - 1
++            if next >= 64 {
++                free &= before
++                taken = next - 64
++                break
++            }
++            let behind = ~0u64 << next
++            free &= before | behind
++            pushes &= behind
++        }
++        jumps[i] = targets & free
++        is_modest = is_modest && looks & free == 0
+     }
+-    Code { bytes: move bytes, len, jumps: move jumps, hash }
++    Code { bytes: move bytes, len, jumps: move jumps, hash, is_modest }
+ }
+ 
+ pub fn Code.view(c: Code) -> [u8] { c.bytes.view_of()[0..c.len] }
+--- a/tests.blood
++++ b/tests.blood
+@@ -504,6 +504,43 @@
+     assert !code.is_target(1) && !code.is_target(2) && !code.is_target(5) && !code.is_target(6)
+ }
+ 
++/// Whether one opcode after the other says the same as `Code.new`, which looks at 64 bytes at once
++priv fn is_read_well(code: Code) -> bool {
++    let at: u64 = 0
++    let is_modest = true
++    while at < code.len {
++        let op = code.bytes[at]
++        if code.is_target(at) != (op == 0x5b) { return false }
++        if op == 0x47 || op == 0xff { is_modest = false }
++        let next = at + if op >= 0x60 && op <= 0x7f { op.to_u64() - 0x5e } else { 1 }
++        for i in at + 1..next { if code.is_target(i) { return false } }
++        at = next
++    }
++    code.is_modest == is_modest
++}
++
++test "a code of any length and with any bytes is read opcode by opcode" {
++    // The bytes of a kind of code: any at all, those that count here, and only the shortest or the longest PUSH
++    let kinds: Vec<Vec<u8>> = [
++        [], [0x5b, 0x60, 0x61, 0x7f, 0x47, 0xff, 0x5f, 0x80], [0x5b, 0x5b, 0x5b, 0x60, 0x47], [0x60, 0x5b], [0x7f, 0x5b, 0x5b], [0x7f],
++        [0x5b, 0x01, 0x47, 0x7e],
++    ]
++    let x: u64 = 0x2545_f491_4f6c_dd1d
++    let modest: u64 = 0
++    for i in 0..6000 {
++        let some: [u8] = kinds[i % kinds.len()]
++        let bytes: Vec<u8> = []
++        for _ in 0..next_random(mut x) % 300 {
++            let r = next_random(mut x)
++            bytes.push(if some.is_empty() { r.to_u8() } else { some[r % some.len()] })
++        }
++        let code = Code.new(move bytes)
++        assert is_read_well(code)
++        if code.is_modest { modest += 1 }
++    }
++    assert modest > 500 && modest < 5500
++}
++
+ test "blocks do what single opcodes do" {
+     let some: Vec<uint.U256> = [
+         ZERO, ONE, small(2), small(31), small(32), small(64), small(255), minus(1), minus(2), small(7), ONE.shl(64), ONE.shl(160),
+--- a/trace.blood
++++ b/trace.blood
+@@ -434,4 +434,6 @@
+ }
+ 
+ /// The same code with every byte covered. It has the same jumps and the same length.
+-priv fn Code.covered(c: Code) -> Code { Code { bytes: Vec.filled(c.bytes.len(), COVER), len: c.len, jumps: c.jumps.clone(), hash: c.hash } }
++priv fn Code.covered(c: Code) -> Code {
++    Code { bytes: Vec.filled(c.bytes.len(), COVER), len: c.len, jumps: c.jumps.clone(), hash: c.hash, is_modest: c.is_modest }
++}

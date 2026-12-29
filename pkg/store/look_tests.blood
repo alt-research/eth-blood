@@ -12,7 +12,8 @@ priv fn told(mut s: Store, want: evm.Want) -> state.Found needs { std.sys.Fs } f
             .Code { hash, .. } => {
                 let bytes = s.code(hash)?
                 if evm.keccak(bytes) != hash { return .Unknown }
-                .Code { is_modest: !evm.looks_at_itself(bytes), code: evm.Code.new(move bytes) }
+                let code = evm.Code.new(move bytes)
+                .Code { is_modest: code.is_modest, code: move code }
             }
         }
     } catch {
@@ -117,6 +118,55 @@ test "what the disk doesn't give is unknown, and never nothing or 0" {
                     bytes
                 }? } catch { Broken { .. } | mpt.BadNode { } => false }
                 assert !has_node
+            }
+        }
+    }
+}
+
+test "a code with a turned bit on the disk is no code, whichever file it is in" {
+    provide { std.sys.MemFs } {
+        // The short ones are in a table of several blocks, the last one in a file for long values.
+        let codes: Vec<state.NewCode> = []
+        let x: u64 = 77
+        for i in 0..101u64 {
+            let bytes: Vec<u8> = []
+            for _ in 0..if i < 100 { 900u64 } else { 40_000 } {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11)
+                bytes.push((x >> 40).to_u8())
+            }
+            codes.push(state.NewCode { hash: evm.keccak(bytes), bytes: move bytes })
+        }
+        {
+            let s = Store.open("/db", kv.Config { })?
+            defer s.close_quiet()
+            s.fill_codes(codes)?
+            s.db.flush()?
+        }
+        for end in [".sst", ".b2b"] {
+            for it in std.sys.Fs.list("/db")? {
+                if !it.name.ends_with(end) { continue }
+                let path = "/db/${it.name}"
+                let whole = std.sys.Fs.read(path)?
+                // Not in the first or the last block, which are read when the file is opened
+                let at = whole.len() / 2
+                let spoiled = whole.clone()
+                spoiled[at] ^= 4
+                std.sys.Fs.write(path, spoiled)?
+                let s = Store.open("/db", kv.Config { })?
+                defer s.close_quiet()
+                let lost: u64 = 0
+                for i in 0..codes.len() {
+                    let hash = codes[i].hash
+                    let said = provide { Now(s.states(), s.ready_codes(), Extent.Whole) } { state.Source.look(.Code { address: word(1), hash }) }
+                    let is_right = match said {
+                        .Code { code, .. } => std.slice.eq(code.view(), codes[i].bytes)
+                        .Unknown => try { let _ = s.ready_code(hash)?; false } catch { kv.Error.Corrupt => { lost += 1; true }, e => fail e }
+                        _ => false
+                    }
+                    assert is_right
+                }
+                assert if end == ".sst" { lost > 0 && lost < 40 } else { lost == 1 }
+                std.sys.Fs.write(path, whole)?
             }
         }
     }
