@@ -227,7 +227,7 @@ def main():
     kills = set(dice.sample(range(first, first + len(wanted)), min(a.kills, len(wanted))))
     new, chosen, whole, starts, peak = [], [], [[], [], []], [], 0
     since, disk, begin = client.use(), begun_with, time.time()
-    i, sent, foreign = 0, 0, []
+    i, sent, foreign, counted = 0, 0, [], 0
     while i < len(wanted) and not wrong:
         body, root = payload(*wanted[i])
         number = first + i
@@ -248,7 +248,7 @@ def main():
             new.append(t1 - t)
             chosen.append(time.time() - t1)
             new_ones.append(number)
-            i += 1
+            i, counted = i + 1, counted + 1
         except AssertionError as e:
             wrong.append("block %d: %s" % (number, e))
             break
@@ -275,7 +275,7 @@ def main():
                 wrong.append("after the kill at block %d the head is %d %s: %s" % (number, at, hash, client.said))
             turn[0] = client.number
             i = at + 1 - first
-            since = client.use()
+            since, counted = client.use(), 0
         if a.pause:
             time.sleep(a.pause)
         if len(new) >= a.every:
@@ -291,12 +291,13 @@ def main():
             print("  memory %.0f MB of its own, %.0f with files, at most %.0f. Load %.1f" % (*now[:3], os.getloadavg()[0]))
             print(
                 "  disk: %.0f MB in %d tables, and %.1f MB of blocks in %d new and %d packed files. %.0f and %.0f kB more for each block, %.1f MB read and %.1f MB written"
-                % (*grown, *((grown[k] - disk[k]) * 1000 / count for k in (0, 2)), *((now[k] - since[k]) / count for k in (3, 4))),
+                # The system counts what a process reads and writes, so after a kill it's only that of the blocks since.
+                % (*grown, *((grown[k] - disk[k]) * 1000 / count for k in (0, 2)), *((now[k] - since[k]) / max(counted, 1) for k in (3, 4))),
                 flush=True,
             )
             for all, some in zip(whole, [new, chosen, answers]):
                 all.extend(some)
-            new, chosen, since, disk = [], [], now, grown
+            new, chosen, since, disk, counted = [], [], now, grown, 0
     over.set()
     if not wrong:
         ask, count = client.public, 0

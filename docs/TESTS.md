@@ -609,6 +609,40 @@ So a lookup costs a little more as long as its pages of the filters and indexes 
 
 The same on the smaller state of 2,283 MB, 20,000 at random places with nothing in memory (`apps/bigstate read`). With a limit of 100 MB both need 0.5 ms. With 35 MB, a slot takes 1.15 ms with the version before and 0.56 ms now, and one that isn't there 0.17 and 0.016 ms.
 
+### A long chain on a large state
+
+```
+tools/big-chain.py ETHBLOOD FOLDER BLOCKS ACCOUNTS SLOTS --every 150 --kills 4 --readers 2
+```
+
+1,500 blocks in a row on the state of 18 million accounts and 72 million slots, from cold on, each with about 2,000 reads and 1,000 changes at random places. Two readers ask for accounts, slots and proofs all the time. 29 December 2026, once without a limit of memory and with four SIGKILLs, and once with 1 GB and no kill (`MemoryMax`, as above). After both, all 1,500 blocks were right with their lists of accesses, and so were 200 of 200 accounts with their proofs. After the first, `--examine on` found nothing wrong in the state. The starts after the kills took 0.21 to 0.57 s, and nothing that had been chosen was gone.
+
+| Blocks | 1 to 150 | 301 to 450 | 601 to 750 | 901 to 1,050 | 1,351 to 1,500 |
+|---|---:|---:|---:|---:|---:|
+| **Without a limit**: half of all blocks under | 389 ms | 122 ms | 70 ms | 53 ms | 46 ms |
+| The longest | 832 ms | 361 ms | 164 ms | 153 ms | 122 ms |
+| Read and written for a block | - | 10, 16 MB | 4, 13 MB | 6, 9 MB | 3, 8 MB |
+| The state on the disk | 17,957 MB | 19,727 MB | 20,078 MB | 18,402 MB | 19,000 MB |
+| **With 1 GB**: half of all blocks under | 433 ms | 557 ms | 535 ms | 591 ms | 573 ms |
+| The longest | 975 ms | 1,063 ms | 1,209 ms | 1,304 ms | 1,331 ms |
+| Read and written for a block | 47, 14 MB | 73, 30 MB | 63, 13 MB | 88, 22 MB | 108, 23 MB |
+| Memory of its own | 299 MB | 454 MB | 618 MB | 673 MB | 753 MB |
+
+- **No block waited long for the housekeeping.** Once the first 600 blocks were through, the longest without a limit took 183 ms. A choice of the head took 1.3 ms, and 108 at most. Half of 107,000 answers to readers came within 0.7 ms, 99 of 100 within 7, and the slowest took 107.
+- **The disk writes about ten times what a block changes.** A block brings 1.0 MB for the log and 0.14 MB for the files with blocks. On average 11 MB were written for each without a limit, and 18 MB with 1 GB, probably since the merges have more time between two blocks there and so do less at once.
+- **The disk needs up to a fifth more for a while.** The 1,500 blocks made the state 370 and 748 MB larger, and 204 MB of blocks came beside it. In between it had up to 3.8 GB more, since the files of a merge go only when the new ones are there.
+- The load from others was 14 to 20 in the first run and 16 to 88 in the second, on 32 threads.
+
+**What this found.** The client's own memory grew with every block, since the trie of accounts could have up to 4 Mi nodes in memory, which is about 1 GB. With a limit for the client, that pushes the pages of its files out. The same 1,500 blocks without a limit, with the trie starting again from its root beyond so many nodes:
+
+| Nodes | Memory of its own after 500, 1,000 and 1,500 blocks | Half of all blocks under, 600 blocks with all files in the system's memory, three turns |
+|---|---:|---:|
+| 4 Mi, before | 471, 651, 720 MB | 33 ms |
+| 512 Ki, now | 458, 527, 535 MB | 33 ms |
+| None at all | 297, 338, 359 MB | 34 to 35 ms |
+
+With 800 MB for the client and 1,050 blocks, it read 68 MB for each block instead of 74, and its own memory was 513 MB at the end instead of 606. The tables above are from before.
+
 ### A look at everything
 
 `ethblood --examine on` reads the whole database: the checksums of all filters and indexes, the accounts and their slots in order, from which it makes all tries anew, the nodes, the codes, and the blocks. The nodes that come out and those in the database come in different orders. So it adds up a hash of each on both sides and compares the sums, and never looks for a node. All accounts whose keys begin with the same byte are a part of their own, and the cores share the 256 parts.
