@@ -60,3 +60,59 @@ test "an account that was only read hasn't changed" {
     let all = w.changed_by_transaction(codes)
     assert all.len() == 1 && all[0].before == .Some(bare) && all[0].after == .Some(Record { balance: ONE, ..bare })
 }
+
+test "accounts with the same code ask for it once, and the next run gets it back" {
+    let word: fn(u64) -> uint.U256 = uint.U256.from_u64
+    // CALLs 0x101, 0x102 and 0x103 one after the other, and stores how large the code of the last one is.
+    let caller: Vec<u8> = []
+    for to in [1u8, 2, 3] { caller.append_copy([0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 1, to, 0x5a, 0xf1, 0x50]) }
+    caller.append_copy([0x61, 1, 3, 0x3b, 0x5f, 0x55])
+    // Stores its own address.
+    let same: Vec<u8> = [0x30, 0x5f, 0x55]
+    let (caller_hash, same_hash) = (keccak(caller), keccak(same))
+    let price = word(1_000_000_000_000)
+    let tx = Transaction {
+        sender: word(0xc9), nonce: 0, gas: 400_000, to: .Some(word(0xc8)), value: ZERO, input: [], max_fee: price, max_tip: price, chain_id: .None,
+        access_list: [], blobs: .None, authorizations: .None,
+    }
+    let shelf: Vec<Code> = []
+    let m = Machine.new()
+    for turn in 0..3u64 {
+        let env = bench_env()
+        let wants: Vec<uint.U256> = []
+        // The second run ends before the last call, as one that is stopped does.
+        let left = provide { NoCurves } {
+            m.run_apart(mut env, tx, std.crypto.SipKey.from_bytes([7; 16])) { v, c, want =>
+                match want {
+                    .Account { address } => {
+                        if turn == 1 && address == word(0x103) { return }
+                        let code = if address == word(0xc8) { caller_hash } else if address > word(0x100) { same_hash } else { NO_CODE }
+                        let is_sender = address == word(0xc9)
+                        let balance = if is_sender { word(1_000_000_000_000_000_000) } else { ZERO }
+                        v.give_account(mut c, address, .Some(Record { nonce: if is_sender { 0 } else { 1 }, balance, root: NO_SLOTS, code }))
+                    }
+                    .Slot { address, key } => v.give_slot(address, key, ZERO)
+                    .Code { address, hash } => {
+                        wants.push(hash)
+                        for i in 0..shelf.len() {
+                            if shelf[i].hash == hash { v.give_code(mut c, address, shelf.swap_remove(i) ?? Code.empty()); return }
+                        }
+                        assert turn == 0
+                        v.give_code(mut c, address, Code.new(if hash == same_hash { same.clone() } else { caller.clone() }))
+                    }
+                }
+            }
+        }
+        assert wants == [caller_hash, same_hash] && shelf.is_empty()
+        shelf = m.give_back()
+        assert shelf.len() == 2 && shelf[0].hash == caller_hash && std.slice.eq(shelf[0].view(), caller)
+        assert shelf[1].hash == same_hash && std.slice.eq(shelf[1].view(), same) && m.give_back().is_empty()
+        if turn == 1 { assert left is .None; continue }
+        let .Some(it) = move left else { assert false; return }
+        assert it.receipt.is_ok
+        // Nobody got another code.
+        let writes = it.writes()
+        for (_, own) in writes.accounts { assert !own.has_code }
+        assert writes.slots.len() == 4
+    }
+}

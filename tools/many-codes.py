@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A block that calls as many accounts with long codes as fit into it, on Linux:
+"""A block that calls as many accounts with long codes as fit into it. Only Linux tells how much memory it takes:
 
     tools/many-codes.py FOLDER NAME=KIND:PROGRAM... [--accounts 22500] [--size 24576] [--same] [--blocks 5] [--cpus FIRST-LAST]
 
@@ -48,6 +48,8 @@ def write_genesis(path, accounts, size, is_same):
 
 def memory(pid):
     """What the process has now and had at most, in MB"""
+    if not os.path.exists("/proc/self/status"):
+        return [0, 0]
     with open("/proc/%d/status" % pid) as f:
         all = dict(line.split(":", 1) for line in f)
     return [int(all[name].split()[0]) / 1024 for name in ("VmRSS", "VmHWM")]
@@ -120,8 +122,9 @@ def main():
                     continue
                 time.sleep(3)
                 for number, block in enumerate(blocks, 1):
-                    with open("/proc/%d/clear_refs" % client.process.pid, "w") as f:
-                        f.write("5")
+                    if os.path.exists("/proc/self/clear_refs"):
+                        with open("/proc/%d/clear_refs" % client.process.pid, "w") as f:
+                            f.write("5")
                     before = memory(client.process.pid)[0]
                     took = give(client, *block)[1]
                     print("%-10s block %d: %7.1f ms, %6.0f MB before, %6.0f at most" % (name, number, took, before, memory(client.process.pid)[1]), flush=True)

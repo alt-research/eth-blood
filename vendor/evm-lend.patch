@@ -1,0 +1,208 @@
+A world borrows the codes that it runs, and gives them back in the end, so that nobody copies them. Accounts with the same code ask for it once.
+
+--- a/apart.blood
++++ b/apart.blood
+@@ -28,9 +28,8 @@ pub struct Left {
+     priv firsts: Vec<Option<Record>>
+     priv guesses: Vec<Option<AccountLeft>>
+     priv slots: Vec<KeptSlot>
+-    /// New codes, and those that came from the state (`give_back`)
++    /// New codes
+     priv codes: Vec<Code>
+-    priv lent: Vec<(Code, bool)>
+     pub receipt: Receipt
+     pub logs: Vec<Log>
+ }
+@@ -61,11 +60,11 @@ priv struct KeptSlot { key: uint.U256, first: uint.U25
+ priv struct KeptSlot { key: uint.U256, first: uint.U256, value: uint.U256, account: u64, is_guess: bool }
+ 
+ /// Takes out of a world what others need.
+-priv fn left_of(w: World, mut codes: Vec<Code>, move receipt: Receipt, move logs: Vec<Log>) -> Left {
++priv fn left_of(w: World, codes: Vec<Code>, move receipt: Receipt, move logs: Vec<Log>) -> Left {
+     let many = w.accounts.len()
+     let out = Left {
+         accounts: Vec.with_capacity(many), firsts: Vec.with_capacity(many), guesses: Vec.with_capacity(many), slots: Vec.with_capacity(w.slots.len()),
+-        codes: [], lent: [], receipt: move receipt, logs: move logs,
++        codes: [], receipt: move receipt, logs: move logs,
+     }
+     // Where each account is in `accounts`
+     let places: Vec<u64> = Vec.with_capacity(many)
+@@ -88,12 +87,6 @@ priv fn left_of(w: World, mut codes: Vec<Code>, move r
+         out.firsts.push(w.firsts[i])
+         out.guesses.push(start.guess)
+     }
+-    for i in 0..many {
+-        let at = w.starts[i].code
+-        if at == 0 || codes[at].len == 0 { continue }
+-        let hash = codes[at].hash
+-        out.lent.push((std.mem.replace(mut codes[at], Code.stub(hash)), w.is_modest(at)))
+-    }
+     for i in 0..w.slots.len() {
+         let it: view Slot = w.slots[i]
+         if it.is_here { out.slots.push(KeptSlot { key: it.key, first: it.first, value: it.value, account: places[it.account], is_guess: it.is_guess }) }
+@@ -120,6 +113,8 @@ priv fn World.anew(move w: World, key: std.crypto.SipK
+     w.slot_at.clear()
+     w.changes.truncate(0)
+     w.settled.truncate(0)
++    w.given.truncate(0)
++    w.given_at.clear()
+     std.mem.swap(mut out.accounts, mut w.accounts)
+     std.mem.swap(mut out.firsts, mut w.firsts)
+     std.mem.swap(mut out.starts, mut w.starts)
+@@ -128,6 +123,8 @@ priv fn World.anew(move w: World, key: std.crypto.SipK
+     std.mem.swap(mut out.slot_at, mut w.slot_at)
+     std.mem.swap(mut out.changes, mut w.changes)
+     std.mem.swap(mut out.settled, mut w.settled)
++    std.mem.swap(mut out.given, mut w.given)
++    std.mem.swap(mut out.given_at, mut w.given_at)
+     out
+ }
+ 
+@@ -176,12 +173,14 @@ priv fn Machine.run_in(
+     m.gas_apart = receipt.gas_used
+     w.remember(NOT_HERE)
+     let logs = w.take_logs()
+-    .Some(left_of(w, mut codes, move receipt, move logs))
++    .Some(left_of(w, codes, move receipt, move logs))
+ }
+ 
+-/// Takes out the codes that came from the state, so that another transaction can run them, and of each whether it is known
+-/// never to ask for the balance of whoever runs it.
+-pub fn Left.give_back(mut l: Left) -> Vec<(Code, bool)> { std.mem.take(mut l.lent) }
++/// Takes the codes that came from the state out of the last world, whether its transaction came to an end or not (`World.give_back`).
++pub fn Machine.give_back(mut m: Machine) -> Vec<Code> {
++    if m.spare.is_empty() { return [] }
++    m.spare[0].world.give_back(mut m.spare[0].codes)
++}
+ 
+ /// From now on `Curves.is_stopped` ends what runs in this world, with the error `Halted`. The world of a block never has this.
+ pub fn World.let_stop(mut w: World) { w.can_stop = true }
+--- a/apart_tests.blood
++++ b/apart_tests.blood
+@@ -60,3 +60,59 @@ test "an account that was only read hasn't changed" {
+     let all = w.changed_by_transaction(codes)
+     assert all.len() == 1 && all[0].before == .Some(bare) && all[0].after == .Some(Record { balance: ONE, ..bare })
+ }
++
++test "accounts with the same code ask for it once, and the next run gets it back" {
++    let word: fn(u64) -> uint.U256 = uint.U256.from_u64
++    // CALLs 0x101, 0x102 and 0x103 one after the other, and stores how large the code of the last one is.
++    let caller: Vec<u8> = []
++    for to in [1u8, 2, 3] { caller.append_copy([0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 1, to, 0x5a, 0xf1, 0x50]) }
++    caller.append_copy([0x61, 1, 3, 0x3b, 0x5f, 0x55])
++    // Stores its own address.
++    let same: Vec<u8> = [0x30, 0x5f, 0x55]
++    let (caller_hash, same_hash) = (keccak(caller), keccak(same))
++    let price = word(1_000_000_000_000)
++    let tx = Transaction {
++        sender: word(0xc9), nonce: 0, gas: 400_000, to: .Some(word(0xc8)), value: ZERO, input: [], max_fee: price, max_tip: price, chain_id: .None,
++        access_list: [], blobs: .None, authorizations: .None,
++    }
++    let shelf: Vec<Code> = []
++    let m = Machine.new()
++    for turn in 0..3u64 {
++        let env = bench_env()
++        let wants: Vec<uint.U256> = []
++        // The second run ends before the last call, as one that is stopped does.
++        let left = provide { NoCurves } {
++            m.run_apart(mut env, tx, std.crypto.SipKey.from_bytes([7; 16])) { v, c, want =>
++                match want {
++                    .Account { address } => {
++                        if turn == 1 && address == word(0x103) { return }
++                        let code = if address == word(0xc8) { caller_hash } else if address > word(0x100) { same_hash } else { NO_CODE }
++                        let is_sender = address == word(0xc9)
++                        let balance = if is_sender { word(1_000_000_000_000_000_000) } else { ZERO }
++                        v.give_account(mut c, address, .Some(Record { nonce: if is_sender { 0 } else { 1 }, balance, root: NO_SLOTS, code }))
++                    }
++                    .Slot { address, key } => v.give_slot(address, key, ZERO)
++                    .Code { address, hash } => {
++                        wants.push(hash)
++                        for i in 0..shelf.len() {
++                            if shelf[i].hash == hash { v.give_code(mut c, address, shelf.swap_remove(i) ?? Code.empty()); return }
++                        }
++                        assert turn == 0
++                        v.give_code(mut c, address, Code.new(if hash == same_hash { same.clone() } else { caller.clone() }))
++                    }
++                }
++            }
++        }
++        assert wants == [caller_hash, same_hash] && shelf.is_empty()
++        shelf = m.give_back()
++        assert shelf.len() == 2 && shelf[0].hash == caller_hash && std.slice.eq(shelf[0].view(), caller)
++        assert shelf[1].hash == same_hash && std.slice.eq(shelf[1].view(), same) && m.give_back().is_empty()
++        if turn == 1 { assert left is .None; continue }
++        let .Some(it) = move left else { assert false; return }
++        assert it.receipt.is_ok
++        // Nobody got another code.
++        let writes = it.writes()
++        for (_, own) in writes.accounts { assert !own.has_code }
++        assert writes.slots.len() == 4
++    }
++}
+--- a/world.blood
++++ b/world.blood
+@@ -183,6 +183,9 @@ pub struct World {
+     priv is_apart: bool
+     priv found: u64
+     priv modest: Vec<bool>
++    /// The places in the list of codes that somebody has filled with `give_code`, and the same by their hashes
++    priv given: Vec<u64>
++    priv given_at: std.SecureMap<Address, u64>
+     /// Whether `Curves.is_stopped` may end what runs here (`let_stop`), and whether it did, so that this world says nothing
+     priv can_stop: bool
+     priv is_cut: bool
+@@ -224,6 +227,8 @@ priv fn new_world(key: std.crypto.SipKey, is_whole: bo
+         is_apart: false,
+         found: NOT_HERE,
+         modest: [],
++        given: [],
++        given_at: std.SecureMap.with_key(key),
+         can_stop: false,
+         is_cut: false,
+     }
+@@ -283,8 +288,18 @@ pub fn World.lacks_code(mut w: World, codes: Vec<Code>
+ @inline
+ pub fn World.lacks_code(mut w: World, codes: Vec<Code>, at: u64) -> bool {
+     if w.found == at { w.found = NOT_HERE }
+-    if !w.is_stub(codes, at) { return false }
+-    w.wanted = .Some(Want.Code { address: w.accounts[at].address, hash: codes[w.accounts[at].code].hash })
++    w.is_stub(codes, at) && w.has_no_code_like(codes, at)
++}
++
++/// Gives an account without its code the one that another account with the same has brought. If there is none, that code is wanted.
++priv fn World.has_no_code_like(mut w: World, codes: Vec<Code>, at: u64) -> bool {
++    let hash = codes[w.accounts[at].code].hash
++    if w.given_at.get_cloned(Address { word: hash }) is .Some(same) {
++        if w.is_apart && w.starts[at].code == w.accounts[at].code { w.starts[at].code = same }
++        w.accounts[at].code = same
++        return false
++    }
++    w.wanted = .Some(Want.Code { address: w.accounts[at].address, hash })
+     true
+ }
+ 
+@@ -395,7 +410,23 @@ pub fn World.give_code(mut w: World, mut codes: Vec<Co
+ pub fn World.give_code(mut w: World, mut codes: Vec<Code>, address: uint.U256, move code: Code) {
+     let at = w.place(address)
+     if !w.accounts[at].is_here || !w.is_stub(codes, at) || codes[w.accounts[at].code].hash != code.hash { return }
+-    codes[w.accounts[at].code] = move code
++    let own = w.accounts[at].code
++    w.given.push(own)
++    w.given_at.insert(Address { word: code.hash }, own)
++    codes[own] = move code
++}
++
++/// Takes out the codes that `give_code` has brought, so that another world can have them. Only their hashes stay. So a code needn't be copied
++/// for each world that it runs in.
++pub fn World.give_back(mut w: World, mut codes: Vec<Code>) -> Vec<Code> {
++    let out: Vec<Code> = Vec.with_capacity(w.given.len())
++    for at in w.given {
++        let hash = codes[at].hash
++        out.push(std.mem.replace(mut codes[at], Code.stub(hash)))
++    }
++    w.given.truncate(0)
++    w.given_at.clear()
++    out
+ }
+ 
+ @inline

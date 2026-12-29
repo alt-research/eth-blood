@@ -64,7 +64,7 @@ fn codes_in(s: Store) -> Vec<uint.U256> needs { std.sys.Fs } fails { kv.Error } 
 }
 
 /// Empties the memory of ready codes, as if the store had been opened again.
-fn Store.codes_forgotten(s: Store) { std.sync.Shared.with_mutex(s.codes) { mut c => c = ReadyCodes { } } }
+fn Store.codes_forgotten(s: Store) { std.sync.Shared.with_mutex(s.codes) { mut c => c = ReadyCodes.new(.None) } }
 
 /// A disk that gives nothing anymore once `is_dead` says so
 priv layer Dying(is_dead: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
@@ -189,12 +189,35 @@ test "a code gets into the database only under its own hash" {
     }
 }
 
-/// How many ready codes there are, whether `size` is what they take, and whether that is more than allowed with one code more
+/// How many codes there are, and how much they take
+priv fn counted(box: CodeBox) -> (u64, u64) {
+    let (count, sum) = (0u64, 0u64)
+    for same in box.all.values_view() { for code in same { sum += room_for(code); count += 1 } }
+    (count, sum)
+}
+
+/// How many ready codes there are, whether both sizes are what they take, and whether that is less than allowed with one code more each
 fn Store.codes_kept(s: Store, longest: u64) -> (u64, bool, bool) {
     std.sync.Shared.with_mutex(s.codes) { mut c =>
-        let sum: u64 = 0
-        for hash in c.all.keys() { if c.all.get_cloned(hash) is .Some((code, _)) { sum += room_for(code) } }
-        (c.all.len(), sum == c.size, c.size <= c.most + longest + longest / 8 + 128 + BESIDES)
+        let ((new, new_size), (old, old_size)) = (counted(c.new), counted(c.old))
+        let more = longest + longest / 8 + 128 + BESIDES
+        (new + old, new_size == c.new.size && old_size == c.old.size, c.new.size <= c.most / 2 && c.old.size <= c.most / 2 + more)
+    }
+}
+
+/// Has the store itself or a task look for a code, and gives it back.
+fn Store.borrow(mut s: Store, hash: uint.U256, by_task: bool) -> Vec<u8> needs { std.sys.Fs } fails { kv.Error, Broken } {
+    if !by_task {
+        let code = s.ready_code(hash)?
+        let bytes = std.slice.to_vec(code.view())
+        put_codes(s.codes, [move code])
+        return bytes
+    }
+    provide { Now(s.states(), s.ready_codes(), s.extent()) } {
+        let .Code { code, .. } = state.Source.look(.Code { address: word(1), hash }) else { return [] }
+        let bytes = std.slice.to_vec(code.view())
+        state.Source.give_back([move code])
+        bytes
     }
 }
 
@@ -226,9 +249,7 @@ test "codes leave the memory and come back, over many blocks with new contracts"
                 // Some new ones and some old ones, by the store and by those that run ahead
                 for k in 0..12u64 {
                     let (hash, bytes) = all[if k < 6 { all.len() - 1 - k } else { (number * 7919 + k * 104_729) % all.len() }]
-                    if k % 2 == 0 { assert std.slice.eq(s.ready_code(hash)?.view(), bytes); continue }
-                    let said = provide { Now(s.states(), s.ready_codes(), s.extent()) } { state.Source.look(.Code { address: word(1), hash }) }
-                    assert said is .Code { code, .. } && std.slice.eq(code.view(), bytes)
+                    assert s.borrow(hash, k % 2 == 1)? == bytes
                 }
                 let (kept, is_sum, is_small) = s.codes_kept(5008)
                 assert is_sum && is_small

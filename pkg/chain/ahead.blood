@@ -400,24 +400,31 @@ fn Signals.end(s: Signals, ends: std.sync.Shared<Ends>, helpers: u64) {
     s.bell.release(helpers)
 }
 
-/// Codes that a task has ready for the next transaction that it runs. Most of a code's price is to copy it.
-priv struct Shelf { codes: std.SecureMap<Hash, (evm.Code, bool)>, size: u64 }
+/// Codes that a task has ready for the next transaction that it runs, until it has nothing more to run.
+priv struct Shelf { codes: std.SecureMap<Hash, evm.Code>, size: u64 }
 
 /// How many bytes of codes a task keeps
 const SHELF: u64 = 0x400_0000
 
-priv fn Shelf.put(mut s: Shelf, move all: Vec<(evm.Code, bool)>) {
-    for (code, is_modest) in move all {
+/// Takes all codes from the shelf.
+priv fn Shelf.empty(mut s: Shelf) -> Vec<evm.Code> {
+    let out: Vec<evm.Code> = []
+    for name in s.codes.keys() { if s.codes.remove(name) is .Some(it) { out.push(move it) } }
+    out
+}
+
+priv fn Shelf.put(mut s: Shelf, move all: Vec<evm.Code>) {
+    for code in move all {
         if s.size + code.len > SHELF { continue }
         s.size += code.len
-        s.codes.insert(Hash { word: code.hash }, (move code, is_modest))
+        s.codes.insert(Hash { word: code.hash }, move code)
     }
 }
 
 priv fn Shelf.take(mut s: Shelf, hash: uint.U256) -> Option<state.Found> {
-    let .Some((code, is_modest)) = s.codes.remove(Hash { word: hash }) else { return .None }
+    let .Some(code) = s.codes.remove(Hash { word: hash }) else { return .None }
     s.size -= code.len
-    .Some(state.Found.Code { code: move code, is_modest })
+    .Some(state.Found.Code { is_modest: code.is_modest, code: move code })
 }
 
 /// How often a transaction may run ahead
@@ -462,10 +469,19 @@ fn run_early(
     helpers: u64, begins_large: bool, begins_simple: bool, env: Option<evm.Env>, transactions: Vec<evm.Transaction>, secret: [u8; 16], shake: u64,
     drafts: std.sync.Mutex<Drafts>,
 ) needs { evm.Curves, state.Source } {
-    let .Some(own) = env.clone() else { return }
-    let m = evm.Machine.new()
     let key = std.crypto.SipKey.from_bytes(secret)
     let shelf = Shelf { codes: std.SecureMap.with_key(key), size: 0 }
+    run_with(turns, parts, s, ends, helpers, begins_large, begins_simple, env, transactions, key, shake, drafts, mut shelf)
+    state.Source.give_back(shelf.empty())
+}
+
+priv fn run_with(
+    turns: Vec<std.sync.Mutex<Place>>, parts: Vec<std.sync.Mutex<Part>>, s: Signals, ends: std.sync.Shared<Ends>,
+    helpers: u64, begins_large: bool, begins_simple: bool, env: Option<evm.Env>, transactions: Vec<evm.Transaction>, key: std.crypto.SipKey, shake: u64,
+    drafts: std.sync.Mutex<Drafts>, mut shelf: Shelf,
+) needs { evm.Curves, state.Source } {
+    let .Some(own) = env.clone() else { return }
+    let m = evm.Machine.new()
     let many = transactions.len()
     loop {
         if is_over(ends) { return }
@@ -670,9 +686,8 @@ fn run_ahead(
         if evm.Curves.is_stopped() || !goes_on(mut asked) { return }
         put_guess(mut w, mut codes, mut shelf, want, parts, at, shake, mut asked, look)
     }
-    let .Some(left) = move done else { return .None }
-    shelf.put(left.give_back())
-    .Some(move left)
+    shelf.put(m.give_back())
+    move done
 }
 
 /// What a transaction has left, in a list of one, and how long it ran, or an empty list. From now on nobody runs it ahead. If somebody does

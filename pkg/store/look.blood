@@ -1,9 +1,23 @@
 /// Reads the state that is here for several tasks at once, while nobody writes. Each read takes the lock of the database for a moment.
 namespace store
 
-/// Codes that were in use lately, ready to run, and of each whether it is modest (`evm.Code.is_modest`). All of them come from the
-/// database, where nothing ever takes one out, so they may leave here at any time.
-pub struct ReadyCodes { priv all: Map<uint.U256, (evm.Code, bool)> = Map.new(), priv size: u64 = 0, priv most: u64 = MOST_CODES }
+/// Codes that were in use lately, ready to run. All of them come from the database, where nothing ever takes one out, so they may leave here at
+/// any time.
+///
+/// Nobody copies a code. Whoever needs one takes it out, and gives it back in the end (`put_codes`). If several tasks need the same one at
+/// the same time, the database gives each its own, and from then on there are as many. A block can call 22,500 contracts with 24 KB of code
+/// each: to copy all of them took more time than all else about it, and 630 MB of memory.
+pub struct ReadyCodes { priv new: CodeBox, priv old: CodeBox, priv most: u64 = MOST_CODES, priv key: std.crypto.SipKey }
+
+/// When the new ones take half of the room, they become the old ones, and those that nobody has taken out of the old ones since then go.
+struct CodeBox { all: std.SecureMap<CodeName, Vec<evm.Code>>, size: u64 = 0 }
+
+@derive(Copy, Eq)
+priv struct CodeName { hash: uint.U256 }
+
+impl std.SipHash for CodeName {
+    fn sip_hash(x: CodeName, key: std.crypto.SipKey) -> u64 { key.hash13(x.hash.to_be_bytes()) }
+}
 
 /// How many bytes of codes stay in memory, with all that belongs to them
 const MOST_CODES: u64 = 0x1000_0000
@@ -14,26 +28,50 @@ const BESIDES: u64 = 512
 
 priv fn room_for(code: evm.Code) -> u64 { code.bytes.len() + code.len / 8 + BESIDES }
 
-fn code_in(codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, hash: uint.U256) -> Option<(evm.Code, bool)> {
-    std.sync.Shared.with_mutex(codes) { mut c => c.all.get_cloned(hash) }
+/// Anybody can make contracts whose hashes begin alike. Without a secret, a map of them would be slow.
+fn ReadyCodes.new(secret: Option<u64>) -> ReadyCodes {
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..8u64 { bytes[i] = ((secret ?? 0) >> 8 * i & 255).to_u8() }
+    let key = std.crypto.SipKey.from_bytes(bytes)
+    ReadyCodes { new: CodeBox { all: std.SecureMap.with_key(key) }, old: CodeBox { all: std.SecureMap.with_key(key) }, key }
 }
 
-/// Makes a code ready and keeps it. The bytes come from the database and aren't hashed again: that took 74 µs for 24 KB, more than all
-/// else about a call. kv has a checksum for all that it reads, and whoever puts a code there makes sure that it has this hash. Those
-/// that come from other nodes are compared in `net` (`sort_parts`), and once more when the sync ends. `Store.examine` compares each.
-fn keep_code(codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, hash: uint.U256, move bytes: Vec<u8>) -> Option<(evm.Code, bool)> {
-    let code = evm.Code.of(move bytes, hash)
-    let is_modest = code.is_modest
-    let copy = code.clone()
-    std.sync.Shared.with_mutex(codes) { mut c =>
-        if c.size > c.most { c = ReadyCodes { most: c.most } }
-        // Another task may have brought the same one.
-        if c.all.contains(hash) { return }
-        c.size += room_for(copy)
-        c.all.insert(hash, (move copy, is_modest))
-    }
-    .Some((move code, is_modest))
+priv fn CodeBox.take(mut k: CodeBox, hash: uint.U256) -> Option<evm.Code> {
+    let .Some(all) = k.all.remove(CodeName { hash }) else { return .None }
+    let one = all.pop() ?? return .None
+    if !all.is_empty() { k.all.insert(CodeName { hash }, move all) }
+    k.size -= room_for(one)
+    .Some(move one)
 }
+
+/// Takes out a code, if there is one that nobody else has.
+fn take_code(codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, hash: uint.U256) -> Option<evm.Code> {
+    std.sync.Shared.with_mutex(codes) { mut c => if c.new.take(hash) is .Some(it) { return .Some(move it) }; c.old.take(hash) }
+}
+
+/// Gives back codes that `take_code` or `make_ready` have given, and nothing else, since only those are surely in the database.
+fn put_codes(codes: std.sync.Shared<std.sync.Mutex<ReadyCodes>>, move all: Vec<evm.Code>) {
+    // It takes a while to let go of many codes. Nobody has to wait for that.
+    let gone: Vec<CodeBox> = []
+    std.sync.Shared.with_mutex(codes) { mut c => for it in move all { if c.put(move it) is .Some(old) { gone.push(move old) } } }
+}
+
+/// Keeps a code, and gives what has to go for it.
+priv fn ReadyCodes.put(mut c: ReadyCodes, move it: evm.Code) -> Option<CodeBox> {
+    let name = CodeName { hash: it.hash }
+    c.new.size += room_for(it)
+    let same = c.new.all.remove(name) ?? []
+    same.push(move it)
+    c.new.all.insert(name, move same)
+    if c.new.size <= c.most / 2 { return .None }
+    let empty = CodeBox { all: std.SecureMap.with_key(c.key) }
+    .Some(std.mem.replace(mut c.old, std.mem.replace(mut c.new, move empty)))
+}
+
+/// Makes a code ready. The bytes come from the database and aren't hashed again: that took 74 µs for 24 KB, more than all else about a
+/// call. kv has a checksum for all that it reads, and whoever puts a code there makes sure that it has this hash. Those that come from
+/// other nodes are compared in `net` (`sort_parts`), and once more when the sync ends. `Store.examine` compares each.
+fn make_ready(hash: uint.U256, move bytes: Vec<u8>) -> evm.Code { evm.Code.of(move bytes, hash) }
 
 /// The codes for the layer `Now`, which lets go of them itself
 pub fn Store.ready_codes(s: Store) -> std.sync.Shared<std.sync.Mutex<ReadyCodes>> { std.sync.Shared.share(s.codes) }
@@ -70,6 +108,8 @@ pub layer Now(
     fn look(want: evm.Want) -> state.Found {
         try { find(states, codes, extent, want)? } catch { Broken { .. } | evm.NotRlp { } | mpt.BadNode { } => state.Found.Unknown }
     }
+
+    fn give_back(move all: Vec<evm.Code>) { put_codes(codes, move all) }
 
     fn node(owner: Option<uint.U256>, what: mpt.Missing) -> Option<Vec<u8>> {
         if extent is .Nothing { return .None }
@@ -115,11 +155,11 @@ priv fn find(
             .Slot(uint.U256.ZERO)
         }
         .Code { hash, .. } => {
-            if code_in(codes, hash) is .Some((code, is_modest)) { return .Code { code, is_modest } }
+            if take_code(codes, hash) is .Some(code) { return .Code { is_modest: code.is_modest, code: move code } }
             if hash == state.NO_CODE { return .Unknown }
             let bytes = read_any(states, code_key(hash))? ?? return .Unknown
-            let (code, is_modest) = keep_code(codes, hash, move bytes) ?? return .Unknown
-            .Code { code: move code, is_modest }
+            let code = make_ready(hash, move bytes)
+            .Code { is_modest: code.is_modest, code: move code }
         }
     }
 }
