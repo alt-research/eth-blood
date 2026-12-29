@@ -1,43 +1,15 @@
-/// Asks the system to read the ends of all tables of a database at once. A table has its index and its filter there, and all of them are read
-/// when the database opens, one after the other. A disk gives many times as much if it gets many requests together.
+/// Tells the system which part of a file will be read soon, so that the disk can read many of them at once.
 namespace read_ahead
 
 pub shareable extern service Asks {
     priv fn ask(@ptr path: [u8], first: u64, len: u64) = "read_ahead_ask";
 }
 
-/// How much of a table is its end, at most: index, filter and footer together have about 0.6 % of 64 MB.
-priv const PART: u64 = 128
-priv const PAGE: u64 = 4096
-
-/// Where the end of a table with so many bytes begins
-fn end_of(size: u64) -> u64 { size.saturating_sub(std.num.max(size / PART, 4 * PAGE)) / PAGE * PAGE }
-
-/// Says how many tables there are. A folder that can't be read has none: whoever opens it will see that.
-pub fn tables_in(folder: str) -> u64 needs { Asks, std.sys.Fs } {
-    let count: u64 = 0
-    for it in std.sys.Fs.list(folder) ?? [] {
-        if !it.name.ends_with(".sst") { continue }
-        let path = "$folder/${it.name}"
-        let size = (std.sys.Fs.stat(path) ?? continue).len
-        let bytes = std.bytes.of_str(path)
-        bytes.push(0)
-        Asks.ask(bytes, end_of(size), size - end_of(size))
-        count += 1
-    }
-    count
+/// Asks for a part of a file. It doesn't wait for the disk, unless too many requests are waiting already. If nothing comes of it, nobody hears.
+pub fn ask_for(path: str, first: u64, len: u64) needs { Asks } {
+    let bytes = std.bytes.of_str(path)
+    bytes.push(0)
+    Asks.ask(bytes, first, len)
 }
 
-test "the end of a table begins with a page, and small tables are read as a whole" {
-    assert end_of(0) == 0 && end_of(4 * PAGE) == 0 && end_of(4 * PAGE + 1) == 0 && end_of(5 * PAGE) == PAGE
-    assert end_of(64 << 20) == (64 << 20) - (512 << 10)
-    for size in [1u64, 100_000, 1_000_000, 67_108_865] { assert end_of(size) % PAGE == 0 && size - end_of(size) >= std.num.min(size, size / PART) }
-}
-
-test "only tables count, and a folder that isn't there has none" {
-    provide { Asks, std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/no-such-folder/db")?
-        for name in ["1.sst", "2.sst", "wal-1.log", "CURRENT"] { std.sys.Fs.write("/no-such-folder/db/$name", Vec.filled(100_000, 1))? }
-        assert tables_in("/no-such-folder/db") == 2 && tables_in("/no-such-folder/other") == 0
-    }
-}
+test "a file that isn't there does no harm" { provide { Asks } { ask_for("/no-such-folder/file", 0, 4096) } }

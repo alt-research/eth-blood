@@ -1,0 +1,51 @@
+namespace store
+
+/// Notes where files are read.
+priv layer Watched(at_places: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.Option.None }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(at_places) { mut it => it.push(at) }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "the ends that are asked for are those that the opening reads" {
+    let places: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move places)
+    provide { std.sys.MemFs } {
+        {
+            let s = Store.open_with("/db", small_tables(20_000), 4)?
+            defer s.close_quiet()
+            let model = new_model()
+            for i in 0..12 { step(mut s, mut model, i, 91 + i)? }
+            s.db.flush()?
+        }
+        let asked: Vec<(str, u64, u64)> = []
+        let count = ask_for_ends("/db") { path, first, len => asked.push((path.clone(), first, len)) }
+        assert count >= 3 && count == count_files("/db") && asked.len() == 2 * count
+        provide { Watched(places) } { Store.open_with("/db", small_tables(20_000), 4)?.close_quiet() }
+        let read = std.sync.Shared.with_mutex(places) { mut it => it.clone() }
+        for i in 0..count {
+            let (path, first, len) = asked[count + i].clone()
+            let size = std.sys.Fs.stat(path)?.len
+            assert first > 0 && first + len == size && len < size
+            assert read.any({ at => at == first })
+            // The footer came before, and with it the page that it is in.
+            assert asked[i].0 == path && asked[i].1 + asked[i].2 == size && asked[i].2 >= std.num.min(size, kv.TABLE_FOOTER_BYTES)
+        }
+    }
+}
+
+test "what isn't a table is asked for at most once, and a folder that isn't there not at all" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        for name in ["1.sst", "wal-1.log", "CURRENT"] { std.sys.Fs.write("/db/$name", Vec.filled(100_000, 1))? }
+        std.sys.Fs.write("/db/2.sst", [])?
+        let asked: Vec<(str, u64, u64)> = []
+        assert ask_for_ends("/db") { path, first, len => asked.push((path.clone(), first, len)) } == 2
+        assert asked.len() == 2
+        for (path, first, len) in asked { assert if path == "/db/1.sst" { first + len == 100_000 } else { path == "/db/2.sst" && first + len == 0 } }
+        assert ask_for_ends("/other") { _p, _f, _l => asked.push(("", 0, 0)) } == 0 && asked.len() == 2
+    }
+}
