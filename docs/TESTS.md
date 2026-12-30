@@ -90,6 +90,8 @@ Such a block can end in four ways:
 
 All 147 blocks at hand, from 26,687,119 on, are `passed`. The client reads just what the witness has, and if the witness lacks something it says so.
 
+With a witness, `ethtest` runs without helpers by default. To check the same blocks with three helpers, run `ethtest --threads 1 --helpers 3 --only .json FOLDER`. The notes show how many transactions the client took from a helper, ran again or ran directly. Add `--shake 7319` to introduce delays, interruptions and wrong guesses. The gas used and the state root must agree with the header in all three runs.
+
 ### Beside other clients
 
 ```
@@ -947,7 +949,7 @@ The simulators don't know the names of this client's errors. So they only look w
 
 ## Can it fail?
 
-`tools/can-fail.py ETHTEST FIXTURES` copies tests, changes one thing in each, such as a root, the gas or the name of an exception, and looks whether the runner says what is wrong. Options after these go to `ethtest`. All 36 changes are noticed, with `evm` and with `client`. `tools/can-fail.py ETHTEST --mainnet FILE` does the same with 8 changes to a mainnet block and its witness.
+`tools/can-fail.py ETHTEST FIXTURES` copies tests, changes one thing in each, such as a root, the gas or the name of an exception, and looks whether the runner says what is wrong. Options after these go to `ethtest`. All 36 changes are noticed, with `evm` and with `client`. `tools/can-fail.py ETHTEST --mainnet FILE` checks an unchanged mainnet block and eight altered copies of the block or its witness. It reads the verdict and reason from the results file. Options after `FILE` go to `ethtest`, so `--helpers 3 --shake 7319` runs these checks with interruptions and wrong guesses.
 
 The other way round, the client was broken in one place at a time. These are the state tests and tests of blocks that failed then with `client`, out of 32,151, when 2,964 were still skipped:
 
