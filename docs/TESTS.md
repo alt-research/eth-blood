@@ -90,6 +90,8 @@ Such a block can end in four ways:
 
 All 147 blocks at hand, from 26,687,119 on, are `passed`. The client reads just what the witness has, and if the witness lacks something it says so.
 
+With a witness, `ethtest` runs without helpers by default. To check the same blocks with three helpers, run `ethtest --threads 1 --helpers 3 --only .json FOLDER`. The notes show how many transactions the client took from a helper, ran again or ran directly. Add `--shake 7319` to introduce delays, interruptions and wrong guesses. The gas used and the state root must agree with the header in all three runs.
+
 ### Beside other clients
 
 ```
