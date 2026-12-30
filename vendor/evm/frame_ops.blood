@@ -1,0 +1,108 @@
+/// EIP-8141 frame introspection. Missing parameters and reads of proof
+/// bytes halt exceptionally. A proof may be queried only by its claim.
+namespace evm
+
+/// In the pure context even environmental opcodes are unavailable. A static
+/// call may only reach a precompile that reads no state (EIP-8151).
+fn pure_instruction(op: u8, s: Stack, sp: u64) -> bool {
+    if op == 0xfa {
+        if sp < 2 { return false }
+        let to = to_address(s.w[(sp - 2) & TOP])
+        return is_builtin(to) && to != ONE
+    }
+    op <= 0x0b || op >= 0x10 && op <= 0x1e || op == 0x20 ||
+        op >= 0x34 && op <= 0x39 || op == 0x3d || op == 0x3e ||
+        op >= 0x50 && op <= 0x53 || op >= 0x56 && op <= 0x5b ||
+        op >= 0x5e && op <= 0x9f || op >= 0xe6 && op <= 0xe8 || op == 0xf3 || op == 0xfd
+}
+
+fn tx_parameter(c: FrameContext, env: Env, f: Frame, name: u64) -> Option<uint.U256> {
+    .Some(match name {
+        0 => uint.U256.from_u64(6)
+        1 => uint.U256.from_u64(c.nonce)
+        2 => c.sender
+        3 => c.max_tip
+        4 => c.max_fee
+        7 => uint.U256.from_u64(env.blobs.len())
+        9 => uint.U256.from_u64(c.list.parts.len())
+        10 => uint.U256.from_u64(c.done.len())
+        11 => uint.U256.from_u64(f.state.left)
+        _ => return .None
+    })
+}
+
+fn part_parameter(c: FrameContext, w: World, index: u64, name: u64) -> Option<uint.U256> {
+    if index >= c.list.parts.len() { return .None }
+    let f: view TxFrame = c.list.parts[index]
+    if (name == 5 || name == 10 || name == 11) && index >= c.done.len() { return .None }
+    let n: u64 = match name {
+        0 => return .Some(f.target)
+        1 => f.gas
+        2 => f.mode
+        3 => f.flags
+        4 => f.data.len()
+        5 => c.done[index].status
+        6 => f.flags & 3
+        7 => f.flags >> 2
+        8 => return .Some(f.value)
+        9 => f.state
+        10 => c.done[index].gas
+        11 => c.done[index].state - w.returned_to(index)
+        _ => return .None
+    }
+    .Some(uint.U256.from_u64(n))
+}
+
+fn has_claim(list: FrameList, verifier: uint.U256, claim: [u8]) -> bool {
+    if claim.len() < 66 || claim[0] < 32 || claim[0] > 64 || claim[1] < 32 || claim[1] > 64 { return false }
+    if claim.len() != 2 + claim[0].to_u64() + claim[1].to_u64() { return false }
+    let query = TxFrame { mode: 3, flags: 0, target: verifier, gas: 0, state: 0, value: ZERO, data: std.slice.to_vec(claim) }
+    let resolved = resolved_claim(query, list.digest)
+    for f in list.parts {
+        if f.mode != 3 { break }
+        if f.target == verifier && std.slice.eq(resolved, resolved_claim(f, list.digest)) { return true }
+    }
+    false
+}
+
+@inline(never)
+fn inspect_frame(op: u8, env: Env, w: World, mut s: Stack, mut f: Frame, mut gas: u64, sp: u64) -> u64 {
+    let .Some(c) = env.context else { return NO_PLACE }
+    if sp < 1 || !pay(mut gas, if op == 0xb0 || op == 0xb3 { 2 } else { 3 }) { return NO_PLACE }
+    let top = s.w[(sp - 1) & TOP]
+    let a = top.to_u64_saturating()
+    if op == 0xb0 {
+        let .Some(x) = tx_parameter(c, env, f, a) else { return NO_PLACE }
+        s.w[(sp - 1) & TOP] = x
+        return sp
+    }
+    if sp < 2 { return NO_PLACE }
+    let b = s.w[(sp - 2) & TOP].to_u64_saturating()
+    if op == 0xb3 {
+        let .Some(x) = part_parameter(c, w, a, b) else { return NO_PLACE }
+        s.w[(sp - 2) & TOP] = x
+        return sp - 1
+    }
+    if op == 0xb1 {
+        if b >= c.list.parts.len() || c.list.parts[b].mode == 3 { return NO_PLACE }
+        s.w[(sp - 2) & TOP] = load_padded(c.list.parts[b].data, a)
+        return sp - 1
+    }
+    if sp < 3 { return NO_PLACE }
+    let n = s.w[(sp - 3) & TOP].to_u64_saturating()
+    if op == 0xb4 {
+        let found = false
+        if n >= 66 && n <= 130 {
+            if !reach(mut f.memory, mut gas, b, n) || !pay(mut gas, 3 * words(n)) { return NO_PLACE }
+            found = has_claim(c.list, top, f.memory[b..b + n])
+        }
+        s.w[(sp - 3) & TOP] = flag(found)
+        return sp - 2
+    }
+    if sp < 4 { return NO_PLACE }
+    let index = s.w[(sp - 4) & TOP].to_u64_saturating()
+    if index >= c.list.parts.len() || c.list.parts[index].mode == 3 { return NO_PLACE }
+    if !reach(mut f.memory, mut gas, a, n) || !pay(mut gas, 3 * words(n)) { return NO_PLACE }
+    copy_padded(mut f.memory, a, c.list.parts[index].data, b, n)
+    sp - 4
+}

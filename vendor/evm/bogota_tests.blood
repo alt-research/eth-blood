@@ -1,0 +1,109 @@
+/// A public transaction from the first block with frames on Hegota devnet 1,
+/// slot 646, chain 702633016. Its claim commits to the transaction's SHAKE digest.
+namespace evm
+
+priv fn first_framed() -> Vec<u8> {
+    unhex("06f901028429e15438c0809495fc43d76bfa3fb984856c0bb27f5f7ec02b73cef8d6f8a203809400000000000000000000000000000000000081a1c4820c1c8080b883202000000000000000000000000095fc43d76bfa3fb984856c0bb27f5f7ec02b73ce0000000000000000000000000000000000000000000000000000000000000000017b9a0b7fb1f5b5f8bfd3fffb19f4ca8890a7b973922bc5d4e5f217dffd1d167e40a9f7d717814068340e56b272b4a423373fe2fb1a69e3a09915695d54a37313ca010380c48261a8808080e602809452ac94041cddcf5532f6faefe904781bfd25ce03c78275308302cd3085e8d4a5100080cc86eeeafb335450843b9aca00c0")
+}
+
+test "a proof signs the frame list and its own length, never its proof bytes" {
+    let bytes = first_framed()
+    let tx = read_transaction(bytes)?
+    let .Some(list) = tx.frames else { assert false; return }
+    assert list.parts.len() == 3 && tx.nonce == 0 && list.state == NEW_ACCOUNT_STATE
+    assert valid_proof(list.parts[0], list.digest)
+    let id = transaction_id(bytes)?
+    let trie_value_hash = keccak(bytes)
+    bytes[180] ^= 1
+    assert transaction_id(bytes)? == id && keccak(bytes) != trie_value_hash
+    let changed = read_transaction(bytes)?
+    let .Some(other) = changed.frames else { assert false; return }
+    assert std.slice.eq(list.digest, other.digest) && !valid_proof(other.parts[0], other.digest)
+    bytes[180] ^= 1
+    bytes[8] ^= 1
+    assert transaction_id(bytes)? != id
+    let moved = read_transaction(bytes)?
+    let .Some(new) = moved.frames else { assert false; return }
+    assert !std.slice.eq(list.digest, new.digest) && !valid_proof(new.parts[0], new.digest)
+}
+
+test "type 6 requires the fork and a successful proof before taking the nonce or fees" {
+    let bytes = first_framed()
+    let env = Env { chain_id: 702633016, fork: .Bogota, ..bench_env() }
+    let codes: Vec<Code> = [Code.empty()]
+    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
+    let tx = read_transaction(bytes)?
+    let sender = w.find(tx.sender)
+    let balance = small(1000000000000000000)
+    w.set_balance(sender, balance)
+    w.settle()
+    w.next_transaction()
+    let m = Machine.new()
+    provide { NoCurves } {
+        env.fork = .Amsterdam
+        assert m.transact(mut codes, mut env, Used { }, mut w, tx, nobody)? is .Err(.InvalidFrames)
+        env.fork = .Bogota
+        bytes[180] ^= 1
+        let bad = read_transaction(bytes)?
+        assert m.transact(mut codes, mut env, Used { }, mut w, bad, nobody)? is .Err(.InvalidFrames)
+        assert w.accounts[sender].balance == balance && w.accounts[sender].nonce == 0
+        let good = m.transact(mut codes, mut env, Used { }, mut w, tx, nobody)?
+        let .Ok(r) = good else { assert false; return }
+        assert r.is_ok && r.state_gas == NEW_ACCOUNT_STATE && w.accounts[sender].nonce == 1
+        let receipt = encode_frame_receipt(r.gas_used, r.frame_result)
+        assert receipt[0] == 6
+        let fields = read_list(receipt[1..])?
+        assert fields.len() == 3 && read_address(receipt[1..], fields[1])? == tx.sender
+        assert read_items(receipt[1..], fields[2])?.len() == 3
+        w.next_transaction()
+        assert m.transact(mut codes, mut env, Used { }, mut w, tx, nobody)? is .Err(.NonceTooLow)
+    }
+}
+
+test "invalid frame envelopes and truncated signatures are refused" {
+    let bytes = first_framed()
+    for i in 0..bytes.len() {
+        assert try { let _ = read_frames(bytes[0..i])?; false } catch { NotRlp { } => true }
+    }
+    bytes[67] = 31
+    assert try { let _ = read_frames(bytes)?; false } catch { NotRlp { } => true }
+    assert !verifies_sphincs([0; 40], [0; 40], [0; 64])
+    assert !verifies_sphincs([0; 40], [0; 40], Vec.zeroed_u8(6772))
+}
+
+test "a later frame clearing a slot refunds the first writer and undo restores ownership" {
+    let w = World.whole(std.crypto.SipKey.from_bytes([9; 16]))
+    let at = w.find(small(1234))
+    w.scope = 1
+    w.set_passing(at | SLOT_OWNER, ONE, ONE)
+    let mark = w.mark()
+    let state = StateGas { separate: true, ..StateGas.of(0) }
+    let gas: u64 = 42
+    w.scope = 2
+    w.refill(at, ONE, mut state, mut gas)
+    assert w.returned_to(0) == NEW_SLOT_STATE && w.returned_to(1) == 0
+    assert state.left == 0 && gas == 42
+    w.undo(mark)
+    assert w.returned_to(0) == 0 && w.passing(at | SLOT_OWNER, ONE) == ONE
+    w.scope = 3
+    w.refill(at, ONE, mut state, mut gas)
+    assert w.returned_to(0) == NEW_SLOT_STATE && w.returned_to(2) == 0
+}
+
+test "SENDALL leaves a freshly created contract in place" {
+    let codes: Vec<Code> = [Code.empty(), Code.new(unhex("6002ff"))]
+    let w = World.whole(std.crypto.SipKey.from_bytes([8; 16]))
+    let addr = small(1234)
+    let at = w.find(addr)
+    w.start_creation(at)
+    w.set_balance(at, small(55))
+    w.set_code(at, 1)
+    let m = Machine.new()
+    let env = Env { fork: .Bogota, ..bench_env() }
+    let message = Message { caller: ONE, to: .Some(addr), value: ZERO, input: [], gas: 500000 }
+    let r = provide { NoCurves } { m.execute(mut codes, env, mut w, move message, nobody)? }
+    assert r.is_ok
+    w.settle()
+    let heir = w.find(small(2))
+    assert w.accounts[at].code == 1 && w.accounts[at].balance.is_zero() && w.accounts[heir].balance == small(55)
+}

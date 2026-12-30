@@ -73,6 +73,7 @@ pub struct Message {
     pub gas: u64
     /// Gas that is only for new state, since Amsterdam
     pub state_gas: u64 = 0
+    pub is_static: bool = false
 }
 
 /// Runs a message to its end. What it did stays in the world, unless it failed. The caller has the ether that it sends,
@@ -92,6 +93,7 @@ pub fn Machine.execute(
     let caller = if is_named { w.place(message.caller) } else { w.get(mut codes, message.caller, read)? }
     let gas = message.gas
     let state = StateGas.of(message.state_gas)
+    state.separate = env.context is .Some(_)
     let is_new_rule = env.fork != .Osaka
     let first = if message.to is .Some(to) {
         let at = w.get_with_code(mut codes, to, read)?
@@ -101,14 +103,15 @@ pub fn Machine.execute(
         }
         let code = w.accounts[at].code
         let builtin: u64 = if is_builtin(to) { to.limbs[0] } else { 0 }
-        if codes[code].delegate() is .Some(delegate) {
+        if state.separate && codes[code].keyed() { code = 0 }
+        if !protocol_verifier(env.fork, to) && codes[code].follows(env.fork) is .Some(delegate) {
             let other = w.place(delegate)
             let cost = if w.is_used(other) { WARM } else { env.fork.cold_account() }
             if is_new_rule && !pay(mut gas, cost) { return m.not_run(message, w.accounts[caller].nonce, .OutOfGas) }
-            if !is_builtin(delegate) { w.get_with_code(mut codes, delegate, read)? }
+            if !no_delegated_code(env.fork, delegate) { w.get_with_code(mut codes, delegate, read)? }
             w.touch(other)
             // A precompiled contract stays one. Only who simulates can have put a delegation there.
-            code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
+            code = if no_delegated_code(env.fork, delegate) { 0 } else { w.accounts[other].code }
         }
         Ask {
             op: 0xf1, gas, to: at, code, builtin, value: message.value, in_size: message.input.len(),
@@ -127,7 +130,7 @@ pub fn Machine.execute(
     let ended = if first.op == 0xf0 {
         m.create(mut codes, env.fork, mut w, caller, message.caller, move first)
     } else {
-        m.call(env, mut w, caller, message.caller, message.caller, message.value, false, false, move first)
+        m.call(mut codes, env, mut w, caller, message.caller, message.caller, message.value, message.is_static, false, move first, read)?
     }
     if ended is .Some(ending) {
         // Nothing but a precompiled contract ends well at once, and that needs no new state itself.
@@ -137,7 +140,7 @@ pub fn Machine.execute(
     m.frames[0].state = state
     if w.must_end(halt) { fail Halted { } }
     loop {
-        if m.go_on(mut codes, env, mut w, halt) is .Some(ending) { return ending }
+        if m.go_on(mut codes, env, mut w, halt, read)? is .Some(ending) { return ending }
         // Before each read, and also where `go_on` gave up because of the same question
         if w.must_end(halt) { fail Halted { } }
         m.count_wait(codes)
@@ -160,14 +163,15 @@ priv fn not_run(message: Message, fault: Fault) -> Ending {
 /// end. This knows nothing of who reads, so messages for which all is here don't pay for that.
 priv fn Machine.go_on(
     mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, halt: Option<view Halt>,
-) -> Option<Ending> needs { Curves } {
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
     loop {
         let depth = m.frames.len() - 1
         let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w, halt)
         // Before a call or a creation starts, and before the caller goes on
         if exit == .Lacks || w.must_end(halt) { return .None }
         let ended: Option<Ending> = if exit == .Waits {
-            m.start(mut codes, env, mut w)
+            m.start(mut codes, env, mut w, read)?
         } else {
             let frame = m.frames.pop() ?? unreachable_frame()
             if frame.is_lent { m.frames[depth - 1].memory = std.mem.take(mut frame.input) }
@@ -207,7 +211,10 @@ priv fn unreachable_frame() -> Frame {
 }
 
 /// Starts what the top frame asks for. If that ends at once, says how.
-fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -> Option<Ending> needs { Curves } {
+fn Machine.start(
+    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
     let depth = m.frames.len() - 1
     let me = m.frames[depth].me
     let address = m.frames[depth].address
@@ -251,9 +258,9 @@ fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -
     let is_static = m.frames[depth].is_static || ask.op == 0xfa
     let value = ask.value
     if ask.op == 0xf4 {
-        return m.call(env, mut w, me, address, m.frames[depth].caller, m.frames[depth].value, is_static, is_lent, move ask)
+        return m.call(mut codes, env, mut w, me, address, m.frames[depth].caller, m.frames[depth].value, is_static, is_lent, move ask, read)?
     }
-    m.call(env, mut w, me, address, address, value, is_static, is_lent, move ask)
+    m.call(mut codes, env, mut w, me, address, address, value, is_static, is_lent, move ask, read)?
 }
 
 /// How much gas a precompiled contract may take in a transaction that runs by itself
@@ -262,9 +269,13 @@ const MOST_APART: u64 = 1_000_000
 /// Starts a call that `from` makes. The frame reads `caller` and `value`, which are other ones in a DELEGATECALL. If the input
 /// is lent, it is the memory of the top frame.
 fn Machine.call(
-    mut m: Machine, env: Env, mut w: World, from: u64, from_address: uint.U256, caller: uint.U256, value: uint.U256,
-    is_static: bool, is_lent: bool, move ask: Ask,
-) -> Option<Ending> needs { Curves } {
+    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, from: u64, from_address: uint.U256, caller: uint.U256, value: uint.U256,
+    is_static: bool, is_lent: bool, move ask: Ask, read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
+    if protocol_verifier(env.fork, w.accounts[ask.to].address) {
+        if is_lent { m.frames[m.frames.len() - 1].memory = std.mem.take(mut ask.input) }
+        return .Some(failed_with(ask.state_gas, .OutOfGas))
+    }
     let is_own = ask.op == 0xf2 || ask.op == 0xf4
     let me = if is_own { from } else { ask.to }
     let mark = w.mark()
@@ -275,7 +286,10 @@ fn Machine.call(
     if ask.builtin != 0 {
         // One of these can't be stopped. So a transaction doesn't run by itself if one could take long.
         let most = if w.is_apart { std.num.min(ask.gas, MOST_APART) } else { ask.gas }
-        let ending = m.run_builtin(ask.builtin, part(ask.input, ask.in_at, ask.in_size), most)
+        let input = part(ask.input, ask.in_at, ask.in_size)
+        let ending = if env.fork == .Bogota && ask.builtin == 1 {
+            m.recover_account(mut codes, mut w, input, most, read)?
+        } else { m.run_builtin(ask.builtin, input, most) }
         if most < ask.gas {
             if ending.is_ok { ending.gas += ask.gas - most } else { m.missing |= 1 }
         }
@@ -289,7 +303,7 @@ fn Machine.call(
     if !w.is_modest(ask.code) { w.look_at(me) }
     m.enter(Frame {
         code: ask.code, me, address, caller, value, input: std.mem.take(mut ask.input), in_at: ask.in_at, in_size: ask.in_size,
-        is_lent, is_static, creates: false, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [],
+        is_lent, is_static, creates: false, mark, gas: ask.gas, state: StateGas { separate: w.scope != 0, ..StateGas.of(ask.state_gas) }, memory: [], returned: [],
         output: [], ask: Ask.none(),
     })
     .None
@@ -311,7 +325,7 @@ fn Machine.create(
     w.look_at(me)
     m.enter(Frame {
         code, me, address: w.accounts[me].address, caller: creator, value: ask.value, input: [], is_static: false,
-        creates: true, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [], output: [], ask: Ask.none(),
+        creates: true, mark, gas: ask.gas, state: StateGas { separate: w.scope != 0, ..StateGas.of(ask.state_gas) }, memory: [], returned: [], output: [], ask: Ask.none(),
     })
     .None
 }
@@ -328,9 +342,15 @@ priv fn finish(
 ) -> Ending {
     let result = move ending
     if frame.creates && result.is_ok {
+        let delegated = fork == .Bogota && w.next_delegate(frame.me) is .Some(_)
+        let bad_return = delegated && !result.output.is_empty()
+        if delegated && w.next_delegate(frame.me) is .Some(address) {
+            result.output = designation(address)
+            result.output[2] = 1
+        }
         let size = result.output.len()
         let had = result.gas
-        let is_kept = size <= fork.code_limit() && (size == 0 || result.output[0] != 0xef) && if fork == .Osaka {
+        let is_kept = !bad_return && size <= fork.code_limit() && (delegated || size == 0 || result.output[0] != 0xef) && if fork == .Osaka {
             pay(mut result.gas, 200 * size)
         } else {
             pay(mut result.gas, 6 * words(size)) && result.state.pay(mut result.gas, STATE_BYTE * size)
