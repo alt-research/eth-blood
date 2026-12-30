@@ -13,6 +13,7 @@ pub struct Authorization {
 
 pub struct Sent {
     pub kind: u8
+    pub frames: Vec<evm.TxFrame> = []
     pub hash: uint.U256
     pub chain_id: Option<uint.U256>
     pub nonce: u64
@@ -65,8 +66,28 @@ priv fn read_authorizations(bytes: [u8], list: evm.Item) -> Vec<Authorization> f
 /// The transaction with these bytes: a list, or a type from 1 to 4 and a list
 pub fn read_sent(bytes: [u8]) -> Sent fails { evm.NotRlp } { read_with(bytes, evm.keccak(bytes))? }
 
-/// The versioned hashes of its blobs. Whatever `read_sent` can't read this can't either, but it hashes nothing.
+/// For transactions already authorized in a canonical block. Keep pool
+/// decoding separate because a frame's sender can only be checked in state.
+fn read_in_block(bytes: [u8]) -> Sent fails { evm.NotRlp } {
+    if bytes.is_empty() || bytes[0] != 6 { return read_sent(bytes)? }
+    let tx = evm.read_frames(bytes)?
+    let .Some(list) = move tx.frames else { fail evm.NotRlp { } }
+    Sent {
+        kind: 6, hash: evm.load_word(list.digest, 0), chain_id: tx.chain_id, nonce: tx.nonce, gas: tx.gas, to: .None,
+        value: uint.U256.ZERO, input: [], max_fee: tx.max_fee, max_tip: .Some(tx.max_tip), access_list: .None,
+        max_blob_fee: .None, blobs: if tx.blobs is .Some(b) { b.hashes.clone() } else { [] },
+        authorizations: .None, v: uint.U256.ZERO, r: uint.U256.ZERO, s: uint.U256.ZERO, frames: move list.parts,
+    }
+}
+
+/// Blob commitments for payload validation. Frame transactions also carry
+/// versioned hashes. Only execution can confirm their claimed sender.
 fn blobs_in(bytes: [u8]) -> Vec<uint.U256> fails { evm.NotRlp } {
+    if !bytes.is_empty() && bytes[0] == 6 {
+        let tx = evm.read_frames(bytes)?
+        if move tx.blobs is .Some(blobs) { return blobs.hashes }
+        return []
+    }
     let tx = read_with(bytes, uint.U256.ZERO)?
     std.mem.take(mut tx.blobs)
 }
@@ -137,20 +158,39 @@ fn senders_in(hash: uint.U256, block: [u8]) -> Vec<uint.U256> needs { Chain, Des
         }
         Caller.check()?
         let one = if place < known.len() { known[place] } else { Option<uint.U256>.None }
-        all.push(one ?? sender_of(transaction_bytes(block, transactions[i]))?)
+        let raw: [u8] = transaction_bytes(block, transactions[i])
+        if !raw.is_empty() && raw[0] == 6 { all.push(evm.read_frames(raw)?.sender) }
+        else { all.push(one ?? sender_of(raw)?) }
     }
     Desk.keep_senders(hash, all.clone())
     all
 }
 
 /// The same, from the chain if it knows
-fn sender_here(bytes: [u8]) -> uint.U256 needs { Chain } fails { evm.NotRlp } { Chain.signer(bytes) ?? sender_of(bytes)? }
+fn sender_here(bytes: [u8]) -> uint.U256 needs { Chain } fails { evm.NotRlp } {
+    if !bytes.is_empty() && bytes[0] == 6 { return evm.read_frames(bytes)?.sender }
+    Chain.signer(bytes) ?? sender_of(bytes)?
+}
 
 /// What the sender pays for each unit of gas in a block with this base fee
 pub fn Sent.price(tx: Sent, base_fee: Option<uint.U256>) -> uint.U256 {
     let .Some(tip) = tx.max_tip else { return tx.max_fee }
     let .Some(fee) = base_fee else { return tx.max_fee }
     fee.saturating_add(tip).min(tx.max_fee)
+}
+
+/// Frame fees cap the whole transaction including blobs. The tip cannot
+/// exceed what is left of the escrow after settlement.
+fn Sent.block_price(tx: Sent, base: Option<uint.U256>, blob_price: uint.U256, used: u64) -> uint.U256 {
+    if tx.kind != 6 { return tx.price(base) }
+    let fee = base ?? uint.U256.ZERO
+    let tip = tx.max_tip ?? uint.U256.ZERO
+    let limit = uint.U256.from_u64(tx.gas)
+    let units = uint.U256.from_u64(used)
+    let budget = tx.max_fee.saturating_sub(blob_price.wrapping_mul(uint.U256.from_u64(0x2_0000 * tx.blobs.len())))
+    let escrow = fee.saturating_add(tip).wrapping_mul(limit).min(budget)
+    let remaining = escrow.saturating_sub(fee.wrapping_mul(units))
+    fee.saturating_add(tip.min(evm.div(remaining, units)))
 }
 
 /// The transaction that a message would be, without a signature: of the type that its fields need, and otherwise one with two fees.

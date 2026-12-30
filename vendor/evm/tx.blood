@@ -26,6 +26,7 @@ pub struct Transaction {
     pub access_list: Vec<Access>
     pub blobs: Option<Blobs>
     pub authorizations: Option<Vec<Authorization>>
+    pub frames: Option<FrameList> = .None
 }
 
 /// Why a transaction may not be in a block. It changes nothing then.
@@ -53,6 +54,10 @@ pub enum Refusal {
     BlockFull
     SenderHasCode
     TooPoor
+    InvalidFrames
+    FrameFormat
+    FeeOverflow
+    PriorityOverflow
 }
 
 /// What the block's earlier transactions used
@@ -69,6 +74,10 @@ pub fn Used.block_gas(used: Used) -> u64 { if used.gas > used.state_gas { used.g
 
 pub struct Receipt {
     pub is_ok: bool
+    /// For type 6, the RLP of the payer and the list of frame receipts.
+    pub frame_result: Vec<u8> = []
+    /// Actual payment to the fee recipient, including any cap on the whole transaction.
+    pub tip_paid: uint.U256 = ZERO
     /// What the sender pays for
     pub gas_used: u64
     pub output: Vec<u8>
@@ -102,7 +111,10 @@ const BLOBS_PER_TRANSACTION: u64 = 6
 fn Fork.gas_limit(it: Fork) -> u64 { if it == .Osaka { GAS_LIMIT } else { 0xffff_ffff } }
 
 /// What a transaction costs before anything runs, and what it costs at least in the end
-pub fn base_costs(tx: Transaction, fork: Fork) -> (u64, u64) { if fork == .Osaka { old_costs(tx) } else { new_costs(tx) } }
+pub fn base_costs(tx: Transaction, fork: Fork) -> (u64, u64) {
+    if tx.frames is .Some(list) { return (list.intrinsic, list.floor) }
+    if fork == .Osaka { old_costs(tx) } else { new_costs(tx) }
+}
 
 /// How many bytes are 0. There can be over a million of them, so this must not take long.
 @overflow(wrap)
@@ -164,6 +176,7 @@ pub fn refusal(
     mut codes: Vec<Code>, env: Env, used: Used, mut w: World, tx: Transaction,
     read: |mut World, mut Vec<Code>, Want| -> () fails E,
 ) -> Option<Refusal> fails { E, NotGiven } {
+    if tx.frames is .Some(_) { return .Some(.InvalidFrames) }
     if tx.chain_id is .Some(id) && !is_same(id, uint.U256.from_u64(env.chain_id)) { return .Some(.WrongChain) }
     let (base, floor) = base_costs(tx, env.fork)
     if tx.gas > env.fork.gas_limit() { return .Some(.GasLimitTooHigh) }
@@ -287,6 +300,12 @@ pub fn Machine.transact(
     read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
 ) -> Result<Receipt, Refusal> needs { Curves } fails { E, NotGiven, Halted } {
     if w.must_end(halt) { fail Halted { } }
+    if tx.frames is .Some(list) {
+        defer { env.context = .None }
+        let result = m.run_frames(mut codes, mut env, used, mut w, tx, list, read, halt)?
+        if result is .Err(_) { w.undo_transaction() }
+        return move result
+    }
     if refusal(mut codes, env, used, mut w, tx, read)? is .Some(why) { return .Err(why) }
     let room = tx.max_fee.wrapping_sub(env.base_fee)
     let tip = if is_below(tx.max_tip, room) { tx.max_tip } else { room }
@@ -353,6 +372,7 @@ pub fn Machine.run_on(
         spilled = 0
     }
 
+    if ending.is_ok && !w.pending.is_empty() { w.apply_delegates(mut codes) }
     let before = tx.gas - ending.gas - ending.state.left
     let into_state = given + spilled
     let state_gas = if into_state > ending.state.left { into_state - ending.state.left } else { 0 }
@@ -361,9 +381,10 @@ pub fn Machine.run_on(
     let gas_used = if before - back < floor { floor } else { before - back }
     w.add_balance(sender, price.wrapping_mul(uint.U256.from_u64(tx.gas - gas_used)))
     w.touch(coinbase)
+    let tip_paid = tip.wrapping_mul(uint.U256.from_u64(gas_used))
     if !tip.is_zero() {
         w.get(mut codes, env.coinbase, read)?
-        w.add_balance(coinbase, tip.wrapping_mul(uint.U256.from_u64(gas_used)))
+        w.add_balance(coinbase, tip_paid)
     }
     w.settle()
     let block_gas = if env.fork == .Osaka {
@@ -374,7 +395,7 @@ pub fn Machine.run_on(
         before - state_gas
     }
     Receipt {
-        is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault,
+        is_ok: ending.is_ok, gas_used, tip_paid, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault,
         most_gas: if before < floor { floor } else { before }, refund: back,
     }
 }

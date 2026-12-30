@@ -140,10 +140,15 @@ priv enum Change {
 }
 
 @derive(Copy)
-pub struct Mark { changes: u64, logs: u64, refund: i64 }
+pub struct Mark { changes: u64, logs: u64, refund: i64, approved: bool = false, payer: Option<u64> = .None, pending: u64 = 0 }
 
 pub struct World {
     pub accounts: Vec<Account>
+    approved: bool = false
+    payer: Option<u64> = .None
+    pending: Vec<(u64, uint.U256)> = []
+    /// Transient keys are scoped to one transaction frame. Vouches span the transaction.
+    scope: u64 = 0
     /// What the state had of each of them. Apart, so that they stay small.
     priv firsts: Vec<Option<Record>>
     /// In a world apart, what each of them was when the transaction began, and what the transaction depends on
@@ -487,6 +492,33 @@ pub fn World.is_free(w: World, at: u64) -> bool {
     w.accounts[at].nonce == 0 && w.accounts[at].code == 0 && w.accounts[at].filled == 0 && !w.accounts[at].has_more
 }
 
+/// EIP-7851. A pending change is visible to subsequent SETSELFDELEGATE
+/// instructions but changes the code only after the outer call succeeds.
+fn World.next_delegate(w: World, at: u64) -> Option<uint.U256> {
+    for i in 0..w.pending.len() {
+        let (account, address) = w.pending[w.pending.len() - 1 - i]
+        if account == at { return .Some(address) }
+    }
+    .None
+}
+
+fn World.set_self(mut w: World, codes: Vec<Code>, at: u64, address: uint.U256, mut gas: u64) -> bool {
+    if address.is_zero() { return false }
+    let code: view Code = codes[w.accounts[at].code]
+    let creating = w.accounts[at].created == w.turn && w.accounts[at].code == 0
+    let was = code.follows(.Bogota)
+    if !creating && was is .None { return false }
+    let changes = if w.next_delegate(at) is .Some(old) { old != address } else { was != .Some(address) || code.delegate() is .Some(_) }
+    if !pay(mut gas, WARM + if changes && !creating { ACCOUNT_WRITE } else { 0 }) { return false }
+    w.pending.push((at, address))
+    true
+}
+
+fn World.apply_delegates(mut w: World, mut codes: Vec<Code>) {
+    let all = std.mem.take(mut w.pending)
+    for (at, address) in all { disable_key(mut w, mut codes, at, address) }
+}
+
 pub fn World.start_creation(mut w: World, at: u64) {
     w.changes.push(.Created { at })
     w.accounts[at].created = w.turn
@@ -588,10 +620,12 @@ fn World.give_slot_at(mut w: World, account: u64, key: uint.U256, value: uint.U2
 }
 
 pub fn World.passing(w: World, account: u64, key: uint.U256) -> uint.U256 {
+    let account = if account >> 63 == 1 { account } else { account | (w.scope << 48) }
     if w.passing_at.get_view(Place { account, key }) is .Some(at) { w.passing[at] } else { ZERO }
 }
 
 pub fn World.set_passing(mut w: World, account: u64, key: uint.U256, value: uint.U256) {
+    let account = if account >> 63 == 1 { account } else { account | (w.scope << 48) }
     let known = w.passing_at.get_cloned(Place { account, key })
     let at = known ?? w.passing.len()
     if at == w.passing.len() {
@@ -602,7 +636,33 @@ pub fn World.set_passing(mut w: World, account: u64, key: uint.U256, value: uint
     w.passing[at] = value
 }
 
-pub fn World.mark(w: World) -> Mark { Mark { changes: w.changes.len(), logs: w.logs.len(), refund: w.refund } }
+/// EIP-8141 refunds the frame that first paid for a new slot. Keep both the
+/// owner and any refunds to earlier frames in the undo journal, separate from
+/// transient storage and vouches. Scope numbers start at one.
+const SLOT_OWNER: u64 = 0xc000_0000_0000_0000
+const RETURNED: u64 = 0xe000_0000_0000_0000
+
+fn World.refill(mut w: World, account: u64, key: uint.U256, mut state: StateGas, mut gas: u64) {
+    if w.scope != 0 {
+        let owner = w.passing(account | SLOT_OWNER, key).to_u64_saturating()
+        w.set_passing(account | SLOT_OWNER, key, ZERO)
+        if owner != 0 && owner != w.scope {
+            let address = RETURNED | owner
+            let amount = w.passing(address, ZERO).wrapping_add(uint.U256.from_u64(NEW_SLOT_STATE))
+            w.set_passing(address, ZERO, amount)
+            return
+        }
+    }
+    state.give_back(mut gas, NEW_SLOT_STATE)
+}
+
+fn World.returned_to(w: World, i: u64) -> u64 {
+    w.passing(RETURNED | (i + 1), ZERO).to_u64_saturating()
+}
+
+pub fn World.mark(w: World) -> Mark {
+    Mark { changes: w.changes.len(), logs: w.logs.len(), refund: w.refund, approved: w.approved, payer: w.payer, pending: w.pending.len() }
+}
 
 /// Undoes all since `mark`. If the run has to end, this may leave some of it for `undo_transaction`.
 pub fn World.undo(mut w: World, mark: Mark, halt: Option<view Halt> = .None) {
@@ -615,6 +675,9 @@ pub fn World.undo(mut w: World, mark: Mark, halt: Option<view Halt> = .None) {
     }
     w.logs.truncate(mark.logs)
     w.refund = mark.refund
+    w.approved = mark.approved
+    w.payer = mark.payer
+    w.pending.truncate(mark.pending)
 }
 
 priv fn World.undo_one(mut w: World, change: Change) {
@@ -688,6 +751,10 @@ pub fn World.take_logs(mut w: World) -> Vec<Log> { std.mem.replace(mut w.logs, [
 /// Makes the world ready for another transaction, after `settle`.
 pub fn World.next_transaction(mut w: World) {
     w.turn += 2
+    w.approved = false
+    w.payer = .None
+    w.scope = 0
+    w.pending.clear()
     w.settled.clear()
     w.logs.clear()
     w.refund = 0

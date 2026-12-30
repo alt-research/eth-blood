@@ -12,6 +12,13 @@ const COLD: u64 = 120
 pub fn run(
     codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World, halt: Option<view Halt> = .None,
 ) -> Exit needs { Curves } {
+    if env.pure_verifier {
+        // No cached basic block may bypass the verifier's opcode check.
+        loop {
+            if w.must_end(halt) { return .Lacks }
+            if run_bytes(COLD, next_question(f.gas), codes, env, mut s, mut f, mut w, halt) is .Some(exit) { return exit }
+        }
+    }
     let due = next_question(f.gas)
     if run_bytes(COLD, due, codes, env, mut s, mut f, mut w, halt) is .Some(exit) { return exit }
     run_hot(due, codes, env, mut s, mut f, mut w, halt)
@@ -60,6 +67,7 @@ priv fn run_bytes(
     let left: u64 = turns
     loop {
         let op: u8 = code[pc]
+        if env.pure_verifier && !pure_instruction(op, s, sp) { return spent(mut f, pc, sp, gas) }
         match op {
             0x00 => {
                 return stop(mut f, pc, sp, gas, .Done)
@@ -561,6 +569,37 @@ priv fn run_bytes(
                 let top = same(s.w[(sp - 1) & TOP])
                 s.w[(sp - 1) & TOP] = same(s.w[(sp - depth) & TOP])
                 s.w[(sp - depth) & TOP] = top
+                pc += 1
+            }
+            0xa5 => {
+                if env.fork != .Bogota || f.is_static || sp < 2 || gas < WARM { return spent(mut f, pc, sp, gas) }
+                gas -= WARM
+                w.set_passing(f.me | VOUCH_SPACE, s.w[(sp - 1) & TOP], s.w[(sp - 2) & TOP])
+                sp -= 2
+                pc += 1
+            }
+            0xa7 => {
+                if env.fork != .Bogota || f.is_static || sp < 1 { return spent(mut f, pc, sp, gas) }
+                let delegate = to_address(s.w[(sp - 1) & TOP])
+                if !w.set_self(codes, f.me, delegate, mut gas) { return spent(mut f, pc, sp, gas) }
+                return stop(mut f, pc, sp, gas, .Done)
+            }
+            0xaa => {
+                let .Some(ctx) = env.context else { return spent(mut f, pc, sp, gas) }
+                if sp < 3 || f.is_static && ctx.list.parts[ctx.done.len()].mode != 1 { return spent(mut f, pc, sp, gas) }
+                let at = s.w[(sp - 1) & TOP].to_u64_saturating()
+                let many = s.w[(sp - 2) & TOP].to_u64_saturating()
+                let scope = s.w[(sp - 3) & TOP].to_u64_saturating()
+                if !reach(mut f.memory, mut gas, at, many) { return spent(mut f, pc, sp, gas) }
+                let .Some(ok) = approve_scope(mut w, ctx, f.me, scope, mut f.state) else { return spent(mut f, pc, sp, gas) }
+                if !ok { return stop(mut f, pc, sp, gas, .Reverted) }
+                f.output = std.slice.to_vec(part(f.memory, at, many))
+                return stop(mut f, pc, sp, gas, .Done)
+            }
+            0xb0 | 0xb1 | 0xb2 | 0xb3 | 0xb4 => {
+                let next = inspect_frame(op, env, w, mut s, mut f, mut gas, sp)
+                if next == NO_PLACE { return spent(mut f, pc, sp, gas) }
+                sp = next
                 pc += 1
             }
             0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
@@ -1158,10 +1197,13 @@ priv fn store_with_state_gas(mut w: World, mut f: Frame, key: uint.U256, new: ui
     }
     if is_same(new, original) {
         w.refund += 10000
-        if original.is_zero() { f.state.give_back(mut gas, NEW_SLOT_STATE) }
+        if original.is_zero() { w.refill(f.me, key, mut f.state, mut gas) }
     }
     if !pay(mut gas, cost + if is_first { 10000 } else { 0 }) { return false }
-    if is_first && original.is_zero() && !f.state.pay(mut gas, NEW_SLOT_STATE) { return false }
+    if is_first && original.is_zero() {
+        if !f.state.pay(mut gas, NEW_SLOT_STATE) { return false }
+        if w.scope != 0 { w.set_passing(f.me | SLOT_OWNER, key, uint.U256.from_u64(w.scope)) }
+    }
     w.set_slot(at, new)
     true
 }
@@ -1179,7 +1221,11 @@ priv fn end_account(fork: Fork, mut w: World, mut f: Frame, heir: u64, mut gas: 
     }
     if is_new && (!pay(mut gas, ACCOUNT_WRITE) || !f.state.pay(mut gas, NEW_ACCOUNT_STATE)) { return false }
     if heir != f.me { w.log_transfer(f.address, w.accounts[heir].address, w.accounts[f.me].balance) }
-    w.destroy(f.me, heir, false)
+    if fork == .Bogota {
+        // EIP-4758 SENDALL also preserves contracts created in this transaction.
+        w.look_at(f.me)
+        w.send(f.me, heir, w.accounts[f.me].balance)
+    } else { w.destroy(f.me, heir, false) }
     true
 }
 
@@ -1310,7 +1356,7 @@ priv fn ask_call(
         return false
     }
     let code = w.accounts[at].code
-    let delegate = codes[code].delegate()
+    let delegate: Option<uint.U256> = if protocol_verifier(fork, to) { .None } else { codes[code].follows(fork) }
     let reaching = sending + if w.is_used(at) { WARM } else { cold }
     if gas < reaching { return false }
     if delegate is .Some(other) && !w.has_delegate(codes, to, other, gas - reaching, cold) {
@@ -1325,7 +1371,7 @@ priv fn ask_call(
     if delegate is .Some(delegate) {
         let other = w.place(delegate)
         if !w.look(other, mut gas, 0, cold) { return false }
-        code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
+        code = if no_delegated_code(fork, delegate) { 0 } else { w.accounts[other].code }
     }
     let is_new = op == 0xf1 && sends && w.is_empty(at)
     if is_new && !if fork == .Osaka { pay(mut gas, 25000) } else { f.state.pay(mut gas, NEW_ACCOUNT_STATE) } { return false }

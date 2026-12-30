@@ -1,0 +1,156 @@
+/// EIP-8141, Hegota devnet 1. The sender in the envelope is only a claim.
+/// It must be authorized during execution, once we know its account key.
+namespace evm
+
+pub struct TxFrame {
+    pub mode: u64
+    pub flags: u64
+    pub target: uint.U256
+    pub implicit: bool = false
+    pub gas: u64
+    pub state: u64
+    pub value: uint.U256
+    pub data: Vec<u8>
+}
+
+pub struct FrameList {
+    pub parts: Vec<TxFrame>
+    pub digest: [u8; 40]
+    pub intrinsic: u64
+    pub floor: u64
+    pub state: u64
+}
+
+const SECP_VERIFIER: uint.U256 = uint.U256.from_limbs([0x81a1, 0, 0, 0])
+const SP_VERIFIER: uint.U256 = uint.U256.from_limbs([0x81a3, 0, 0, 0])
+
+/// Copy the canonical RLP into the signing message. For a proof replace the
+/// proof bytes by their four-byte size and set the elision bit on the frame.
+priv fn signing_frame(mut signed: Vec<u8>, body: [u8], fields: Vec<Item>, data: [u8]) -> u64 fails { NotRlp } {
+    if data.len() < 2 || data[0] < 32 || data[0] > 64 || data[1] < 32 || data[1] > 64 { fail NotRlp { } }
+    let claim = 2 + data[0].to_u64() + data[1].to_u64()
+    if claim > data.len() || zeros_in(data[2..2 + data[0].to_u64()]) == data[0].to_u64() { fail NotRlp { } }
+    let size = data.len() - claim
+    let message = std.slice.to_vec(data[0..claim])
+    for i in 0..4 { message.push(((size >> (24 - 8 * i)) & 255).to_u8()) }
+    let items: Vec<u8> = [3, 0x40]
+    items.append_copy(std.slice.to_vec(body[fields[2].start..fields[5].start]))
+    push_bytes(mut items, message)
+    signed.append_copy(as_list(items))
+    size
+}
+
+/// The external transaction ID excludes the proof bytes for type 6. The
+/// transaction trie still commits to the entire typed encoding, proof included.
+pub fn transaction_id(raw: [u8]) -> uint.U256 fails { NotRlp } {
+    if raw.is_empty() || raw[0] != 6 { return keccak(raw) }
+    let tx = read_frames(raw)?
+    let .Some(list) = tx.frames else { fail NotRlp { } }
+    load_word(list.digest, 0)
+}
+
+/// Conditions on a decoded frame transaction independent of the block state.
+/// Only execution can establish whether it has a payer and an authorized sender.
+pub fn frame_refusal(tx: Transaction, fork: Fork, chain_id: u64) -> Option<Refusal> {
+    if fork != .Bogota || tx.frames is .None { return .Some(.InvalidFrames) }
+    if tx.chain_id != .Some(uint.U256.from_u64(chain_id)) { return .Some(.WrongChain) }
+    if tx.nonce == std.u64.MAX { return .Some(.NonceIsMax) }
+    if tx.blobs is .Some(blobs) {
+        if blobs.hashes.len() > BLOBS_PER_TRANSACTION { return .Some(.TooManyBlobs) }
+        for h in blobs.hashes { if h.limbs[3] >> 56 != 1 { return .Some(.BlobVersion) } }
+    }
+    .None
+}
+
+/// Preserve the transaction decoder's interface. A caller diagnosing a
+/// rejection can distinguish field bounds from malformed RLP via parse_frames.
+pub fn read_frames(bytes: [u8]) -> Transaction fails { NotRlp } {
+    try { parse_frames(bytes)? } catch { NotRlp { } | FrameError { why: _ } => fail NotRlp { } }
+}
+
+pub struct FrameError { pub why: Refusal }
+
+pub fn parse_frames(bytes: [u8]) -> Transaction fails { NotRlp, FrameError } {
+    if bytes.is_empty() || bytes[0] != 6 || bytes.len() > 0xffff_ffff { fail NotRlp { } }
+    let body = bytes[1..]
+    let t = read_list(body)?
+    if t.len() != 7 || !read_items(body, t[1])?.is_empty() { fail NotRlp { } }
+    let chain_id = uint.U256.from_u64(read_u64(body, t[0])?)
+    let nonce = read_u64(body, t[2])?
+    let sender = read_address(body, t[3])?
+    let fees = read_items(body, t[5])?
+    if fees.len() != 2 { fail NotRlp { } }
+    if fees[0].to - fees[0].from > 16 { fail FrameError { why: .FeeOverflow } }
+    if fees[1].to - fees[1].from > 16 { fail FrameError { why: .PriorityOverflow } }
+    let max_fee = read_number(body, fees[0])?
+    let max_tip = read_number(body, fees[1])?
+    let hashes = read_words(body, t[6])?
+    let blobs: Option<Blobs> = if hashes.is_empty() { .None } else { .Some(Blobs { max_fee: ZERO, hashes: move hashes }) }
+    let list = read_items(body, t[4])?
+    if list.is_empty() || list.len() > 64 { fail NotRlp { } }
+    let intrinsic: u64 = 12000 + 475 * list.len()
+    let floor: u64 = 12000 + 64 * (t[4].to - t[4].from)
+    let gas: u64 = 0
+    let state: u64 = 0
+    let parts: Vec<TxFrame> = []
+    let signed: Vec<u8> = []
+    let expiry: uint.U256 = uint.U256.from_limbs([0x9e08_1c57_7d57_ffff, 0xf12e_9b6a_49b1_d043, 0x8141_3f0c, 0])
+    let has_expiry = false
+    let proving = true
+    let batch = false
+    for item in list {
+        let fields = read_items(body, item)?
+        if fields.len() != 6 || fields[2].is_list { fail NotRlp { } }
+        let mode = read_u64(body, fields[0])?
+        let flags = read_u64(body, fields[1])?
+        let target = if fields[2].from == fields[2].to { sender } else { read_address(body, fields[2])? }
+        let limits = read_items(body, fields[3])?
+        if mode > 3 || flags > 7 || limits.len() != 2 { fail NotRlp { } }
+        for limit in limits {
+            if limit.to - limit.from > 8 { fail FrameError { why: .GasLimitTooHigh } }
+        }
+        let run = read_u64(body, limits[0])?
+        let reserve = read_u64(body, limits[1])?
+        if run > GAS_LIMIT || reserve > 0xffff_ffff { fail FrameError { why: .GasLimitTooHigh } }
+        gas += run
+        state += reserve
+        let value = read_number(body, fields[4])?
+        if mode != 2 && !value.is_zero() || flags & 2 != 0 && target != sender { fail NotRlp { } }
+        if (batch || flags & 4 != 0) && (mode == 1 || flags & 3 != 0) { fail NotRlp { } }
+        batch = flags & 4 != 0
+        let data = read_bytes(body, fields[5])?
+        if mode == 1 && target == expiry && fields[2].from != fields[2].to {
+            if has_expiry || data.len() != 8 || flags != 0 || reserve != 0 { fail NotRlp { } }
+            has_expiry = true
+        }
+        let claim = data.len()
+        if mode == 3 {
+            if !proving || flags != 0 || reserve != 0 { fail NotRlp { } }
+            let size = signing_frame(mut signed, body, fields, data)?
+            claim -= size
+            if target == SECP_VERIFIER || target == SP_VERIFIER { floor -= 16 * size }
+        } else {
+            proving = false
+            signed.append_copy(std.slice.to_vec(body[item.start..item.to]))
+        }
+        intrinsic += 16 * data.len() - 12 * zeros_in(data[0..claim])
+        if target != sender && !value.is_zero() { intrinsic += 6000 }
+        parts.push(TxFrame { mode, flags, target, implicit: fields[2].from == fields[2].to, gas: run, state: reserve, value, data: move data })
+    }
+    gas = std.num.max(gas + intrinsic, floor)
+    if batch { fail NotRlp { } }
+    if gas > GAS_LIMIT || state + gas > 0xffff_ffff { fail FrameError { why: .GasLimitTooHigh } }
+    let envelope = std.slice.to_vec(body[t[0].start..t[4].start])
+    envelope.append_copy(as_list(signed))
+    envelope.append_copy(std.slice.to_vec(body[t[5].start..t[6].to]))
+    let hash = std.crypto.Shake256.new()
+    hash.update([6])
+    hash.update(as_list(envelope))
+    let digest: [u8; 40] = [0; 40]
+    hash.finish_into_wipe(mut digest)
+    Transaction {
+        sender, nonce, gas: gas + state, to: .None, value: ZERO, input: [], max_fee, max_tip, chain_id: .Some(chain_id),
+        access_list: [], blobs: move blobs, authorizations: .None,
+        frames: .Some(FrameList { parts: move parts, digest, intrinsic, floor, state }),
+    }
+}

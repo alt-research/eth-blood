@@ -99,8 +99,9 @@ priv fn next_gas_limit(parent: u64, goal: u64) -> u64 {
     if goal > parent { std.num.min(goal, parent + room - 1) } else { std.num.max(goal, parent - room + 1) }
 }
 
-/// A transaction that went into the block, by its place in the list, with what it offered for a unit of gas
-priv struct Taken { place: u64, max_fee: uint.U256, max_tip: uint.U256 }
+/// A frame transaction caps the total fee. Keep what the recipient got
+/// at execution time, so the builder need not reconstruct it from receipts.
+priv struct Taken { place: u64, tip_paid: uint.U256 }
 
 /// Runs a block with as many of these transactions as may go into it and have room, but `most` at most. `taken` gets those that did.
 priv fn fill_block(
@@ -122,8 +123,8 @@ priv fn fill_block(
             leave(mut w)
             continue
         }
+        taken.push(Taken { place: i, tip_paid: done.receipt.tip_paid })
         run.take(codes, mut w, tx, kind_of(transactions[i]), move done)
-        taken.push(Taken { place: i, max_fee: tx.max_fee, max_tip: tx.max_tip })
         bytes += size
     }
     run.end(mut m, mut codes, mut w, withdrawals, read)?
@@ -185,7 +186,7 @@ pub fn Chain.build_by(
         // Transactions pay more for each account and slot than the access list needs of the block's gas, but withdrawals and the
         // protocol's calls pay nothing. So only a block with hardly any gas can get a list that is too long.
         let count = if out.accesses is .Some(it) { it.count } else { 0 }
-        if count <= evm.access_list.most_items(header.gas_limit) {
+        if count <= schedule.fork.max_accesses(header.gas_limit) {
             changes = state.changes_of(w, codes)
             break move out
         }
@@ -197,16 +198,11 @@ pub fn Chain.build_by(
     let items: Vec<u8> = []
     let left_out: Vec<u64> = []
     let fees = uint.U256.ZERO
-    let earlier: u64 = 0
     for i in 0..transactions.len() {
         if sent.len() >= taken.len() || taken[sent.len()].place != i { left_out.push(i); continue }
         let raw = transactions[i].clone()
         if kind_of(raw) == 0 { items.append_copy(raw) } else { evm.push_bytes(mut items, raw) }
-        // What the receipts have used up to here, less what they had before
-        let used = gas_of(out.receipts[sent.len()])
-        let tip = taken[sent.len()].max_fee.wrapping_sub(base_fee).min(taken[sent.len()].max_tip)
-        fees = fees.wrapping_add(tip.wrapping_mul(uint.U256.from_u64(used - earlier)))
-        earlier = used
+        fees = fees.wrapping_add(taken[sent.len()].tip_paid)
         sent.push(move raw)
     }
     let returned: Vec<Vec<u8>> = []
@@ -231,10 +227,4 @@ pub fn Chain.build_by(
     block.push(0xc0)
     block.append_copy(evm.as_list(withdrawal_items))
     Built { header: move header, block: evm.as_list(block), outcome: move out, fees, left_out: move left_out }
-}
-
-/// The gas that a block had used after the transaction of this receipt
-priv fn gas_of(receipt: [u8]) -> u64 {
-    let list: [u8] = if receipt[0] < 0xc0 { receipt[1..receipt.len] } else { receipt }
-    try { evm.read_u64(list, evm.read_list(list)?[1])? } catch { evm.NotRlp { } => 0 }
 }

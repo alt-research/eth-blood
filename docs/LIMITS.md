@@ -124,6 +124,9 @@ The token has to be HS256, and its signature is compared in constant time. The p
 |---|---|---|
 | Entries of any list in a payload | 1,000,000 | `pkg/rpc/payload.blood` |
 | Bytes of a block | 8,388,608 (EIP-7934) | `vendor/evm`, `pkg/chain/build.blood` |
+| Frames in a Bogotá type 6 transaction | 1 to 64. Each proof claim contains a key and message of 32 to 64 bytes each | `vendor/evm/frame_tx.blood` |
+| Gas for a frame transaction | At most 16,777,216 execution gas including intrinsic costs or the calldata floor, whichever is larger. Execution plus state gas must fit 32 bits | `vendor/evm/frame_tx.blood` |
+| Bogotá block access list | Amsterdam's gas-based limit plus 12,000 entries reserved for protocol work under EIP-8483 | `vendor/evm/gas.blood` |
 | Invalid blocks that are remembered | 256 | `pkg/live/node.blood` |
 | Blocks whose answer is out while the disk still writes them | 16, or 64 MB. Then the next one waits ([DESIGN.md](DESIGN.md#what-is-on-the-disk-when)) | `pkg/store/sync.blood` |
 | Payloads that are being built | 16 | `pkg/rpc/desk.blood` |

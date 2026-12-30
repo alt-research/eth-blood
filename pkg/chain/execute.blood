@@ -150,7 +150,8 @@ priv fn counted_of(receipt: evm.Receipt, tx: evm.Transaction) -> evm.Used {
 
 /// Writes down what a transaction came to.
 fn Run.add(mut r: Run, tx: evm.Transaction, kind: u8, receipt: evm.Receipt, move logs: Vec<evm.Log>) {
-    r.put(kind, receipt.is_ok, receipt.gas_used, counted_of(receipt, tx), move logs)
+    let note = if kind == 6 { Note { bloom: evm.bloom_of(logs), logs: [] } } else { note_of(logs) }
+    r.put_noted(kind, receipt.is_ok, receipt.gas_used, counted_of(receipt, tx), note, move logs, receipt.frame_result)
 }
 
 /// Adds the receipt of something that ran beside this, such as a call that nobody signed. `gas_used` is what somebody pays for, and
@@ -159,12 +160,17 @@ pub fn Run.put(mut r: Run, kind: u8, is_ok: bool, gas_used: u64, counted: evm.Us
     r.put_noted(kind, is_ok, gas_used, counted, note_of(logs), move logs)
 }
 
-priv fn Run.put_noted(mut r: Run, kind: u8, is_ok: bool, gas_used: u64, counted: evm.Used, note: Note, move logs: Vec<evm.Log>) {
+priv fn Run.put_noted(mut r: Run, kind: u8, is_ok: bool, gas_used: u64, counted: evm.Used, note: Note, move logs: Vec<evm.Log>, frames: Vec<u8> = []) {
     r.paid += gas_used
     r.used.gas += counted.gas
     r.used.blob_gas += counted.blob_gas
     r.used.state_gas += counted.state_gas
     for i in 0..256 { r.bloom[i] |= note.bloom[i] }
+    if kind == 6 {
+        r.receipts.push(evm.encode_frame_receipt(r.paid, frames))
+        r.logs.append_move(move logs)
+        return
+    }
     let fields: Vec<u8> = Vec.with_capacity(note.logs.len() + 280)
     evm.push_number(mut fields, if is_ok { uint.U256.ONE } else { uint.U256.ZERO })
     evm.push_number(mut fields, uint.U256.from_u64(r.paid))
@@ -207,6 +213,7 @@ pub fn Run.end(
     let requests: Vec<Vec<u8>> = [move deposits]
     let queues: Vec<uint.U256> = [WITHDRAWAL_QUEUE, CONSOLIDATION_QUEUE]
     if r.env.fork != .Osaka { queues.append_copy([BUILDER_DEPOSITS, BUILDER_EXITS]) }
+    if r.env.fork == .Bogota { queues.append_copy([evm.VALIDATOR_KEYS, evm.BUILDER_KEYS]) }
     // All of this is in the block's last part, the withdrawals too.
     for queue in queues { requests.push(ask_queue(mut m, mut codes, mut w, mut r.env, r.part(), queue, read)?) }
     let accesses: Option<Accesses> = .None
@@ -297,10 +304,10 @@ fn run_block(
 /// Compares what a block came to with everything that its header says, but the root of the state. The roots of its two long lists take a
 /// while, so `meanwhile` runs beside them: nobody may use what it gives before this has ended without a problem. (`run_block` can't do
 /// all this itself, as `read` may not fail in something that needs `Tasks`.)
-fn compare<T>(header: evm.Header, raw: Raw, move ran: Uncompared, meanwhile: || -> T) -> (Outcome, T) needs { std.tasks.Tasks } fails { Invalid } {
+fn compare<T>(fork: evm.Fork, header: evm.Header, raw: Raw, move ran: Uncompared, meanwhile: || -> T) -> (Outcome, T) needs { std.tasks.Tasks } fails { Invalid } {
     let Uncompared { out } = move ran
     if out.accesses is .Some(it) {
-        if it.count > evm.access_list.most_items(header.gas_limit) { fail Invalid { why: .AccessListTooLong } }
+        if it.count > fork.max_accesses(header.gas_limit) { fail Invalid { why: .AccessListTooLong } }
         if header.access_list_hash != .Some(evm.keccak(it.bytes)) { fail Invalid { why: .AccessList } }
     }
     if header.gas_used != out.gas_used { fail Invalid { why: .GasUsed } }

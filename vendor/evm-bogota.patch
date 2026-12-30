@@ -1,0 +1,1634 @@
+diff --git a/apart.blood b/apart.blood
+index a6ae7ee..2525a64 100644
+--- a/apart.blood
++++ b/apart.blood
+@@ -162,6 +162,7 @@ priv fn Machine.run_in(
+     mut m: Machine, mut env: Env, tx: Transaction, mut w: World, mut codes: Vec<Code>, read: |mut World, mut Vec<Code>, Want| -> (),
+ ) -> Option<Left> needs { Curves } {
+     // A transaction that isn't valid may name any number, but one with more than this doesn't begin.
++    if tx.frames is .Some(_) { return .None }
+     let most = std.num.min(tx.gas, GAS_LIMIT)
+     w.is_apart = true
+     w.let_stop()
+diff --git a/approvals.blood b/approvals.blood
+new file mode 100644
+index 0000000..c3d251e
+--- /dev/null
++++ b/approvals.blood
+@@ -0,0 +1,211 @@
++/// Verification and the default account of EIP-8141.
++namespace evm
++
++const DEFAULT_CODE: uint.U256 = uint.U256.from_limbs([0x8141, 0, 0, 0])
++const ENTRY_POINT: uint.U256 = uint.U256.from_limbs([0xaa, 0, 0, 0])
++const KEY_SLOT: uint.U256 = uint.U256.from_limbs([
++    0x4179_b8d8_c495_c500, 0x6541_bc1d_8bea_938b, 0xfdf5_bfd6_0516_d2af, 0x4cf1_10af_0614_b7ab,
++])
++const VOUCH_SPACE: u64 = 0x8000_0000_0000_0000
++
++fn protocol_verifier(fork: Fork, address: uint.U256) -> bool {
++    fork == .Bogota && (address == SP_VERIFIER || address == SECP_VERIFIER)
++}
++
++fn no_delegated_code(fork: Fork, address: uint.U256) -> bool {
++    is_builtin(address) || protocol_verifier(fork, address)
++}
++
++struct FrameUse { status: u64, gas: u64, state: u64, logs: u64 }
++
++struct FrameContext {
++    list: FrameList
++    sender: uint.U256
++    nonce: u64
++    max_fee: uint.U256
++    max_tip: uint.U256
++    escrow: uint.U256
++    done: Vec<FrameUse>
++}
++
++/// A zero message of a supported length refers to this transaction's digest.
++fn resolved_claim(f: TxFrame, digest: [u8; 40]) -> Vec<u8> {
++    let start = 2 + f.data[0].to_u64()
++    let length = f.data[1].to_u64()
++    let result = std.slice.to_vec(f.data[0..start + length])
++    if (length == 32 || length == 40) && result[start..].all({ b => b == 0 }) {
++        result.copy_from_slice(start, digest, 0, length)
++    }
++    result
++}
++
++/// The warm access to a protocol verifier costs 100 in addition to the
++/// verifier itself. This access never enters the block access list.
++fn valid_proof(f: TxFrame, digest: [u8; 40]) -> bool {
++    if f.target == SP_VERIFIER {
++        if f.gas < 23600 || f.data.len() != 6854 || f.data[0] != 40 || f.data[1] != 40 { return false }
++        let claim = resolved_claim(f, digest)
++        return verifies_sphincs(claim[2..42], claim[42..82], f.data[82..])
++    }
++    if f.target != SECP_VERIFIER || f.gas < 3100 || f.data.len() != 131 || f.data[0] != 32 || f.data[1] != 32 { return false }
++    let claim = resolved_claim(f, digest)
++    let r = load_word(f.data, 67)
++    let s = load_word(f.data, 99)
++    let v = f.data[66]
++    if v > 1 || !is_in_range(r, s) { return false }
++    recover(load_word(claim, 34), v == 1, r, s) == .Some(load_word(claim, 2))
++}
++
++/// Contract proofs execute in a read-only context with a fresh access set.
++/// Only their code and stateless precompiles are visible. Revert warmth
++/// after each proof while retaining the reads in the block access list.
++fn Machine.check_proof(
++    mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, f: TxFrame, digest: [u8; 40],
++    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
++) -> bool needs { Curves } fails { E, NotGiven, Halted } {
++    if protocol_verifier(env.fork, f.target) { return valid_proof(f, digest) }
++    if is_builtin(f.target) || f.gas < env.fork.cold_account() { return false }
++    let at = w.get_with_code(mut codes, f.target, read)?
++    let code = w.accounts[at].code
++    if code == 0 || codes[code].follows(env.fork) is .Some(_) { return false }
++    let input = resolved_claim(f, digest)
++    input.append_copy(std.slice.to_vec(f.data[input.len()..]))
++    let mark = w.mark()
++    let message = Message {
++        caller: ENTRY_POINT, to: .Some(f.target), value: ZERO, is_static: true, input: move input,
++        gas: f.gas - env.fork.cold_account(),
++    }
++    env.pure_verifier = true
++    defer { env.pure_verifier = false }
++    let outcome = m.execute(mut codes, env, mut w, move message, read, halt)?
++    w.undo(mark)
++    outcome.is_ok
++}
++
++fn FrameList.proves(list: FrameList, verifier: uint.U256, key: [u8]) -> bool {
++    for f in list.parts {
++        if f.mode != 3 { break }
++        if f.target != verifier || f.data[0].to_u64() != key.len() { continue }
++        let claim = resolved_claim(f, list.digest)
++        let n = f.data[1].to_u64()
++        if (n == 32 || n == 40) && std.slice.eq(claim[2..2 + key.len()], key) &&
++            std.slice.eq(claim[2 + key.len()..], list.digest[0..n]) { return true }
++    }
++    false
++}
++
++fn key_word(
++    mut w: World, mut codes: Vec<Code>, at: u64, i: u64,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E,
++) -> u64 fails { E, NotGiven } {
++    let key = KEY_SLOT.wrapping_add(uint.U256.from_u64(i))
++    let pos = w.find_slot(at, key)
++    if pos != NOT_HERE { return pos }
++    w.fetch(mut codes, read)?
++    w.find_slot(at, key)
++}
++
++/// Returns None on exceptional halt, false for an ordinary failed claim.
++fn account_proved(
++    mut w: World, mut codes: Vec<Code>, list: FrameList, at: u64, mut gas: u64,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E,
++) -> Option<bool> fails { E, NotGiven } {
++    if w.accounts[at].code == 0 { return .Some(list.proves(SECP_VERIFIER, w.accounts[at].address.to_be_bytes())) }
++    let stored: [u8; 96] = [0; 96]
++    for i in 0..3 {
++        if i == 2 && (stored[20] < 44 || stored[20] > 64) { break }
++        let slot = key_word(mut w, mut codes, at, i, read)?
++        if !w.look_at_slot(slot, mut gas) { return .None }
++        store_word(mut stored, 32 * i, w.slots[slot].value)
++    }
++    let size = stored[20].to_u64()
++    if size < 32 || size > 64 { return .Some(false) }
++    .Some(list.proves(load_word(stored, 0).shr(96), stored[21..21 + size]))
++}
++
++fn disable_key(mut w: World, mut codes: Vec<Code>, at: u64, target: uint.U256) {
++    let code = designation(target)
++    code[2] = 1
++    w.set_code(at, codes.len())
++    codes.push(Code.new(move code))
++}
++
++/// All effects of an approval, including the reserved funds and the nonce,
++/// are covered by the same snapshot as the call which asked for it.
++fn approve_scope(
++    mut w: World, ctx: FrameContext, at: u64, scope: u64, mut state: StateGas,
++) -> Option<bool> {
++    let part: view TxFrame = ctx.list.parts[ctx.done.len()]
++    if scope == 0 || scope > 3 || scope & part.flags != scope || w.accounts[at].address != part.target { return .Some(false) }
++    if scope & 2 != 0 {
++        if w.approved || part.target != ctx.sender { return .Some(false) }
++        w.approved = true
++    }
++    if scope & 1 != 0 {
++        if !w.approved || w.payer is .Some(_) || is_below(w.accounts[at].balance, ctx.escrow) { return .Some(false) }
++        let sender = w.seek(ctx.sender)
++        let nonce = w.accounts[sender].nonce
++        if nonce == std.u64.MAX { return .None }
++        if w.is_empty(sender) {
++            if state.left < NEW_ACCOUNT_STATE { return .None }
++            state.left -= NEW_ACCOUNT_STATE
++        }
++        w.set_nonce(sender, nonce + 1)
++        w.set_balance(at, w.accounts[at].balance.wrapping_sub(ctx.escrow))
++        w.payer = .Some(at)
++    }
++    .Some(true)
++}
++
++fn default_action(
++    mut w: World, mut codes: Vec<Code>, ctx: FrameContext, at: u64, mut gas: u64, mut state: StateGas,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E,
++) -> Option<bool> fails { E, NotGiven } {
++    let f: view TxFrame = ctx.list.parts[ctx.done.len()]
++    let data: [u8] = f.data
++    if f.mode == 1 {
++        if f.flags == 0 || !data.is_empty() { return .Some(false) }
++    } else {
++        if data.is_empty() { return .Some(true) }
++        if data[0] == 0 {
++            if data.len() != 21 { return .Some(false) }
++            let target = load_padded(data, 1).shr(96)
++            if target.is_zero() || target == DEFAULT_CODE { return .Some(false) }
++        } else if data[0] == 1 {
++            if data.len() < 53 || data.len() > 85 { return .Some(false) }
++        } else if data[0] == 2 {
++            if data.len() != 65 { return .Some(false) }
++        } else { return .Some(true) }
++    }
++    let proved = account_proved(mut w, mut codes, ctx.list, at, mut gas, read)?
++    if proved != .Some(true) { return proved }
++    if f.mode == 1 { return approve_scope(mut w, ctx, at, f.flags, mut state) }
++    if data[0] == 2 {
++        if !pay(mut gas, 100) { return .None }
++        w.set_passing(at | VOUCH_SPACE, load_word(data, 1), load_word(data, 33))
++        return .Some(true)
++    }
++    let address = load_padded(data, 1).shr(96)
++    if data[0] == 1 && !ctx.list.proves(address, data[21..]) { return .Some(false) }
++    if data[0] == 0 || w.accounts[at].code == 0 {
++        if !pay(mut gas, ACCOUNT_WRITE) { return .None }
++        if w.is_empty(at) && !state.pay(mut gas, NEW_ACCOUNT_STATE) { return .None }
++        if w.accounts[at].code == 0 && !state.pay(mut gas, DELEGATION_STATE) { return .None }
++        disable_key(mut w, mut codes, at, if data[0] == 0 { address } else { DEFAULT_CODE })
++    }
++    if data[0] == 0 { return .Some(true) }
++    let stored = std.slice.to_vec(data[1..21])
++    stored.push((data.len() - 21).to_u8())
++    stored.append_copy(std.slice.to_vec(data[21..]))
++    let account = unreachable_frame()
++    account.me = at
++    account.state = state
++    for i in 0..words(stored.len()) {
++        if gas <= STIPEND { return .None }
++        let _ = key_word(mut w, mut codes, at, i, read)?
++        let key = KEY_SLOT.wrapping_add(uint.U256.from_u64(i))
++        if !store_with_state_gas(mut w, mut account, key, load_padded(stored, i * 32), mut gas) { return .None }
++    }
++    state = account.state
++    .Some(true)
++}
+diff --git a/block.blood b/block.blood
+index 053d4f2..faca8e7 100644
+--- a/block.blood
++++ b/block.blood
+@@ -13,6 +13,9 @@ pub const CONSOLIDATION_QUEUE: uint.U256 = uint.U256.from_limbs([
+ /// What builders ask for, since Amsterdam (EIP-8282)
+ pub const BUILDER_DEPOSITS: uint.U256 = uint.U256.from_limbs([0x0a8c_7589_300d_8282, 0x6984_e372_5691_fa54, 0x0000_bff4, 0])
+ pub const BUILDER_EXITS: uint.U256 = uint.U256.from_limbs([0x3bc6_5613_800e_8282, 0x7850_5ad4_8f8c_cb09, 0x0000_64d6, 0])
++/// EIP-8483, Hegota devnet 1. The two queues follow the builder exits.
++pub const VALIDATOR_KEYS: uint.U256 = uint.U256.from_limbs([0x9058_d1cd_f40a_8483, 0x0029_4137_fc7f_7608, 0x8874_c93c, 0])
++pub const BUILDER_KEYS: uint.U256 = uint.U256.from_limbs([0x110c_ac90_270b_8483, 0x2e1a_bbd1_4ebb_6968, 0xb02e_5e35, 0])
+ /// The deposit contract of the main network. Other networks may have another one.
+ pub const DEPOSITS: uint.U256 = uint.U256.from_limbs([0x9cbe_0530_3d77_05fa, 0x219a_b540_356c_bb83, 0, 0])
+
+@@ -125,6 +128,7 @@ pub fn Machine.call_system(
+         caller: SYSTEM, to: .Some(to), value: ZERO, input: move input, gas: SYSTEM_GAS,
+         state_gas: if env.fork == .Osaka { 0 } else { SYSTEM_STATE_GAS },
+     }, read, halt)?
++    if ending.is_ok && !w.pending.is_empty() { w.apply_delegates(mut codes) }
+     w.settle()
+     ending
+ }
+@@ -265,7 +269,8 @@ pub fn Machine.apply_block(
+         used.blob_gas += blob_gas(tx)
+         let own = w.take_logs()
+         let kind: u8 = if block.sent[i][0] >= 0xc0 { 0 } else { block.sent[i][0] }
+-        receipts.push(receipt_bytes(kind, receipt.is_ok, paid, own))
++        if kind == 6 { receipts.push(encode_frame_receipt(paid, receipt.frame_result)) }
++        else { receipts.push(receipt_bytes(kind, receipt.is_ok, paid, own)) }
+         logs.append_move(move own)
+         w.note(codes, i.to_u32() + 1)
+         w.next_transaction()
+@@ -285,12 +290,13 @@ pub fn Machine.apply_block(
+     } else {
+         [WITHDRAWAL_QUEUE, CONSOLIDATION_QUEUE, BUILDER_DEPOSITS, BUILDER_EXITS]
+     }
++    if fork == .Bogota { queues.append_copy([VALIDATOR_KEYS, BUILDER_KEYS]) }
+     for queue in queues { requests.push(m.ask_queue(mut codes, mut env, mut w, last, queue, read, halt)?) }
+     if fork != .Osaka {
+         // Notes that don't fit together would be a mistake here, and no block is valid then.
+         let list = try { w.take_notes().list()? } catch { access_list.BadNotes { } => fail BadBlock.AccessList }
+         let is_right = header.access_list_hash == .Some(list.hash())
+-        let is_short = list.count() <= access_list.most_items(header.gas_limit)
++        let is_short = list.count() <= fork.max_accesses(header.gas_limit)
+         w.accesses = move list
+         if !is_short { fail BadBlock.AccessListTooLong }
+         if !is_right { fail BadBlock.AccessList }
+diff --git a/bogota_tests.blood b/bogota_tests.blood
+new file mode 100644
+index 0000000..0319be5
+--- /dev/null
++++ b/bogota_tests.blood
+@@ -0,0 +1,109 @@
++/// A public transaction from the first block with frames on Hegota devnet 1,
++/// slot 646, chain 702633016. Its claim commits to the transaction's SHAKE digest.
++namespace evm
++
++priv fn first_framed() -> Vec<u8> {
++    unhex("06f901028429e15438c0809495fc43d76bfa3fb984856c0bb27f5f7ec02b73cef8d6f8a203809400000000000000000000000000000000000081a1c4820c1c8080b883202000000000000000000000000095fc43d76bfa3fb984856c0bb27f5f7ec02b73ce0000000000000000000000000000000000000000000000000000000000000000017b9a0b7fb1f5b5f8bfd3fffb19f4ca8890a7b973922bc5d4e5f217dffd1d167e40a9f7d717814068340e56b272b4a423373fe2fb1a69e3a09915695d54a37313ca010380c48261a8808080e602809452ac94041cddcf5532f6faefe904781bfd25ce03c78275308302cd3085e8d4a5100080cc86eeeafb335450843b9aca00c0")
++}
++
++test "a proof signs the frame list and its own length, never its proof bytes" {
++    let bytes = first_framed()
++    let tx = read_transaction(bytes)?
++    let .Some(list) = tx.frames else { assert false; return }
++    assert list.parts.len() == 3 && tx.nonce == 0 && list.state == NEW_ACCOUNT_STATE
++    assert valid_proof(list.parts[0], list.digest)
++    let id = transaction_id(bytes)?
++    let trie_value_hash = keccak(bytes)
++    bytes[180] ^= 1
++    assert transaction_id(bytes)? == id && keccak(bytes) != trie_value_hash
++    let changed = read_transaction(bytes)?
++    let .Some(other) = changed.frames else { assert false; return }
++    assert std.slice.eq(list.digest, other.digest) && !valid_proof(other.parts[0], other.digest)
++    bytes[180] ^= 1
++    bytes[8] ^= 1
++    assert transaction_id(bytes)? != id
++    let moved = read_transaction(bytes)?
++    let .Some(new) = moved.frames else { assert false; return }
++    assert !std.slice.eq(list.digest, new.digest) && !valid_proof(new.parts[0], new.digest)
++}
++
++test "type 6 requires the fork and a successful proof before taking the nonce or fees" {
++    let bytes = first_framed()
++    let env = Env { chain_id: 702633016, fork: .Bogota, ..bench_env() }
++    let codes: Vec<Code> = [Code.empty()]
++    let w = World.whole(std.crypto.SipKey.from_bytes([7; 16]))
++    let tx = read_transaction(bytes)?
++    let sender = w.find(tx.sender)
++    let balance = small(1000000000000000000)
++    w.set_balance(sender, balance)
++    w.settle()
++    w.next_transaction()
++    let m = Machine.new()
++    provide { NoCurves } {
++        env.fork = .Amsterdam
++        assert m.transact(mut codes, mut env, Used { }, mut w, tx, nobody)? is .Err(.InvalidFrames)
++        env.fork = .Bogota
++        bytes[180] ^= 1
++        let bad = read_transaction(bytes)?
++        assert m.transact(mut codes, mut env, Used { }, mut w, bad, nobody)? is .Err(.InvalidFrames)
++        assert w.accounts[sender].balance == balance && w.accounts[sender].nonce == 0
++        let good = m.transact(mut codes, mut env, Used { }, mut w, tx, nobody)?
++        let .Ok(r) = good else { assert false; return }
++        assert r.is_ok && r.state_gas == NEW_ACCOUNT_STATE && w.accounts[sender].nonce == 1
++        let receipt = encode_frame_receipt(r.gas_used, r.frame_result)
++        assert receipt[0] == 6
++        let fields = read_list(receipt[1..])?
++        assert fields.len() == 3 && read_address(receipt[1..], fields[1])? == tx.sender
++        assert read_items(receipt[1..], fields[2])?.len() == 3
++        w.next_transaction()
++        assert m.transact(mut codes, mut env, Used { }, mut w, tx, nobody)? is .Err(.NonceTooLow)
++    }
++}
++
++test "invalid frame envelopes and truncated signatures are refused" {
++    let bytes = first_framed()
++    for i in 0..bytes.len() {
++        assert try { let _ = read_frames(bytes[0..i])?; false } catch { NotRlp { } => true }
++    }
++    bytes[67] = 31
++    assert try { let _ = read_frames(bytes)?; false } catch { NotRlp { } => true }
++    assert !verifies_sphincs([0; 40], [0; 40], [0; 64])
++    assert !verifies_sphincs([0; 40], [0; 40], Vec.zeroed_u8(6772))
++}
++
++test "a later frame clearing a slot refunds the first writer and undo restores ownership" {
++    let w = World.whole(std.crypto.SipKey.from_bytes([9; 16]))
++    let at = w.find(small(1234))
++    w.scope = 1
++    w.set_passing(at | SLOT_OWNER, ONE, ONE)
++    let mark = w.mark()
++    let state = StateGas { separate: true, ..StateGas.of(0) }
++    let gas: u64 = 42
++    w.scope = 2
++    w.refill(at, ONE, mut state, mut gas)
++    assert w.returned_to(0) == NEW_SLOT_STATE && w.returned_to(1) == 0
++    assert state.left == 0 && gas == 42
++    w.undo(mark)
++    assert w.returned_to(0) == 0 && w.passing(at | SLOT_OWNER, ONE) == ONE
++    w.scope = 3
++    w.refill(at, ONE, mut state, mut gas)
++    assert w.returned_to(0) == NEW_SLOT_STATE && w.returned_to(2) == 0
++}
++
++test "SENDALL leaves a freshly created contract in place" {
++    let codes: Vec<Code> = [Code.empty(), Code.new(unhex("6002ff"))]
++    let w = World.whole(std.crypto.SipKey.from_bytes([8; 16]))
++    let addr = small(1234)
++    let at = w.find(addr)
++    w.start_creation(at)
++    w.set_balance(at, small(55))
++    w.set_code(at, 1)
++    let m = Machine.new()
++    let env = Env { fork: .Bogota, ..bench_env() }
++    let message = Message { caller: ONE, to: .Some(addr), value: ZERO, input: [], gas: 500000 }
++    let r = provide { NoCurves } { m.execute(mut codes, env, mut w, move message, nobody)? }
++    assert r.is_ok
++    w.settle()
++    let heir = w.find(small(2))
++    assert w.accounts[at].code == 1 && w.accounts[at].balance.is_zero() && w.accounts[heir].balance == small(55)
++}
+diff --git a/builtins.blood b/builtins.blood
+index 05bf5c0..31a1da6 100644
+--- a/builtins.blood
++++ b/builtins.blood
+@@ -220,6 +220,28 @@ priv fn Machine.digest(mut m: Machine, number: u64, input: [u8]) -> [u8; 32] {
+     out
+ }
+
++/// EIP-8151. A successful recovery must also read the recovered account.
++/// Pay for that read before asking the state for anything (including its code).
++fn Machine.recover_account(
++    mut m: Machine, mut codes: Vec<Code>, mut w: World, input: [u8], gas: u64,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E,
++) -> Ending needs { Curves } fails { E, NotGiven } {
++    if gas < 2800 { return failed() }
++    let ending = m.run_curve(1, input, 3000)
++    if !ending.is_ok { return ending }
++    ending.gas = gas - 2800
++    if ending.output.len() != 32 { return ending }
++    let address = load_word(ending.output, 0)
++    let at = w.place(address)
++    if !w.look(at, mut ending.gas, WARM, Fork.Bogota.cold_account()) { return failed() }
++    w.get_with_code(mut codes, address, read)?
++    let code: view Code = codes[w.accounts[at].code]
++    if code.len != 0 && code.delegate() is .None && w.passing(at | VOUCH_SPACE, keccak(padded(input, 0, 128))).is_zero() {
++        ending.output.clear()
++    }
++    ending
++}
++
+ /// Runs the precompiled contract with this number.
+ pub fn Machine.run_builtin(mut m: Machine, number: u64, input: [u8], gas: u64) -> Ending needs { Curves } {
+     let size = words(input.len())
+diff --git a/calls.blood b/calls.blood
+index a15e689..2d73296 100644
+--- a/calls.blood
++++ b/calls.blood
+@@ -73,6 +73,7 @@ pub struct Message {
+     pub gas: u64
+     /// Gas that is only for new state, since Amsterdam
+     pub state_gas: u64 = 0
++    pub is_static: bool = false
+ }
+
+ /// Runs a message to its end. What it did stays in the world, unless it failed. The caller has the ether that it sends,
+@@ -92,6 +93,7 @@ pub fn Machine.execute(
+     let caller = if is_named { w.place(message.caller) } else { w.get(mut codes, message.caller, read)? }
+     let gas = message.gas
+     let state = StateGas.of(message.state_gas)
++    state.separate = env.context is .Some(_)
+     let is_new_rule = env.fork != .Osaka
+     let first = if message.to is .Some(to) {
+         let at = w.get_with_code(mut codes, to, read)?
+@@ -101,14 +103,15 @@ pub fn Machine.execute(
+         }
+         let code = w.accounts[at].code
+         let builtin: u64 = if is_builtin(to) { to.limbs[0] } else { 0 }
+-        if codes[code].delegate() is .Some(delegate) {
++        if state.separate && codes[code].keyed() { code = 0 }
++        if !protocol_verifier(env.fork, to) && codes[code].follows(env.fork) is .Some(delegate) {
+             let other = w.place(delegate)
+             let cost = if w.is_used(other) { WARM } else { env.fork.cold_account() }
+             if is_new_rule && !pay(mut gas, cost) { return m.not_run(message, w.accounts[caller].nonce, .OutOfGas) }
+-            if !is_builtin(delegate) { w.get_with_code(mut codes, delegate, read)? }
++            if !no_delegated_code(env.fork, delegate) { w.get_with_code(mut codes, delegate, read)? }
+             w.touch(other)
+             // A precompiled contract stays one. Only who simulates can have put a delegation there.
+-            code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
++            code = if no_delegated_code(env.fork, delegate) { 0 } else { w.accounts[other].code }
+         }
+         Ask {
+             op: 0xf1, gas, to: at, code, builtin, value: message.value, in_size: message.input.len(),
+@@ -127,7 +130,7 @@ pub fn Machine.execute(
+     let ended = if first.op == 0xf0 {
+         m.create(mut codes, env.fork, mut w, caller, message.caller, move first)
+     } else {
+-        m.call(env, mut w, caller, message.caller, message.caller, message.value, false, false, move first)
++        m.call(mut codes, env, mut w, caller, message.caller, message.caller, message.value, message.is_static, false, move first, read)?
+     }
+     if ended is .Some(ending) {
+         // Nothing but a precompiled contract ends well at once, and that needs no new state itself.
+@@ -137,7 +140,7 @@ pub fn Machine.execute(
+     m.frames[0].state = state
+     if w.must_end(halt) { fail Halted { } }
+     loop {
+-        if m.go_on(mut codes, env, mut w, halt) is .Some(ending) { return ending }
++        if m.go_on(mut codes, env, mut w, halt, read)? is .Some(ending) { return ending }
+         // Before each read, and also where `go_on` gave up because of the same question
+         if w.must_end(halt) { fail Halted { } }
+         m.count_wait(codes)
+@@ -160,14 +163,15 @@ priv fn not_run(message: Message, fault: Fault) -> Ending {
+ /// end. This knows nothing of who reads, so messages for which all is here don't pay for that.
+ priv fn Machine.go_on(
+     mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, halt: Option<view Halt>,
+-) -> Option<Ending> needs { Curves } {
++    read: |mut World, mut Vec<Code>, Want| -> () fails E,
++) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
+     loop {
+         let depth = m.frames.len() - 1
+         let exit = run(codes, env, mut m.stacks[depth], mut m.frames[depth], mut w, halt)
+         // Before a call or a creation starts, and before the caller goes on
+         if exit == .Lacks || w.must_end(halt) { return .None }
+         let ended: Option<Ending> = if exit == .Waits {
+-            m.start(mut codes, env, mut w)
++            m.start(mut codes, env, mut w, read)?
+         } else {
+             let frame = m.frames.pop() ?? unreachable_frame()
+             if frame.is_lent { m.frames[depth - 1].memory = std.mem.take(mut frame.input) }
+@@ -207,7 +211,10 @@ priv fn unreachable_frame() -> Frame {
+ }
+
+ /// Starts what the top frame asks for. If that ends at once, says how.
+-fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -> Option<Ending> needs { Curves } {
++fn Machine.start(
++    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E,
++) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
+     let depth = m.frames.len() - 1
+     let me = m.frames[depth].me
+     let address = m.frames[depth].address
+@@ -251,9 +258,9 @@ fn Machine.start(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World) -
+     let is_static = m.frames[depth].is_static || ask.op == 0xfa
+     let value = ask.value
+     if ask.op == 0xf4 {
+-        return m.call(env, mut w, me, address, m.frames[depth].caller, m.frames[depth].value, is_static, is_lent, move ask)
++        return m.call(mut codes, env, mut w, me, address, m.frames[depth].caller, m.frames[depth].value, is_static, is_lent, move ask, read)?
+     }
+-    m.call(env, mut w, me, address, address, value, is_static, is_lent, move ask)
++    m.call(mut codes, env, mut w, me, address, address, value, is_static, is_lent, move ask, read)?
+ }
+
+ /// How much gas a precompiled contract may take in a transaction that runs by itself
+@@ -262,9 +269,13 @@ const MOST_APART: u64 = 1_000_000
+ /// Starts a call that `from` makes. The frame reads `caller` and `value`, which are other ones in a DELEGATECALL. If the input
+ /// is lent, it is the memory of the top frame.
+ fn Machine.call(
+-    mut m: Machine, env: Env, mut w: World, from: u64, from_address: uint.U256, caller: uint.U256, value: uint.U256,
+-    is_static: bool, is_lent: bool, move ask: Ask,
+-) -> Option<Ending> needs { Curves } {
++    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, from: u64, from_address: uint.U256, caller: uint.U256, value: uint.U256,
++    is_static: bool, is_lent: bool, move ask: Ask, read: |mut World, mut Vec<Code>, Want| -> () fails E,
++) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
++    if protocol_verifier(env.fork, w.accounts[ask.to].address) {
++        if is_lent { m.frames[m.frames.len() - 1].memory = std.mem.take(mut ask.input) }
++        return .Some(failed_with(ask.state_gas, .OutOfGas))
++    }
+     let is_own = ask.op == 0xf2 || ask.op == 0xf4
+     let me = if is_own { from } else { ask.to }
+     let mark = w.mark()
+@@ -275,7 +286,10 @@ fn Machine.call(
+     if ask.builtin != 0 {
+         // One of these can't be stopped. So a transaction doesn't run by itself if one could take long.
+         let most = if w.is_apart { std.num.min(ask.gas, MOST_APART) } else { ask.gas }
+-        let ending = m.run_builtin(ask.builtin, part(ask.input, ask.in_at, ask.in_size), most)
++        let input = part(ask.input, ask.in_at, ask.in_size)
++        let ending = if env.fork == .Bogota && ask.builtin == 1 {
++            m.recover_account(mut codes, mut w, input, most, read)?
++        } else { m.run_builtin(ask.builtin, input, most) }
+         if most < ask.gas {
+             if ending.is_ok { ending.gas += ask.gas - most } else { m.missing |= 1 }
+         }
+@@ -289,7 +303,7 @@ fn Machine.call(
+     if !w.is_modest(ask.code) { w.look_at(me) }
+     m.enter(Frame {
+         code: ask.code, me, address, caller, value, input: std.mem.take(mut ask.input), in_at: ask.in_at, in_size: ask.in_size,
+-        is_lent, is_static, creates: false, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [],
++        is_lent, is_static, creates: false, mark, gas: ask.gas, state: StateGas { separate: w.scope != 0, ..StateGas.of(ask.state_gas) }, memory: [], returned: [],
+         output: [], ask: Ask.none(),
+     })
+     .None
+@@ -311,7 +325,7 @@ fn Machine.create(
+     w.look_at(me)
+     m.enter(Frame {
+         code, me, address: w.accounts[me].address, caller: creator, value: ask.value, input: [], is_static: false,
+-        creates: true, mark, gas: ask.gas, state: StateGas.of(ask.state_gas), memory: [], returned: [], output: [], ask: Ask.none(),
++        creates: true, mark, gas: ask.gas, state: StateGas { separate: w.scope != 0, ..StateGas.of(ask.state_gas) }, memory: [], returned: [], output: [], ask: Ask.none(),
+     })
+     .None
+ }
+@@ -328,9 +342,15 @@ priv fn finish(
+ ) -> Ending {
+     let result = move ending
+     if frame.creates && result.is_ok {
++        let delegated = fork == .Bogota && w.next_delegate(frame.me) is .Some(_)
++        let bad_return = delegated && !result.output.is_empty()
++        if delegated && w.next_delegate(frame.me) is .Some(address) {
++            result.output = designation(address)
++            result.output[2] = 1
++        }
+         let size = result.output.len()
+         let had = result.gas
+-        let is_kept = size <= fork.code_limit() && (size == 0 || result.output[0] != 0xef) && if fork == .Osaka {
++        let is_kept = !bad_return && size <= fork.code_limit() && (delegated || size == 0 || result.output[0] != 0xef) && if fork == .Osaka {
+             pay(mut result.gas, 200 * size)
+         } else {
+             pay(mut result.gas, 6 * words(size)) && result.state.pay(mut result.gas, STATE_BYTE * size)
+diff --git a/code.blood b/code.blood
+index 3b5144f..d647697 100644
+--- a/code.blood
++++ b/code.blood
+@@ -95,6 +95,16 @@ pub fn Code.delegate(c: Code) -> Option<uint.U256> {
+     .Some(to_address(load_padded(c.view(), 3).shr(96)))
+ }
+
++/// EIP-7851 designations can be followed, but never authorize an ECDSA sender.
++fn Code.follows(c: Code, fork: Fork) -> Option<uint.U256> {
++    if fork == .Bogota && c.len == 23 && c.bytes[0] == 0xef && c.bytes[1] == 1 && c.bytes[2] == 1 {
++        return .Some(to_address(load_padded(c.view(), 3).shr(96)))
++    }
++    c.delegate()
++}
++
++fn Code.keyed(c: Code) -> bool { c.follows(.Bogota) == .Some(DEFAULT_CODE) && c.delegate() is .None }
++
+ /// The code that names `address` as the account whose code runs instead
+ pub fn designation(address: uint.U256) -> Vec<u8> {
+     let bytes: Vec<u8> = [0xef, 0x01, 0x00]
+diff --git a/decode.blood b/decode.blood
+index adc8fa3..0bc40b3 100644
+--- a/decode.blood
++++ b/decode.blood
+@@ -40,7 +40,7 @@ priv fn read_authorizations(
+     all
+ }
+
+-/// The transaction with these bytes: a list, or since EIP-2718 a type from 1 to 4 and a list
++/// The transaction with these bytes: a list, or since EIP-2718 a type from 1 to 4 or 6 and a list
+ pub fn read_transaction(bytes: [u8]) -> Transaction fails { NotRlp, BadSignature } { read_transaction_by(bytes, recover)? }
+
+ /// The same with `recovering` as for `signer_by`, for the transaction's own signature and those of its authorizations
+@@ -49,6 +49,7 @@ pub fn read_transaction_by(
+ ) -> Transaction fails { NotRlp, BadSignature } {
+     if bytes.is_empty() { fail NotRlp { } }
+     let kind: u64 = if bytes[0] >= 0xc0 { 0 } else { bytes[0].to_u64() }
++    if kind == 6 { return read_frames(bytes)? }
+     if kind > 4 || kind == 0 && bytes[0] < 0xc0 { fail NotRlp { } }
+     let body: [u8] = if kind == 0 { bytes[0..] } else { bytes[1..] }
+     let items = read_list(body)?
+diff --git a/execute_frames.blood b/execute_frames.blood
+new file mode 100644
+index 0000000..675f111
+--- /dev/null
++++ b/execute_frames.blood
+@@ -0,0 +1,171 @@
++/// Frame transactions have a payer, separate gas budgets and a receipt for
++/// each frame. Only a successful payment approval advances the sender nonce.
++namespace evm
++
++pub fn encode_frame_receipt(paid: u64, result: Vec<u8>) -> Vec<u8> {
++    let fields: Vec<u8> = []
++    push_number(mut fields, uint.U256.from_u64(paid))
++    fields.append_copy(result)
++    let out: Vec<u8> = [6]
++    out.append_copy(as_list(fields))
++    out
++}
++
++fn frame_results(payer: uint.U256, done: Vec<FrameUse>, logs: Vec<Log>) -> Vec<u8> {
++    let result: Vec<u8> = []
++    push_bytes(mut result, address_bytes(payer))
++    let all: Vec<u8> = []
++    let start: u64 = 0
++    for it in done {
++        let fields: Vec<u8> = []
++        push_number(mut fields, uint.U256.from_u64(it.status))
++        let used: Vec<u8> = []
++        push_number(mut used, uint.U256.from_u64(it.gas))
++        push_number(mut used, uint.U256.from_u64(it.state))
++        fields.append_copy(as_list(used))
++        let own: Vec<Log> = []
++        for i in start..start + it.logs { own.push(logs[i].clone()) }
++        start += it.logs
++        fields.append_copy(encode_logs(own))
++        all.append_copy(as_list(fields))
++    }
++    result.append_copy(as_list(all))
++    result
++}
++
++fn Machine.run_part(
++    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, ctx: FrameContext,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
++) -> FrameUse needs { Curves } fails { E, NotGiven, Halted } {
++    let f: view TxFrame = ctx.list.parts[ctx.done.len()]
++    let failed = FrameUse { status: 0, gas: f.gas, state: 0, logs: 0 }
++    let gas = f.gas
++    let state = StateGas { separate: true, ..StateGas.of(f.state) }
++    let at = w.place(f.target)
++    if !w.look(at, mut gas, 0, env.fork.cold_account()) { return failed }
++    w.get_with_code(mut codes, f.target, read)?
++    let code = w.accounts[at].code
++    let default = !no_delegated_code(env.fork, f.target) && (code == 0 || codes[code].keyed())
++    if !f.value.is_zero() && is_below(w.accounts[w.seek(ctx.sender)].balance, f.value) {
++        return FrameUse { status: 0, gas: f.gas - gas, state: 0, logs: 0 }
++    }
++    if default && (f.mode == 1 || f.mode == 2 && f.target == ctx.sender) {
++        let .Some(ok) = default_action(mut w, mut codes, ctx, at, mut gas, mut state, read)? else { return failed }
++        return FrameUse { status: if ok { 1 } else { 0 }, gas: f.gas - gas, state: f.state - state.left, logs: 0 }
++    }
++    let before = w.logs.len()
++    let message = Message {
++        caller: env.origin, to: .Some(f.target), value: f.value, input: f.data.clone(), gas, state_gas: f.state, is_static: f.mode == 1,
++    }
++    let end = m.execute(mut codes, env, mut w, move message, read, halt)?
++    if !end.is_ok { return FrameUse { status: 0, gas: f.gas - end.gas, state: 0, logs: 0 } }
++    if !w.pending.is_empty() { w.apply_delegates(mut codes) }
++    FrameUse { status: 1, gas: f.gas - end.gas, state: f.state.saturating_sub(end.state.left), logs: w.logs.len() - before }
++}
++
++fn append_frame(mut env: Env, move usage: FrameUse, rollback: Option<u64>) {
++    let current = std.mem.replace(mut env.context, .None)
++    if move current is .Some(ctx) {
++        if rollback is .Some(first) {
++            for i in first..ctx.done.len() {
++                ctx.done[i].state = 0
++                ctx.done[i].logs = 0
++            }
++        }
++        ctx.done.push(move usage)
++        env.context = .Some(move ctx)
++    }
++}
++
++fn Machine.run_frames(
++    mut m: Machine, mut codes: Vec<Code>, mut env: Env, used: Used, mut w: World, tx: Transaction, list: FrameList,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
++) -> Result<Receipt, Refusal> needs { Curves } fails { E, NotGiven, Halted } {
++    if frame_refusal(tx, env.fork, env.chain_id) is .Some(why) { return .Err(why) }
++    if used.blob_gas + blob_gas(tx) > BLOB_GAS * env.blob_limit { return .Err(.TooManyBlobs) }
++    if used.gas + (tx.gas - list.state) > env.gas_limit || used.state_gas + list.state > env.gas_limit { return .Err(.BlockFull) }
++    let .Some(blobs) = times_plus(env.blob_base_fee, uint.U256.from_u64(blob_gas(tx)), ZERO) else { return .Err(.FeeTooLow) }
++    let limit = uint.U256.from_u64(tx.gas)
++    let .Some(base) = times_plus(env.base_fee, limit, blobs) else { return .Err(.FeeTooLow) }
++    if is_below(tx.max_fee, base) { return .Err(.FeeTooLow) }
++    let room = tx.max_fee.wrapping_sub(base)
++    let desired = tx.max_tip.wrapping_mul(limit)
++    let offered = if is_below(room, desired) { room } else { desired }
++    let escrow = base.wrapping_add(offered)
++    let sender = w.get(mut codes, tx.sender, read)?
++    if tx.nonce < w.accounts[sender].nonce { return .Err(.NonceTooLow) }
++    if tx.nonce > w.accounts[sender].nonce { return .Err(.NonceTooHigh) }
++    env.gas_price = env.base_fee.wrapping_add(div(offered, limit))
++    env.blobs = if tx.blobs is .Some(it) { it.hashes.clone() } else { [] }
++    env.context = .Some(FrameContext {
++        sender: tx.sender, nonce: tx.nonce, max_fee: tx.max_fee, max_tip: tx.max_tip, escrow, list: list.clone(), done: [],
++    })
++    w.touch(sender)
++    let coinbase = w.place(env.coinbase)
++    w.warm_up(coinbase)
++    w.warm_builtins()
++    let batch: Option<(u64, Mark)> = .None
++    let skip = false
++    let ok = true
++    for i in 0..list.parts.len() {
++        if w.must_end(halt) { fail Halted { } }
++        let f: view TxFrame = list.parts[i]
++        w.scope = i + 1
++        let more = f.flags & 4 != 0
++        if skip {
++            append_frame(mut env, FrameUse { status: 2, gas: 0, state: 0, logs: 0 }, .None)
++            skip = more
++            continue
++        }
++        if f.mode == 3 {
++            if !m.check_proof(mut codes, mut env, mut w, f, list.digest, read, halt)? { return .Err(.InvalidFrames) }
++            append_frame(mut env, FrameUse { status: 1, gas: f.gas, state: 0, logs: 0 }, .None)
++            continue
++        }
++        if f.mode == 2 && !w.approved { return .Err(.InvalidFrames) }
++        let mark = w.mark()
++        if more && batch is .None { batch = .Some((i, mark)) }
++        env.origin = if f.mode == 2 { tx.sender } else { ENTRY_POINT }
++        let .Some(ctx) = env.context else { return .Err(.InvalidFrames) }
++        let part = m.run_part(mut codes, env, mut w, ctx, read, halt)?
++        let rollback: Option<u64> = .None
++        if part.status == 0 {
++            if f.mode == 1 { return .Err(.InvalidFrames) }
++            ok = false
++            part.state = 0
++            part.logs = 0
++            if batch is .Some((first, before)) {
++                rollback = .Some(first)
++                w.undo(before)
++                batch = .None
++                skip = more
++            } else { w.undo(mark) }
++        }
++        if !more { batch = .None }
++        append_frame(mut env, move part, rollback)
++    }
++    let .Some(payer) = w.payer else { return .Err(.InvalidFrames) }
++    let context = std.mem.replace(mut env.context, .None)
++    let .Some(ctx) = move context else { return .Err(.InvalidFrames) }
++    for i in 0..ctx.done.len() { ctx.done[i].state -= w.returned_to(i) }
++    let gas = list.intrinsic
++    let state: u64 = 0
++    for it in ctx.done { gas += it.gas; state += it.state }
++    let back = std.num.min((gas + state) / 5, w.refund.to_u64())
++    let paid = std.num.max(gas.saturating_sub(back), list.floor) + state
++    let units = uint.U256.from_u64(paid)
++    let left = escrow.wrapping_sub(env.base_fee.wrapping_mul(units)).wrapping_sub(blobs)
++    let tip = tx.max_tip.wrapping_mul(units)
++    if is_below(left, tip) { tip = left }
++    w.add_balance(payer, left.wrapping_sub(tip))
++    w.touch(coinbase)
++    if !tip.is_zero() {
++        w.get(mut codes, env.coinbase, read)?
++        w.add_balance(coinbase, tip)
++    }
++    w.settle()
++    .Ok(Receipt {
++        is_ok: ok, gas_used: paid, tip_paid: tip, output: [], block_gas: std.num.max(gas, list.floor), state_gas: state,
++        most_gas: std.num.max(gas, list.floor) + state, refund: back, frame_result: frame_results(w.accounts[payer].address, ctx.done, w.logs),
++    })
++}
+diff --git a/fault_tests.blood b/fault_tests.blood
+index 64ea902..be8f04f 100644
+--- a/fault_tests.blood
++++ b/fault_tests.blood
+@@ -300,7 +300,7 @@ priv fn start_of(op: u8, value: u64, nonce: u64, depth: u64) -> Option<Ending> {
+     }
+     let is_creation = op == 0xf0
+     m.frames[depth - 1].ask = Ask { op, value: small(value), to: if is_creation { NOT_HERE } else { me }, gas: 77, ..Ask.none() }
+-    provide { NoCurves } { m.start(mut codes, bench_env(), mut w) }
++    provide { NoCurves } { m.start(mut codes, bench_env(), mut w, nobody) ?? .None }
+ }
+
+ test "the reasons for which a call or a creation doesn't start" {
+diff --git a/frame.blood b/frame.blood
+index 1f797ba..9045c83 100644
+--- a/frame.blood
++++ b/frame.blood
+@@ -21,6 +21,8 @@ pub struct Env {
+     pub fork: Fork = .Osaka
+     /// The number of the block's slot on the beacon chain, since Amsterdam (EIP-7843)
+     pub slot: u64 = 0
++    context: Option<FrameContext> = .None
++    pure_verifier: bool = false
+ }
+
+ pub struct Stack { w: [uint.U256; 1024] }
+diff --git a/frame_ops.blood b/frame_ops.blood
+new file mode 100644
+index 0000000..6e5f67a
+--- /dev/null
++++ b/frame_ops.blood
+@@ -0,0 +1,108 @@
++/// EIP-8141 frame introspection. Missing parameters and reads of proof
++/// bytes halt exceptionally. A proof may be queried only by its claim.
++namespace evm
++
++/// In the pure context even environmental opcodes are unavailable. A static
++/// call may only reach a precompile that reads no state (EIP-8151).
++fn pure_instruction(op: u8, s: Stack, sp: u64) -> bool {
++    if op == 0xfa {
++        if sp < 2 { return false }
++        let to = to_address(s.w[(sp - 2) & TOP])
++        return is_builtin(to) && to != ONE
++    }
++    op <= 0x0b || op >= 0x10 && op <= 0x1e || op == 0x20 ||
++        op >= 0x34 && op <= 0x39 || op == 0x3d || op == 0x3e ||
++        op >= 0x50 && op <= 0x53 || op >= 0x56 && op <= 0x5b ||
++        op >= 0x5e && op <= 0x9f || op >= 0xe6 && op <= 0xe8 || op == 0xf3 || op == 0xfd
++}
++
++fn tx_parameter(c: FrameContext, env: Env, f: Frame, name: u64) -> Option<uint.U256> {
++    .Some(match name {
++        0 => uint.U256.from_u64(6)
++        1 => uint.U256.from_u64(c.nonce)
++        2 => c.sender
++        3 => c.max_tip
++        4 => c.max_fee
++        7 => uint.U256.from_u64(env.blobs.len())
++        9 => uint.U256.from_u64(c.list.parts.len())
++        10 => uint.U256.from_u64(c.done.len())
++        11 => uint.U256.from_u64(f.state.left)
++        _ => return .None
++    })
++}
++
++fn part_parameter(c: FrameContext, w: World, index: u64, name: u64) -> Option<uint.U256> {
++    if index >= c.list.parts.len() { return .None }
++    let f: view TxFrame = c.list.parts[index]
++    if (name == 5 || name == 10 || name == 11) && index >= c.done.len() { return .None }
++    let n: u64 = match name {
++        0 => return .Some(f.target)
++        1 => f.gas
++        2 => f.mode
++        3 => f.flags
++        4 => f.data.len()
++        5 => c.done[index].status
++        6 => f.flags & 3
++        7 => f.flags >> 2
++        8 => return .Some(f.value)
++        9 => f.state
++        10 => c.done[index].gas
++        11 => c.done[index].state - w.returned_to(index)
++        _ => return .None
++    }
++    .Some(uint.U256.from_u64(n))
++}
++
++fn has_claim(list: FrameList, verifier: uint.U256, claim: [u8]) -> bool {
++    if claim.len() < 66 || claim[0] < 32 || claim[0] > 64 || claim[1] < 32 || claim[1] > 64 { return false }
++    if claim.len() != 2 + claim[0].to_u64() + claim[1].to_u64() { return false }
++    let query = TxFrame { mode: 3, flags: 0, target: verifier, gas: 0, state: 0, value: ZERO, data: std.slice.to_vec(claim) }
++    let resolved = resolved_claim(query, list.digest)
++    for f in list.parts {
++        if f.mode != 3 { break }
++        if f.target == verifier && std.slice.eq(resolved, resolved_claim(f, list.digest)) { return true }
++    }
++    false
++}
++
++@inline(never)
++fn inspect_frame(op: u8, env: Env, w: World, mut s: Stack, mut f: Frame, mut gas: u64, sp: u64) -> u64 {
++    let .Some(c) = env.context else { return NO_PLACE }
++    if sp < 1 || !pay(mut gas, if op == 0xb0 || op == 0xb3 { 2 } else { 3 }) { return NO_PLACE }
++    let top = s.w[(sp - 1) & TOP]
++    let a = top.to_u64_saturating()
++    if op == 0xb0 {
++        let .Some(x) = tx_parameter(c, env, f, a) else { return NO_PLACE }
++        s.w[(sp - 1) & TOP] = x
++        return sp
++    }
++    if sp < 2 { return NO_PLACE }
++    let b = s.w[(sp - 2) & TOP].to_u64_saturating()
++    if op == 0xb3 {
++        let .Some(x) = part_parameter(c, w, a, b) else { return NO_PLACE }
++        s.w[(sp - 2) & TOP] = x
++        return sp - 1
++    }
++    if op == 0xb1 {
++        if b >= c.list.parts.len() || c.list.parts[b].mode == 3 { return NO_PLACE }
++        s.w[(sp - 2) & TOP] = load_padded(c.list.parts[b].data, a)
++        return sp - 1
++    }
++    if sp < 3 { return NO_PLACE }
++    let n = s.w[(sp - 3) & TOP].to_u64_saturating()
++    if op == 0xb4 {
++        let found = false
++        if n >= 66 && n <= 130 {
++            if !reach(mut f.memory, mut gas, b, n) || !pay(mut gas, 3 * words(n)) { return NO_PLACE }
++            found = has_claim(c.list, top, f.memory[b..b + n])
++        }
++        s.w[(sp - 3) & TOP] = flag(found)
++        return sp - 2
++    }
++    if sp < 4 { return NO_PLACE }
++    let index = s.w[(sp - 4) & TOP].to_u64_saturating()
++    if index >= c.list.parts.len() || c.list.parts[index].mode == 3 { return NO_PLACE }
++    if !reach(mut f.memory, mut gas, a, n) || !pay(mut gas, 3 * words(n)) { return NO_PLACE }
++    copy_padded(mut f.memory, a, c.list.parts[index].data, b, n)
++    sp - 4
++}
+diff --git a/frame_tx.blood b/frame_tx.blood
+new file mode 100644
+index 0000000..41534ea
+--- /dev/null
++++ b/frame_tx.blood
+@@ -0,0 +1,156 @@
++/// EIP-8141, Hegota devnet 1. The sender in the envelope is only a claim.
++/// It must be authorized during execution, once we know its account key.
++namespace evm
++
++pub struct TxFrame {
++    pub mode: u64
++    pub flags: u64
++    pub target: uint.U256
++    pub implicit: bool = false
++    pub gas: u64
++    pub state: u64
++    pub value: uint.U256
++    pub data: Vec<u8>
++}
++
++pub struct FrameList {
++    pub parts: Vec<TxFrame>
++    pub digest: [u8; 40]
++    pub intrinsic: u64
++    pub floor: u64
++    pub state: u64
++}
++
++const SECP_VERIFIER: uint.U256 = uint.U256.from_limbs([0x81a1, 0, 0, 0])
++const SP_VERIFIER: uint.U256 = uint.U256.from_limbs([0x81a3, 0, 0, 0])
++
++/// Copy the canonical RLP into the signing message. For a proof replace the
++/// proof bytes by their four-byte size and set the elision bit on the frame.
++priv fn signing_frame(mut signed: Vec<u8>, body: [u8], fields: Vec<Item>, data: [u8]) -> u64 fails { NotRlp } {
++    if data.len() < 2 || data[0] < 32 || data[0] > 64 || data[1] < 32 || data[1] > 64 { fail NotRlp { } }
++    let claim = 2 + data[0].to_u64() + data[1].to_u64()
++    if claim > data.len() || zeros_in(data[2..2 + data[0].to_u64()]) == data[0].to_u64() { fail NotRlp { } }
++    let size = data.len() - claim
++    let message = std.slice.to_vec(data[0..claim])
++    for i in 0..4 { message.push(((size >> (24 - 8 * i)) & 255).to_u8()) }
++    let items: Vec<u8> = [3, 0x40]
++    items.append_copy(std.slice.to_vec(body[fields[2].start..fields[5].start]))
++    push_bytes(mut items, message)
++    signed.append_copy(as_list(items))
++    size
++}
++
++/// The external transaction ID excludes the proof bytes for type 6. The
++/// transaction trie still commits to the entire typed encoding, proof included.
++pub fn transaction_id(raw: [u8]) -> uint.U256 fails { NotRlp } {
++    if raw.is_empty() || raw[0] != 6 { return keccak(raw) }
++    let tx = read_frames(raw)?
++    let .Some(list) = tx.frames else { fail NotRlp { } }
++    load_word(list.digest, 0)
++}
++
++/// Conditions on a decoded frame transaction independent of the block state.
++/// Only execution can establish whether it has a payer and an authorized sender.
++pub fn frame_refusal(tx: Transaction, fork: Fork, chain_id: u64) -> Option<Refusal> {
++    if fork != .Bogota || tx.frames is .None { return .Some(.InvalidFrames) }
++    if tx.chain_id != .Some(uint.U256.from_u64(chain_id)) { return .Some(.WrongChain) }
++    if tx.nonce == std.u64.MAX { return .Some(.NonceIsMax) }
++    if tx.blobs is .Some(blobs) {
++        if blobs.hashes.len() > BLOBS_PER_TRANSACTION { return .Some(.TooManyBlobs) }
++        for h in blobs.hashes { if h.limbs[3] >> 56 != 1 { return .Some(.BlobVersion) } }
++    }
++    .None
++}
++
++/// Preserve the transaction decoder's interface. A caller diagnosing a
++/// rejection can distinguish field bounds from malformed RLP via parse_frames.
++pub fn read_frames(bytes: [u8]) -> Transaction fails { NotRlp } {
++    try { parse_frames(bytes)? } catch { NotRlp { } | FrameError { why: _ } => fail NotRlp { } }
++}
++
++pub struct FrameError { pub why: Refusal }
++
++pub fn parse_frames(bytes: [u8]) -> Transaction fails { NotRlp, FrameError } {
++    if bytes.is_empty() || bytes[0] != 6 || bytes.len() > 0xffff_ffff { fail NotRlp { } }
++    let body = bytes[1..]
++    let t = read_list(body)?
++    if t.len() != 7 || !read_items(body, t[1])?.is_empty() { fail NotRlp { } }
++    let chain_id = uint.U256.from_u64(read_u64(body, t[0])?)
++    let nonce = read_u64(body, t[2])?
++    let sender = read_address(body, t[3])?
++    let fees = read_items(body, t[5])?
++    if fees.len() != 2 { fail NotRlp { } }
++    if fees[0].to - fees[0].from > 16 { fail FrameError { why: .FeeOverflow } }
++    if fees[1].to - fees[1].from > 16 { fail FrameError { why: .PriorityOverflow } }
++    let max_fee = read_number(body, fees[0])?
++    let max_tip = read_number(body, fees[1])?
++    let hashes = read_words(body, t[6])?
++    let blobs: Option<Blobs> = if hashes.is_empty() { .None } else { .Some(Blobs { max_fee: ZERO, hashes: move hashes }) }
++    let list = read_items(body, t[4])?
++    if list.is_empty() || list.len() > 64 { fail NotRlp { } }
++    let intrinsic: u64 = 12000 + 475 * list.len()
++    let floor: u64 = 12000 + 64 * (t[4].to - t[4].from)
++    let gas: u64 = 0
++    let state: u64 = 0
++    let parts: Vec<TxFrame> = []
++    let signed: Vec<u8> = []
++    let expiry: uint.U256 = uint.U256.from_limbs([0x9e08_1c57_7d57_ffff, 0xf12e_9b6a_49b1_d043, 0x8141_3f0c, 0])
++    let has_expiry = false
++    let proving = true
++    let batch = false
++    for item in list {
++        let fields = read_items(body, item)?
++        if fields.len() != 6 || fields[2].is_list { fail NotRlp { } }
++        let mode = read_u64(body, fields[0])?
++        let flags = read_u64(body, fields[1])?
++        let target = if fields[2].from == fields[2].to { sender } else { read_address(body, fields[2])? }
++        let limits = read_items(body, fields[3])?
++        if mode > 3 || flags > 7 || limits.len() != 2 { fail NotRlp { } }
++        for limit in limits {
++            if limit.to - limit.from > 8 { fail FrameError { why: .GasLimitTooHigh } }
++        }
++        let run = read_u64(body, limits[0])?
++        let reserve = read_u64(body, limits[1])?
++        if run > GAS_LIMIT || reserve > 0xffff_ffff { fail FrameError { why: .GasLimitTooHigh } }
++        gas += run
++        state += reserve
++        let value = read_number(body, fields[4])?
++        if mode != 2 && !value.is_zero() || flags & 2 != 0 && target != sender { fail NotRlp { } }
++        if (batch || flags & 4 != 0) && (mode == 1 || flags & 3 != 0) { fail NotRlp { } }
++        batch = flags & 4 != 0
++        let data = read_bytes(body, fields[5])?
++        if mode == 1 && target == expiry && fields[2].from != fields[2].to {
++            if has_expiry || data.len() != 8 || flags != 0 || reserve != 0 { fail NotRlp { } }
++            has_expiry = true
++        }
++        let claim = data.len()
++        if mode == 3 {
++            if !proving || flags != 0 || reserve != 0 { fail NotRlp { } }
++            let size = signing_frame(mut signed, body, fields, data)?
++            claim -= size
++            if target == SECP_VERIFIER || target == SP_VERIFIER { floor -= 16 * size }
++        } else {
++            proving = false
++            signed.append_copy(std.slice.to_vec(body[item.start..item.to]))
++        }
++        intrinsic += 16 * data.len() - 12 * zeros_in(data[0..claim])
++        if target != sender && !value.is_zero() { intrinsic += 6000 }
++        parts.push(TxFrame { mode, flags, target, implicit: fields[2].from == fields[2].to, gas: run, state: reserve, value, data: move data })
++    }
++    gas = std.num.max(gas + intrinsic, floor)
++    if batch { fail NotRlp { } }
++    if gas > GAS_LIMIT || state + gas > 0xffff_ffff { fail FrameError { why: .GasLimitTooHigh } }
++    let envelope = std.slice.to_vec(body[t[0].start..t[4].start])
++    envelope.append_copy(as_list(signed))
++    envelope.append_copy(std.slice.to_vec(body[t[5].start..t[6].to]))
++    let hash = std.crypto.Shake256.new()
++    hash.update([6])
++    hash.update(as_list(envelope))
++    let digest: [u8; 40] = [0; 40]
++    hash.finish_into_wipe(mut digest)
++    Transaction {
++        sender, nonce, gas: gas + state, to: .None, value: ZERO, input: [], max_fee, max_tip, chain_id: .Some(chain_id),
++        access_list: [], blobs: move blobs, authorizations: .None,
++        frames: .Some(FrameList { parts: move parts, digest, intrinsic, floor, state }),
++    }
++}
+diff --git a/gas.blood b/gas.blood
+index 47f5a27..80eb8f0 100644
+--- a/gas.blood
++++ b/gas.blood
+@@ -11,6 +11,12 @@ const DEPTH_LIMIT: u64 = 1024
+ pub enum Fork {
+     Osaka
+     Amsterdam
++    Bogota
++}
++
++/// EIP-8483 reserves room for the protocol's own entries on Hegota devnet 1.
++pub fn Fork.max_accesses(it: Fork, limit: u64) -> u64 {
++    access_list.most_items(limit) + (if it == .Bogota { 12000u64 } else { 0 })
+ }
+
+ /// The first use of an account in a transaction (EIP-2929, EIP-8038)
+@@ -56,6 +62,8 @@ pub struct StateGas {
+     pub given: u64 = 0
+     /// How much of its other gas went into new state, since nothing else was left
+     pub spilled: u64 = 0
++    /// Frame transactions pay for every state write from the declared state budget.
++    pub separate: bool = false
+ }
+
+ pub fn StateGas.of(given: u64) -> StateGas { StateGas { left: given, given } }
+@@ -67,6 +75,7 @@ fn StateGas.pay(mut s: StateGas, mut gas: u64, cost: u64) -> bool {
+         s.left -= cost
+         return true
+     }
++    if s.separate { return false }
+     let rest = cost - s.left
+     if gas < rest { return false }
+     gas -= rest
+diff --git a/run.blood b/run.blood
+index 9912b48..4a6fdca 100644
+--- a/run.blood
++++ b/run.blood
+@@ -12,6 +12,13 @@ const COLD: u64 = 120
+ pub fn run(
+     codes: Vec<Code>, env: Env, mut s: Stack, mut f: Frame, mut w: World, halt: Option<view Halt> = .None,
+ ) -> Exit needs { Curves } {
++    if env.pure_verifier {
++        // No cached basic block may bypass the verifier's opcode check.
++        loop {
++            if w.must_end(halt) { return .Lacks }
++            if run_bytes(COLD, next_question(f.gas), codes, env, mut s, mut f, mut w, halt) is .Some(exit) { return exit }
++        }
++    }
+     let due = next_question(f.gas)
+     if run_bytes(COLD, due, codes, env, mut s, mut f, mut w, halt) is .Some(exit) { return exit }
+     run_hot(due, codes, env, mut s, mut f, mut w, halt)
+@@ -60,6 +67,7 @@ priv fn run_bytes(
+     let left: u64 = turns
+     loop {
+         let op: u8 = code[pc]
++        if env.pure_verifier && !pure_instruction(op, s, sp) { return spent(mut f, pc, sp, gas) }
+         match op {
+             0x00 => {
+                 return stop(mut f, pc, sp, gas, .Done)
+@@ -563,6 +571,37 @@ priv fn run_bytes(
+                 s.w[(sp - depth) & TOP] = top
+                 pc += 1
+             }
++            0xa5 => {
++                if env.fork != .Bogota || f.is_static || sp < 2 || gas < WARM { return spent(mut f, pc, sp, gas) }
++                gas -= WARM
++                w.set_passing(f.me | VOUCH_SPACE, s.w[(sp - 1) & TOP], s.w[(sp - 2) & TOP])
++                sp -= 2
++                pc += 1
++            }
++            0xa7 => {
++                if env.fork != .Bogota || f.is_static || sp < 1 { return spent(mut f, pc, sp, gas) }
++                let delegate = to_address(s.w[(sp - 1) & TOP])
++                if !w.set_self(codes, f.me, delegate, mut gas) { return spent(mut f, pc, sp, gas) }
++                return stop(mut f, pc, sp, gas, .Done)
++            }
++            0xaa => {
++                let .Some(ctx) = env.context else { return spent(mut f, pc, sp, gas) }
++                if sp < 3 || f.is_static && ctx.list.parts[ctx.done.len()].mode != 1 { return spent(mut f, pc, sp, gas) }
++                let at = s.w[(sp - 1) & TOP].to_u64_saturating()
++                let many = s.w[(sp - 2) & TOP].to_u64_saturating()
++                let scope = s.w[(sp - 3) & TOP].to_u64_saturating()
++                if !reach(mut f.memory, mut gas, at, many) { return spent(mut f, pc, sp, gas) }
++                let .Some(ok) = approve_scope(mut w, ctx, f.me, scope, mut f.state) else { return spent(mut f, pc, sp, gas) }
++                if !ok { return stop(mut f, pc, sp, gas, .Reverted) }
++                f.output = std.slice.to_vec(part(f.memory, at, many))
++                return stop(mut f, pc, sp, gas, .Done)
++            }
++            0xb0 | 0xb1 | 0xb2 | 0xb3 | 0xb4 => {
++                let next = inspect_frame(op, env, w, mut s, mut f, mut gas, sp)
++                if next == NO_PLACE { return spent(mut f, pc, sp, gas) }
++                sp = next
++                pc += 1
++            }
+             0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
+                 let rest = gas
+                 let is_fine = !f.is_static && log(op, s, sp, mut rest, mut f, mut w)
+@@ -1158,10 +1197,13 @@ priv fn store_with_state_gas(mut w: World, mut f: Frame, key: uint.U256, new: ui
+     }
+     if is_same(new, original) {
+         w.refund += 10000
+-        if original.is_zero() { f.state.give_back(mut gas, NEW_SLOT_STATE) }
++        if original.is_zero() { w.refill(f.me, key, mut f.state, mut gas) }
+     }
+     if !pay(mut gas, cost + if is_first { 10000 } else { 0 }) { return false }
+-    if is_first && original.is_zero() && !f.state.pay(mut gas, NEW_SLOT_STATE) { return false }
++    if is_first && original.is_zero() {
++        if !f.state.pay(mut gas, NEW_SLOT_STATE) { return false }
++        if w.scope != 0 { w.set_passing(f.me | SLOT_OWNER, key, uint.U256.from_u64(w.scope)) }
++    }
+     w.set_slot(at, new)
+     true
+ }
+@@ -1179,7 +1221,11 @@ priv fn end_account(fork: Fork, mut w: World, mut f: Frame, heir: u64, mut gas:
+     }
+     if is_new && (!pay(mut gas, ACCOUNT_WRITE) || !f.state.pay(mut gas, NEW_ACCOUNT_STATE)) { return false }
+     if heir != f.me { w.log_transfer(f.address, w.accounts[heir].address, w.accounts[f.me].balance) }
+-    w.destroy(f.me, heir, false)
++    if fork == .Bogota {
++        // EIP-4758 SENDALL also preserves contracts created in this transaction.
++        w.look_at(f.me)
++        w.send(f.me, heir, w.accounts[f.me].balance)
++    } else { w.destroy(f.me, heir, false) }
+     true
+ }
+
+@@ -1310,7 +1356,7 @@ priv fn ask_call(
+         return false
+     }
+     let code = w.accounts[at].code
+-    let delegate = codes[code].delegate()
++    let delegate: Option<uint.U256> = if protocol_verifier(fork, to) { .None } else { codes[code].follows(fork) }
+     let reaching = sending + if w.is_used(at) { WARM } else { cold }
+     if gas < reaching { return false }
+     if delegate is .Some(other) && !w.has_delegate(codes, to, other, gas - reaching, cold) {
+@@ -1325,7 +1371,7 @@ priv fn ask_call(
+     if delegate is .Some(delegate) {
+         let other = w.place(delegate)
+         if !w.look(other, mut gas, 0, cold) { return false }
+-        code = if is_builtin(delegate) { 0 } else { w.accounts[other].code }
++        code = if no_delegated_code(fork, delegate) { 0 } else { w.accounts[other].code }
+     }
+     let is_new = op == 0xf1 && sends && w.is_empty(at)
+     if is_new && !if fork == .Osaka { pay(mut gas, 25000) } else { f.state.pay(mut gas, NEW_ACCOUNT_STATE) } { return false }
+diff --git a/sphincs.blood b/sphincs.blood
+new file mode 100644
+index 0000000..1b7f4e5
+--- /dev/null
++++ b/sphincs.blood
+@@ -0,0 +1,107 @@
++/// The leanSPHINCS:160-v1 protocol verifier of EIP-8141 (Hegota devnet 1).
++/// The signature is public input. Check its exact length before walking any paths.
++namespace evm
++
++priv fn sp_put(mut out: [u8], offset: u64, part: [u8]) {
++    let _ = std.slice.copy_bytes(mut out[offset..offset + part.len()], part)
++}
++
++priv fn sp_number(mut out: [u8], offset: u64, n: u64) {
++    for i in 0..4 { out[offset + 3 - i] = ((n >> (8 * i)) & 255).to_u8() }
++}
++
++/// A hash uses the public seed followed by the 22-byte compressed address. The
++/// largest tree index here has only 25 bits. Its four high bytes stay zero.
++priv fn sp_address(mut buf: [u8], layer: u64, tree: u64, kind: u8, leaf: u64, a: u64, b: u64) {
++    buf[20] = layer.to_u8()
++    sp_number(mut buf, 25, tree)
++    buf[29] = kind
++    sp_number(mut buf, 30, leaf)
++    sp_number(mut buf, 34, a)
++    sp_number(mut buf, 38, b)
++}
++
++priv fn sp_root(mut buf: [u8], start: [u8; 32], index: u64, path: [u8]) -> [u8; 32] {
++    let node = start
++    for level in 0..path.len() / 20 {
++        let at = index >> level
++        sp_number(mut buf, 34, level + 1)
++        sp_number(mut buf, 38, at / 2)
++        let left = 20 * (at & 1)
++        sp_put(mut buf, 42 + left, node[0..20])
++        sp_put(mut buf, 62 - left, path[20 * level..20 * level + 20])
++        node = std.crypto.keccak256(buf[0..82])
++    }
++    node
++}
++
++/// Reconstruct the one-time public key from a counter and forty chain values.
++priv fn sp_leaf(
++    mut buf: [u8], layer: u64, tree: u64, leaf: u64, root: [u8; 32], proof: [u8],
++) -> Option<[u8; 32]> {
++    sp_address(mut buf, layer, tree, 7, leaf, 0, 0)
++    sp_put(mut buf, 42, root[0..20])
++    sp_put(mut buf, 62, proof[0..4])
++    let hash = std.crypto.keccak256(buf[0..66])
++    let sum: u64 = 0
++    let ends: [u8; 800] = [0; 800]
++    for i in 0..40 {
++        let d = (hash[i / 2].to_u64() >> (4 - 4 * (i % 2))) & 15
++        sum += d
++        sp_put(mut buf, 42, proof[4 + 20 * i..24 + 20 * i])
++        for step in d..15 {
++            sp_address(mut buf, layer, tree, 0, leaf, i, step)
++            let next = std.crypto.keccak256(buf[0..62])
++            sp_put(mut buf, 42, next[0..20])
++        }
++        sp_put(mut ends, 20 * i, buf[42..62])
++    }
++    if sum != 375 { return .None }
++    sp_address(mut buf, layer, tree, 1, leaf, 0, 0)
++    sp_put(mut buf, 42, ends)
++    .Some(std.crypto.keccak256(buf[0..842]))
++}
++
++fn verifies_sphincs(key: [u8], message: [u8], proof: [u8]) -> bool {
++    if key.len() != 40 || message.len() != 40 || proof.len() != 6772 { return false }
++    let input: [u8; 120] = [0; 120]
++    sp_put(mut input, 0, proof[0..20])
++    sp_put(mut input, 20, key)
++    input[61] = 18
++    sp_put(mut input, 62, b"leanSPHINCS:160-v1")
++    sp_put(mut input, 80, message)
++    let digest = std.crypto.keccak256(input)
++    let tree = (digest[22].to_u64() & 1) << 24 | digest[23].to_u64() << 16 | digest[24].to_u64() << 8 | digest[25].to_u64()
++    let leaf = digest[26].to_u64() & 31
++    let buf: [u8; 842] = [0; 842]
++    sp_put(mut buf, 0, key[0..20])
++    let roots: [u8; 340] = [0; 340]
++    let offset: u64 = 20
++    for i in 0..17 {
++        let bit = i * 10
++        let pair = digest[bit / 8].to_u64() << 8 | digest[bit / 8 + 1].to_u64()
++        let index = 1024 * i + ((pair >> (6 - bit % 8)) & 1023)
++        sp_address(mut buf, 0, tree, 3, leaf, 0, index)
++        sp_put(mut buf, 42, proof[offset..offset + 20])
++        let base = std.crypto.keccak256(buf[0..62])
++        let top = sp_root(mut buf, base, index, proof[offset + 20..offset + 220])
++        sp_put(mut roots, 20 * i, top[0..20])
++        offset += 220
++    }
++    sp_address(mut buf, 0, tree, 4, leaf, 0, 0)
++    sp_put(mut buf, 42, roots)
++    let signed = std.crypto.keccak256(buf[0..382])
++    let index = tree * 32 + leaf
++    for layer in 0..3 {
++        let height: u64 = if layer == 2 { 20 } else { 5 }
++        let pos = index & ((1u64 << height) - 1)
++        index >>= height
++        let .Some(node) = sp_leaf(mut buf, layer, index, pos, signed, proof[offset..offset + 804]) else { return false }
++        offset += 804
++        sp_address(mut buf, layer, index, 2, 0, 0, 0)
++        signed = sp_root(mut buf, node, pos, proof[offset..offset + height * 20])
++        offset += height * 20
++    }
++    for i in 0..20 { if key[20 + i] != signed[i] { return false } }
++    true
++}
+diff --git a/trace.blood b/trace.blood
+index 5122f8d..f087455 100644
+--- a/trace.blood
++++ b/trace.blood
+@@ -351,7 +351,7 @@ fn Machine.watch(
+         m.create(mut codes, env.fork, mut w, caller, from, move first)
+     } else {
+         first.builtin = t.moved.get_cloned(to) ?? first.builtin
+-        m.call(env, mut w, caller, from, from, message.value, false, false, move first)
++        m.call(mut codes, env, mut w, caller, from, from, message.value, message.is_static, false, move first, read)?
+     }
+     t.log(w, had)
+     if begun is .Some(ending) {
+@@ -408,7 +408,7 @@ fn Machine.watch(
+         }
+         is_again = false
+         let ended: Option<Ending> = if exit == .Waits {
+-            m.start_seen(mut codes, env, mut w, mut t)
++            m.start_seen(mut codes, env, mut w, mut t, read)?
+         } else {
+             let frame = m.frames.pop() ?? unreachable_frame()
+             if frame.is_lent { m.frames[d - 1].memory = std.mem.take(mut frame.input) }
+@@ -434,7 +434,10 @@ fn Machine.watch(
+ }
+
+ /// Starts what the top frame asks for, as `go_on` does. If that ends at once, says how.
+-priv fn Machine.start_seen(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut t: Trace) -> Option<Ending> needs { Curves } {
++priv fn Machine.start_seen(
++    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, mut t: Trace,
++    read: |mut World, mut Vec<Code>, Want| -> () fails E,
++) -> Option<Ending> needs { Curves } fails { E, NotGiven } {
+     let (d, had) = (m.frames.len() - 1, w.logs.len())
+     let me = m.frames[d].me
+     let from = m.frames[d].address
+@@ -453,11 +456,11 @@ priv fn Machine.start_seen(mut m: Machine, mut codes: Vec<Code>, env: Env, mut w
+     } else { created_address(from, w.accounts[me].nonce) }
+     if t.look.places && creates { t.created.insert(to, true) }
+     // Since Amsterdam, a creation that can't start is no call any more.
+-    if creates && ask.to == NOT_HERE && env.fork != .Osaka { return m.start(mut codes, env, mut w) }
++    if creates && ask.to == NOT_HERE && env.fork != .Osaka { return m.start(mut codes, env, mut w, read)? }
+     let gas = if creates { m.frames[d].gas - m.frames[d].gas / 64 } else { ask.gas }
+     let given: [u8] = if creates { ask.input } else { part(m.frames[d].memory, in_at, in_size) }
+     t.enter(op, from, to, if op == 0xf4 { m.frames[d].value } else { ask.value }, given, gas, ask.state_gas)
+-    let ended = m.start(mut codes, env, mut w)
++    let ended = m.start(mut codes, env, mut w, read)?
+     t.log(w, had)
+     if ended is .Some(ending) {
+         let fault = if ending.is_ok || ending.fault is .Some(_) { ending.fault } else {
+diff --git a/tx.blood b/tx.blood
+index ea86409..c7b099a 100644
+--- a/tx.blood
++++ b/tx.blood
+@@ -26,6 +26,7 @@ pub struct Transaction {
+     pub access_list: Vec<Access>
+     pub blobs: Option<Blobs>
+     pub authorizations: Option<Vec<Authorization>>
++    pub frames: Option<FrameList> = .None
+ }
+
+ /// Why a transaction may not be in a block. It changes nothing then.
+@@ -53,6 +54,10 @@ pub enum Refusal {
+     BlockFull
+     SenderHasCode
+     TooPoor
++    InvalidFrames
++    FrameFormat
++    FeeOverflow
++    PriorityOverflow
+ }
+
+ /// What the block's earlier transactions used
+@@ -69,6 +74,10 @@ pub fn Used.block_gas(used: Used) -> u64 { if used.gas > used.state_gas { used.g
+
+ pub struct Receipt {
+     pub is_ok: bool
++    /// For type 6, the RLP of the payer and the list of frame receipts.
++    pub frame_result: Vec<u8> = []
++    /// Actual payment to the fee recipient, including any cap on the whole transaction.
++    pub tip_paid: uint.U256 = ZERO
+     /// What the sender pays for
+     pub gas_used: u64
+     pub output: Vec<u8>
+@@ -102,7 +111,10 @@ const BLOBS_PER_TRANSACTION: u64 = 6
+ fn Fork.gas_limit(it: Fork) -> u64 { if it == .Osaka { GAS_LIMIT } else { 0xffff_ffff } }
+
+ /// What a transaction costs before anything runs, and what it costs at least in the end
+-pub fn base_costs(tx: Transaction, fork: Fork) -> (u64, u64) { if fork == .Osaka { old_costs(tx) } else { new_costs(tx) } }
++pub fn base_costs(tx: Transaction, fork: Fork) -> (u64, u64) {
++    if tx.frames is .Some(list) { return (list.intrinsic, list.floor) }
++    if fork == .Osaka { old_costs(tx) } else { new_costs(tx) }
++}
+
+ /// How many bytes are 0. There can be over a million of them, so this must not take long.
+ @overflow(wrap)
+@@ -164,6 +176,7 @@ pub fn refusal(
+     mut codes: Vec<Code>, env: Env, used: Used, mut w: World, tx: Transaction,
+     read: |mut World, mut Vec<Code>, Want| -> () fails E,
+ ) -> Option<Refusal> fails { E, NotGiven } {
++    if tx.frames is .Some(_) { return .Some(.InvalidFrames) }
+     if tx.chain_id is .Some(id) && !is_same(id, uint.U256.from_u64(env.chain_id)) { return .Some(.WrongChain) }
+     let (base, floor) = base_costs(tx, env.fork)
+     if tx.gas > env.fork.gas_limit() { return .Some(.GasLimitTooHigh) }
+@@ -287,6 +300,12 @@ pub fn Machine.transact(
+     read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt> = .None,
+ ) -> Result<Receipt, Refusal> needs { Curves } fails { E, NotGiven, Halted } {
+     if w.must_end(halt) { fail Halted { } }
++    if tx.frames is .Some(list) {
++        defer { env.context = .None }
++        let result = m.run_frames(mut codes, mut env, used, mut w, tx, list, read, halt)?
++        if result is .Err(_) { w.undo_transaction() }
++        return move result
++    }
+     if refusal(mut codes, env, used, mut w, tx, read)? is .Some(why) { return .Err(why) }
+     let room = tx.max_fee.wrapping_sub(env.base_fee)
+     let tip = if is_below(tx.max_tip, room) { tx.max_tip } else { room }
+@@ -353,6 +372,7 @@ pub fn Machine.run_on(
+         spilled = 0
+     }
+
++    if ending.is_ok && !w.pending.is_empty() { w.apply_delegates(mut codes) }
+     let before = tx.gas - ending.gas - ending.state.left
+     let into_state = given + spilled
+     let state_gas = if into_state > ending.state.left { into_state - ending.state.left } else { 0 }
+@@ -361,9 +381,10 @@ pub fn Machine.run_on(
+     let gas_used = if before - back < floor { floor } else { before - back }
+     w.add_balance(sender, price.wrapping_mul(uint.U256.from_u64(tx.gas - gas_used)))
+     w.touch(coinbase)
++    let tip_paid = tip.wrapping_mul(uint.U256.from_u64(gas_used))
+     if !tip.is_zero() {
+         w.get(mut codes, env.coinbase, read)?
+-        w.add_balance(coinbase, tip.wrapping_mul(uint.U256.from_u64(gas_used)))
++        w.add_balance(coinbase, tip_paid)
+     }
+     w.settle()
+     let block_gas = if env.fork == .Osaka {
+@@ -374,7 +395,7 @@ pub fn Machine.run_on(
+         before - state_gas
+     }
+     Receipt {
+-        is_ok: ending.is_ok, gas_used, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault,
++        is_ok: ending.is_ok, gas_used, tip_paid, output: std.mem.take(mut ending.output), block_gas, state_gas, fault: ending.fault,
+         most_gas: if before < floor { floor } else { before }, refund: back,
+     }
+ }
+diff --git a/world.blood b/world.blood
+index 01f50b4..da5453a 100644
+--- a/world.blood
++++ b/world.blood
+@@ -140,10 +140,15 @@ priv enum Change {
+ }
+
+ @derive(Copy)
+-pub struct Mark { changes: u64, logs: u64, refund: i64 }
++pub struct Mark { changes: u64, logs: u64, refund: i64, approved: bool = false, payer: Option<u64> = .None, pending: u64 = 0 }
+
+ pub struct World {
+     pub accounts: Vec<Account>
++    approved: bool = false
++    payer: Option<u64> = .None
++    pending: Vec<(u64, uint.U256)> = []
++    /// Transient keys are scoped to one transaction frame. Vouches span the transaction.
++    scope: u64 = 0
+     /// What the state had of each of them. Apart, so that they stay small.
+     priv firsts: Vec<Option<Record>>
+     /// In a world apart, what each of them was when the transaction began, and what the transaction depends on
+@@ -487,6 +492,33 @@ pub fn World.is_free(w: World, at: u64) -> bool {
+     w.accounts[at].nonce == 0 && w.accounts[at].code == 0 && w.accounts[at].filled == 0 && !w.accounts[at].has_more
+ }
+
++/// EIP-7851. A pending change is visible to subsequent SETSELFDELEGATE
++/// instructions but changes the code only after the outer call succeeds.
++fn World.next_delegate(w: World, at: u64) -> Option<uint.U256> {
++    for i in 0..w.pending.len() {
++        let (account, address) = w.pending[w.pending.len() - 1 - i]
++        if account == at { return .Some(address) }
++    }
++    .None
++}
++
++fn World.set_self(mut w: World, codes: Vec<Code>, at: u64, address: uint.U256, mut gas: u64) -> bool {
++    if address.is_zero() { return false }
++    let code: view Code = codes[w.accounts[at].code]
++    let creating = w.accounts[at].created == w.turn && w.accounts[at].code == 0
++    let was = code.follows(.Bogota)
++    if !creating && was is .None { return false }
++    let changes = if w.next_delegate(at) is .Some(old) { old != address } else { was != .Some(address) || code.delegate() is .Some(_) }
++    if !pay(mut gas, WARM + if changes && !creating { ACCOUNT_WRITE } else { 0 }) { return false }
++    w.pending.push((at, address))
++    true
++}
++
++fn World.apply_delegates(mut w: World, mut codes: Vec<Code>) {
++    let all = std.mem.take(mut w.pending)
++    for (at, address) in all { disable_key(mut w, mut codes, at, address) }
++}
++
+ pub fn World.start_creation(mut w: World, at: u64) {
+     w.changes.push(.Created { at })
+     w.accounts[at].created = w.turn
+@@ -588,10 +620,12 @@ fn World.give_slot_at(mut w: World, account: u64, key: uint.U256, value: uint.U2
+ }
+
+ pub fn World.passing(w: World, account: u64, key: uint.U256) -> uint.U256 {
++    let account = if account >> 63 == 1 { account } else { account | (w.scope << 48) }
+     if w.passing_at.get_view(Place { account, key }) is .Some(at) { w.passing[at] } else { ZERO }
+ }
+
+ pub fn World.set_passing(mut w: World, account: u64, key: uint.U256, value: uint.U256) {
++    let account = if account >> 63 == 1 { account } else { account | (w.scope << 48) }
+     let known = w.passing_at.get_cloned(Place { account, key })
+     let at = known ?? w.passing.len()
+     if at == w.passing.len() {
+@@ -602,7 +636,33 @@ pub fn World.set_passing(mut w: World, account: u64, key: uint.U256, value: uint
+     w.passing[at] = value
+ }
+
+-pub fn World.mark(w: World) -> Mark { Mark { changes: w.changes.len(), logs: w.logs.len(), refund: w.refund } }
++/// EIP-8141 refunds the frame that first paid for a new slot. Keep both the
++/// owner and any refunds to earlier frames in the undo journal, separate from
++/// transient storage and vouches. Scope numbers start at one.
++const SLOT_OWNER: u64 = 0xc000_0000_0000_0000
++const RETURNED: u64 = 0xe000_0000_0000_0000
++
++fn World.refill(mut w: World, account: u64, key: uint.U256, mut state: StateGas, mut gas: u64) {
++    if w.scope != 0 {
++        let owner = w.passing(account | SLOT_OWNER, key).to_u64_saturating()
++        w.set_passing(account | SLOT_OWNER, key, ZERO)
++        if owner != 0 && owner != w.scope {
++            let address = RETURNED | owner
++            let amount = w.passing(address, ZERO).wrapping_add(uint.U256.from_u64(NEW_SLOT_STATE))
++            w.set_passing(address, ZERO, amount)
++            return
++        }
++    }
++    state.give_back(mut gas, NEW_SLOT_STATE)
++}
++
++fn World.returned_to(w: World, i: u64) -> u64 {
++    w.passing(RETURNED | (i + 1), ZERO).to_u64_saturating()
++}
++
++pub fn World.mark(w: World) -> Mark {
++    Mark { changes: w.changes.len(), logs: w.logs.len(), refund: w.refund, approved: w.approved, payer: w.payer, pending: w.pending.len() }
++}
+
+ /// Undoes all since `mark`. If the run has to end, this may leave some of it for `undo_transaction`.
+ pub fn World.undo(mut w: World, mark: Mark, halt: Option<view Halt> = .None) {
+@@ -615,6 +675,9 @@ pub fn World.undo(mut w: World, mark: Mark, halt: Option<view Halt> = .None) {
+     }
+     w.logs.truncate(mark.logs)
+     w.refund = mark.refund
++    w.approved = mark.approved
++    w.payer = mark.payer
++    w.pending.truncate(mark.pending)
+ }
+
+ priv fn World.undo_one(mut w: World, change: Change) {
+@@ -688,6 +751,10 @@ pub fn World.take_logs(mut w: World) -> Vec<Log> { std.mem.replace(mut w.logs, [
+ /// Makes the world ready for another transaction, after `settle`.
+ pub fn World.next_transaction(mut w: World) {
+     w.turn += 2
++    w.approved = false
++    w.payer = .None
++    w.scope = 0
++    w.pending.clear()
+     w.settled.clear()
+     w.logs.clear()
+     w.refund = 0
