@@ -7,12 +7,13 @@
 # copy in FOLDER/source, and needs Rust's cargo. The files are blocks with their witnesses that follow each other, as `replay`
 # takes them. FOLDER then has `genesis.json`, with all accounts and slots that the blocks need, and `blocks.jsonl` for
 # tools/race.py. With ACCOUNTS=N and SLOTS=M there are so many others, which no block needs. With FROM_ZERO=1 the chain begins with
-# block 0, for clients that can't begin with another one; then contracts see other numbers of blocks.
+# block 0, for clients that can't begin with another one. Then contracts see other numbers of blocks. With FROM_ZERO=1 use
+# NO_GENESIS_BLOBS=1 for Nethermind. The genesis uses no blob gas and all clients in the race must start from that genesis.
 #
 # The blocks have the same transactions in the same order, but for those that ask for the hash of a block from before the first
 # one. What depends on these comes out in another way, and so do other roots. The tool says how much is different.
 set -eu
-[ $# -ge 3 ] || { sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 2; }
 commit=f151b07ba7cad96633096a6272134e9a09cf4913
 clone=$1
 mkdir -p "$2"

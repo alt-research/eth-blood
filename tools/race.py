@@ -6,8 +6,9 @@
     settings: --cpus FIRST-LAST (all), --pause MS (0), --cold, --blocks N (all), --warm N (0) first blocks that don't count,
               --wait S (5) after the start, --work FOLDER, --more "NAME=OPTIONS", --final, --quiet CORES
 
-FOLDER has `genesis.json` and `blocks.jsonl`, as `tools/real-blocks.sh` makes them. KIND is ethblood, rattle, geth, reth or ethrex. The
-last three need a chain that begins with block 0. They have the settings that they come with, but for what `Other` below adds: no other
+FOLDER has `genesis.json` and `blocks.jsonl`, as `tools/real-blocks.sh` makes them. KIND is ethblood, rattle, geth, reth, nethermind or ethrex.
+Use FROM_ZERO=1 with the last four. For a race including Nethermind add NO_GENESIS_BLOBS=1 when making the chain for all clients.
+They have the settings that they come with, but for what `Other` below adds: no other
 nodes, ports on this machine only, and blocks that are run and not fetched. Each program first makes its files from the genesis, once.
 Each turn then starts from a copy of these: either the system has just read all of it (the usual way), or it has forgotten it (`--cold`).
 The program gets each block with `engine_newPayloadV4`, which has to say VALID, and is then told that this is the head. After each block
@@ -24,6 +25,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import statistics
@@ -43,7 +45,7 @@ NUMBERS = {"blockNumber", "gasLimit", "gasUsed", "timestamp", "baseFeePerGas", "
 
 
 class Other(chains.Client):
-    """Geth, Reth or ethrex, which see nobody else"""
+    """Geth, Nethermind, Reth or ethrex, which see nobody else"""
 
     def command(self, engine, public):
         here, ports = "127.0.0.1", (str(engine), str(public))
@@ -58,11 +60,34 @@ class Other(chains.Client):
             alone = ["--disable-discovery", "--max-outbound-peers", "0", "--max-inbound-peers", "0", "--addr", here, "--port", "0", "--nat", "none"]
             logs = ["--ipcdisable", "--log.file.directory", self.folder + "/logs"]
             return [self.program, "node", "--chain", self.genesis, "--datadir", self.folder, "--http"] + jwt + alone + logs
+        if self.kind == "nethermind":
+            folder = os.path.abspath(self.folder)
+            return [
+                self.program, "--config=none", "--Init.ChainSpecPath=" + os.path.abspath(self.genesis), "--datadir=" + folder,
+                "--Init.LogDirectory=" + folder + "/logs", "--KeyStore.KeyStoreDirectory=" + folder + "/keystore",
+                "--Init.DiscoveryEnabled=false", "--Init.PeerManagerEnabled=false", "--Sync.NetworkingEnabled=false",
+                "--Network.LocalIp=" + here, "--Network.ExternalIp=" + here, "--Sync.SnapSync=false", "--Sync.FastSync=false",
+                "--JsonRpc.Enabled=true", "--JsonRpc.Host=" + here, "--JsonRpc.Port=" + ports[1],
+                "--JsonRpc.EngineHost=" + here, "--JsonRpc.EnginePort=" + ports[0], "--JsonRpc.JwtSecretFile=" + os.path.abspath(self.jwt),
+            ]
         return [self.program, "--network", self.genesis, "--datadir", self.folder, "--p2p.disabled", "--syncmode", "full"] + jwt
 
 
 def client_of(kind, *rest):
-    return (Other if kind in ("geth", "reth", "ethrex") else chains.Client)(kind, *rest)
+    return (Other if kind in ("geth", "reth", "nethermind", "ethrex") else chains.Client)(kind, *rest)
+
+
+def stop(client):
+    """Nethermind on .NET can exit with 128 + SIGTERM after closing its databases."""
+    begin = os.path.getsize(client.log)
+    running = client.process.poll() is None
+    code = client.end(signal.SIGTERM)
+    if client.kind == "nethermind":
+        log = re.sub(r"\x1b\[[0-9;]*m", "", client.tail(begin))
+        assert running and code in (0, 128 + signal.SIGTERM) and "All DBs closed" in log and "Nethermind is shut down" in log, (code, log)
+    else:
+        assert running and code in (0, -signal.SIGTERM), (code, client.tail())
+    return code
 
 
 def items(data, at):
@@ -223,7 +248,7 @@ def main():
         begin = time.time()
         assert client.start(1800), client.said
         took = time.time() - begin
-        assert client.end(signal.SIGTERM) in (0, -signal.SIGTERM), client.tail()
+        stop(client)
         size = sum(os.path.getsize(path) for path in files(base))
         print("%s: its first files have %d MB, after %.1f s" % (name, size // 1_000_000, took), flush=True)
         programs.append((name, kind, program, base))
@@ -252,7 +277,7 @@ def main():
                     after = [of_process(pid, what) for what in ("read_bytes:", "write_bytes:")]
                     peak = of_process(pid, "VmHWM:")
                 finally:
-                    client.end(signal.SIGTERM)
+                    stop(client)
                 shutil.rmtree(folder)
                 if s.quiet and others >= s.quiet:
                     print("%-12s doesn't count, since others kept %.1f cores busy" % (name, others), flush=True)
