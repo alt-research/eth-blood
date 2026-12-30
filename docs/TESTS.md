@@ -885,6 +885,8 @@ On v0.1.0 the first build returned only 2 of 4 blobs on Osaka and 8 of 10 on Ams
 
 With this change on Linux, 1,050 package tests, 263 checks with `tools/drive.py` and 92 with `tools/net_sync.py` passed. The official tests passed all 121,705 cases on the EVM and again through the client. The run with files used part 27 of 48, with 1,830 cases. The random chains used seed 306271.
 
+### First run with the changed builder
+
 On 30 December the six clients ran again with the changed builder. At block 320 they switched to Amsterdam. Across blocks 317 to 325 they agreed on the block hashes, state roots and order of all 887 transactions. The receipt checks covered transaction hashes and positions, status, gas used, gas prices, blooms and all 843 logs.
 
 For each of the first 454 finalized blocks, we took the commitments from Lighthouse and the transactions from Geth. Before the fork the commitments are in the beacon block body. After it they are in the signed payload bid. We computed the versioned hash of each commitment and compared the list with the hashes in the transactions, in order. All 4,717 matched, including 2,643 in blocks proposed by validators using eth-blood. This check covers only blocks that entered the finalized chain.
@@ -903,6 +905,20 @@ The [listeners](../tools/engine-calls.py) measured from the last byte of each re
 | Reth | 319 | 28 | 1,131 | 49 |
 
 The run ended after two and a half hours. With `--watch`, the driver checks the median of the last 30 one-minute readings of `newPayload` on another node. It stopped the test when that median reached 26 ms against a baseline of 17 ms. Node 2 was in its planned two-hour outage. All 45 slots the driver marked as unexplained belonged to that node while its validator was stopped. The driver records a planned outage when the node returns, and the run ended before then. The remaining disruptions and final comparisons did not run.
+
+### Second run with the changed builder
+
+The six nodes started from scratch with the same build (`410bc47`) after the Hoodi run ended. Amsterdam began at slot 320 again, this time at block 315. Four slots began before the assigned validators had started. In slot 8 the validator behind Nethermind published a block, but its beacon node switched branches as it caught up. These five slots had no block on the finalized chain.
+
+On blocks 312 through 320 all six clients agreed on the hashes and roots, the order of 929 transactions, the gas used for 92 blobs and the receipt fields checked above, including all 884 logs. Block 315 was the first with the slot number and the hash of the block access list on every client.
+
+During the first planned restart, the driver waited 11.1 seconds for the container to stop. The systemd scope of the eth-blood processes ended 63 ms after the client logged SIGTERM. Docker reported a timeout after ten seconds and eventually recorded exit code 0.
+
+Node 1's validator requested a block for slot 586 while its execution client was still down. The slot had no block. The client reopened at block 579 and answered within a second of the restart. Node 1 proposed block 584 in slot 590, and by the next minute all six nodes were at block 585.
+
+At the four-hour mark the run was still in progress. Through finalized block 2,072, all 23,841 blob commitments matched the transactions in order. This check cannot detect proposals that never made it into a finalized block.
+
+### Repeating the run
 
 To repeat the private run with a fresh folder and the trusted setup of c-kzg-4844, use [the network tools](RPC.md#a-private-network-with-real-consensus-clients) and run the last command as soon as the nodes start.
 
