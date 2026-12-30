@@ -3,7 +3,7 @@
 runner has to complain about every one, for the right reason.
 
     tools/can-fail.py ETHTEST FIXTURES [OPTION...]
-    tools/can-fail.py ETHTEST --mainnet FILE
+    tools/can-fail.py ETHTEST --mainnet FILE [OPTION...]
 
 ETHTEST is the built program, FIXTURES the folder `fixtures` of a release of the execution-specs. Options go to ETHTEST.
 FILE is a block of the main network with its witness.
@@ -157,7 +157,7 @@ def header_field(place, value):
     return change
 
 
-def mainnet(program, path):
+def mainnet(program, path, flags):
     """Changes a block of the main network, or its witness. Gives how many changes there were, and how many were missed."""
     with open(path) as file:
         whole = json.load(file)
@@ -177,30 +177,39 @@ def mainnet(program, path):
     def other_parent(it):
         it["witness"]["headers"][-1]["gasUsed"] = "0x1"
 
-    result = "another result than the header has"
+    refused = "refused, but it is valid: BadBlock."
     changes = [
-        ("the state root", field(3, b"\x11" * 32), result),
-        ("the root of the receipts", field(5, b"\x11" * 32), result),
-        ("the gas", field(10, b"\x52\x09"), result),
-        ("the hash of the requests", field(20, b"\x11" * 32), result),
-        ("the hash of the block before", field(0, b"\x11" * 32), "refused, but it is valid: BadBlock.Parent"),
-        ("a header of the witness", other_parent, "a header of the witness has another hash"),
-        ("no nodes", without("state"), "another result"),
-        ("no codes", without("codes"), "another result"),
+        ("the state root", field(3, b"\x11" * 32), refused + "StateRoot"),
+        ("the root of the receipts", field(5, b"\x11" * 32), refused + "ReceiptsRoot"),
+        ("the gas", field(10, b"\x52\x09"), refused + "GasUsed"),
+        ("the hash of the requests", field(20, b"\x11" * 32), refused + "Requests"),
+        ("the hash of the block before", field(0, b"\x11" * 32), refused + "Parent"),
+        ("a header of the witness", other_parent, "the test can't be right: a header of the witness has another hash"),
+        ("no nodes", without("state"), "the witness lacks "),
+        ("no codes", without("codes"), "the witness lacks "),
     ]
     bad = 0
-    for what, change, says in [("nothing", lambda it: None, "as the header says")] + changes:
+    for what, change, says in [("nothing", lambda it: None, "")] + changes:
         changed = copy.deepcopy(whole)
         change(changed)
         with tempfile.TemporaryDirectory() as folder:
             name = os.path.join(folder, "block.json")
             with open(name, "w") as file:
                 json.dump(changed, file)
-            done = subprocess.run([program, name], capture_output=True, text=True)
+            report = os.path.join(folder, "result.tsv")
+            done = subprocess.run([program, *flags, "--results", report, name], capture_output=True, text=True)
+            rows = []
+            if os.path.isfile(report):
+                with open(report) as file:
+                    rows = [line.rstrip("\n").split("\t") for line in file]
         text = done.stdout + done.stderr
-        is_right = done.returncode == (0 if what == "nothing" else 1) and says in text
+        expected = "failed" if says else "passed"
+        is_right = (done.returncode == (1 if says else 0) and len(rows) == 1 and len(rows[0]) == 4
+                    and rows[0][:3] == [expected, name, "block.json"]
+                    and (rows[0][3].startswith(says) if says else not rows[0][3]))
         bad += not is_right
-        print(f"{'right' if is_right else 'BAD  '} mainnet: {what}\n        {text.strip() if not is_right else says}")
+        detail = (says or "passed") if is_right else f"{rows} {text.strip()}"
+        print(f"{'right' if is_right else 'BAD  '} mainnet: {what}\n        {detail}")
     return len(changes), bad
 
 
@@ -215,7 +224,9 @@ not_fine = lambda test: "validationError" in test["engineNewPayloads"][0]
 with_code = lambda test: "errorCode" in test["engineNewPayloads"][0]
 with_blobs = lambda test: fine(test) and test["engineNewPayloads"][0]["params"][1]
 if fixtures == "--mainnet":
-    count, bad = mainnet(program, options[0])
+    if not options:
+        sys.exit(__doc__)
+    count, bad = mainnet(program, options[0], options[1:])
     print(f"{count} changes, {bad} not noticed as they have to be")
     sys.exit(1 if bad else 0)
 
