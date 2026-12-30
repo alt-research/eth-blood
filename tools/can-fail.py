@@ -230,6 +230,18 @@ if fixtures == "--mainnet":
     print(f"{count} changes, {bad} not noticed as they have to be")
     sys.exit(1 if bad else 0)
 
+# For a block marked as valid, the client rebuilds it before importing it.
+# The EVM alone checks the results against the fields of the given header.
+rebuilds = dict(zip(options[::2], options[1::2])).get("--through") in ("client", "disk")
+rebuilt = "block 1: the same block, built here: "
+refused = "block 1: refused, but it is valid: "
+bad_nonce = rebuilt + "transactions are left out: [0]" if rebuilds else refused + "a transaction is Refusal.NonceTooLow"
+
+
+def changed_header(why):
+    return rebuilt + "it has other bytes" if rebuilds else refused + "BadBlock." + why
+
+
 # The kind, the file, which test in it, and then each change with what the runner has to say about it
 CHANGES = [
     ("state_tests", WITH_STORAGE, is_valid, [
@@ -253,17 +265,17 @@ CHANGES = [
     ("blockchain_tests", WITH_STORAGE, all_valid, [
         ("the last block", set_at("lastblockhash", OTHER), "the last block is"),
         ("an exception where there is none", set_at("blocks", 0, "expectException", wrong), "accepted, but it has to be"),
-        ("a digit of the block", other_digit("blocks", 0, "rlp"), "block 1: refused, but it is valid"),
-        ("the state root in the block", header_field(3, b"\x11" * 32), "it is valid: BadBlock.StateRoot"),
-        ("the root of the receipts in the block", header_field(5, b"\x11" * 32), "it is valid: BadBlock.ReceiptsRoot"),
-        ("the gas in the block", header_field(10, b"\x52\x09"), "it is valid: BadBlock.GasUsed"),
-        ("the hash of the requests in the block", header_field(20, b"\x11" * 32), "it is valid: BadBlock.Requests"),
+        ("a digit of the block", other_digit("blocks", 0, "rlp"), changed_header("Bloom")),
+        ("the state root in the block", header_field(3, b"\x11" * 32), changed_header("StateRoot")),
+        ("the root of the receipts in the block", header_field(5, b"\x11" * 32), changed_header("ReceiptsRoot")),
+        ("the gas in the block", header_field(10, b"\x52\x09"), changed_header("GasUsed")),
+        ("the hash of the requests in the block", header_field(20, b"\x11" * 32), changed_header("Requests")),
         ("a balance before", first_balance, "the first state root is"),
         ("a field of the first header", set_at("genesisBlockHeader", "gasLimit", "0x5000"), "the first block's bytes and its"),
     ]),
     ("blockchain_tests", REFUSED, one_refused, [
         ("another exception", set_at("blocks", 0, "expectException", wrong), "not as " + wrong),
-        ("no exception", drop("blocks", 0, "expectException"), "refused, but it is valid"),
+        ("no exception", drop("blocks", 0, "expectException"), bad_nonce),
     ]),
     ("blockchain_tests_engine", WITH_STORAGE, fine, [
         ("the last block", set_at("lastblockhash", OTHER), "the last block is"),
@@ -276,7 +288,7 @@ CHANGES = [
     ]),
     ("blockchain_tests_engine", REFUSED, not_fine, [
         ("another exception", set_at("engineNewPayloads", 0, "validationError", wrong), "not as " + wrong),
-        ("no exception", drop("engineNewPayloads", 0, "validationError"), "refused, but it is valid"),
+        ("no exception", drop("engineNewPayloads", 0, "validationError"), bad_nonce),
     ]),
     ("blockchain_tests_engine", BLOBS, with_blobs, [
         ("no hashes of blobs", set_at("engineNewPayloads", 0, "params", 1, []), "it is valid: VersionedHashes"),
@@ -303,6 +315,6 @@ for kind, path, wanted, changes in CHANGES:
         is_right = code == 1 and says in text and "failed: " in text
         bad += not is_right
         reason = text[:text.find("   passed")].strip().split("\n")[-1] if is_right else text
-        print(f"{'right' if is_right else 'BAD  '} {kind}: {what}\n        {reason.strip()[:200]}")
+        print(f"{'right' if is_right else 'BAD  '} {kind}: {what}\n        {reason.strip()[:1000]}")
 print(f"{count} changes, {bad} not noticed as they have to be")
 sys.exit(1 if bad else 0)
