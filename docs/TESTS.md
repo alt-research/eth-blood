@@ -862,6 +862,39 @@ A block that calls 800 contracts, each with a code of 64 KB of its own, so 52 MB
 
 `pkg/store/long_values_tests.blood` has a file system in which a read of a long value waits until a second one is there: so two tasks have to be inside at the same time, and each value has to come with one read. `vendor/kv/blobs_tests.blood` changes bytes of such a file: a lookup and a range refuse the value with the changed byte and give all others, and they refuse one that is whole but belongs to another key. Three faults on purpose, a lock around the read, no look at the key and no look at the checksum, all failed these tests.
 
+## Six nodes across Amsterdam
+
+On 29 and 30 December 2026, three nodes with eth-blood (`d6b3261`) ran beside Geth, Nethermind and Reth, each with Lighthouse. Slots took six seconds. The network began with Osaka and switched to Amsterdam at epoch 10. The machine stopped unexpectedly 8 hours and 25 minutes into the planned twelve hours. The last split and the last rounds of kills never ran.
+
+| What happened | What the nodes did |
+|---|---|
+| One eth-blood was off for two hours and another was killed meanwhile | All six agreed 14 minutes after the first returned |
+| A third eth-blood started again from an empty folder | All six agreed after 97 seconds |
+| The network split into halves for three epochs | Both halves built blocks. All six agreed 106 seconds after the split ended |
+| The machine stopped at slot 5,051 | All three eth-blood stores passed `--examine on` and reopened at block 4,743 with the same hash. That chain had 476,735 transactions, including 17,485 with blobs |
+
+After the cut, each eth-blood agreed with Nethermind on all 4,738 blocks they still had in common, by hash and state root. The receipts and logs from block 4,100 through 4,738 also agreed, as did 900 account queries and 900 storage reads at block 4,733. Geth reopened at 4,161. Its blocks agreed through that height, but the other clients no longer all had the state five blocks before it. A missing answer there tells us nothing about the value.
+
+**Two proposals failed.** In slots 2,689 and 4,940, the local builders behind two different eth-blood nodes offered payloads whose blob hashes disagreed with the transactions. All six execution clients rejected both. Neither payload became part of the chain. The logs record the mismatches but do not show when the pool changed.
+
+`tools/drive.py ETHBLOOD busy` reproduces the same error by replacing a blob transaction during a build. On v0.1.0 and `e591be1`, the builder took the transaction before execution and looked for its blobs in the pool afterwards. By then the original could be gone. The test now checks the first build and the next one on the same parent, on both sides of the fork. The [builder](RPC.md#what-the-client-says-about-a-block) keeps the blobs it picked with the transaction. The pool tests also check the order when the builder skips a transaction.
+
+With this change on Linux, 1,050 package tests, 263 checks with `tools/drive.py` and 92 with `tools/net_sync.py` passed. The official tests passed all 121,705 cases on the EVM and again through the client. The run with files used part 27 of 48, with 1,830 cases. The random chains used seed 306271.
+
+To repeat the private run with a fresh folder and the trusted setup of c-kzg-4844, use [the network tools](RPC.md#a-private-network-with-real-consensus-clients) and run the last command as soon as the nodes start.
+
+```sh
+python3 tools/network.py make FOLDER ethblood/lighthouse/32/snap ethblood/lighthouse/32 ethblood/lighthouse/32/snap \
+    geth/lighthouse/32 nethermind/lighthouse/32 reth/lighthouse/32 --ethblood ETHBLOOD \
+    --slot-ms 6000 --amsterdam 10 --own-keys --name eb-half --memory 3.4,2.5 --el-cores 2 --cores 3
+python3 tools/network.py start FOLDER
+python3 tools/half-day.py FOLDER SETUP --hours 12 --load 1 --compare-last 1500
+```
+
+## Hoodi
+
+[The public runs](NET.md#hoodi) include the sync and restarts of v0.1.0 and the later run with peers in a separate process. After the power cut, the database reopened at block 4,314,662 and passed a complete read with `--examine on`. At 02:56 UTC on 30 December the node resumed with Lighthouse. It had caught up by 03:04. Through 07:00 UTC, all 49 comparisons by `tools/join.py watch` found the same block hash as the public server at the lower of the two heads. A separate check of block 4,316,461 also matched its state root, all 65 receipts and 96 account and storage queries.
+
 ## Hive
 
 [Hive](https://github.com/ethereum/hive) starts clients in Docker and asks them over HTTP, as a consensus client does.

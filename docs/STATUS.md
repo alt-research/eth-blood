@@ -136,6 +136,8 @@ Lighthouse, Teku and Lodestar drive ethblood on private networks that begin with
 | Filters and subscriptions beside those of Geth 1.17.12, over 240 heads of which 207 were on another branch (`tools/news-beside-geth.py`) | 27,224 logs, removed logs, blocks, headers and waiting transactions: the same, and in the same order but for the transactions, which Geth takes in any order of accounts. If a head brings several blocks, ethblood names all of them, and Geth only the newest |
 | Blocks beside 90 WebSockets with 32 subscriptions each (`tools/listeners.py`) | `newPayload` at the median, for blocks of 2,857 transfers: 35.9 ms with nobody, 36.2 ms if all read, 35.0 ms if nobody reads. For blocks that write 2,200 slots 59.7, 60.4 and 61.8 ms |
 | ethblood behind Lighthouse 9.0.0 with all validators, alone on its network | It built every block. After SIGKILL it went on, and the chain was finalized |
+| [Six nodes across Amsterdam](TESTS.md#six-nodes-across-amsterdam), with Geth, Nethermind and Reth | The run ended unexpectedly after 8 hours and 25 minutes. The three eth-blood nodes reopened at block 4,743 and agreed with Nethermind through its last block, 4,738. All six rejected two proposals from eth-blood with mismatched blob hashes |
+| Replacing a blob transaction while a block is built | v0.1.0 can return an incomplete bundle. The builder now takes the blobs with the transactions. `tools/drive.py busy` checks both the original and the replacement on Osaka and Amsterdam |
 | Three nodes on one network, with transactions to each: ethblood behind Lighthouse, ethblood behind Teku 26.12.1, and Geth 1.17.12 behind Lighthouse | 271 blocks, of which the two ethblood have built 131, with 5,386 transactions of all five types, 854 blobs and 7,118 logs. Blocks, headers and receipts as JSON and as bytes, logs, 549 transactions, 260 proofs, balances and codes, 15 calls and estimates: no difference between either ethblood and Geth |
 | Four nodes for 92 minutes, with 30 kills, cuts and nodes that begin with nothing ([RPC.md](RPC.md#kills-cuts-and-memory-over-90-minutes)) | 735 blocks with 37,802 transactions. No difference between Geth and any of the three ethblood, which left a branch for another one 24 times. All agreed within half a minute after most events. The slow ones had their reasons in the consensus clients and in the machine, and once Lighthouse needed 18 minutes to check all blobs again, which ended the run |
 | Four nodes over the fork to Amsterdam, and 66 minutes beyond it: two ethblood, Geth 1.17.12 and eth-rattle v0.3.1, each behind Lighthouse, with kills, cuts and three starts from nothing ([RPC.md](RPC.md#over-the-fork-to-amsterdam)) | 775 blocks with 24,997 transactions. No client called a block invalid. No difference between ethblood and Geth, and the access lists of all three clients are the same |
@@ -154,14 +156,14 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 ### Next
 
-1. Days on a private network, and then a public test network
+1. Days on a private network with the changed builder
 2. Prysm and Nimbus
 
 ### Not tested
 
 - Prysm and Nimbus
-- Slots of 12 s, more than four nodes, and more than about 1,300 blocks at a stretch
-- A large state
+- More than six nodes, or a full day of building blocks under load
+- A state the size of mainnet
 - Filters and WebSockets with real wallets and explorers, and the page with a real Prometheus over days
 
 ## Runner of the official tests
@@ -186,13 +188,13 @@ A block that needs something that this client lacks gets `SYNCING`, never `VALID
 
 ### Next
 
-1. A private network of six clients for twelve hours, from Osaka into Amsterdam
+1. Finish a twelve-hour run on the six-node network, including the second split
 
 ### Not tested
 
 - Forks before Osaka
-- Power cuts on a real disk. `tools/torn-store.py` only makes the files that one would leave
-- Old blocks on a real network. The sizes in [DESIGN.md](DESIGN.md#old-blocks) come from 39 blocks, and the index of transactions for a million blocks, about 22 GB, is an estimate
+- Cutting power to a physical disk. The [unexpected stop on Hoodi](TESTS.md#hoodi) was on a virtual machine
+- A million old blocks on a real network. The index of transactions for that many blocks, about 22 GB, is an estimate
 
 ### Known faults
 
@@ -229,12 +231,12 @@ The client talks to other nodes: it serves its blocks and transactions, and fetc
 
 ### Next
 
-1. What the hours at the head of Hoodi show
+1. Follow Hoodi for longer than [the runs so far](TESTS.md#hoodi)
 2. Only a part of the columns of blobs, once a public network has shown what it would bring. [Why not now](NET.md#blobs-in-cells-eth72)
 
 ### Not tested
 
-- Public networks but Hoodi, and other clients there than Geth, since no other one had room
-- A state larger than 90 million values. Mainnet has 2.1 billion
+- Public networks other than Hoodi. The first three runs connected only to Geth. After the restart the peer list also included Nethermind
+- A state the size of mainnet, with 2.1 billion values
 - As many old blocks as the main network's window has, a million, and blocks from before Cancun
 - IPv6 beyond one machine, speed, and long runs
