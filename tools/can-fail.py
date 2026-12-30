@@ -3,7 +3,7 @@
 runner has to complain about every one, for the right reason.
 
     tools/can-fail.py ETHTEST FIXTURES [OPTION...]
-    tools/can-fail.py ETHTEST --mainnet FILE
+    tools/can-fail.py ETHTEST --mainnet FILE [OPTION...]
 
 ETHTEST is the built program, FIXTURES the folder `fixtures` of a release of the execution-specs. Options go to ETHTEST.
 FILE is a block of the main network with its witness.
@@ -157,7 +157,7 @@ def header_field(place, value):
     return change
 
 
-def mainnet(program, path):
+def mainnet(program, path, flags):
     """Changes a block of the main network, or its witness. Gives how many changes there were, and how many were missed."""
     with open(path) as file:
         whole = json.load(file)
@@ -177,30 +177,39 @@ def mainnet(program, path):
     def other_parent(it):
         it["witness"]["headers"][-1]["gasUsed"] = "0x1"
 
-    result = "another result than the header has"
+    refused = "refused, but it is valid: BadBlock."
     changes = [
-        ("the state root", field(3, b"\x11" * 32), result),
-        ("the root of the receipts", field(5, b"\x11" * 32), result),
-        ("the gas", field(10, b"\x52\x09"), result),
-        ("the hash of the requests", field(20, b"\x11" * 32), result),
-        ("the hash of the block before", field(0, b"\x11" * 32), "refused, but it is valid: BadBlock.Parent"),
-        ("a header of the witness", other_parent, "a header of the witness has another hash"),
-        ("no nodes", without("state"), "another result"),
-        ("no codes", without("codes"), "another result"),
+        ("the state root", field(3, b"\x11" * 32), refused + "StateRoot"),
+        ("the root of the receipts", field(5, b"\x11" * 32), refused + "ReceiptsRoot"),
+        ("the gas", field(10, b"\x52\x09"), refused + "GasUsed"),
+        ("the hash of the requests", field(20, b"\x11" * 32), refused + "Requests"),
+        ("the hash of the block before", field(0, b"\x11" * 32), refused + "Parent"),
+        ("a header of the witness", other_parent, "the test can't be right: a header of the witness has another hash"),
+        ("no nodes", without("state"), "the witness lacks "),
+        ("no codes", without("codes"), "the witness lacks "),
     ]
     bad = 0
-    for what, change, says in [("nothing", lambda it: None, "as the header says")] + changes:
+    for what, change, says in [("nothing", lambda it: None, "")] + changes:
         changed = copy.deepcopy(whole)
         change(changed)
         with tempfile.TemporaryDirectory() as folder:
             name = os.path.join(folder, "block.json")
             with open(name, "w") as file:
                 json.dump(changed, file)
-            done = subprocess.run([program, name], capture_output=True, text=True)
+            report = os.path.join(folder, "result.tsv")
+            done = subprocess.run([program, *flags, "--results", report, name], capture_output=True, text=True)
+            rows = []
+            if os.path.isfile(report):
+                with open(report) as file:
+                    rows = [line.rstrip("\n").split("\t") for line in file]
         text = done.stdout + done.stderr
-        is_right = done.returncode == (0 if what == "nothing" else 1) and says in text
+        expected = "failed" if says else "passed"
+        is_right = (done.returncode == (1 if says else 0) and len(rows) == 1 and len(rows[0]) == 4
+                    and rows[0][:3] == [expected, name, "block.json"]
+                    and (rows[0][3].startswith(says) if says else not rows[0][3]))
         bad += not is_right
-        print(f"{'right' if is_right else 'BAD  '} mainnet: {what}\n        {text.strip() if not is_right else says}")
+        detail = (says or "passed") if is_right else f"{rows} {text.strip()}"
+        print(f"{'right' if is_right else 'BAD  '} mainnet: {what}\n        {detail}")
     return len(changes), bad
 
 
@@ -215,9 +224,23 @@ not_fine = lambda test: "validationError" in test["engineNewPayloads"][0]
 with_code = lambda test: "errorCode" in test["engineNewPayloads"][0]
 with_blobs = lambda test: fine(test) and test["engineNewPayloads"][0]["params"][1]
 if fixtures == "--mainnet":
-    count, bad = mainnet(program, options[0])
+    if not options:
+        sys.exit(__doc__)
+    count, bad = mainnet(program, options[0], options[1:])
     print(f"{count} changes, {bad} not noticed as they have to be")
     sys.exit(1 if bad else 0)
+
+# For a block marked as valid, the client rebuilds it before importing it.
+# The EVM alone checks the results against the fields of the given header.
+rebuilds = dict(zip(options[::2], options[1::2])).get("--through") in ("client", "disk")
+rebuilt = "block 1: the same block, built here: "
+refused = "block 1: refused, but it is valid: "
+bad_nonce = rebuilt + "transactions are left out: [0]" if rebuilds else refused + "a transaction is Refusal.NonceTooLow"
+
+
+def changed_header(why):
+    return rebuilt + "it has other bytes" if rebuilds else refused + "BadBlock." + why
+
 
 # The kind, the file, which test in it, and then each change with what the runner has to say about it
 CHANGES = [
@@ -242,17 +265,17 @@ CHANGES = [
     ("blockchain_tests", WITH_STORAGE, all_valid, [
         ("the last block", set_at("lastblockhash", OTHER), "the last block is"),
         ("an exception where there is none", set_at("blocks", 0, "expectException", wrong), "accepted, but it has to be"),
-        ("a digit of the block", other_digit("blocks", 0, "rlp"), "block 1: refused, but it is valid"),
-        ("the state root in the block", header_field(3, b"\x11" * 32), "it is valid: BadBlock.StateRoot"),
-        ("the root of the receipts in the block", header_field(5, b"\x11" * 32), "it is valid: BadBlock.ReceiptsRoot"),
-        ("the gas in the block", header_field(10, b"\x52\x09"), "it is valid: BadBlock.GasUsed"),
-        ("the hash of the requests in the block", header_field(20, b"\x11" * 32), "it is valid: BadBlock.Requests"),
+        ("a digit of the block", other_digit("blocks", 0, "rlp"), changed_header("Bloom")),
+        ("the state root in the block", header_field(3, b"\x11" * 32), changed_header("StateRoot")),
+        ("the root of the receipts in the block", header_field(5, b"\x11" * 32), changed_header("ReceiptsRoot")),
+        ("the gas in the block", header_field(10, b"\x52\x09"), changed_header("GasUsed")),
+        ("the hash of the requests in the block", header_field(20, b"\x11" * 32), changed_header("Requests")),
         ("a balance before", first_balance, "the first state root is"),
         ("a field of the first header", set_at("genesisBlockHeader", "gasLimit", "0x5000"), "the first block's bytes and its"),
     ]),
     ("blockchain_tests", REFUSED, one_refused, [
         ("another exception", set_at("blocks", 0, "expectException", wrong), "not as " + wrong),
-        ("no exception", drop("blocks", 0, "expectException"), "refused, but it is valid"),
+        ("no exception", drop("blocks", 0, "expectException"), bad_nonce),
     ]),
     ("blockchain_tests_engine", WITH_STORAGE, fine, [
         ("the last block", set_at("lastblockhash", OTHER), "the last block is"),
@@ -265,7 +288,7 @@ CHANGES = [
     ]),
     ("blockchain_tests_engine", REFUSED, not_fine, [
         ("another exception", set_at("engineNewPayloads", 0, "validationError", wrong), "not as " + wrong),
-        ("no exception", drop("engineNewPayloads", 0, "validationError"), "refused, but it is valid"),
+        ("no exception", drop("engineNewPayloads", 0, "validationError"), bad_nonce),
     ]),
     ("blockchain_tests_engine", BLOBS, with_blobs, [
         ("no hashes of blobs", set_at("engineNewPayloads", 0, "params", 1, []), "it is valid: VersionedHashes"),
@@ -292,6 +315,6 @@ for kind, path, wanted, changes in CHANGES:
         is_right = code == 1 and says in text and "failed: " in text
         bad += not is_right
         reason = text[:text.find("   passed")].strip().split("\n")[-1] if is_right else text
-        print(f"{'right' if is_right else 'BAD  '} {kind}: {what}\n        {reason.strip()[:200]}")
+        print(f"{'right' if is_right else 'BAD  '} {kind}: {what}\n        {reason.strip()[:1000]}")
 print(f"{count} changes, {bad} not noticed as they have to be")
 sys.exit(1 if bad else 0)

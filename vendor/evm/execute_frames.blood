@@ -1,0 +1,171 @@
+/// Frame transactions have a payer, separate gas budgets and a receipt for
+/// each frame. Only a successful payment approval advances the sender nonce.
+namespace evm
+
+pub fn encode_frame_receipt(paid: u64, result: Vec<u8>) -> Vec<u8> {
+    let fields: Vec<u8> = []
+    push_number(mut fields, uint.U256.from_u64(paid))
+    fields.append_copy(result)
+    let out: Vec<u8> = [6]
+    out.append_copy(as_list(fields))
+    out
+}
+
+fn frame_results(payer: uint.U256, done: Vec<FrameUse>, logs: Vec<Log>) -> Vec<u8> {
+    let result: Vec<u8> = []
+    push_bytes(mut result, address_bytes(payer))
+    let all: Vec<u8> = []
+    let start: u64 = 0
+    for it in done {
+        let fields: Vec<u8> = []
+        push_number(mut fields, uint.U256.from_u64(it.status))
+        let used: Vec<u8> = []
+        push_number(mut used, uint.U256.from_u64(it.gas))
+        push_number(mut used, uint.U256.from_u64(it.state))
+        fields.append_copy(as_list(used))
+        let own: Vec<Log> = []
+        for i in start..start + it.logs { own.push(logs[i].clone()) }
+        start += it.logs
+        fields.append_copy(encode_logs(own))
+        all.append_copy(as_list(fields))
+    }
+    result.append_copy(as_list(all))
+    result
+}
+
+fn Machine.run_part(
+    mut m: Machine, mut codes: Vec<Code>, env: Env, mut w: World, ctx: FrameContext,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
+) -> FrameUse needs { Curves } fails { E, NotGiven, Halted } {
+    let f: view TxFrame = ctx.list.parts[ctx.done.len()]
+    let failed = FrameUse { status: 0, gas: f.gas, state: 0, logs: 0 }
+    let gas = f.gas
+    let state = StateGas { separate: true, ..StateGas.of(f.state) }
+    let at = w.place(f.target)
+    if !w.look(at, mut gas, 0, env.fork.cold_account()) { return failed }
+    w.get_with_code(mut codes, f.target, read)?
+    let code = w.accounts[at].code
+    let default = !no_delegated_code(env.fork, f.target) && (code == 0 || codes[code].keyed())
+    if !f.value.is_zero() && is_below(w.accounts[w.seek(ctx.sender)].balance, f.value) {
+        return FrameUse { status: 0, gas: f.gas - gas, state: 0, logs: 0 }
+    }
+    if default && (f.mode == 1 || f.mode == 2 && f.target == ctx.sender) {
+        let .Some(ok) = default_action(mut w, mut codes, ctx, at, mut gas, mut state, read)? else { return failed }
+        return FrameUse { status: if ok { 1 } else { 0 }, gas: f.gas - gas, state: f.state - state.left, logs: 0 }
+    }
+    let before = w.logs.len()
+    let message = Message {
+        caller: env.origin, to: .Some(f.target), value: f.value, input: f.data.clone(), gas, state_gas: f.state, is_static: f.mode == 1,
+    }
+    let end = m.execute(mut codes, env, mut w, move message, read, halt)?
+    if !end.is_ok { return FrameUse { status: 0, gas: f.gas - end.gas, state: 0, logs: 0 } }
+    if !w.pending.is_empty() { w.apply_delegates(mut codes) }
+    FrameUse { status: 1, gas: f.gas - end.gas, state: f.state.saturating_sub(end.state.left), logs: w.logs.len() - before }
+}
+
+fn append_frame(mut env: Env, move usage: FrameUse, rollback: Option<u64>) {
+    let current = std.mem.replace(mut env.context, .None)
+    if move current is .Some(ctx) {
+        if rollback is .Some(first) {
+            for i in first..ctx.done.len() {
+                ctx.done[i].state = 0
+                ctx.done[i].logs = 0
+            }
+        }
+        ctx.done.push(move usage)
+        env.context = .Some(move ctx)
+    }
+}
+
+fn Machine.run_frames(
+    mut m: Machine, mut codes: Vec<Code>, mut env: Env, used: Used, mut w: World, tx: Transaction, list: FrameList,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
+) -> Result<Receipt, Refusal> needs { Curves } fails { E, NotGiven, Halted } {
+    if frame_refusal(tx, env.fork, env.chain_id) is .Some(why) { return .Err(why) }
+    if used.blob_gas + blob_gas(tx) > BLOB_GAS * env.blob_limit { return .Err(.TooManyBlobs) }
+    if used.gas + (tx.gas - list.state) > env.gas_limit || used.state_gas + list.state > env.gas_limit { return .Err(.BlockFull) }
+    let .Some(blobs) = times_plus(env.blob_base_fee, uint.U256.from_u64(blob_gas(tx)), ZERO) else { return .Err(.FeeTooLow) }
+    let limit = uint.U256.from_u64(tx.gas)
+    let .Some(base) = times_plus(env.base_fee, limit, blobs) else { return .Err(.FeeTooLow) }
+    if is_below(tx.max_fee, base) { return .Err(.FeeTooLow) }
+    let room = tx.max_fee.wrapping_sub(base)
+    let desired = tx.max_tip.wrapping_mul(limit)
+    let offered = if is_below(room, desired) { room } else { desired }
+    let escrow = base.wrapping_add(offered)
+    let sender = w.get(mut codes, tx.sender, read)?
+    if tx.nonce < w.accounts[sender].nonce { return .Err(.NonceTooLow) }
+    if tx.nonce > w.accounts[sender].nonce { return .Err(.NonceTooHigh) }
+    env.gas_price = env.base_fee.wrapping_add(div(offered, limit))
+    env.blobs = if tx.blobs is .Some(it) { it.hashes.clone() } else { [] }
+    env.context = .Some(FrameContext {
+        sender: tx.sender, nonce: tx.nonce, max_fee: tx.max_fee, max_tip: tx.max_tip, escrow, list: list.clone(), done: [],
+    })
+    w.touch(sender)
+    let coinbase = w.place(env.coinbase)
+    w.warm_up(coinbase)
+    w.warm_builtins()
+    let batch: Option<(u64, Mark)> = .None
+    let skip = false
+    let ok = true
+    for i in 0..list.parts.len() {
+        if w.must_end(halt) { fail Halted { } }
+        let f: view TxFrame = list.parts[i]
+        w.scope = i + 1
+        let more = f.flags & 4 != 0
+        if skip {
+            append_frame(mut env, FrameUse { status: 2, gas: 0, state: 0, logs: 0 }, .None)
+            skip = more
+            continue
+        }
+        if f.mode == 3 {
+            if !m.check_proof(mut codes, mut env, mut w, f, list.digest, read, halt)? { return .Err(.InvalidFrames) }
+            append_frame(mut env, FrameUse { status: 1, gas: f.gas, state: 0, logs: 0 }, .None)
+            continue
+        }
+        if f.mode == 2 && !w.approved { return .Err(.InvalidFrames) }
+        let mark = w.mark()
+        if more && batch is .None { batch = .Some((i, mark)) }
+        env.origin = if f.mode == 2 { tx.sender } else { ENTRY_POINT }
+        let .Some(ctx) = env.context else { return .Err(.InvalidFrames) }
+        let part = m.run_part(mut codes, env, mut w, ctx, read, halt)?
+        let rollback: Option<u64> = .None
+        if part.status == 0 {
+            if f.mode == 1 { return .Err(.InvalidFrames) }
+            ok = false
+            part.state = 0
+            part.logs = 0
+            if batch is .Some((first, before)) {
+                rollback = .Some(first)
+                w.undo(before)
+                batch = .None
+                skip = more
+            } else { w.undo(mark) }
+        }
+        if !more { batch = .None }
+        append_frame(mut env, move part, rollback)
+    }
+    let .Some(payer) = w.payer else { return .Err(.InvalidFrames) }
+    let context = std.mem.replace(mut env.context, .None)
+    let .Some(ctx) = move context else { return .Err(.InvalidFrames) }
+    for i in 0..ctx.done.len() { ctx.done[i].state -= w.returned_to(i) }
+    let gas = list.intrinsic
+    let state: u64 = 0
+    for it in ctx.done { gas += it.gas; state += it.state }
+    let back = std.num.min((gas + state) / 5, w.refund.to_u64())
+    let paid = std.num.max(gas.saturating_sub(back), list.floor) + state
+    let units = uint.U256.from_u64(paid)
+    let left = escrow.wrapping_sub(env.base_fee.wrapping_mul(units)).wrapping_sub(blobs)
+    let tip = tx.max_tip.wrapping_mul(units)
+    if is_below(left, tip) { tip = left }
+    w.add_balance(payer, left.wrapping_sub(tip))
+    w.touch(coinbase)
+    if !tip.is_zero() {
+        w.get(mut codes, env.coinbase, read)?
+        w.add_balance(coinbase, tip)
+    }
+    w.settle()
+    .Ok(Receipt {
+        is_ok: ok, gas_used: paid, tip_paid: tip, output: [], block_gas: std.num.max(gas, list.floor), state_gas: state,
+        most_gas: std.num.max(gas, list.floor) + state, refund: back, frame_result: frame_results(w.accounts[payer].address, ctx.done, w.logs),
+    })
+}

@@ -1,0 +1,107 @@
+/// The leanSPHINCS:160-v1 protocol verifier of EIP-8141 (Hegota devnet 1).
+/// The signature is public input. Check its exact length before walking any paths.
+namespace evm
+
+priv fn sp_put(mut out: [u8], offset: u64, part: [u8]) {
+    let _ = std.slice.copy_bytes(mut out[offset..offset + part.len()], part)
+}
+
+priv fn sp_number(mut out: [u8], offset: u64, n: u64) {
+    for i in 0..4 { out[offset + 3 - i] = ((n >> (8 * i)) & 255).to_u8() }
+}
+
+/// A hash uses the public seed followed by the 22-byte compressed address. The
+/// largest tree index here has only 25 bits. Its four high bytes stay zero.
+priv fn sp_address(mut buf: [u8], layer: u64, tree: u64, kind: u8, leaf: u64, a: u64, b: u64) {
+    buf[20] = layer.to_u8()
+    sp_number(mut buf, 25, tree)
+    buf[29] = kind
+    sp_number(mut buf, 30, leaf)
+    sp_number(mut buf, 34, a)
+    sp_number(mut buf, 38, b)
+}
+
+priv fn sp_root(mut buf: [u8], start: [u8; 32], index: u64, path: [u8]) -> [u8; 32] {
+    let node = start
+    for level in 0..path.len() / 20 {
+        let at = index >> level
+        sp_number(mut buf, 34, level + 1)
+        sp_number(mut buf, 38, at / 2)
+        let left = 20 * (at & 1)
+        sp_put(mut buf, 42 + left, node[0..20])
+        sp_put(mut buf, 62 - left, path[20 * level..20 * level + 20])
+        node = std.crypto.keccak256(buf[0..82])
+    }
+    node
+}
+
+/// Reconstruct the one-time public key from a counter and forty chain values.
+priv fn sp_leaf(
+    mut buf: [u8], layer: u64, tree: u64, leaf: u64, root: [u8; 32], proof: [u8],
+) -> Option<[u8; 32]> {
+    sp_address(mut buf, layer, tree, 7, leaf, 0, 0)
+    sp_put(mut buf, 42, root[0..20])
+    sp_put(mut buf, 62, proof[0..4])
+    let hash = std.crypto.keccak256(buf[0..66])
+    let sum: u64 = 0
+    let ends: [u8; 800] = [0; 800]
+    for i in 0..40 {
+        let d = (hash[i / 2].to_u64() >> (4 - 4 * (i % 2))) & 15
+        sum += d
+        sp_put(mut buf, 42, proof[4 + 20 * i..24 + 20 * i])
+        for step in d..15 {
+            sp_address(mut buf, layer, tree, 0, leaf, i, step)
+            let next = std.crypto.keccak256(buf[0..62])
+            sp_put(mut buf, 42, next[0..20])
+        }
+        sp_put(mut ends, 20 * i, buf[42..62])
+    }
+    if sum != 375 { return .None }
+    sp_address(mut buf, layer, tree, 1, leaf, 0, 0)
+    sp_put(mut buf, 42, ends)
+    .Some(std.crypto.keccak256(buf[0..842]))
+}
+
+fn verifies_sphincs(key: [u8], message: [u8], proof: [u8]) -> bool {
+    if key.len() != 40 || message.len() != 40 || proof.len() != 6772 { return false }
+    let input: [u8; 120] = [0; 120]
+    sp_put(mut input, 0, proof[0..20])
+    sp_put(mut input, 20, key)
+    input[61] = 18
+    sp_put(mut input, 62, b"leanSPHINCS:160-v1")
+    sp_put(mut input, 80, message)
+    let digest = std.crypto.keccak256(input)
+    let tree = (digest[22].to_u64() & 1) << 24 | digest[23].to_u64() << 16 | digest[24].to_u64() << 8 | digest[25].to_u64()
+    let leaf = digest[26].to_u64() & 31
+    let buf: [u8; 842] = [0; 842]
+    sp_put(mut buf, 0, key[0..20])
+    let roots: [u8; 340] = [0; 340]
+    let offset: u64 = 20
+    for i in 0..17 {
+        let bit = i * 10
+        let pair = digest[bit / 8].to_u64() << 8 | digest[bit / 8 + 1].to_u64()
+        let index = 1024 * i + ((pair >> (6 - bit % 8)) & 1023)
+        sp_address(mut buf, 0, tree, 3, leaf, 0, index)
+        sp_put(mut buf, 42, proof[offset..offset + 20])
+        let base = std.crypto.keccak256(buf[0..62])
+        let top = sp_root(mut buf, base, index, proof[offset + 20..offset + 220])
+        sp_put(mut roots, 20 * i, top[0..20])
+        offset += 220
+    }
+    sp_address(mut buf, 0, tree, 4, leaf, 0, 0)
+    sp_put(mut buf, 42, roots)
+    let signed = std.crypto.keccak256(buf[0..382])
+    let index = tree * 32 + leaf
+    for layer in 0..3 {
+        let height: u64 = if layer == 2 { 20 } else { 5 }
+        let pos = index & ((1u64 << height) - 1)
+        index >>= height
+        let .Some(node) = sp_leaf(mut buf, layer, index, pos, signed, proof[offset..offset + 804]) else { return false }
+        offset += 804
+        sp_address(mut buf, layer, index, 2, 0, 0, 0)
+        signed = sp_root(mut buf, node, pos, proof[offset..offset + height * 20])
+        offset += height * 20
+    }
+    for i in 0..20 { if key[20 + i] != signed[i] { return false } }
+    true
+}

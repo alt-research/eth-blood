@@ -43,6 +43,15 @@ priv fn judge_transaction(it: std.json.Cursor, want: std.json.Cursor, schedule: 
             chain_id: 1, coinbase: uint.U256.ZERO, gas_limit: std.u64.MAX / 2, number: 1, timestamp: 1, random: uint.U256.ZERO,
             base_fee: uint.U256.ZERO, blob_base_fee: uint.U256.ZERO, blob_limit: 1000, block_hashes: [], blobs: [], fork: schedule.fork,
         }
+        // Standalone transaction tests have no account state, proof verifier
+        // contracts or payer. They cover the static checks, digest and gas.
+        if tx.frames is .Some(_) {
+            if evm.frame_refusal(tx, env.fork, env.chain_id) is .Some(why) {
+                return compare(expected, .Some(refused_transaction(why)))
+            }
+            if expected is .Some(_) { return compare(expected, .None) }
+            return compare_transaction(tx, raw, schedule.fork, want)?
+        }
         let w = evm.World.whole(std.crypto.SipKey.from_bytes([0x5a; 16]))
         let sender = w.find(tx.sender)
         w.set_nonce(sender, tx.nonce)
@@ -54,15 +63,11 @@ priv fn judge_transaction(it: std.json.Cursor, want: std.json.Cursor, schedule: 
         match m.transact(mut codes, mut env, evm.Used { }, mut w, tx, evm.nobody)? {
             .Err(why) => { refused = .Some(refused_transaction(why)) }
             .Ok(_) => if expected is .None {
-                let gas = number_at(want, "intrinsicGas")?
-                let mine = evm.base_costs(tx, schedule.fork).0
-                if mine != gas { return .Some("it costs $mine before anything runs, not $gas") }
-                if tx.sender != word_at(want, "sender")? { return .Some("it is from ${hex(tx.sender)}") }
-                if evm.keccak(raw) != word_at(want, "hash")? { return .Some("it has another hash") }
+                return compare_transaction(tx, raw, schedule.fork, want)?
             }
         }
     } catch {
-        evm.NotRlp { } => { refused = .Some(refused_fields()) }
+        evm.NotRlp { } => { refused = .Some(frame_error(raw) ?? refused_fields()) }
         evm.BadSignature { } => { refused = .Some(refused_signature()) }
         evm.NotGiven { want } => return .Some("nobody gave $want")
         evm.Halted { } => return .Some("somebody has stopped the run")
@@ -70,4 +75,15 @@ priv fn judge_transaction(it: std.json.Cursor, want: std.json.Cursor, schedule: 
     }
     if refused is .Some(why) { notes.push("refused: ${why.says}") }
     compare(expected, refused)
+}
+
+priv fn compare_transaction(tx: evm.Transaction, raw: [u8], fork: evm.Fork, want: std.json.Cursor) -> Option<str>
+    fails { std.json.Bad, BadTest } {
+    let gas = number_at(want, "intrinsicGas")?
+    let mine = evm.base_costs(tx, fork).0
+    if mine != gas { return .Some("it costs $mine before anything runs, not $gas") }
+    if tx.sender != word_at(want, "sender")? { return .Some("it is from ${hex(tx.sender)}") }
+    let id = try { evm.transaction_id(raw)? } catch { evm.NotRlp { } => return .Some("no transaction ID") }
+    if id != word_at(want, "hash")? { return .Some("it has another hash") }
+    .None
 }

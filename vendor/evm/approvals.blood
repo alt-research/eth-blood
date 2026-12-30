@@ -1,0 +1,211 @@
+/// Verification and the default account of EIP-8141.
+namespace evm
+
+const DEFAULT_CODE: uint.U256 = uint.U256.from_limbs([0x8141, 0, 0, 0])
+const ENTRY_POINT: uint.U256 = uint.U256.from_limbs([0xaa, 0, 0, 0])
+const KEY_SLOT: uint.U256 = uint.U256.from_limbs([
+    0x4179_b8d8_c495_c500, 0x6541_bc1d_8bea_938b, 0xfdf5_bfd6_0516_d2af, 0x4cf1_10af_0614_b7ab,
+])
+const VOUCH_SPACE: u64 = 0x8000_0000_0000_0000
+
+fn protocol_verifier(fork: Fork, address: uint.U256) -> bool {
+    fork == .Bogota && (address == SP_VERIFIER || address == SECP_VERIFIER)
+}
+
+fn no_delegated_code(fork: Fork, address: uint.U256) -> bool {
+    is_builtin(address) || protocol_verifier(fork, address)
+}
+
+struct FrameUse { status: u64, gas: u64, state: u64, logs: u64 }
+
+struct FrameContext {
+    list: FrameList
+    sender: uint.U256
+    nonce: u64
+    max_fee: uint.U256
+    max_tip: uint.U256
+    escrow: uint.U256
+    done: Vec<FrameUse>
+}
+
+/// A zero message of a supported length refers to this transaction's digest.
+fn resolved_claim(f: TxFrame, digest: [u8; 40]) -> Vec<u8> {
+    let start = 2 + f.data[0].to_u64()
+    let length = f.data[1].to_u64()
+    let result = std.slice.to_vec(f.data[0..start + length])
+    if (length == 32 || length == 40) && result[start..].all({ b => b == 0 }) {
+        result.copy_from_slice(start, digest, 0, length)
+    }
+    result
+}
+
+/// The warm access to a protocol verifier costs 100 in addition to the
+/// verifier itself. This access never enters the block access list.
+fn valid_proof(f: TxFrame, digest: [u8; 40]) -> bool {
+    if f.target == SP_VERIFIER {
+        if f.gas < 23600 || f.data.len() != 6854 || f.data[0] != 40 || f.data[1] != 40 { return false }
+        let claim = resolved_claim(f, digest)
+        return verifies_sphincs(claim[2..42], claim[42..82], f.data[82..])
+    }
+    if f.target != SECP_VERIFIER || f.gas < 3100 || f.data.len() != 131 || f.data[0] != 32 || f.data[1] != 32 { return false }
+    let claim = resolved_claim(f, digest)
+    let r = load_word(f.data, 67)
+    let s = load_word(f.data, 99)
+    let v = f.data[66]
+    if v > 1 || !is_in_range(r, s) { return false }
+    recover(load_word(claim, 34), v == 1, r, s) == .Some(load_word(claim, 2))
+}
+
+/// Contract proofs execute in a read-only context with a fresh access set.
+/// Only their code and stateless precompiles are visible. Revert warmth
+/// after each proof while retaining the reads in the block access list.
+fn Machine.check_proof(
+    mut m: Machine, mut codes: Vec<Code>, mut env: Env, mut w: World, f: TxFrame, digest: [u8; 40],
+    read: |mut World, mut Vec<Code>, Want| -> () fails E, halt: Option<view Halt>,
+) -> bool needs { Curves } fails { E, NotGiven, Halted } {
+    if protocol_verifier(env.fork, f.target) { return valid_proof(f, digest) }
+    if is_builtin(f.target) || f.gas < env.fork.cold_account() { return false }
+    let at = w.get_with_code(mut codes, f.target, read)?
+    let code = w.accounts[at].code
+    if code == 0 || codes[code].follows(env.fork) is .Some(_) { return false }
+    let input = resolved_claim(f, digest)
+    input.append_copy(std.slice.to_vec(f.data[input.len()..]))
+    let mark = w.mark()
+    let message = Message {
+        caller: ENTRY_POINT, to: .Some(f.target), value: ZERO, is_static: true, input: move input,
+        gas: f.gas - env.fork.cold_account(),
+    }
+    env.pure_verifier = true
+    defer { env.pure_verifier = false }
+    let outcome = m.execute(mut codes, env, mut w, move message, read, halt)?
+    w.undo(mark)
+    outcome.is_ok
+}
+
+fn FrameList.proves(list: FrameList, verifier: uint.U256, key: [u8]) -> bool {
+    for f in list.parts {
+        if f.mode != 3 { break }
+        if f.target != verifier || f.data[0].to_u64() != key.len() { continue }
+        let claim = resolved_claim(f, list.digest)
+        let n = f.data[1].to_u64()
+        if (n == 32 || n == 40) && std.slice.eq(claim[2..2 + key.len()], key) &&
+            std.slice.eq(claim[2 + key.len()..], list.digest[0..n]) { return true }
+    }
+    false
+}
+
+fn key_word(
+    mut w: World, mut codes: Vec<Code>, at: u64, i: u64,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> u64 fails { E, NotGiven } {
+    let key = KEY_SLOT.wrapping_add(uint.U256.from_u64(i))
+    let pos = w.find_slot(at, key)
+    if pos != NOT_HERE { return pos }
+    w.fetch(mut codes, read)?
+    w.find_slot(at, key)
+}
+
+/// Returns None on exceptional halt, false for an ordinary failed claim.
+fn account_proved(
+    mut w: World, mut codes: Vec<Code>, list: FrameList, at: u64, mut gas: u64,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Option<bool> fails { E, NotGiven } {
+    if w.accounts[at].code == 0 { return .Some(list.proves(SECP_VERIFIER, w.accounts[at].address.to_be_bytes())) }
+    let stored: [u8; 96] = [0; 96]
+    for i in 0..3 {
+        if i == 2 && (stored[20] < 44 || stored[20] > 64) { break }
+        let slot = key_word(mut w, mut codes, at, i, read)?
+        if !w.look_at_slot(slot, mut gas) { return .None }
+        store_word(mut stored, 32 * i, w.slots[slot].value)
+    }
+    let size = stored[20].to_u64()
+    if size < 32 || size > 64 { return .Some(false) }
+    .Some(list.proves(load_word(stored, 0).shr(96), stored[21..21 + size]))
+}
+
+fn disable_key(mut w: World, mut codes: Vec<Code>, at: u64, target: uint.U256) {
+    let code = designation(target)
+    code[2] = 1
+    w.set_code(at, codes.len())
+    codes.push(Code.new(move code))
+}
+
+/// All effects of an approval, including the reserved funds and the nonce,
+/// are covered by the same snapshot as the call which asked for it.
+fn approve_scope(
+    mut w: World, ctx: FrameContext, at: u64, scope: u64, mut state: StateGas,
+) -> Option<bool> {
+    let part: view TxFrame = ctx.list.parts[ctx.done.len()]
+    if scope == 0 || scope > 3 || scope & part.flags != scope || w.accounts[at].address != part.target { return .Some(false) }
+    if scope & 2 != 0 {
+        if w.approved || part.target != ctx.sender { return .Some(false) }
+        w.approved = true
+    }
+    if scope & 1 != 0 {
+        if !w.approved || w.payer is .Some(_) || is_below(w.accounts[at].balance, ctx.escrow) { return .Some(false) }
+        let sender = w.seek(ctx.sender)
+        let nonce = w.accounts[sender].nonce
+        if nonce == std.u64.MAX { return .None }
+        if w.is_empty(sender) {
+            if state.left < NEW_ACCOUNT_STATE { return .None }
+            state.left -= NEW_ACCOUNT_STATE
+        }
+        w.set_nonce(sender, nonce + 1)
+        w.set_balance(at, w.accounts[at].balance.wrapping_sub(ctx.escrow))
+        w.payer = .Some(at)
+    }
+    .Some(true)
+}
+
+fn default_action(
+    mut w: World, mut codes: Vec<Code>, ctx: FrameContext, at: u64, mut gas: u64, mut state: StateGas,
+    read: |mut World, mut Vec<Code>, Want| -> () fails E,
+) -> Option<bool> fails { E, NotGiven } {
+    let f: view TxFrame = ctx.list.parts[ctx.done.len()]
+    let data: [u8] = f.data
+    if f.mode == 1 {
+        if f.flags == 0 || !data.is_empty() { return .Some(false) }
+    } else {
+        if data.is_empty() { return .Some(true) }
+        if data[0] == 0 {
+            if data.len() != 21 { return .Some(false) }
+            let target = load_padded(data, 1).shr(96)
+            if target.is_zero() || target == DEFAULT_CODE { return .Some(false) }
+        } else if data[0] == 1 {
+            if data.len() < 53 || data.len() > 85 { return .Some(false) }
+        } else if data[0] == 2 {
+            if data.len() != 65 { return .Some(false) }
+        } else { return .Some(true) }
+    }
+    let proved = account_proved(mut w, mut codes, ctx.list, at, mut gas, read)?
+    if proved != .Some(true) { return proved }
+    if f.mode == 1 { return approve_scope(mut w, ctx, at, f.flags, mut state) }
+    if data[0] == 2 {
+        if !pay(mut gas, 100) { return .None }
+        w.set_passing(at | VOUCH_SPACE, load_word(data, 1), load_word(data, 33))
+        return .Some(true)
+    }
+    let address = load_padded(data, 1).shr(96)
+    if data[0] == 1 && !ctx.list.proves(address, data[21..]) { return .Some(false) }
+    if data[0] == 0 || w.accounts[at].code == 0 {
+        if !pay(mut gas, ACCOUNT_WRITE) { return .None }
+        if w.is_empty(at) && !state.pay(mut gas, NEW_ACCOUNT_STATE) { return .None }
+        if w.accounts[at].code == 0 && !state.pay(mut gas, DELEGATION_STATE) { return .None }
+        disable_key(mut w, mut codes, at, if data[0] == 0 { address } else { DEFAULT_CODE })
+    }
+    if data[0] == 0 { return .Some(true) }
+    let stored = std.slice.to_vec(data[1..21])
+    stored.push((data.len() - 21).to_u8())
+    stored.append_copy(std.slice.to_vec(data[21..]))
+    let account = unreachable_frame()
+    account.me = at
+    account.state = state
+    for i in 0..words(stored.len()) {
+        if gas <= STIPEND { return .None }
+        let _ = key_word(mut w, mut codes, at, i, read)?
+        let key = KEY_SLOT.wrapping_add(uint.U256.from_u64(i))
+        if !store_with_state_gas(mut w, mut account, key, load_padded(stored, i * 32), mut gas) { return .None }
+    }
+    state = account.state
+    .Some(true)
+}
