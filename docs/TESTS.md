@@ -879,7 +879,30 @@ After the cut, each eth-blood agreed with Nethermind on all 4,738 blocks they st
 
 `tools/drive.py ETHBLOOD busy` reproduces the same error by replacing a blob transaction during a build. On v0.1.0 and `e591be1`, the builder took the transaction before execution and looked for its blobs in the pool afterwards. By then the original could be gone. The test now checks the first build and the next one on the same parent, on both sides of the fork. The [builder](RPC.md#what-the-client-says-about-a-block) keeps the blobs it picked with the transaction. The pool tests also check the order when the builder skips a transaction.
 
+To check the contents and order when the number of blobs stays the same, run [`python3 -I tools/builder-blobs.py ETHBLOOD SETUP`](../tools/builder-blobs.py). Use `trusted_setup.txt` from c-kzg-4844 for `SETUP`. Four transactions carry 1, 2, 1 and 6 blobs. The test genesis allows 9 per block on Osaka, so the last transaction stays out. On Amsterdam the limit rises to 21 and all four fit. During the first build on Osaka the test replaces the pair of blobs with a different pair. During the first build on Amsterdam it reverses that pair.
+
+On v0.1.0 the first build returned only 2 of 4 blobs on Osaka and 8 of 10 on Amsterdam. A second client with an empty pool rejected both payloads when given the hashes of the returned commitments. It accepted the next build on each fork. With the fix it accepted all four. Across the four builds, all 28 blobs, their commitments and all 3,584 cell proofs matched the input byte for byte and in order.
+
 With this change on Linux, 1,050 package tests, 263 checks with `tools/drive.py` and 92 with `tools/net_sync.py` passed. The official tests passed all 121,705 cases on the EVM and again through the client. The run with files used part 27 of 48, with 1,830 cases. The random chains used seed 306271.
+
+On 30 December the six clients ran again with the changed builder. At block 320 they switched to Amsterdam. Across blocks 317 to 325 they agreed on the block hashes, state roots and order of all 887 transactions. The receipt checks covered transaction hashes and positions, status, gas used, gas prices, blooms and all 843 logs.
+
+For each of the first 454 finalized blocks, we took the commitments from Lighthouse and the transactions from Geth. Before the fork the commitments are in the beacon block body. After it they are in the signed payload bid. We computed the versioned hash of each commitment and compared the list with the hashes in the transactions, in order. All 4,717 matched, including 2,643 in blocks proposed by validators using eth-blood. This check covers only blocks that entered the finalized chain.
+
+The six Engine API listeners recorded 1,912 replies to `newPayloadV4` and 6,461 to `newPayloadV5`. All 8,373 were `VALID`, including 4,048 from the three eth-blood nodes. These counts include calls to different clients about the same block.
+
+The [listeners](../tools/engine-calls.py) measured from the last byte of each request to the first byte of the reply. Each execution client had a limit of two CPUs on the same machine. The nodes shared the load and saw slightly different sets of blocks. The [earlier replay](#beside-other-clients) gives each client the same blocks in turn.
+
+| Node | Osaka calls | Median (ms) | Amsterdam calls | Median (ms) |
+|---|---:|---:|---:|---:|
+| eth-blood 1 | 319 | 19 | 1,110 | 23 |
+| eth-blood 2 | 319 | 19 | 880 | 21 |
+| eth-blood 3 | 319 | 19 | 1,101 | 22 |
+| Geth | 317 | 62 | 1,129 | 54 |
+| Nethermind | 319 | 18 | 1,110 | 21 |
+| Reth | 319 | 28 | 1,131 | 49 |
+
+The run ended after two and a half hours. With `--watch`, the driver checks the median of the last 30 one-minute readings of `newPayload` on another node. It stopped the test when that median reached 26 ms against a baseline of 17 ms. Node 2 was in its planned two-hour outage. All 45 slots the driver marked as unexplained belonged to that node while its validator was stopped. The driver records a planned outage when the node returns, and the run ended before then. The remaining disruptions and final comparisons did not run.
 
 To repeat the private run with a fresh folder and the trusted setup of c-kzg-4844, use [the network tools](RPC.md#a-private-network-with-real-consensus-clients) and run the last command as soon as the nodes start.
 
@@ -893,7 +916,11 @@ python3 tools/half-day.py FOLDER SETUP --hours 12 --load 1 --compare-last 1500
 
 ## Hoodi
 
-[The public runs](NET.md#hoodi) include the sync and restarts of v0.1.0 and the later run with peers in a separate process. After the power cut, the database reopened at block 4,314,662 and passed a complete read with `--examine on`. At 02:56 UTC on 30 December the node resumed with Lighthouse. It had caught up by 03:04. Through 07:00 UTC, all 49 comparisons by `tools/join.py watch` found the same block hash as the public server at the lower of the two heads. A separate check of block 4,316,461 also matched its state root, all 65 receipts and 96 account and storage queries.
+[The public runs](NET.md#hoodi) include the sync and restarts of v0.1.0 and the later run with peers in a separate process. After the power cut, the database reopened at block 4,314,662 and passed a complete read with `--examine on`. At 02:56 UTC on 30 December the node resumed with Lighthouse. It had caught up by 03:04. This node used a build from before the change to the block builder and ran without a validator.
+
+During the eight hours that ended at 10:56 UTC, all 96 comparisons by `tools/join.py watch` found the same block hash as the public server at the lower of the two heads. In 16 rounds two blocks behind the lower head, the clients agreed on the balance, nonce, code hash and storage root in 400 account checks. All 78 checks of storage values and their proofs also agreed. A separate check of block 4,316,461 matched its state root, all 65 receipts and 96 account and storage queries.
+
+The listener recorded 3,202 replies to `newPayloadV5`, including catch-up. All were `VALID`. The median time was 17 ms and the longest was 674 ms. Both clients ran in all 478 samples before the deadline. There were no alerts during that window. The time guards stopped both clients within eight seconds of the deadline.
 
 ## Hive
 
