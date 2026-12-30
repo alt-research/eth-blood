@@ -918,7 +918,20 @@ During the first planned restart, the driver waited 11.1 seconds for the contain
 
 Node 1's validator requested a block for slot 586 while its execution client was still down. The slot had no block. The client reopened at block 579 and answered within a second of the restart. Node 1 proposed block 584 in slot 590, and by the next minute all six nodes were at block 585.
 
-At the four-hour mark the run was still in progress. Through finalized block 2,072, all 23,841 blob commitments matched the transactions in order. This check cannot detect proposals that never made it into a finalized block.
+Node 2 went offline for two hours. The six nodes agreed again 759 seconds after it returned. Node 3 then started from a checkpoint. A three-epoch network split put nodes 1, 4 and 6 on one side and 2, 3 and 5 on the other. The two sides had different blocks at heights 3,076 and 3,099. After the link came back the driver waited 259 seconds for agreement. At both heights all six nodes finalized the blocks from the first group.
+
+The driver then killed and restarted Geth, Nethermind and Reth in turn. It waited 105, 28 and 34 seconds respectively for all six nodes to agree. During the second recovery, the validators on nodes 6 and 1 published blocks for slots 3,948 and 3,949. Both beacon nodes recorded a change of head. Neither slot had a block on the chain the driver read from Geth at the end of the test.
+
+The independent check covered the first 3,624 finalized blocks and 383,061 transactions. All 41,336 blob commitments matched the versioned hashes in the transactions, in order. The validators using eth-blood proposed 1,689 of those blocks with 21,272 commitments. This check cannot detect proposals that never made it into a finalized block.
+
+The six listeners counted the following replies across both forks. The counts for each minute added up to the totals for each method. Every `SYNCING` reply came while a node was catching up after a restart.
+
+| Engine call | VALID | SYNCING | INVALID | Total |
+|---|---:|---:|---:|---:|
+| `newPayload` | 22,497 | 93 | 0 | 22,590 |
+| `forkchoiceUpdated` | 48,890 | 60 | 0 | 48,950 |
+
+After 6 hours and 42 minutes the driver stopped the test because free disk space fell below 80 GiB. All six nodes stopped. The remaining disruptions and the final comparisons of blocks, receipts, logs and state did not run. The twelve-hour test remains incomplete.
 
 ### Repeating the run
 
