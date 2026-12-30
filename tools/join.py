@@ -3,7 +3,7 @@
 
     tools/join.py make FOLDER --network hoodi --ethblood PROGRAM --public ADDRESS     # a public network, from networks/NAME
     tools/join.py make FOLDER --private NETFOLDER --ethblood PROGRAM --checkpoints URL,URL [--peers ENODE,..] [--bootnodes NODE,..]
-    tools/join.py start FOLDER [el | cl] [--go-public]
+    tools/join.py start FOLDER [el | cl] [--go-public] [--hours N]
     tools/join.py watch FOLDER [--other URL] [--seconds 3600] [--every 60] [--compare-every 600] [--strangers]
     tools/join.py compare FOLDER --other URL [--blocks 40] [--strangers]
     tools/join.py stop | kill FOLDER [el | cl]
@@ -18,6 +18,8 @@ Everything runs in containers of Docker, whose names begin with --name. Limits, 
 - Disk: each client has a guard in its own container, which looks at the disk every 5 seconds and at the folder every 20. It stops the client in good order when less than
   --keep-free GB (150) of the disk are left, or when the folder has more than --most-disk GB (250). The guard of the other client then stops
   that one too. If a guard can't read these numbers, it stops the client as well. `start` refuses until there is room again.
+- Time: with --hours N, `start` sets an end by the clock, at which the guards stop both clients. It holds for later starts too, until
+  another --hours. Nothing starts by itself: after a restart of the machine both clients stay off.
 - Ports: JSON-RPC (--port), the API of Lighthouse (--port + 1) and nothing else are open on this machine, both at 127.0.0.1 only. The Engine
   API is at 127.0.0.1 inside of the containers. --open also opens the two ports for other nodes. Without it, both clients call others but
   can't be called, which is enough to follow a chain.
@@ -62,9 +64,10 @@ def memory(most):
     return ["--memory", str(most), "--memory-swap", str(most)]
 
 
-# Starts a client, and stops it when the disk gets short. Bytes that have to stay free, bytes that the folder may have, seconds between two looks
+# Starts a client, and stops it when the disk gets short or its time is over. Bytes that have to stay free, bytes that the folder may have, seconds
+# between two looks, and the time of the end in seconds since 1970, or 0
 GUARD = r"""
-free=$1 most=$2 every=$3; shift 3
+free=$1 most=$2 every=$3 until=$4; shift 4
 note=/all/stopped-by-guard
 "$@" &
 child=$!
@@ -78,6 +81,7 @@ while kill -0 $child 2>/dev/null; do
             used=$(du -sB1 /all 2>/dev/null | cut -f1)
             [ "${used:-$((most + 1))}" -le "$most" ] 2>/dev/null || why="the folder has ${used:-an unknown number of} bytes, and may have $most"
         fi
+        [ -n "$why" ] || [ "$until" = 0 ] || [ "$(date +%s)" -lt "$until" ] || why="its time is over"
         [ -n "$why" ] || [ ! -e "$note" ] || why="the guard of the other client has stopped that one"
         if [ -n "$why" ]; then
             echo "GUARD: $why. Stopping." >&2
@@ -210,7 +214,7 @@ def name_in(net):
 
 class Node:
     def __init__(self, folder):
-        self.folder, self.witness = os.path.abspath(folder), ""
+        self.folder, self.witness, self.until = os.path.abspath(folder), "", 0
         with open(self.folder + "/join.json") as f:
             self.__dict__.update(json.load(f))
         self.rpc, self.api = "http://127.0.0.1:%d" % self.port, "http://127.0.0.1:%d" % (self.port + 1)
@@ -325,7 +329,7 @@ class Node:
             docker("rm", self.full(part))
         docker("run", "-d", "--name", self.full(part), "--network", "container:" + self.full("box"), "--user", me(), "--cpus", "%g" % limits[0], *memory(int(limits[1] * GB)),
                "--cpu-shares", "256", "--stop-timeout", "150", "-e", "HOME=/all/" + part, "-v", self.folder + ":/all", "--log-opt", "max-size=50m",
-               "--log-opt", "max-file=3", IMAGES[{"el": "ethblood", "cl": "lighthouse"}[part]], "bash", "-c", GUARD, "guard", str(self.keep_free), str(self.most_disk), str(self.guard_every), *command)
+               "--log-opt", "max-file=3", IMAGES[{"el": "ethblood", "cl": "lighthouse"}[part]], "bash", "-c", GUARD, "guard", str(self.keep_free), str(self.most_disk), str(self.guard_every), str(self.until), *command)
 
     def keep_log(self, part):
         """A container that goes takes its log with it."""
@@ -342,9 +346,21 @@ class Node:
         docker("run", "-d", "--name", self.full("calls"), "--network", "container:" + self.full("box"), "--cpus", "0.5", *memory(HELPER), "--log-opt", "max-size=20m",
                "-v", HERE + "/engine-calls.py:/calls.py:ro", IMAGES["box"], "python3", "/calls.py")
 
+    def end_after(self, hours):
+        """Sets the end by the clock, for those that start from now on."""
+        self.until = int(time.time() + 3600 * hours)
+        with open(self.folder + "/join.json") as f:
+            it = json.load(f)
+        it["until"] = self.until
+        with open(self.folder + "/join.json.new", "w") as f:
+            json.dump(it, f, indent=1)
+        os.replace(self.folder + "/join.json.new", self.folder + "/join.json")
+
     def up(self, parts, may_go_public):
         if self.is_public and not may_go_public:
             sys.exit("this would connect to a public network and its nodes. If that is what you want, and may do, say --go-public")
+        if self.until and self.until <= time.time():
+            sys.exit("its time was over at %s. --hours gives it more" % time.strftime("%F %T UTC", time.gmtime(self.until)))
         free, used = self.room()
         if free < self.keep_free + 5 * GB or used > self.most_disk:
             sys.exit("%.0f GB are free and %.0f have to stay free. The folder has %.0f GB and may have %.0f. So nothing is started." % (
@@ -705,6 +721,7 @@ def main():
     p.add_argument("--guard-every", type=int, default=5)
     p.add_argument("--more", action="append", help="one more option for ethblood, as --more=--sync --more=snap/1")
     p.add_argument("--go-public", action="store_true")
+    p.add_argument("--hours", type=float, default=0, help="stops both clients after that time, whatever happens to this machine's terminals")
     p.add_argument("--other", metavar="URL")
     p.add_argument("--strangers", action="store_true", help="--other belongs to somebody else")
     p.add_argument("--seconds", type=int, default=3600)
@@ -718,6 +735,12 @@ def main():
     node = Node(a.folder)
     parts = [a.part] if a.part else ["el", "cl"]
     if a.what == "start":
+        if a.hours and node.is_public and not a.go_public:
+            sys.exit("--hours needs --go-public here")
+        if a.hours and any((node.state(p) or {}).get("runs") for p in ("el", "cl")):
+            sys.exit("stop both clients first: one that runs keeps its end")
+        if a.hours:
+            node.end_after(a.hours)
         node.up(parts, a.go_public)
     elif a.what in ("stop", "kill"):
         # The consensus client first, so that it doesn't miss the other one

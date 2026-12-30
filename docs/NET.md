@@ -292,6 +292,7 @@ Without `--go-public`, `start` only says what it would do. It was tried on priva
 
 - *Memory*: 15.5 GB for everything, at 10^9 bytes each, which the system enforces: 6 for this client, 9 for Lighthouse and the rest for two helpers.
 - *Disk*: a guard in the container of each client looks at the disk every 5 seconds, and at the folder every 20. With less than 150 GB left on the disk, or more than 250 GB in the folder, it stops the client in good order, and the other guard stops the other client. If a guard can't read these numbers, it stops the client too. `start` refuses until there is room.
+- *Time*: `start --hours N` sets an end by the clock. It is in the same guards, so it doesn't depend on any terminal. Nothing starts by itself after a restart of the machine.
 - *Ports*: JSON-RPC and the API of Lighthouse are open at 127.0.0.1 only, and the Engine API only inside of the containers. Others can't call the two clients without `--open`.
 - *What `watch` looks at*, each minute: the head and its hash against another node, how old the head is, blocks called invalid, connected nodes, memory, disk, and how long `newPayload` took. Every ten minutes it compares accounts and slots with another node, with proofs if that one gives any. They are those that random blocks have touched. With `--strangers` for a server of somebody else, that is 25 accounts every half hour and the head every 5 minutes, and nothing any more once the server has said that it is too much.
 - *At the end*, `examine` reads all of the state and makes its tries anew. That finds faults in places that no block has touched since.
@@ -324,7 +325,9 @@ What the third run has shown of the process for other nodes:
 
 - *A fault.* With the first try, the client ended that process 6 times in 5 minutes, since it had "said something that can't be". The log didn't say what. A test shows a cause that fits: a node that says its status and leaves in the same moment was reported with version 0, and the client takes that for a lie. So anybody could have ended all connections again and again. v0.1.0 has no such process. Now the versions go with the report, and in the next run the client found no lie.
 - *Killed alone*, four times: the client went on with the chain. The process was there again after 0.2 to 0.7 seconds and had its first node after about one. As many nodes as before were there after 1.4 seconds, 3.8 seconds and 218 seconds, and once there was one less after 4 minutes.
-- *Memory*: that process had 0.6 GB after the state and the old blocks, and 0.02 GB after a restart.
+- *Memory*: that process had 0.6 GB after the state and the old blocks, and 0.02 GB after a restart. In 3 hours and 40 minutes at the head it went from 22 to 47 MB, and the client from 241 to 426 MB, most of it in the first two hours. That is too short to rule out a slow leak.
+- *At the head* for 4 hours and 10 minutes: 1,296 calls of `newPayload`, 20 ms at the median of the minutes' medians. All 59 hashes that were compared were the public server's. One call took 4.9 seconds, in a minute in which a folder of 67 GB was deleted on the same disk and a large build began. The deletion is the likely reason, but not proven. Without it the longest was 319 ms.
+- *A power cut* ended the run: the provider took the machine away without the time to end its programs. The client then went on from the very block that Lighthouse had last seen verified, so it lost none. The machine went away twice more while nothing was written. `--examine on` then found all of the state right.
 
 What all runs have shown:
 
