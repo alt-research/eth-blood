@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives a real ethblood over its two ports, as a consensus client and as hostile callers do.
 
-    tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes] [faults] [filters] [sockets] [numbers]
+    tools/drive.py ./ethblood [blocks] [amsterdam] [simulation] [finality] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes] [faults] [filters] [sockets] [numbers]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
 but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1. For the part amsterdam it is
@@ -396,6 +396,93 @@ NUMBERS = {"difficulty", "number", "gasLimit", "gasUsed", "timestamp", "baseFeeP
 
 def header_hash(block):
     return hexed(keccak(rlp([int(block[k], 16) if k in NUMBERS else bytes.fromhex(block[k][2:]) for k in HEADER if k in block])))
+
+
+def simulation(client):
+    ask = client.public
+    first, at = client.first()
+
+    def simulate(blocks, strict=True):
+        return ask.full("eth_simulateV1", {"blockStateCalls": blocks, "validation": strict, "returnFullTransactions": True}, "latest")
+
+    tx = {"from": ME, "to": TO, "gas": "0x186a0"}
+    hashes = ["0x01%062x" % i for i in range(10)]
+
+    def blob(start, end):
+        return tx | {"maxFeePerGas": "0x77359400", "maxFeePerBlobGas": "0x3", "blobVersionedHashes": hashes[start:end]}
+
+    # The simulated chain starts in Osaka. A synthetic Amsterdam header has no slot to inherit.
+    for strict in (False, True):
+        result = simulate([{}, {}, {}, {"calls": [tx | {"maxFeePerGas": "0x77359400"}]}], strict)
+        blocks = result.get("result", [])
+        check("simulated headers cross Amsterdam with validation %s" % strict,
+              len(blocks) == 4 and all("slotNumber" not in block for block in blocks)
+              and ["blockAccessListHash" in block for block in blocks] == [False, False, True, True]
+              and [b["parentHash"] for b in blocks] == [first] + [b["hash"] for b in blocks[:-1]]
+              and blocks[-1]["transactions"][0]["blockHash"] == blocks[-1]["hash"], result.get("error"))
+
+    auth = {"chainId": "0x0", "nonce": "0x0", "address": TO, "yParity": "0x0", "r": "0x1", "s": "0x2"}
+    legacy = tx | {"gasPrice": "0x77359400"}
+    for name, call in [
+        ("blob and gasPrice", legacy | {"blobVersionedHashes": hashes[:1], "maxFeePerBlobGas": "0x3"}),
+        ("blob and authorizationList", blob(0, 1) | {"authorizationList": [auth]}),
+        ("gasPrice and authorizationList", legacy | {"authorizationList": [auth]}),
+    ]:
+        for strict in (False, True):
+            result = simulate([{"calls": [call]}], strict)
+            check("reject %s with validation %s" % (name, strict), result.get("error", {}).get("code") == -32602, str(result)[:200])
+
+    nine = {"calls": [blob(0, 5), blob(5, 9)]}
+    ten = {"calls": [blob(0, 5), blob(5, 10)]}
+    result = simulate([nine, nine, ten])
+    check("blob budget resets each block and increases at Amsterdam",
+          [int(b["blobGasUsed"], 16) for b in result.get("result", [])] == [n * 131072 for n in (9, 9, 10)], result.get("error"))
+    check("strict Osaka rejects ten blobs", simulate([ten]).get("error", {}).get("code") == -38015)
+    check("unchecked simulation can exceed block blob budget", "result" in simulate([ten], False))
+
+    # CALLER BALANCE and BLOBBASEFEE, both inside the blob transaction and afterwards.
+    overrides = {TO: {"code": "0x33315f524a60205260405ff3"}, ME: {"balance": "0x1000000"}}
+    for time_ in (at + 12, at + 36):
+        roots = []
+        for name, fields, paid in [
+            ("plain", {}, 0), ("omitted", {"blobVersionedHashes": hashes[:1]}, 0),
+            ("zero", {"blobVersionedHashes": hashes[:1], "maxFeePerBlobGas": "0x0"}, 0),
+            ("paid", {"blobVersionedHashes": hashes[:1], "maxFeePerBlobGas": "0x3"}, 2 * 131072),
+        ]:
+            result = simulate([{"blockOverrides": {"time": hex(time_), "blobBaseFee": "0x2"},
+                                "stateOverrides": overrides, "calls": [tx | fields, tx]}], False)
+            block = result.get("result", [{}])[0]
+            expected = "0x%064x%064x" % (0x1000000 - paid, 2)
+            check("blob payment %s at %d preserves the opcode price" % (name, time_),
+                  [c["returnData"] for c in block.get("calls", [])] == [expected, expected], result.get("error"))
+            roots.append((block.get("stateRoot"), block.get("blockAccessListHash")))
+        check("only paid blobs affect balances and the access list at %d" % time_,
+              roots[0] == roots[1] == roots[2] and roots[2][0] != roots[3][0]
+              and (time_ < client.amsterdam or roots[2][1] != roots[3][1]), roots)
+
+
+def finality(client):
+    first, at = client.first()
+    a = client.make(first, at + 12)["executionPayload"]["blockHash"]
+    head = client.make(a, at + 24)["executionPayload"]["blockHash"]
+    other = client.unchosen(first, at + 36)
+    tip = client.unchosen(other, at + 48)
+    client.choose(head, safe=a, finalized=a)
+    client.choose(head)  # Zero markers on the same branch keep the known checkpoint.
+
+    def markers():
+        return [(client.public("eth_getBlockByNumber", tag, False) or {}).get("hash") for tag in ("latest", "safe", "finalized", "0x1")]
+
+    expected = [head, a, a, a]
+    check("zero markers preserve canonical finality", markers() == expected)
+    for final in (a, ZERO):
+        choice = {"headBlockHash": tip, "safeBlockHash": other, "finalizedBlockHash": final}
+        answer = client.engine.full("engine_forkchoiceUpdatedV3", choice, None)
+        check("finality conflicts leave all heads unchanged (zero=%s)" % (final == ZERO),
+              answer.get("error", {}).get("code") == -38002 and markers() == expected, answer)
+    client.kill()
+    client.start()
+    check("finality survives restart", markers() == expected)
 
 
 def amsterdam(client):
@@ -1674,7 +1761,7 @@ def ask_again(client):
     return Port(client.public.number)("eth_getBlockByNumber", "latest", False)["hash"]
 
 
-PARTS = {f.__name__: f for f in (blocks, amsterdam, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes, faults, filters, sockets, numbers)}
+PARTS = {f.__name__: f for f in (blocks, amsterdam, simulation, finality, signers, blobs, crowd, abuse, fuzz, busy, steady, past, restart, codes, faults, filters, sockets, numbers)}
 
 
 def main():
@@ -1683,7 +1770,7 @@ def main():
     for name in sys.argv[2:] or PARTS:
         print("-- " + name)
         with tempfile.TemporaryDirectory() as folder:
-            client = Client(os.path.abspath(sys.argv[1]), folder, NEWER if name == "amsterdam" else GENESIS)
+            client = Client(os.path.abspath(sys.argv[1]), folder, NEWER if name in ("amsterdam", "simulation", "finality") else GENESIS)
             try:
                 PARTS[name](client)
             finally:

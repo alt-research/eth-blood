@@ -15,13 +15,14 @@
 #   vendor/evm-targets.patch  the store keeps with a code where its jumps may go
 #   vendor/evm-quick.patch   whoever watches a message without wanting each step gets most of it at the usual speed
 #   vendor/evm-bogota.patch  adds the rules of Hegota devnet 1 and Orb devnet 1
+#   vendor/evm-blob-fees.patch  separates simulated blob payments from the price read by BLOBBASEFEE
 #
 # evm-blood is a private repository, so this needs a clone of it.
 #
 #   tools/evm.sh check CLONE            says whether vendor/evm is just that
 #   tools/evm.sh update CLONE [COMMIT]  makes vendor/evm anew, at another commit if one is given
 set -eu
-[ $# -ge 2 ] || { sed -n '2,23s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,24s/^# \{0,1\}//p' "$0"; exit 2; }
 clone=$(cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 commit=${3:-$(cat "$root/vendor/evm.commit")}
@@ -31,7 +32,7 @@ trap 'rm -rf "$new"' EXIT
 git -C "$clone" archive "$commit" evm LICENSE > "$new/evm.tar"
 tar -xf "$new/evm.tar" -C "$new"
 mv "$new/LICENSE" "$new/evm/LICENSE"
-for part in evm evm-ahead evm-faults evm-trace evm-messages evm-codes evm-deposits evm-lend evm-maps evm-notes evm-sums evm-targets evm-quick evm-bogota; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
+for part in evm evm-ahead evm-faults evm-trace evm-messages evm-codes evm-deposits evm-lend evm-maps evm-notes evm-sums evm-targets evm-quick evm-bogota evm-blob-fees; do patch -s -d "$new/evm" -p1 < "$root/vendor/$part.patch"; done
 case $1 in
 check)
     diff -r "$new/evm" "$root/vendor/evm" && echo "vendor/evm is evm-blood at $commit with its patches"
