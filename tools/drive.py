@@ -366,7 +366,18 @@ def blocks(client):
     check("an unknown head", orphan["result"]["payloadStatus"]["status"] == "SYNCING", orphan)
     other = client.make(first, at + 13)["executionPayload"]
     check("another branch, with the transactions of the first", ask("eth_blockNumber") == "0x1" and len(other["transactions"]) == 5, len(other["transactions"]))
+    client.choose(other["blockHash"], safe=other["blockHash"])
     client.choose(two["blockHash"])
+    check("the old branch is no longer safe", ask("eth_getBlockByNumber", "safe", False) is None)
+    for name in ["eth_getBalance", "eth_getCode", "eth_getTransactionCount", "eth_getStorageAt", "eth_getProof", "eth_call"]:
+        args = [{"to": TO}] if name == "eth_call" else [TO]
+        if name == "eth_getStorageAt":
+            args.append("0x0")
+        if name == "eth_getProof":
+            args.append([])
+        for block, code in [(other["blockHash"], -32000), ("0x" + "77" * 32, -32001)]:
+            response = ask.full(name, *args, {"blockHash": block, "requireCanonical": True})
+            check(name + " canonicality " + str(code), response.get("error", {}).get("code") == code, response)
     check("back to the first branch", ask("eth_getTransactionReceipt", call)["blockHash"] == two["blockHash"])
     client.choose(first)
     check("before its block, a transaction waits again and has no receipt",
