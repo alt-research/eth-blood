@@ -889,6 +889,30 @@ def past(client):
         time.sleep(0.1)
     reach(client, "300 blocks of which 100 have to stay", 300 - 128, 160, 100)
 
+    # Pruning bodies leaves the canonical headers available to forkchoice.
+    client.choose(head, safe=head, finalized=head)
+    missing = "0x" + "77" * 32
+    choice = {"headBlockHash": head, "safeBlockHash": head, "finalizedBlockHash": head}
+    for field in ("safeBlockHash", "finalizedBlockHash"):
+        reply = client.engine.full("engine_forkchoiceUpdatedV3", choice | {field: missing}, None)
+        check("unknown %s after pruning" % field, reply.get("error", {}).get("code") == -38002, reply)
+    for tag in ("safe", "finalized"):
+        check("%s is unchanged" % tag, client.public("eth_getBlockByNumber", tag, False)["hash"] == head)
+
+    # Start the synchronizer only after checking the standalone node's smaller state cache.
+    # Without peers, this goal stays pending until we restore the known head.
+    client.kill()
+    client.more += ["--listen", "127.0.0.1:%d" % free_port(), "--discovery", "off"]
+    client.start()
+    pending = client.engine("engine_forkchoiceUpdatedV3", choice | {"headBlockHash": missing}, None)
+    check("waiting for the missing head", pending["payloadStatus"]["status"] == "SYNCING", pending)
+    requests = [("engine_getBlobsV2", [[]]), ("engine_getBlobsV3", [[missing]]), ("engine_getBlobsV4", [[missing], "0x" + "01" * 16])]
+    for method, args in requests:
+        check(method + " returns null while syncing", client.engine(method, *args) is None)
+    client.choose(head, safe=head, finalized=head)
+    for method, args in requests:
+        check(method + " serves the pool again", client.engine(method, *args) == [None] * len(args[0]))
+
 
 def reach(client, what, first_state, first_block, stay=None):
     """Whether what eth_capabilities says is so: the oldest it names is there, and nothing long before it. The client may have a few states
