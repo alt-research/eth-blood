@@ -24,6 +24,8 @@ pub struct Memory {
     pub forks: wire.Forks
     /// By number, from the first block on
     pub blocks: Vec<MemoryBlock>
+    /// Blocks of former branches, still available by hash
+    priv side: Vec<MemoryBlock> = []
     pub states: Vec<MemoryState>
     pub pool: Vec<Pooled>
     /// What the pool says to all transactions that it doesn't have, for tests
@@ -39,6 +41,13 @@ pub fn MemoryBlock.new(header: Vec<u8>, body: Vec<u8>, receipts: Vec<Vec<u8>>) -
     MemoryBlock { facts: read_facts(header)?, header: header.clone(), body: body.clone(), receipts: receipts.clone() }
 }
 
+/// Split a complete RLP block into the parts that ETH serves.
+pub fn MemoryBlock.from_block(block: [u8]) -> MemoryBlock fails { wire.Bad } {
+    let list = wire.List.open(block)?
+    let header = std.slice.to_vec(list.raw()?)
+    MemoryBlock { facts: read_facts(header)?, header: move header, body: wire.as_list(list.rest()), receipts: [] }
+}
+
 /// A chain with only its first block, and no forks. `forks` can be changed.
 pub fn Memory.new(network: u64, move first: MemoryBlock) -> Memory {
     Memory {
@@ -47,7 +56,26 @@ pub fn Memory.new(network: u64, move first: MemoryBlock) -> Memory {
     }
 }
 
-fn Memory.find(m: Memory, hash: [u8; 32]) -> Option<u64> { m.blocks.find_index { it => it.facts.hash == hash } }
+/// Replace the canonical blocks after genesis. Keep former branches available to hash requests.
+pub fn Memory.serve_branch(mut m: Memory, move branch: Vec<MemoryBlock>) {
+    m.side.retain { old => !branch.any({ it => it.facts.hash == old.facts.hash }) }
+    while m.blocks.len() > 1 {
+        let old = m.blocks.pop() ?? break
+        if !branch.any({ it => it.facts.hash == old.facts.hash }) { m.side.push(move old) }
+    }
+    m.blocks.append_move(move branch)
+}
+
+priv fn Memory.by_hash(m: Memory, hash: [u8; 32]) -> view MemoryBlock fails { std.NotFound } {
+    if m.blocks.find_index({ it => it.facts.hash == hash }) is .Some(i) { return m.blocks[i] }
+    let i = m.side.find_index({ it => it.facts.hash == hash }) ?? fail std.NotFound {}
+    m.side[i]
+}
+
+priv fn Memory.knows(m: Memory, hash: [u8; 32]) -> bool {
+    let _ = m.by_hash(hash) ?? return false
+    true
+}
 
 priv fn Memory.leaves(m: Memory, root: [u8; 32], account: Option<[u8; 32]>) -> Option<Vec<wire.Leaf>> {
     let .Some(i) = m.states.find_index { it => it.root == root } else { return .None }
@@ -87,40 +115,37 @@ pub layer Chain.Memory(move state: std.sync.Shared<std.sync.Mutex<Memory>>): Cha
 
     fn header(hash: [u8; 32]) -> Option<Vec<u8>> {
         state.with_mutex { m =>
-            let .Some(i) = m.find(hash) else { return .None }
-            .Some(m.blocks[i].header.clone())
+            let block = m.by_hash(hash) ?? return .None
+            .Some(block.header.clone())
         }
     }
 
     fn body(hash: [u8; 32]) -> Option<Vec<u8>> {
         state.with_mutex { m =>
-            let .Some(i) = m.find(hash) else { return .None }
-            .Some(m.blocks[i].body.clone())
+            let block = m.by_hash(hash) ?? return .None
+            .Some(block.body.clone())
         }
     }
 
     fn receipts(hash: [u8; 32]) -> Option<Vec<Vec<u8>>> {
         state.with_mutex { m =>
-            let .Some(i) = m.find(hash) else { return .None }
-            .Some(m.blocks[i].receipts.clone())
+            let block = m.by_hash(hash) ?? return .None
+            .Some(block.receipts.clone())
         }
     }
 
     fn accesses(hash: [u8; 32]) -> Option<Vec<u8>> {
         state.with_mutex { m =>
-            let i = m.find(hash) ?? return .None
-            m.blocks[i].accesses.clone()
+            let block = m.by_hash(hash) ?? return .None
+            block.accesses.clone()
         }
     }
 
     fn add_block(block: Vec<u8>) -> Added {
         state.with_mutex { m =>
             try {
-                let l = wire.List.open(block)?
-                let header = std.slice.to_vec(l.raw()?)
-                let body = wire.as_list(l.rest())
-                let it = MemoryBlock.new(header, body, [])?
-                if m.find(it.facts.hash) is .Some(_) { return .Fine }
+                let it = MemoryBlock.from_block(block)?
+                if m.knows(it.facts.hash) { return .Fine }
                 if m.blocks[m.blocks.len() - 1].facts.hash != it.facts.parent { return .NotChecked }
                 if !it.facts.has_body(roots_of_body(it.body, most_transactions(it.facts.gas))? ?? return .Bad) { return .Bad }
                 if m.fate is .Some((number, fate)) { if it.facts.number >= number { return fate } }
@@ -130,7 +155,7 @@ pub layer Chain.Memory(move state: std.sync.Shared<std.sync.Mutex<Memory>>): Cha
         }
     }
 
-    fn has(hash: [u8; 32]) -> bool { state.with_mutex { m => m.find(hash).is_some() } }
+    fn has(hash: [u8; 32]) -> bool { state.with_mutex { m => m.knows(hash) } }
 
     fn pending(most: u64) -> Vec<wire.Announced> {
         state.with_mutex { m =>

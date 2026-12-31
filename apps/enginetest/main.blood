@@ -1,4 +1,4 @@
-/// `enginetest [--only TEXT] [--all] PATH...` runs the tests in these files and folders, and counts what comes of them.
+/// `enginetest [--only TEXT] [--all] [--max-skips NUMBER] PATH...` runs the tests in these files and folders, and counts what comes of them.
 /// `enginetest --examples TESTS STATES` does it with the examples in the folder `tests` of execution-apis.
 namespace enginetest
 
@@ -10,6 +10,20 @@ struct Report {
 }
 
 fn Report.new() -> Report { Report { passed: 0, failed: 0, skipped: 0, lines: [] } }
+
+fn Report.succeeded(r: Report, max_skips: u64) -> bool {
+    r.failed == 0 && r.passed > 0 && r.skipped <= max_skips
+}
+
+test "skips require a budget and cannot replace passes" {
+    let r = Report.new()
+    r.add("one", .Skipped("unsupported step"))
+    assert !r.succeeded(1)
+    r.add("two", .Passed)
+    assert !r.succeeded(0) && r.succeeded(1)
+    r.add("three", .Failed("wrong result"))
+    assert !r.succeeded(1)
+}
 
 fn Report.add(mut r: Report, name: str, verdict: Verdict) {
     match verdict {
@@ -27,7 +41,7 @@ fn find_files(path: str, ending: str, mut found: Vec<str>) needs { std.sys.Fs } 
     }
 }
 
-priv fn judge(it: std.json.Cursor) -> Verdict needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, evm.Curves, live.BlobCheck } {
+priv fn judge(it: std.json.Cursor) -> Verdict needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, evm.Curves, live.BlobCheck, std.sys.Random, std.sys.Stdio, keys.Curve } {
     provide { std.sys.MemFs } {
         try {
             let (node, front, states) = open_node(it)?.share()
@@ -48,7 +62,7 @@ priv fn judge(it: std.json.Cursor) -> Verdict needs { std.sys.Fs, std.sys.Clock,
     }
 }
 
-fn run_file(path: str, only: str) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, evm.Curves, live.BlobCheck } {
+fn run_file(path: str, only: str) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, evm.Curves, live.BlobCheck, std.sys.Random, std.sys.Stdio, keys.Curve } {
     let r = Report.new()
     let text = std.sys.Fs.read(path) ?? {
         r.failed = 1
@@ -73,10 +87,11 @@ fn run_file(path: str, only: str) -> Report needs { std.sys.Fs, std.sys.Clock, s
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? {} }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native(), blob_proofs.Ckzg() } {
+    provide { std.sys.Host, std.tasks.PoolTasks, secp256k1.Native, curve.Native, bls12.Blst, kzg.Ckzg, kzg_setup.One(), precompiles.Native(), blob_proofs.Ckzg() } {
         let files: Vec<str> = []
         let only = ""
         let is_all = false
+        let max_skips: u64 = 0
         let examples: Option<(str, str)> = .None
         let args = std.os.args()
         let i: u64 = 0
@@ -87,13 +102,19 @@ pub fn main() -> u8 {
                 i += 3
                 continue
             }
+            if args[i] == "--max-skips" {
+                if i + 1 >= args.len() { std.sys.Stdio.eprintln("expected --max-skips NUMBER"); return 2 }
+                max_skips = std.num.parse_u64(args[i + 1]) ?? { std.sys.Stdio.eprintln("expected --max-skips NUMBER"); return 2 }
+                i += 2
+                continue
+            }
             if args[i] == "--all" { is_all = true; i += 1; continue }
             try { find_files(args[i], ".json", mut files)? } catch {
                 std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("enginetest: $path: $kind"); return 2 }
             }
             i += 1
         }
-        if files.is_empty() && examples is .None { std.sys.Stdio.eprintln("usage: enginetest [--only TEXT] [--all] [--examples TESTS STATES] PATH..."); return 2 }
+        if files.is_empty() && examples is .None { std.sys.Stdio.eprintln("usage: enginetest [--only TEXT] [--all] [--max-skips NUMBER] [--examples TESTS STATES] PATH..."); return 2 }
         let start = std.sys.Clock.now()
         let reports = std.tasks.par_map_dynamic(files, 1) { path => run_file(path, only) }
         if examples is .Some(it) { reports.push(run_examples(it.0, it.1, only)) }
@@ -106,6 +127,6 @@ pub fn main() -> u8 {
         }
         let seconds = (std.sys.Clock.now() - start) / 1_000_000_000
         say("${sum.passed} passed, ${sum.failed} failed, ${sum.skipped} skipped, ${files.len()} files, $seconds s")
-        if sum.failed == 0 && sum.passed > 0 { 0 } else { 1 }
+        if sum.succeeded(max_skips) { 0 } else { 1 }
     }
 }

@@ -39,6 +39,8 @@ do
 done
 ./enginetest --all "$FIXTURES/blockchain_tests_engine/for_bogota/bogota" \
     "$FIXTURES/blockchain_tests_engine/for_amsterdamtobogotaattime15k/bogota"
+./enginetest --all "$FIXTURES/blockchain_tests_engine_reorg/for_bogota" \
+    "$FIXTURES/blockchain_tests_engine_reorg/for_amsterdamtobogotaattime15k"
 ```
 
 To include tests of earlier EIPs under Bogotá rules, use the full `for_bogota` folders of the five test families below and `for_amsterdamtobogotaattime15k` for both blockchain families. The counts here are from the release linked above, run on Linux x86-64 with Blood 0.0.25 on 30 December 2026.
@@ -52,6 +54,10 @@ To include tests of earlier EIPs under Bogotá rules, use the full `for_bogota` 
 | `transaction_tests` | 210 | 210 |
 | Total | 113,951 | 113,951 |
 
-Both modes finished without failures or skips. The separate `enginetest` runner passed the same 41,199 Engine payload cases through the API. On `blockchain_tests_engine_reorg` it passed 84 tests and skipped two requiring a `servePeer` step, which the runner does not implement. The repository suite passed all 1,056 tests.
+Both modes finished without failures or skips. The separate `enginetest` runner passed the same 41,199 Engine payload cases through the API.
+
+With the in-memory peer, a separate macOS arm64 run of the same release passed all 86 Bogotá reorganization cases, including the two that need a peer. The count includes the Amsterdam to Bogotá transition. For `servePeer`, two devp2p nodes exchange bytes in memory. The client fetches the missing headers and bodies over ETH, imports the blocks and follows the pending fork choice. A change of the served head leaves old branches available by hash. For `awaitHead`, the runner polls the latest block for up to 60 seconds of simulated time and repeats the announcement after 500 ms and every 3 seconds thereafter. No sockets or external nodes are needed.
+
+By default any skip makes `enginetest` fail. The release also includes tests that require execution before Osaka. Those forks remain unsupported. Use `--all` to list skips and `--max-skips N` only to set an explicit allowance. Failures and runs with no passes still return a nonzero status.
 
 On the devnets, start with empty stores and the networks' original genesis files. Check the local beacon head and finalized root against the public node at the same slots. Require zero sync distance, an online EL and a non-optimistic CL. For a signed bid with an envelope, compare its beacon block root, execution hash, parent hash, state root and receipts root with the local canonical block. Resubmitting the envelope must yield `VALID` with its own block hash as `latestValidHash`. On Orb include the first payload. On Hegota include the transition at slot 640, the frame transaction at 646 and the cross-frame refund at 4443. A missing envelope or an optimistic head alone cannot establish execution validity.
