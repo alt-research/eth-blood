@@ -3,7 +3,7 @@
 namespace enginetest
 
 /// The blocks of a test by their names. Some are built by the client on the way.
-priv struct Book {
+struct Book {
     names: Vec<str>
     hashes: Vec<str>
     /// The parameters of `newPayload`
@@ -14,7 +14,7 @@ priv struct Book {
     order: str
 }
 
-priv fn Book.hash(b: Book, name: str) -> str fails { Stop } {
+fn Book.hash(b: Book, name: str) -> str fails { Stop } {
     if name == "zero" { return rpc.word(uint.U256.ZERO) }
     if name == "null" { return "null" }
     for i in 0..b.names.len() { if b.names[i] == name { return b.hashes[i].clone() } }
@@ -36,9 +36,22 @@ priv fn Book.transaction(b: Book, v: std.json.Value) -> str fails { Stop } {
     fail broken("no block $name")
 }
 
-priv fn transaction_hash(raw: str) -> str fails { Stop } { rpc.word(evm.keccak(rpc.read_data(raw) ?? fail broken("tx"))) }
+priv fn transaction_hash(raw: str) -> str fails { Stop } {
+    let bytes = rpc.read_data(raw) ?? fail broken("tx")
+    rpc.word(evm.transaction_id(bytes) ?? fail broken("tx"))
+}
 
-fn run_steps(it: std.json.Cursor, steps: std.json.Cursor) needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, rpc.Caller } fails { Stop } {
+test "receipt and status steps use the block transaction ID" {
+    // Hegota devnet 1, slot 646. Its proof is part of the trie value only.
+    let raw = "0x06f901028429e15438c0809495fc43d76bfa3fb984856c0bb27f5f7ec02b73cef8d6f8a203809400000000000000000000000000000000000081a1c4820c1c8080b883202000000000000000000000000095fc43d76bfa3fb984856c0bb27f5f7ec02b73ce0000000000000000000000000000000000000000000000000000000000000000017b9a0b7fb1f5b5f8bfd3fffb19f4ca8890a7b973922bc5d4e5f217dffd1d167e40a9f7d717814068340e56b272b4a423373fe2fb1a69e3a09915695d54a37313ca010380c48261a8808080e602809452ac94041cddcf5532f6faefe904781bfd25ce03c78275308302cd3085e8d4a5100080cc86eeeafb335450843b9aca00c0"
+    let bytes = rpc.read_data(raw)?
+    let id = transaction_hash(raw)?
+    assert id == rpc.word(evm.transaction_id(bytes)?) && id != rpc.word(evm.keccak(bytes))
+    assert (try transaction_hash("0x06")) is .Err(_)
+    assert transaction_hash("0x02")? == rpc.word(evm.keccak([2u8]))
+}
+
+fn run_steps(it: std.json.Cursor, steps: std.json.Cursor) needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, rpc.Caller, std.sys.Stdio, std.sys.Random, keys.Curve } fails { Stop } {
     let book = Book { names: ["genesis"], hashes: [hash_of("earliest")?], params: ["[]"], versions: ["4"], order: "null" }
     let blocks = field(it, "blocks")?
     loop {
@@ -51,10 +64,12 @@ fn run_steps(it: std.json.Cursor, steps: std.json.Cursor) needs { rpc.Chain, rpc
         book.params.push(raw_of(params)?)
         book.versions.push(field(sent, "newPayloadVersion")?.as_str() ?? fail broken("newPayloadVersion"))
     }
-    walk(value_of(steps)?, mut book, "")?
+    let peer = Peer.new()?
+    defer peer.close()
+    walk(value_of(steps)?, mut book, mut peer, "")?
 }
 
-priv fn walk(steps: std.json.Value, mut book: Book, way: str) needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, rpc.Caller } fails { Stop } {
+priv fn walk(steps: std.json.Value, mut book: Book, mut peer: Peer, way: str) needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, rpc.Caller, std.sys.Stdio, std.sys.Random, keys.Curve } fails { Stop } {
     for i in 0..count_of(steps) {
         let step = one_of(steps, i) ?? fail broken("steps")
         let kind = text_in(step, "type") ?? fail broken("type")
@@ -62,26 +77,38 @@ priv fn walk(steps: std.json.Value, mut book: Book, way: str) needs { rpc.Chain,
         let taken = match kind {
             "newPayload" => {
                 let name = text_in(step, "block") ?? fail broken("block")
-                let at: u64 = 0
-                while at < book.names.len() && book.names[at] != name { at += 1 }
-                if at == book.names.len() { fail broken("no block $name") }
-                let v = ask(.Engine, "engine_newPayloadV${book.versions[at]}", book.params[at])?
+                let v = provide { peers.Among(peer.office) } { book.send_payload(name)? }
                 choose(step, v, .None, book, "$here $name")?
             }
             "forkchoiceUpdated" => {
                 let state = "{\"headBlockHash\":\"${book.hash(text_in(step, "head") ?? "?")?}\",\"safeBlockHash\":\"${book.hash(text_in(step, "safe") ?? "?")?}\",\"finalizedBlockHash\":\"${book.hash(text_in(step, "finalized") ?? "?")?}\"}"
                 let attributes = if rpc.member(step, "payloadAttributes") is .Some(a) { std.json.encode(a) } else { "null" }
                 let before = hash_of("latest")?
-                let v = ask(.Engine, "engine_forkchoiceUpdatedV${text_in(step, "version") ?? "3"}", "[$state,$attributes]")?
-                if rpc.member(v, "result") is .Some(result) { book.order = text_at(result, "payloadId") }
+                let method = "engine_forkchoiceUpdatedV${text_in(step, "version") ?? "3"}"
+                let params = "[$state,$attributes]"
+                let v = provide { peers.Among(peer.office) } { ask(.Engine, method, params)? }
+                if rpc.member(v, "result") is .Some(result) {
+                    book.order = text_at(result, "payloadId")
+                    if rpc.member(result, "payloadStatus") is .Some(status) && text_at(status, "status") == "SYNCING" {
+                        peer.remember(text_at(step, "head"), method, state)
+                    }
+                }
                 choose(step, v, .Some(before), book, "$here ${text_in(step, "head") ?? ""}")?
+            }
+            "servePeer" => {
+                peer.serve(book, text_in(step, "head") ?? fail broken("head"))?
+                ""
+            }
+            "awaitHead" => {
+                peer.await_head(book, text_in(step, "latest") ?? fail broken("latest"), here)?
+                ""
             }
             _ => {
                 look(step, kind, mut book, here)?
                 ""
             }
         }
-        if rpc.member(step, "branches") is .Some(all) && rpc.member(all, taken) is .Some(next) { walk(next, mut book, "$here:$taken")? }
+        if rpc.member(step, "branches") is .Some(all) && rpc.member(all, taken) is .Some(next) { walk(next, mut book, mut peer, "$here:$taken")? }
     }
 }
 

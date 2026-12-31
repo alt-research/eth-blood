@@ -1,0 +1,183 @@
+/// The fixture supplies one peer. The two devp2p nodes exchange their bytes in memory and use the
+/// normal ETH downloader, block import and fork choice. Only the remote node sees the fixture chain.
+namespace enginetest
+
+priv struct Update { head: str, method: str, state: str }
+priv struct Connection { client: net.Node, remote: net.Node }
+struct Peer {
+    office: peers.Office
+    chain: std.sync.Shared<std.sync.Mutex<net.Memory>>
+    pending: Vec<Update> = []
+    link: Option<Connection> = .None
+    now: u64 = 0
+}
+
+fn Peer.new() -> Peer needs { rpc.Chain, std.sys.Random } fails { Stop } {
+    let first = (rpc.Chain.hash_at(0) ?? fail failed("reading genesis")) ?? fail failed("no genesis")
+    let bytes = (rpc.Chain.block(first) ?? fail failed("reading genesis block")) ?? fail failed("no genesis block")
+    let block = net.MemoryBlock.from_block(bytes) ?? fail failed("bad genesis header")
+    let network = rpc.Chain.network()
+    let forks = wire.Forks.new(block.facts.hash, block.facts.time, network.old_forks, peers.times_of(network))
+    let memory = net.Memory.new(network.chain_id, move block)
+    memory.forks = move forks
+    let seed = keys.draw() ?? fail failed("no random bytes for the office")
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = seed[i] }
+    let office = peers.Office.open(key) ?? fail failed("opening the peer office")
+    Peer { office: move office, chain: std.sync.Shared.new_mutex(move memory) }
+}
+
+fn Peer.close(move p: Peer) {
+    let Peer { office, chain, .. } = move p
+    office.close()
+    std.sync.Shared.release_mutex(move chain)
+}
+
+fn Book.send_payload(b: Book, name: str) -> std.json.Value
+    needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, rpc.Caller } fails { Stop }
+{
+    let at = b.names.find_index({ it => it == name }) ?? fail broken("no block $name")
+    ask(.Engine, "engine_newPayloadV${b.versions[at]}", b.params[at])?
+}
+
+priv fn Book.for_peer(b: Book, i: u64) -> net.MemoryBlock needs { rpc.Chain } fails { Stop } {
+    let params = std.json.decode_value_bytes(b.params[i], 64) ?? fail broken("payload parameters")
+    let payload = one_of(params, 0) ?? fail broken("payload")
+    let version = std.num.parse_u64(b.versions[i]) ?? fail broken("newPayloadVersion")
+    let beacon: Option<uint.U256> = .None
+    let requests: Option<uint.U256> = .None
+    if version >= 3 {
+        let v = one_of(params, 2) ?? fail broken("parentBeaconBlockRoot")
+        beacon = .Some(rpc.read_word(v, "parentBeaconBlockRoot") ?? fail broken("parentBeaconBlockRoot"))
+    }
+    if version >= 4 {
+        let v = one_of(params, 3) ?? fail broken("executionRequests")
+        requests = .Some(rpc.hash_requests(rpc.read_requests(v) ?? fail broken("executionRequests")))
+    }
+    let format: u64 = if version >= 5 { 4 } else if version == 4 { 3 } else { version }
+    let it = rpc.read_payload(payload, format, beacon, requests) ?? fail broken("peer payload ${b.names[i]}")
+    if it.claimed != it.hash { fail broken("wrong hash of peer block ${b.names[i]}") }
+    let block = net.MemoryBlock.from_block(it.block) ?? fail broken("peer block")
+    if format >= 4 { block.accesses = .Some(it.accesses.clone()) }
+    block
+}
+
+priv fn node_at(now: u64) -> net.Node needs { keys.Curve, std.sys.Random } fails { Stop } {
+    let key = keys.Key.fresh() ?? fail failed("creating a peer key")
+    net.Node.new(move key, net.Settings.new(.Machine), now) ?? fail failed("creating a peer")
+}
+
+priv fn Connection.dial(now: u64) -> Connection needs { keys.Curve, std.sys.Random } fails { Stop } {
+    let link = Connection { client: node_at(now)?, remote: node_at(now)? }
+    link.connect()?
+    link
+}
+
+priv fn Connection.connect(mut link: Connection) needs { keys.Curve, std.sys.Random } fails { Stop } {
+    let at = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 30303 }
+    let call = net.Call { at, public: link.remote.public(), is_named: true }
+    if !link.client.open(1, at, .Some(call)) || !link.remote.open(1, at, .None) { fail failed("dialing the fixture peer") }
+}
+
+fn Peer.serve(mut p: Peer, book: Book, name: str) needs { rpc.Chain, keys.Curve, std.sys.Random } fails { Stop } {
+    let i = book.names.find_index({ it => it == name }) ?? fail broken("no block $name")
+    let branch: Vec<net.MemoryBlock> = []
+    while i != 0 {
+        if branch.len() >= book.names.len() { fail broken("cycle on the way to $name") }
+        let block = book.for_peer(i)?
+        let parent = rpc.word(uint.U256.from_be_bytes(block.facts.parent))
+        i = book.hashes.find_index({ h => h == parent }) ?? fail broken("missing ancestor of $name")
+        branch.push(move block)
+    }
+    branch.reverse()
+    for j in 0..branch.len() { if branch[j].facts.number != j + 1 { fail broken("wrong block number on the way to $name") } }
+    p.chain.with_mutex { m => m.serve_branch(move branch) }
+    if p.link is .None { p.link = .Some(Connection.dial(p.now)?) }
+}
+
+priv fn deliver(mut from: net.Node, mut to: net.Node) -> bool needs { net.Chain, keys.Curve, std.sys.Random } {
+    let bytes = std.slice.to_vec(from.unsent(1))
+    let sent = !bytes.is_empty() && to.wants_bytes(1)
+    if sent { from.sent(1, bytes.len()); to.feed(1, bytes) }
+    let jobs = std.mem.take(mut to.jobs)
+    let worked = !jobs.is_empty()
+    for job in move jobs {
+        let done = move job.run()
+        to.finish(move done)
+    }
+    sent || worked
+}
+
+/// Advance the simulated connection clock, draining the work for each tick before advancing it again.
+priv fn Peer.advance(mut p: Peer) needs { rpc.Chain, keys.Curve, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let link = std.mem.take(mut p.link) ?? fail broken("awaitHead without servePeer")
+    p.now += 50
+    provide { net.Chain.Memory(p.chain.share()) } { link.remote.tick(p.now) }
+    provide { peers.NoStates, peers.Served(p.office) } { link.client.tick(p.now) }
+    for _ in 0..256 {
+        let sent = provide { net.Chain.Memory(p.chain.share()) } { deliver(mut link.client, mut link.remote) }
+        let received = provide { peers.NoStates, peers.Served(p.office) } { deliver(mut link.remote, mut link.client) }
+        link.remote.news.clear()
+        p.office.poll_blocks(mut link.client, p.now) ?? fail failed("applying the downloaded chain")
+        if !sent && !received { break }
+    }
+    if link.client.is_over(1) || link.remote.is_over(1) {
+        link.client.lost(1)
+        link.remote.lost(1)
+    }
+    p.link = .Some(move link)
+}
+
+/// The last SYNCING update for each label. Reannouncements never order a new payload.
+fn Peer.remember(mut p: Peer, head: str, method: str, state: str) {
+    p.pending.retain { it => it.head != head }
+    p.pending.push(Update { head: head.clone(), method: method.clone(), state: state.clone() })
+}
+
+priv fn check_retry(v: std.json.Value, is_update: bool, here: str) fails { Stop } {
+    // The reference consumer retries RPC errors until the deadline.
+    if code_of(v) != 0 { return }
+    let result = rpc.member(v, "result") ?? fail failed("$here: no result")
+    let status = if is_update { rpc.member(result, "payloadStatus") ?? fail failed("$here: no payload status") } else { result }
+    match text_at(status, "status") {
+        "SYNCING" | "ACCEPTED" | "VALID" => {}
+        _ => fail failed("$here: ${std.json.encode(status)}")
+    }
+}
+
+fn Peer.await_head(mut p: Peer, book: Book, name: str, here: str)
+    needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, rpc.Caller, keys.Curve, std.sys.Random, std.sys.Stdio } fails { Stop }
+{
+    if p.link is .None { fail broken("$here without servePeer") }
+    let at = p.pending.find_index({ it => it.head == name }) ?? fail broken("$here without a syncing fork choice for $name")
+    let target = book.hash(name)?
+    let until = p.now + 60_000
+    let retry = p.now + 500
+    while p.now < until {
+        if hash_of("latest")? == target { return }
+        if p.now >= retry {
+            let link = std.mem.take(mut p.link) ?? fail broken("no peer")
+            if link.client.is_over(1) { link.connect()? }
+            p.link = .Some(move link)
+            let update = p.pending[at]
+            provide { peers.Among(p.office) } {
+                check_retry(book.send_payload(name)?, false, here)?
+                check_retry(ask(.Engine, update.method, "[${update.state},null]")?, true, here)?
+            }
+            retry += 3000
+        }
+        p.advance()?
+    }
+    if hash_of("latest")? != target { fail failed("$here: did not sync to $name within 60 seconds") }
+}
+
+test "reannouncing a syncing head stops on an invalid answer to either call" {
+    for status in ["VALID", "SYNCING", "ACCEPTED", "INVALID", "INVALID_BLOCK_HASH"] {
+        let answer = "{\"status\":\"$status\"}"
+        let payload = std.json.decode_value_bytes("{\"result\":$answer}", 8)?
+        let update = std.json.decode_value_bytes("{\"result\":{\"payloadStatus\":$answer}}", 8)?
+        let invalid = status.starts_with("INVALID")
+        assert ((try check_retry(payload, false, "payload")) is .Err(_)) == invalid
+        assert ((try check_retry(update, true, "update")) is .Err(_)) == invalid
+    }
+}
