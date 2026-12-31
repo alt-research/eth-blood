@@ -1,0 +1,66 @@
+/// The first frame transaction of Hegota devnet 1, slot 646, in a local block.
+namespace live
+
+priv fn frame_answers(block: [u8], hash: uint.U256, id: uint.U256) -> str
+    needs { rpc.Chain, rpc.Desk, rpc.Feeds, rpc.Runner, rpc.Caller } fails { rpc.Unavailable } {
+    let parent = rpc.Chain.heads().head.hash
+    let zero = uint.U256.ZERO
+    let other = rpc.Chain.build(parent, rpc.Attributes {
+        timestamp: 1000, slot: .Some(646), random: zero, coinbase: zero, withdrawals: .Some([]), beacon_root: .Some(zero),
+    })?
+    let alternate = evm.keccak(rpc.header_bytes(other.block) ?? return "alternate header")
+    if !(rpc.Chain.import(other.block)? is .Valid) || !(rpc.Chain.import(block)? is .Valid) { return "import" }
+    let chosen = rpc.Heads { head: rpc.Place { hash, number: 1 }, safe: .None, finalized: .None }
+    rpc.Chain.set_heads(chosen)?
+    if rpc.Chain.find(id)? is .None { return "missing from the index" }
+    rpc.Chain.set_heads(rpc.Heads { head: rpc.Place { hash: alternate, number: 1 }, ..chosen })?
+    if rpc.Chain.find(id)? is .Some(_) { return "still indexed on the other branch" }
+    rpc.Chain.set_heads(chosen)?
+    for (method, which, expected) in [
+        ("eth_getTransactionByHash", rpc.word(id), "\"type\":\"0x6\""),
+        ("eth_getTransactionReceipt", rpc.word(id), "\"transactionHash\":\"${rpc.word(id)}\""),
+        ("debug_traceTransaction", rpc.word(id), "\"structLogs\""),
+        ("debug_traceBlockByHash", rpc.word(hash), "\"txHash\":\"${rpc.word(id)}\""),
+        ("debug_traceBlockByNumber", "0x1", "\"txHash\":\"${rpc.word(id)}\""),
+    ] {
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":[\"$which\"]}"
+        let response = rpc.answer(request, .Public, rpc.Limits {})
+        let text = std.text.from_utf8_slice(response.view_of()) ?? "no response"
+        if !text.contains(expected) { return "$method: $text" }
+    }
+    ""
+}
+
+test "a frame transaction keeps the same ID in the index, receipt and traces after a reorg" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, evm.NoCurves, NoBlobs } {
+        let bytes = rpc.read_data("0x06f901028429e15438c0809495fc43d76bfa3fb984856c0bb27f5f7ec02b73cef8d6f8a203809400000000000000000000000000000000000081a1c4820c1c8080b883202000000000000000000000000095fc43d76bfa3fb984856c0bb27f5f7ec02b73ce0000000000000000000000000000000000000000000000000000000000000000017b9a0b7fb1f5b5f8bfd3fffb19f4ca8890a7b973922bc5d4e5f217dffd1d167e40a9f7d717814068340e56b272b4a423373fe2fb1a69e3a09915695d54a37313ca010380c48261a8808080e602809452ac94041cddcf5532f6faefe904781bfd25ce03c78275308302cd3085e8d4a5100080cc86eeeafb335450843b9aca00c0")?
+        let id = evm.transaction_id(bytes)?
+        assert (try rpc.read_sent(bytes)) is .Err(_) && id != evm.keccak(bytes)
+        let sender = std.enc.hex_str(evm.address_bytes(evm.read_frames(bytes)?.sender))
+        let extra = "\"$sender\":{\"balance\":\"0xde0b6b3a7640000\"},"
+        for address in [evm.VALIDATOR_KEYS, evm.BUILDER_KEYS] {
+            extra.push("\"${std.enc.hex_str(evm.address_bytes(address))}\":{\"balance\":\"0x0\",\"code\":\"0x00\"},")
+        }
+        let genesis = genesis_of_two().replace("\"alloc\":{", "\"alloc\":{$extra")
+            .replace("\"chainId\":1337", "\"chainId\":702633016,\"bogotaTime\":1000")
+        let (network, first) = read_genesis(std.bytes.of_str(genesis), [7; 32])?
+        let n = Node.open("/chain", Options { network: move network, secret: [7; 32], extra: [] }, first)?
+        let head = n.heads.head.hash
+        let zero = uint.U256.ZERO
+        let attributes = chain.Attributes { timestamp: 1000, slot: 646, random: zero, coinbase: zero, beacon_root: zero, withdrawals: [], gas_limit: 60_000_000, extra: [] }
+        let built = n.chain.build(mut n.store, head, attributes, [bytes]) ?? { n.close(); assert false; return }
+        assert built.left_out.is_empty()
+        let (node, front, states) = n.share()
+        let board = std.sync.Shared.new(rpc.Board.new(1))
+        let said = provide { NodeChain(node, front, states, board), OwnViews(states), rpc.Desk.Live, rpc.Unwatched, rpc.Patient } {
+            provide { NodeRunner(basis_of(front), board) } {
+                try { frame_answers(built.block, built.header.hash, id)? } catch { rpc.Unavailable { why } => why.clone() }
+            }
+        }
+        std.sync.Shared.release(move board)
+        std.sync.Shared.release_mutex_with(move node) { move owned => owned.close() }
+        std.sync.Shared.release_mutex(move front)
+        store.let_go_of(move states)
+        std.r#test.assert_eq_str("frame RPC", said, "")
+    }
+}
