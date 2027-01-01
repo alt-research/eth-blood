@@ -1,4 +1,4 @@
-/// `txpool_status`, `txpool_content` and `txpool_contentFrom`: the transactions that wait for a block
+/// The transactions that wait for a block
 namespace rpc
 
 /// How long such an answer may get. All that wait can be 128 MB, and twice that as text.
@@ -13,8 +13,36 @@ fn show_pool_status(mut w: std.json.Writer) needs { Chain } {
     w.end_object()
 }
 
+/// Geth prints wei in decimal. A 256-bit amount takes at most five groups of 19 digits.
+priv fn pool_wei(amount: uint.U256) -> str {
+    let rest = amount
+    let suffix = ""
+    while true {
+        let (q, r) = rest.div_rem_u64(10_000_000_000_000_000_000) ?? (uint.U256.ZERO, 0)
+        if q.is_zero() { return "${r}${suffix}" }
+        let digits = "${r}"
+        let padded = ""
+        for _ in digits.len()..19 { padded.push_byte('0') }
+        suffix = "${padded}${digits}${suffix}"
+        rest = q
+    }
+    suffix
+}
+
+priv fn pool_line(to: Option<uint.U256>, value: uint.U256, gas: u64, price: uint.U256) -> str {
+    let target = if to is .Some(who) { cased(who) } else { "contract creation" }
+    "${target}: ${pool_wei(value)} wei + ${gas} gas × ${pool_wei(price)} wei"
+}
+
+test "pool inspection keeps the full amount and distinguishes creation from a transfer" {
+    assert pool_wei(uint.U256.MAX) == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    assert pool_line(.None, uint.U256.ZERO, 53000, uint.U256.ONE) == "contract creation: 0 wei + 53000 gas × 1 wei"
+    assert pool_line(.Some(uint.U256.ONE), uint.U256.ONE, 21000, uint.U256.from_u64(10_000_000_000_000_000_001)) ==
+        "0x0000000000000000000000000000000000000001: 1 wei + 21000 gas × 10000000000000000001 wei"
+}
+
 /// All that wait, or those of one account: first those that the next blocks can take, and then those that others have to come before
-fn show_pool(mut w: std.json.Writer, only: Option<uint.U256>) needs { Chain, Caller } fails { jsonrpc.RpcError, evm.NotRlp } {
+fn show_pool(mut w: std.json.Writer, only: Option<uint.U256>, inspect: bool = false) needs { Chain, Caller } fails { jsonrpc.RpcError, evm.NotRlp } {
     let all = Chain.waits()
     if only is .Some(who) { all.retain { it => it.sender == who } }
     // Those of one account stand together, by their nonces.
@@ -28,15 +56,21 @@ fn show_pool(mut w: std.json.Writer, only: Option<uint.U256>) needs { Chain, Cal
             if it.has_gap != has_gap { continue }
             // It may be in a block by now.
             let bytes = Chain.waiting(it.hash) ?? continue
-            if w.len() + 2 * bytes.len() > MOST_POOL_BYTES { fail plain("more than ${MOST_POOL_BYTES >> 20} MiB wait, so ask for one account") }
+            if !inspect && w.len() + 2 * bytes.len() > MOST_POOL_BYTES { fail plain("more than ${MOST_POOL_BYTES >> 20} MiB wait, so ask for one account") }
             if only is .None && last != .Some(it.sender) {
                 if last is .Some(_) { w.end_object() }
-                w.key(address(it.sender))
+                w.key(if inspect { cased(it.sender) } else { address(it.sender) })
                 w.begin_object()
                 last = .Some(it.sender)
             }
             w.key("${it.nonce}")
-            show_transaction(mut w, read_sent(bytes)?, it.sender, .None, 0)
+            let tx = read_sent(bytes)?
+            if inspect {
+                w.str(pool_line(tx.to, tx.value, tx.gas, tx.max_fee))
+                if w.len() > MOST_POOL_BYTES { fail plain("pool inspection exceeds 64 MiB") }
+            } else {
+                show_transaction(mut w, tx, it.sender, .None, 0)
+            }
             Caller.holds(w.len())?
         }
         if last is .Some(_) { w.end_object() }

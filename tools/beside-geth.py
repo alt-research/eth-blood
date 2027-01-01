@@ -284,6 +284,7 @@ def ask_pools(q, dice):
     """Sends both the same transactions, some of which others have to come before, and asks what waits."""
     ask = lambda method, *params: q.ask("transactions that wait", method, *params)
     ask("txpool_content")
+    ask("txpool_inspect")
     for key in chains.SENDERS:
         who = chains.address_of(key)
         first = int(q.blood.public("eth_getTransactionCount", who, "latest"), 16)
@@ -296,7 +297,7 @@ def ask_pools(q, dice):
     time.sleep(1)
     for who in [*map(chains.address_of, chains.SENDERS), "0x" + "77" * 20]:
         ask("txpool_contentFrom", who)
-    for method in ("txpool_status", "txpool_content"):
+    for method in ("txpool_status", "txpool_content", "txpool_inspect"):
         ask(method)
     ask("txpool_contentFrom")
     ask("txpool_contentFrom", "0x12")
