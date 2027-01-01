@@ -42,7 +42,7 @@ Each version takes only the forks that the specification gives it, and answers -
 
 Public port, without a token:
 
-- `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `capabilities`, `chainId`, `config`, `createAccessList`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByBlockHashAndIndex`, `getRawTransactionByBlockNumberAndIndex`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionBySenderAndNonce`, `getTransactionCount`, `getTransactionReceipt`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `simulateV1`, `syncing`
+- `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `capabilities`, `chainId`, `config`, `createAccessList`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByBlockHashAndIndex`, `getRawTransactionByBlockNumberAndIndex`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionBySenderAndNonce`, `getTransactionCount`, `getTransactionReceipt`, `getUncleByBlockHashAndIndex`, `getUncleByBlockNumberAndIndex`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `simulateV1`, `syncing`
 - `net_`: `listening`, `peerCount`, `version`
 - `web3_`: `clientVersion`, `sha3`
 - `txpool_`: `content`, `contentFrom`, `inspect`, `status`
@@ -51,6 +51,8 @@ Public port, without a token:
 Like Reth, `eth_getTransactionBySenderAndNonce` takes an address and a nonce. It looks in the pool first, including queued transactions. For a spent nonce it searches retained states and checks the sender and nonce in the corresponding block. A nonce spent only by an authorization gives `null`. If the retained history cannot establish which transaction spent it, the client reports a history error.
 
 As in Geth, the two raw transaction lookups by block and index return `0x` for an unknown block or an index past the last transaction. A pruned block still gives the history error.
+
+The two uncle lookups take a block and a zero-based index. They return `null` for an unknown block or an absent uncle. Blocks since the Merge have no uncles. For a retained older block, the answer includes the selected header, its hash, the size of a block with that header and an empty body, and an empty list of uncles.
 
 The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 
