@@ -143,6 +143,55 @@ priv fn show_transaction_at(
     show_transaction(mut w, read_in_block(bytes)?, sender_here(bytes)?, .Some(at), index, blob_price_in(at.header))
 }
 
+priv fn nonce_after(hash: uint.U256, sender: uint.U256) -> u64 needs { Chain } fails { Unavailable } {
+    if Chain.account(hash, sender)? is .Some(it) { it.nonce } else { 0 }
+}
+
+/// Find the first retained state in which the nonce has already been spent. Only its block
+/// can have the transaction. An authorization can spend a nonce without such a transaction.
+priv fn show_by_sender(mut w: std.json.Writer, sender: uint.U256, nonce: u64)
+    needs { Chain, Desk, Caller } fails { Unavailable, jsonrpc.RpcError, evm.NotRlp } {
+    Caller.check()?
+    if Chain.waiting_for(sender, nonce) is .Some(bytes) {
+        show_transaction(mut w, read_sent(bytes)?, sender, .None, 0)
+        return
+    }
+    let head = Chain.heads().head
+    if nonce_after(head.hash, sender)? <= nonce {
+        w.null()
+        return
+    }
+    let first = first_state_at(Chain.kept(), head.number)
+    let (low, high, hash) = (first, head.number, head.hash)
+    while low < high {
+        Caller.check()?
+        let mid = low + (high - low) / 2
+        let found = Chain.hash_at(mid)? ?? fail Unavailable { why: "missing block during nonce lookup" }
+        if nonce_after(found, sender)? > nonce {
+            high = mid
+            hash = found
+        } else {
+            low = mid + 1
+        }
+    }
+    if Chain.hash_at(head.number)? != .Some(head.hash) { fail plain("chain changed during nonce lookup") }
+    let block = block_of(hash)?
+    let senders = senders_in(hash, block)?
+    let parts = read_parts(block)?
+    for i in 0..parts.transactions.len() {
+        if senders[i] != sender { continue }
+        Caller.check()?
+        let tx = read_in_block(transaction_bytes(block, parts.transactions[i]))?
+        if tx.nonce == nonce {
+            let at = setting_of(hash, block)?
+            show_transaction(mut w, tx, sender, .Some(at), i, blob_price_in(at.header))
+            return
+        }
+    }
+    if first > 0 && high == first { fail jsonrpc.RpcError.new(PRUNED_CODE, PRUNED.clone()) }
+    w.null()
+}
+
 /// The base fee of the next block
 priv fn next_base_fee() -> uint.U256 needs { Chain } fails { Unavailable } {
     let head = Chain.heads().head.hash
@@ -329,6 +378,11 @@ pub fn answer_eth(
             let index = read_u64(p.need(1)?, "transaction index")?
             let block = which_block(p, method.ends_with("HashAndIndex"))?
             show_transaction_at(mut w, block, index, method.starts_with("eth_getRaw"))?
+        }
+        "eth_getTransactionBySenderAndNonce" => {
+            p.check(2, 2)?
+            let sender = read_address(p.need(0)?, "address")?
+            show_by_sender(mut w, sender, read_u64(p.need(1)?, "nonce")?)?
         }
         "eth_getTransactionByHash" => {
             p.check(1, 1)?
