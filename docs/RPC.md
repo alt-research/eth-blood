@@ -45,7 +45,7 @@ Public port, without a token:
 - `eth_`: `accounts`, `baseFee`, `blobBaseFee`, `blockNumber`, `call`, `capabilities`, `chainId`, `config`, `createAccessList`, `estimateGas`, `feeHistory`, `gasPrice`, `getBalance`, `getBlockByHash`, `getBlockByNumber`, `getBlockReceipts`, `getBlockTransactionCountByHash`, `getBlockTransactionCountByNumber`, `getCode`, `getHeaderByHash`, `getHeaderByNumber`, `getLogs`, `getProof`, `getRawTransactionByHash`, `getStorageAt`, `getStorageValues`, `getTransactionByBlockHashAndIndex`, `getTransactionByBlockNumberAndIndex`, `getTransactionByHash`, `getTransactionCount`, `getTransactionReceipt`, `getUncleCountByBlockHash`, `getUncleCountByBlockNumber`, `maxPriorityFeePerGas`, `sendRawTransaction`, `simulateV1`, `syncing`
 - `net_`: `listening`, `peerCount`, `version`
 - `web3_`: `clientVersion`, `sha3`
-- `txpool_`: `content`, `contentFrom`, `status`
+- `txpool_`: `content`, `contentFrom`, `inspect`, `status`
 - `debug_`: `getRawBlock`, `getRawHeader`, `getRawReceipts`, `getRawTransaction`, `traceBlock`, `traceBlockByHash`, `traceBlockByNumber`, `traceCall`, `traceTransaction`
 
 The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
@@ -60,7 +60,9 @@ The newest version of each is for Amsterdam ([AMSTERDAM.md](AMSTERDAM.md)):
 
 - `eth_subscribe`, `eth_unsubscribe`: only over a [WebSocket](#websocket)
 
-Not there: `txpool_inspect`, `testing_*`.
+Not there: `testing_*`.
+
+`txpool_inspect` groups pending and queued transactions by checksummed sender address and decimal nonce. Each line gives the recipient or contract creation, value in wei, gas limit and maximum price per gas in wei. The response limit is 64 MiB.
 
 `eth_config` (EIP-7910) is there so that operators can compare clients before a fork. Its answer comes from what the client runs with: the addresses are the constants that blocks are run with, a test compares the list of precompiled contracts with the EVM's, and the name of a fork is computed from the first block. It showed a mistake at once: the client took the deposits of any network from the main network's deposit contract, whatever `depositContractAddress` said. On a network with another one, it would have called the first block with a deposit invalid. The address comes from the genesis file now. If the file names none, it is the main network's.
 
