@@ -864,6 +864,95 @@ A block that calls 800 contracts, each with a code of 64 KB of its own, so 52 MB
 
 `pkg/store/long_values_tests.blood` has a file system in which a read of a long value waits until a second one is there: so two tasks have to be inside at the same time, and each value has to come with one read. `vendor/kv/blobs_tests.blood` changes bytes of such a file: a lookup and a range refuse the value with the changed byte and give all others, and they refuse one that is whole but belongs to another key. Three faults on purpose, a lock around the read, no look at the key and no look at the checksum, all failed these tests.
 
+## Six nodes across Amsterdam
+
+On 29 and 30 December 2026, three nodes with eth-blood (`d6b3261`) ran beside Geth, Nethermind and Reth, each with Lighthouse. Slots took six seconds. The network began with Osaka and switched to Amsterdam at epoch 10. The machine stopped unexpectedly 8 hours and 25 minutes into the planned twelve hours. The last split and the last rounds of kills never ran.
+
+| What happened | What the nodes did |
+|---|---|
+| One eth-blood was off for two hours and another was killed meanwhile | All six agreed 14 minutes after the first returned |
+| A third eth-blood started again from an empty folder | All six agreed after 97 seconds |
+| The network split into halves for three epochs | Both halves built blocks. All six agreed 106 seconds after the split ended |
+| The machine stopped at slot 5,051 | All three eth-blood stores passed `--examine on` and reopened at block 4,743 with the same hash. That chain had 476,735 transactions, including 17,485 with blobs |
+
+After the cut, each eth-blood agreed with Nethermind on all 4,738 blocks they still had in common, by hash and state root. The receipts and logs from block 4,100 through 4,738 also agreed, as did 900 account queries and 900 storage reads at block 4,733. Geth reopened at 4,161. Its blocks agreed through that height, but the other clients no longer all had the state five blocks before it. A missing answer there tells us nothing about the value.
+
+**Two proposals failed.** In slots 2,689 and 4,940, the local builders behind two different eth-blood nodes offered payloads whose blob hashes disagreed with the transactions. All six execution clients rejected both. Neither payload became part of the chain. The logs record the mismatches but do not show when the pool changed.
+
+`tools/drive.py ETHBLOOD busy` reproduces the same error by replacing a blob transaction during a build. On v0.1.0 and `e591be1`, the builder took the transaction before execution and looked for its blobs in the pool afterwards. By then the original could be gone. The test now checks the first build and the next one on the same parent, on both sides of the fork. The [builder](RPC.md#what-the-client-says-about-a-block) keeps the blobs it picked with the transaction. The pool tests also check the order when the builder skips a transaction.
+
+To check the contents and order when the number of blobs stays the same, run [`python3 -I tools/builder-blobs.py ETHBLOOD SETUP`](../tools/builder-blobs.py). Use `trusted_setup.txt` from c-kzg-4844 for `SETUP`. Four transactions carry 1, 2, 1 and 6 blobs. The test genesis allows 9 per block on Osaka, so the last transaction stays out. On Amsterdam the limit rises to 21 and all four fit. During the first build on Osaka the test replaces the pair of blobs with a different pair. During the first build on Amsterdam it reverses that pair.
+
+On v0.1.0 the first build returned only 2 of 4 blobs on Osaka and 8 of 10 on Amsterdam. A second client with an empty pool rejected both payloads when given the hashes of the returned commitments. It accepted the next build on each fork. With the fix it accepted all four. Across the four builds, all 28 blobs, their commitments and all 3,584 cell proofs matched the input byte for byte and in order.
+
+With this change on Linux, 1,050 package tests, 263 checks with `tools/drive.py` and 92 with `tools/net_sync.py` passed. The official tests passed all 121,705 cases on the EVM and again through the client. The run with files used part 27 of 48, with 1,830 cases. The random chains used seed 306271.
+
+### First run with the changed builder
+
+On 30 December the six clients ran again with the changed builder. At block 320 they switched to Amsterdam. Across blocks 317 to 325 they agreed on the block hashes, state roots and order of all 887 transactions. The receipt checks covered transaction hashes and positions, status, gas used, gas prices, blooms and all 843 logs.
+
+For each of the first 454 finalized blocks, we took the commitments from Lighthouse and the transactions from Geth. Before the fork the commitments are in the beacon block body. After it they are in the signed payload bid. We computed the versioned hash of each commitment and compared the list with the hashes in the transactions, in order. All 4,717 matched, including 2,643 in blocks proposed by validators using eth-blood. This check covers only blocks that entered the finalized chain.
+
+The six Engine API listeners recorded 1,912 replies to `newPayloadV4` and 6,461 to `newPayloadV5`. All 8,373 were `VALID`, including 4,048 from the three eth-blood nodes. These counts include calls to different clients about the same block.
+
+The [listeners](../tools/engine-calls.py) measured from the last byte of each request to the first byte of the reply. Each execution client had a limit of two CPUs on the same machine. The nodes shared the load and saw slightly different sets of blocks. The [earlier replay](#beside-other-clients) gives each client the same blocks in turn.
+
+| Node | Osaka calls | Median (ms) | Amsterdam calls | Median (ms) |
+|---|---:|---:|---:|---:|
+| eth-blood 1 | 319 | 19 | 1,110 | 23 |
+| eth-blood 2 | 319 | 19 | 880 | 21 |
+| eth-blood 3 | 319 | 19 | 1,101 | 22 |
+| Geth | 317 | 62 | 1,129 | 54 |
+| Nethermind | 319 | 18 | 1,110 | 21 |
+| Reth | 319 | 28 | 1,131 | 49 |
+
+The run ended after two and a half hours. With `--watch`, the driver checks the median of the last 30 one-minute readings of `newPayload` on another node. It stopped the test when that median reached 26 ms against a baseline of 17 ms. Node 2 was in its planned two-hour outage. All 45 slots the driver marked as unexplained belonged to that node while its validator was stopped. The driver records a planned outage when the node returns, and the run ended before then. The remaining disruptions and final comparisons did not run.
+
+### Second run with the changed builder
+
+The six nodes started from scratch with the same build (`410bc47`) after the Hoodi run ended. Amsterdam began at slot 320 again, this time at block 315. Four slots began before the assigned validators had started. In slot 8 the validator behind Nethermind published a block, but its beacon node switched branches as it caught up. These five slots had no block on the finalized chain.
+
+On blocks 312 through 320 all six clients agreed on the hashes and roots, the order of 929 transactions, the gas used for 92 blobs and the receipt fields checked above, including all 884 logs. Block 315 was the first with the slot number and the hash of the block access list on every client.
+
+During the first planned restart, the driver waited 11.1 seconds for the container to stop. The systemd scope of the eth-blood processes ended 63 ms after the client logged SIGTERM. Docker reported a timeout after ten seconds and eventually recorded exit code 0.
+
+Node 1's validator requested a block for slot 586 while its execution client was still down. The slot had no block. The client reopened at block 579 and answered within a second of the restart. Node 1 proposed block 584 in slot 590, and by the next minute all six nodes were at block 585.
+
+Node 2 went offline for two hours. The six nodes agreed again 759 seconds after it returned. Node 3 then started from a checkpoint. A three-epoch network split put nodes 1, 4 and 6 on one side and 2, 3 and 5 on the other. The two sides had different blocks at heights 3,076 and 3,099. After the link came back the driver waited 259 seconds for agreement. At both heights all six nodes finalized the blocks from the first group.
+
+The driver then killed and restarted Geth, Nethermind and Reth in turn. It waited 105, 28 and 34 seconds respectively for all six nodes to agree. During the second recovery, the validators on nodes 6 and 1 published blocks for slots 3,948 and 3,949. Both beacon nodes recorded a change of head. Neither slot had a block on the chain the driver read from Geth at the end of the test.
+
+The independent check covered the first 3,624 finalized blocks and 383,061 transactions. All 41,336 blob commitments matched the versioned hashes in the transactions, in order. The validators using eth-blood proposed 1,689 of those blocks with 21,272 commitments. This check cannot detect proposals that never made it into a finalized block.
+
+The six listeners counted the following replies across both forks. The counts for each minute added up to the totals for each method. Every `SYNCING` reply came while a node was catching up after a restart.
+
+| Engine call | VALID | SYNCING | INVALID | Total |
+|---|---:|---:|---:|---:|
+| `newPayload` | 22,497 | 93 | 0 | 22,590 |
+| `forkchoiceUpdated` | 48,890 | 60 | 0 | 48,950 |
+
+After 6 hours and 42 minutes the driver stopped the test because free disk space fell below 80 GiB. All six nodes stopped. The remaining disruptions and the final comparisons of blocks, receipts, logs and state did not run. The twelve-hour test remains incomplete.
+
+### Repeating the run
+
+To repeat the private run with a fresh folder and the trusted setup of c-kzg-4844, use [the network tools](RPC.md#a-private-network-with-real-consensus-clients) and run the last command as soon as the nodes start.
+
+```sh
+python3 tools/network.py make FOLDER ethblood/lighthouse/32/snap ethblood/lighthouse/32 ethblood/lighthouse/32/snap \
+    geth/lighthouse/32 nethermind/lighthouse/32 reth/lighthouse/32 --ethblood ETHBLOOD \
+    --slot-ms 6000 --amsterdam 10 --own-keys --name eb-half --memory 3.4,2.5 --el-cores 2 --cores 3
+python3 tools/network.py start FOLDER
+python3 tools/half-day.py FOLDER SETUP --hours 12 --load 1 --compare-last 1500
+```
+
+## Hoodi
+
+[The public runs](NET.md#hoodi) include the sync and restarts of v0.1.0 and the later run with peers in a separate process. After the power cut, the database reopened at block 4,314,662 and passed a complete read with `--examine on`. At 02:56 UTC on 30 December the node resumed with Lighthouse. It had caught up by 03:04. This node used a build from before the change to the block builder and ran without a validator.
+
+During the eight hours that ended at 10:56 UTC, all 96 comparisons by `tools/join.py watch` found the same block hash as the public server at the lower of the two heads. In 16 rounds two blocks behind the lower head, the clients agreed on the balance, nonce, code hash and storage root in 400 account checks. All 78 checks of storage values and their proofs also agreed. A separate check of block 4,316,461 matched its state root, all 65 receipts and 96 account and storage queries.
+
+The listener recorded 3,202 replies to `newPayloadV5`, including catch-up. All were `VALID`. The median time was 17 ms and the longest was 674 ms. Both clients ran in all 478 samples before the deadline. There were no alerts during that window. The time guards stopped both clients within eight seconds of the deadline.
+
 ## Hive
 
 [Hive](https://github.com/ethereum/hive) starts clients in Docker and asks them over HTTP, as a consensus client does.

@@ -150,6 +150,8 @@ After a sync that began with a state ([NET.md](NET.md)), the client has no bodie
 
 A block to be built is only noted at `forkchoiceUpdated`, and built at the first `getPayload`, so it has all transactions that came until then. A second `getPayload` gives the same block. The last 16 orders are kept.
 
+The builder takes the blobs, commitments and proofs at the same time as the transactions. The pool can then replace a transaction while the builder runs it. The block still gets the blobs of the transaction it includes, in the order required by [the Engine API](https://github.com/ethereum/execution-apis/blob/main/src/engine/cancun.md#engine_getpayloadv3). A transaction left out contributes nothing to the bundle.
+
 ## Filters
 
 `eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs` and `eth_uninstallFilter`.

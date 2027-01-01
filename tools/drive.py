@@ -4,11 +4,12 @@
     tools/drive.py ./ethblood [blocks] [amsterdam] [signers] [blobs] [crowd] [abuse] [fuzz] [busy] [steady] [past] [restart] [codes] [faults] [filters] [sockets] [numbers]
 
 Each part gets a client of its own with a new folder, and all run if none is named. It takes about a minute and needs nothing
-but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1. For the part amsterdam it is
+but Python. The network is apps/ethblood/dev-genesis.json, whose money belongs to the private key 1. For amsterdam and busy it is
 amsterdam-genesis.json beside that, which begins with Osaka and comes to Amsterdam with its third block.
 """
 import base64
 import collections
+import concurrent.futures
 import copy
 import fcntl
 import hashlib
@@ -167,8 +168,8 @@ INFINITY = b"\xc0" + b"\0" * 47
 BLOB_HASH = b"\x01" + hashlib.sha256(INFINITY).digest()[1:]
 
 
-def with_blobs(nonce, count, proof=INFINITY, hash=BLOB_HASH, version=1, key=1):
-    body = [CHAIN, nonce, 10**9, 10**11, 30_000, b"\x11" * 20, 0, b"", [], 100, [hash] * count]
+def with_blobs(nonce, count, proof=INFINITY, hash=BLOB_HASH, version=1, key=1, times=1):
+    body = [CHAIN, nonce, times * 10**9, times * 10**11, 30_000, b"\x11" * 20, 0, b"", [], times * 100, [hash] * count]
     body += sign(key, keccak(b"\x03" + rlp(body)))
     proofs = [INFINITY] * (128 * count - 1) + [proof]
     return hexed(b"\x03" + rlp([body, version, [b"\0" * 131072] * count, [INFINITY] * count, proofs]))
@@ -842,6 +843,25 @@ def busy(client):
         check("a block with 50 million gas is %s in %.2f s, and %d reads meanwhile took at most %.3f s (%s)" % (what, took, count, *slowest),
               len(all) >= len(reads) and count > len(reads) and slowest[0] < max(0.05, took / 5), "too slow, or not all of them were answered")
     check("the block is right", built["status"]["status"] == "VALID" and int(built["executionPayload"]["gasUsed"], 16) == 3 * 2**24, built.get("status"))
+
+    # The head hasn't changed. Build again with a blob after the three long calls.
+    # Each replacement pays twice as much and changes the number of blobs.
+    original = ask("eth_sendRawTransaction", with_blobs(4, 1))
+    with concurrent.futures.ThreadPoolExecutor(1) as worker:
+        for fork, when, count in (("Osaka", at + 26, 1), ("Amsterdam", at + 36, 2)):
+            replacement = with_blobs(4, count + 1, times=2**count)
+            building = worker.submit(client.build, head, when)
+            time.sleep(0.02)
+            newer = ask("eth_sendRawTransaction", replacement)
+            one = building.result()
+            two = client.build(head, when + 1)
+            for block, sent, n in ((one, original, count), (two, newer, count + 1)):
+                last = block["executionPayload"]["transactions"][-1]
+                bundle = block["blobsBundle"]
+                check("%s returns the transaction and proofs for %d blob%s" % (fork, n, "" if n == 1 else "s"),
+                      hexed(keccak(bytes.fromhex(last[2:]))) == sent and block["hashes"] == [hexed(BLOB_HASH)] * n
+                      and len(bundle["blobs"]) == n and len(bundle["proofs"]) == n * 128)
+            original = newer
 
 
 def steady(client):
@@ -1683,7 +1703,7 @@ def main():
     for name in sys.argv[2:] or PARTS:
         print("-- " + name)
         with tempfile.TemporaryDirectory() as folder:
-            client = Client(os.path.abspath(sys.argv[1]), folder, NEWER if name == "amsterdam" else GENESIS)
+            client = Client(os.path.abspath(sys.argv[1]), folder, NEWER if name in ("amsterdam", "busy") else GENESIS)
             try:
                 PARTS[name](client)
             finally:

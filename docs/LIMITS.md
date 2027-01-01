@@ -153,6 +153,7 @@ All in [`pkg/live/pool.blood`](../pkg/live/pool.blood).
 | What all of an account may cost | What it has | Geth and eth-rattle the same |
 | Raise to replace one | A tenth, or twice with blobs | The same |
 | Blobs that wait, and those of a block that are kept | 128, 128 | Geth 2.5 GB on the disk. eth-rattle 1,024 |
+| Blobs copied while building a block | At most the 128 in the pool, about 18 MB with commitments and proofs. The builder drops those of transactions it leaves out | |
 | Blobs of one account, of one transaction | 32 as for the 65th transaction above, 6 | Geth 16 transactions |
 
 When the pool is full, the worst goes first. In this order:
