@@ -148,6 +148,8 @@ struct Signals {
     next: std.sync.Atomic<u64>
     /// How often a guess has changed
     changes: std.sync.Atomic<u64>
+    /// Which transaction each of the last few changes was for, if known
+    recent: Vec<std.sync.Atomic<u64>>
     /// Whether guesses come from the list of accesses that came with the block (`Told`). They don't depend on other runs then. As soon as one
     /// of them is wrong, so is the list, and from then on guesses are what others have left, as before Amsterdam.
     is_told: std.sync.Atomic<bool>
@@ -280,7 +282,8 @@ fn Signals.new(many: u64, move lines: Lines, move simple: Vec<u64>, move large: 
     Signals {
         lines: move lines, furthest: std.sync.Atomic.new(0u64), simple: move simple, looked: std.sync.Atomic.new(0u64), runs: move runs,
         began: move began, seen: move seen, large: move large, begun: std.sync.Atomic.new(0u64), fresh: std.sync.Atomic.new(0u64), next: std.sync.Atomic.new(0u64),
-        changes: std.sync.Atomic.new(0u64), is_told: std.sync.Atomic.new(false), is_misled: std.sync.Atomic.new(false), idle: std.sync.Atomic.new(0u64), bell: std.sync.Semaphore.new(0),
+        changes: std.sync.Atomic.new(0u64), recent: [std.sync.Atomic.new(0u64) for _ in 0..RECENT],
+        is_told: std.sync.Atomic.new(false), is_misled: std.sync.Atomic.new(false), idle: std.sync.Atomic.new(0u64), bell: std.sync.Semaphore.new(0),
         wanted: std.sync.Atomic.new(0u64), sound: std.sync.Atomic.new(0u64), is_sound: std.sync.Atomic.new(true),
         ready: std.sync.Semaphore.new(0), is_off: std.sync.Atomic.new(false), patience, start,
         burnt: std.sync.Atomic.new(0u64), loaded: std.sync.Atomic.new(0u64), used: std.sync.Atomic.new(0u64), spent: std.sync.Atomic.new(0u64),
@@ -314,10 +317,28 @@ fn Signals.come_to(s: Signals, i: u64) {
     if s.idle.load(.SeqCst) > 0 { s.bell.release(1) }
 }
 
+/// A task that is looking for work often comes back to the same transactions after just a few changes.
+const RECENT: u64 = 16
+
+/// The guesses for a transaction depend only on earlier ones. A change to its own output or a later one cannot make them old.
+/// The change number and the place are in one word. If a writer is still at work, a newer entry took its place or the change
+/// was for something else, the number won't match and the task has to look. The block still checks every result it takes.
+fn Signals.only_at_or_after(s: Signals, at: u64, before: u64, now: u64) -> bool {
+    if now < before || now - before > RECENT || now > std.u32.MAX.to_u64() { return false }
+    for i in before..now {
+        let entry = s.recent[i % RECENT].load(.SeqCst)
+        if entry >> 32 != i + 1 || (entry & 0xffff_ffff) < at { return false }
+    }
+    true
+}
+
 /// Says that a guess about what the transaction at `at` leaves has changed. One task looks for what that makes old, and calls another if it
 /// finds something. If nobody has begun any that comes later, there is nothing to look for.
 fn Signals.tell(s: Signals, at: u64) {
-    let _ = s.changes.fetch_add(1, .SeqCst)
+    let i = s.changes.fetch_add(1, .SeqCst)
+    if i < std.u32.MAX.to_u64() && at <= std.u32.MAX.to_u64() {
+        s.recent[i % RECENT].store(((i + 1) << 32) | at, .SeqCst)
+    }
     if at >= s.furthest.load(.SeqCst) { return }
     if s.idle.load(.SeqCst) > 0 { s.bell.release(1) }
 }
@@ -642,7 +663,8 @@ priv fn run_turn(
             .Refused => if count >= MOST_REFUSALS || i >= s.next.load(.Relaxed) + NEAR { return false }
             .Done => {
                 if count >= MOST_TIMES { return false }
-                if !it.ran[0].left.is_old({ address => guess_account(parts, address, at) }, { address, slot => guess_slot(parts, address, slot, at) }) {
+                let later = s.only_at_or_after(at, s.seen[i].load(.SeqCst), now)
+                if later || !it.ran[0].left.is_old({ address => guess_account(parts, address, at) }, { address, slot => guess_slot(parts, address, slot, at) }) {
                     s.seen[i].store(now, .SeqCst)
                     return false
                 }
