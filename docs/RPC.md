@@ -36,6 +36,7 @@ Engine port, with a token:
 - `engine_newPayloadV1` to `V5`, `engine_forkchoiceUpdatedV1` to `V4`, `engine_getPayloadV1` to `V6`
 - `engine_getPayloadBodiesByHashV1` and `V2`, `engine_getPayloadBodiesByRangeV1` and `V2`, `engine_getBlobsV1` to `V4`
 - `engine_exchangeCapabilities`, `engine_getClientVersionV1`
+- `engine_hasBlobs` (Geth extension) takes a list of versioned hashes. It returns one boolean per hash in request order, including repeats. A blob is available if it is waiting in the pool or still held after inclusion. The answer describes the pool at the time of the request, even while syncing.
 - the `eth_` methods that the Engine API asks for: `blockNumber`, `call`, `chainId`, `getCode`, `getBlockByHash`, `getBlockByNumber`, `getLogs`, `sendRawTransaction`, `syncing`
 
 Each version takes only the forks that the specification gives it, and answers -38005 to others.
@@ -263,7 +264,7 @@ Callers may be hostile. What goes beyond a limit gets an error, and the client g
 | Slots in one proof | 1,024 |
 | Blocks for `eth_getLogs`, and bytes of the answer if it is for more than one block | 20,000 and 32 MiB |
 | Blocks in `eth_feeHistory`, and of bodies in one answer | 1,024 |
-| Hashes in `engine_getBlobs` | 128 |
+| Hashes in `engine_getBlobs` or `engine_hasBlobs` | 128 |
 | Filters, and how long one stays that nobody asks for | 1,024, and 5 minutes |
 | Transactions that wait | 4,096 places of 32 KiB |
 | Those of one account | 64, and more while nobody else needs the room |

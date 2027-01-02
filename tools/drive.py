@@ -493,6 +493,8 @@ def blobs(client):
     for nonce, count in enumerate((6, 3, 1)):
         ask("eth_sendRawTransaction", with_blobs(nonce, count))
     known, unknown = hexed(BLOB_HASH), "0x01" + "22" * 31
+    check("hasBlobs preserves order and repeated hashes",
+          client.engine("engine_hasBlobs", [unknown, known, known, unknown]) == [False, True, True, False])
     check("getBlobsV2", len(client.engine("engine_getBlobsV2", [known])[0]["proofs"]) == 128)
     check("getBlobsV2 with one that isn't here", client.engine("engine_getBlobsV2", [known, unknown]) is None)
     one = client.make(first, at + 12)
@@ -502,6 +504,7 @@ def blobs(client):
     status = client.engine("engine_newPayloadV4", one["executionPayload"], one["hashes"][1:], one["root"], one["executionRequests"])
     check("a versioned hash too few", status["status"] == "INVALID", status)
     two = client.make(one["executionPayload"]["blockHash"], at + 24)
+    check("hasBlobs includes recently used blobs", client.engine("engine_hasBlobs", [known, unknown]) == [True, False])
     client.choose(one["executionPayload"]["blockHash"])
     again = client.make(one["executionPayload"]["blockHash"], at + 36)
     same = [x["executionPayload"]["transactions"] for x in (two, again)]
